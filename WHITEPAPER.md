@@ -666,12 +666,8 @@ func init() { dawgs.Register(DriverName, Open) }
    the build information). A version missing from that table turns the engine off, exactly as
    `BLOODTRAIL_ENGINE=off` does: no replica is loaded and every query goes to PostgreSQL. With the
    engine configured on, `Open` logs `dawgs version not recognised, engine disabled` at Error,
-   naming the version. Otherwise, with the engine on, `Open` confirms the table's choice against
-   the behaviour itself (`CheckDialect` in
-   [`dialect_check.go`](internal/engine/dialect_check.go), probes below). Any mismatch, a probe
-   that cannot run included, turns the engine off the same way and is logged as
-   `dawgs behaviour does not match the expected rules, engine disabled` at Error, with every
-   mismatch. A wrong table entry therefore costs speed, never a wrong answer;
+   naming the version. A known version is confirmed later, against the behaviour itself, by the
+   startup self-check at the start of the boot load (step 5, and below);
 5. calls `engine.Start` with a background context, because the boot goroutine must outlive `Open`.
    `Start` synchronously sweeps stale snapshot temp files, creates the watermark table if it is
    missing and gives it its `lineage` column if that is missing ([Section 13](#13-the-watermark)).
@@ -681,11 +677,16 @@ func init() { dawgs.Register(DriverName, Open) }
    load in the background ([Section 14](#14-compaction-the-snapshot-file-and-boot));
 6. logs `BloodTrail driver active`, which the installer waits for to confirm the new image runs.
 
-The self-check's probes take one PostgreSQL round trip and two translations. The two value probes
-read constants with `tx.Raw` in a read transaction of the stock driver, on BloodHound's pool, so
-they pass through the connection's JSON codecs and DAWGS's result decoding exactly as a query the
-engine is compared against does. The two translation probes ask DAWGS's translator, as the
-translate gate does ([§11.10](#1110-the-translate-gate)), which SQL functions a query calls:
+The startup self-check (`CheckDialect` in [`dialect_check.go`](internal/engine/dialect_check.go))
+runs once, in the boot goroutine, after the default graph exists and before the first load
+([§14.3](#143-boot)). It cannot run in `Open`: DAWGS v1.0's `tx.Raw` first loads the kind table
+while its kind cache is empty, and BloodHound creates that table only after `Open` returns, so on a
+first start against an empty database the value probes would fail. The check takes one PostgreSQL
+round trip and two translations. The two value probes read constants with `tx.Raw` in a read
+transaction of the stock driver, on BloodHound's pool, so they pass through the connection's JSON
+codecs and DAWGS's result decoding exactly as a query the engine is compared against does. The two
+translation probes ask DAWGS's translator, as the translate gate does
+([§11.10](#1110-the-translate-gate)), which SQL functions a query calls:
 
 | Probe | v0.x (`legacy`) | v1.0 (`v1`) |
 |---|---|---|
@@ -694,10 +695,13 @@ translate gate does ([§11.10](#1110-the-translate-gate)), which SQL functions a
 | `MATCH (n) WHERE n.x < 5 RETURN n` translated | no `cypher_compare` call | a `cypher_compare` call |
 | `MATCH p = allShortestPaths((a)-[*1..]->(b)) RETURN p` translated | `unidirectional_asp_harness` | `unidirectional_asp_harness_v2` |
 
-DAWGS v1.0's `tx.Raw` first loads the kind table while its kind cache is empty, so on a database
-whose graph schema does not exist yet the value probes fail. BloodHound opens the driver before it
-creates that schema, so on its very first start against an empty database with DAWGS v1.0 the
-engine stays off until the next start.
+Any mismatch, a probe that cannot run included, is logged as
+`dawgs behaviour does not match the expected rules, engine disabled` at Error, with every mismatch,
+and turns the engine off for the rest of the process: it never loads, every query declines with
+`dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted. The
+probes are not retried. `Config.Dialect` keeps its value; the engine only adds an off flag
+(`dialectRejected`, read through `dialectOff`). A wrong table entry therefore costs speed, never a
+wrong answer.
 
 ### 5.3 The wrapper
 
@@ -1352,9 +1356,10 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   briefly wait for each other.)
 
 `BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`, and so does an
-unrecognised DAWGS version or a failed startup self-check, for which `Open` turns the engine off
-([§5.2](#52-registration-and-open)). An engine constructed with an unknown dialect anyway
-short-circuits every entry point right after that check, with `dialect`.
+unrecognised DAWGS version, for which `Open` turns the engine off
+([§5.2](#52-registration-and-open)). An engine constructed with an unknown dialect anyway, or one
+whose dialect the startup self-check rejected, short-circuits every entry point right after that
+check, with `dialect`.
 
 Every publication of a new view (by a write, a rebuild, a compaction, or the startup file load)
 happens under one mutex, `applyMu`, so publications are strictly ordered; readers never take it.
@@ -3179,7 +3184,10 @@ At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.
 1. **Wait for the default graph.** `Open` must return before BloodHound can call `AssertSchema`, and
    only `AssertSchema` establishes the default graph, so every startup polls briefly (every 100 ms,
    logged as `boot load waiting for the default graph`).
-2. **Try the snapshot file**, if configured and present. Its header (graph id, lineage, counter and
+2. **Confirm the dialect.** The startup self-check ([§5.2](#52-registration-and-open)) runs once,
+   now that DAWGS's schema exists. A mismatch turns the engine off for good and ends the goroutine
+   before anything is loaded.
+3. **Try the snapshot file**, if configured and present. Its header (graph id, lineage, counter and
    sequence positions) is read first, on its own, and checked against PostgreSQL's current lineage
    and against where PostgreSQL stood when this process started ([§13.5](#135-the-lineage),
    [§13.6](#136-rows-inserted-behind-the-counter)). A file those rule out is refused without reading
@@ -3187,10 +3195,10 @@ At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.
    `bloodtrail install` or `bloodtrail rollback` ended the lineage. If the counter cannot be read at
    this point, that is no verdict: the check is made again below. Only then is the whole file read
    and verified.
-3. **Otherwise, or if the file is rejected, load from PostgreSQL** (`snapshot rebuilt`,
+4. **Otherwise, or if the file is rejected, load from PostgreSQL** (`snapshot rebuilt`,
    `trigger=startup`).
 
-Step 2 has a difficulty: BloodHound **writes to its graph on every startup**. It queues a full
+Step 3 has a difficulty: BloodHound **writes to its graph on every startup**. It queues a full
 analysis immediately and runs its data pipeline with no delay, so writes begin within milliseconds,
 while a large file takes seconds to read. A rule of "use the file only if PostgreSQL's counter
 equals its stamp" would almost never succeed. Instead:
@@ -3935,7 +3943,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 |---|---|---|
 | `BloodTrail driver active` (no prefix) | Info | The driver opened |
 | `dawgs version not recognised, engine disabled` | Error | The linked DAWGS version (`dawgs`) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
-| `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, at the start of the boot load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
@@ -3984,7 +3992,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
-| [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, file adoption, the boot buffer |
+| [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption, the boot buffer |
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |

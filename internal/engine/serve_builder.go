@@ -112,8 +112,8 @@ func (e *Engine) servedOp(ctx context.Context, op string, start time.Time, extra
 
 // serveGate is the gate shared by every builder-serving entry point:
 // TryNodeCount/TryNodeFetchIDs/TryNodeFetchKinds here, and the rel-query
-// siblings below. It reports cfg.Enabled (reasonDisabled), a known
-// cfg.Dialect (reasonDialect), a non-nil current View (reasonNoSnapshot), and
+// siblings below. It reports cfg.Enabled (reasonDisabled), a known and
+// confirmed cfg.Dialect (reasonDialect), a non-nil current View (reasonNoSnapshot), and
 // the engine being in stateServing rather than fallback (reasonFallback) --
 // exactly the same four reasons, in the same order, as servePathQuery's own
 // step 1, via the same serveState helper --
@@ -140,7 +140,7 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 		e.declineOp(ctx, op, reasonDisabled, nil)
 		return nil, false
 	}
-	if e.cfg.Dialect == dialect.Unknown {
+	if e.cfg.Dialect == dialect.Unknown || e.dialectOff() {
 		e.declineOp(ctx, op, reasonDialect, nil)
 		return nil, false
 	}

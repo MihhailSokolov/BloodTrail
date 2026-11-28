@@ -4,8 +4,9 @@
 // (package dialect) picks the rule set from the linked dawgs version's name;
 // these probes look at the behaviour itself, through PostgreSQL and dawgs'
 // own translator, and report every place it disagrees with the dialect the
-// table picked. driver.Open turns the engine off on any disagreement, so a
-// wrong table entry costs speed, never a wrong answer.
+// table picked. The boot load runs it before its first load (runBootLoad)
+// and turns the engine off for good on any disagreement (rejectDialect), so
+// a wrong table entry costs speed, never a wrong answer.
 
 package engine
 
@@ -13,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -25,9 +27,8 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
-// dialectCheckTimeout bounds the whole self-check. It runs inside
-// driver.Open, during BloodHound's startup, so a PostgreSQL that does not
-// answer must not hold up the boot: a probe still waiting when it expires
+// dialectCheckTimeout bounds the whole self-check, so a PostgreSQL that does
+// not answer cannot park the boot load: a probe still waiting when it expires
 // fails, which turns the engine off.
 const dialectCheckTimeout = 30 * time.Second
 
@@ -94,6 +95,33 @@ func CheckDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) (
 		}
 	}
 	return mismatches
+}
+
+// errDialectRejected is rebuildOnce's refusal once the self-check has
+// rejected the dialect.
+var errDialectRejected = errors.New("engine: the dawgs dialect failed the startup self-check")
+
+// dialectOff reports whether the startup self-check rejected cfg.Dialect
+// (Engine.dialectRejected).
+func (e *Engine) dialectOff() bool {
+	return e.dialectRejected.Load()
+}
+
+// rejectDialect turns the engine off for good after the self-check found
+// mismatches: it logs them at Error, sets dialectRejected, exactly once, and
+// releases whatever the boot gap buffer holds, since no load will ever
+// consume it.
+func (e *Engine) rejectDialect(ctx context.Context, mismatches []string) {
+	if !e.dialectRejected.CompareAndSwap(false, true) {
+		return
+	}
+	e.bootGap.deactivate()
+	version, _ := dialect.LinkedDawgsVersion()
+	e.cfg.Log.ErrorContext(ctx, "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled",
+		slog.String("dawgs", version),
+		slog.String("dialect", e.cfg.Dialect.String()),
+		slog.String("mismatches", strings.Join(mismatches, "; ")),
+	)
 }
 
 // observeDialect runs every probe, in a fixed order.

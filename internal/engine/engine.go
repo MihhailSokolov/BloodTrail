@@ -104,6 +104,15 @@ type Engine struct {
 	// actually doing so only by having no snapshot yet.
 	state atomic.Int32
 
+	// dialectRejected is set, once, when the startup self-check (CheckDialect,
+	// which runBootLoad runs before the first load) finds the linked dawgs
+	// behaving unlike cfg.Dialect. From then on the engine is in delegate
+	// mode for good: it never loads, every serving entry point declines with
+	// reasonDialect, and Apply and the rebuild paths do nothing, as when
+	// !cfg.Enabled. cfg.Dialect keeps its configured value; this only adds
+	// "off". Read it through dialectOff.
+	dialectRejected atomic.Bool
+
 	// applyMu serializes Apply calls with each other and with a rebuild's
 	// own publish step (adoptRebuiltView), so that two writes can never
 	// derive Views from the same base and drop one another's delta, and a
@@ -497,6 +506,10 @@ func (e *Engine) RebuildNow(ctx context.Context, trigger string) error {
 // covered where they run instead, and arrive here as this load's error
 // (goRecovered, load.go).
 func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool, err error) {
+	// A rejected dialect never loads (dialectRejected), whoever asks.
+	if e.dialectOff() {
+		return false, errDialectRejected
+	}
 	defer e.recoverRebuildPanic(ctx, trigger, &adopted, &err)
 	// Cleared per attempt, exactly as overBudget is, so both describe only
 	// the rebuild that just ran; recoverRebuildPanic sets it on its way out.
@@ -679,9 +692,10 @@ func (e *Engine) shouldLogRefusal() bool {
 const (
 	reasonDisabled = "disabled"
 	// reasonDialect fires on every serving path, right after reasonDisabled,
-	// when cfg.Dialect is dialect.Unknown: the linked dawgs version is not in
-	// the dialect table, so the engine does not know which answers PostgreSQL
-	// gives and must not answer for it.
+	// when cfg.Dialect is dialect.Unknown (the linked dawgs version is not in
+	// the dialect table) or the startup self-check rejected it (dialectOff):
+	// the engine does not know which answers PostgreSQL gives and must not
+	// answer for it.
 	reasonDialect    = "dialect"
 	reasonNoSnapshot = "no_snapshot"
 	// reasonFallback fires whenever the engine is in stateFallback (apply.go):
@@ -841,8 +855,9 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //  1. cfg.Enabled -- decline reasonDisabled, matching servePathQuery's own
 //     identical first check: an operator disabling the engine must disable
 //     every serving path, cypher included, not just TryAllShortestPaths.
-//     Then cfg.Dialect -- decline reasonDialect under dialect.Unknown, the
-//     same pair of checks every serving path opens with.
+//     Then cfg.Dialect -- decline reasonDialect under dialect.Unknown or a
+//     rejected dialect (dialectOff), the same pair of checks every serving
+//     path opens with.
 //
 //  2. len(params) > 0 -- decline reasonParams.
 //
@@ -922,7 +937,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		e.decline(ctx, reasonDisabled, nil)
 		return nil, false
 	}
-	if e.cfg.Dialect == dialect.Unknown {
+	if e.cfg.Dialect == dialect.Unknown || e.dialectOff() {
 		e.decline(ctx, reasonDialect, nil)
 		return nil, false
 	}
@@ -1064,7 +1079,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		e.decline(ctx, reasonDisabled, nil)
 		return nil, false
 	}
-	if e.cfg.Dialect == dialect.Unknown {
+	if e.cfg.Dialect == dialect.Unknown || e.dialectOff() {
 		e.decline(ctx, reasonDialect, nil)
 		return nil, false
 	}

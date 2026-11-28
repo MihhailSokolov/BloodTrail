@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -85,6 +86,77 @@ func TestBuilderAndPathServingDeclineWithUnknownDialect(t *testing.T) {
 			unknown, logs := newDialectServingEngine(t, dialect.Unknown)
 			if tc.serve(unknown) {
 				t.Fatalf("served under the Unknown dialect")
+			}
+			requireDialectDecline(t, logs.String())
+		})
+	}
+}
+
+// rejectedDialectEngine is newDialectServingEngine with the linked dialect after the startup
+// self-check rejected it, its log reset so it holds only what follows the rejection.
+func rejectedDialectEngine(t *testing.T) (*Engine, *strings.Builder) {
+	t.Helper()
+
+	e, logs := newDialectServingEngine(t, graphtest.TestDialect())
+	e.rejectDialect(context.Background(), []string{"probe: observed something"})
+	logs.Reset()
+	return e, logs
+}
+
+// TestRejectedDialectTurnsTheEngineOff: once the startup self-check has rejected the dialect, the
+// engine is in delegate mode for good. It logs the rejection once, keeps cfg.Dialect as
+// configured, drops the boot gap buffer, never loads, ignores writes, and declines every query
+// with "dialect" even over a replica it already holds.
+func TestRejectedDialectTurnsTheEngineOff(t *testing.T) {
+	ctx := context.Background()
+
+	e, logs := newDialectServingEngine(t, graphtest.TestDialect())
+	e.bootGap.activate()
+	e.rejectDialect(ctx, []string{"probe A: observed x"})
+	e.rejectDialect(ctx, []string{"probe B: observed y"})
+	if !e.dialectOff() {
+		t.Fatal("dialectOff() = false after rejectDialect")
+	}
+	if n := strings.Count(logs.String(), "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled"); n != 1 ||
+		!strings.Contains(logs.String(), "level=ERROR") || !strings.Contains(logs.String(), "probe A: observed x") {
+		t.Fatalf("want exactly one Error log carrying the first rejection's mismatches, got %d:\n%s", n, logs.String())
+	}
+	if e.cfg.Dialect != graphtest.TestDialect() {
+		t.Fatalf("cfg.Dialect = %s after the rejection, want it left at %s", e.cfg.Dialect, graphtest.TestDialect())
+	}
+	if e.bootGap.active.Load() {
+		t.Fatal("the boot gap buffer is still armed after the rejection")
+	}
+
+	if e.claimRebuildLoop() {
+		t.Fatal("claimRebuildLoop() = true after the rejection")
+	}
+	if err := e.RebuildNow(ctx, "manual"); !errors.Is(err, errDialectRejected) {
+		t.Fatalf("RebuildNow() = %v, want errDialectRejected", err)
+	}
+	if got := e.RebuildCount(); got != 0 {
+		t.Fatalf("RebuildCount() = %d after the rejection, want 0", got)
+	}
+
+	// A nil scope sends an enabled engine into fallback; a rejected one ignores it.
+	e.Apply(ctx, nil)
+	if e.state.Load() != stateServing || strings.Contains(logs.String(), "fallback entered") {
+		t.Fatalf("Apply acted on a write after the rejection:\n%s", logs.String())
+	}
+
+	t.Run("TryCypher", func(t *testing.T) {
+		e, logs := rejectedDialectEngine(t)
+		if result, ok := e.TryCypher(ctx, nil, `MATCH (n:User) RETURN count(n)`, nil); ok {
+			result.Close()
+			t.Fatal("served after the rejection")
+		}
+		requireDialectDecline(t, logs.String())
+	})
+	for _, tc := range builderAndPathEntryPoints(ctx) {
+		t.Run(tc.name, func(t *testing.T) {
+			e, logs := rejectedDialectEngine(t)
+			if tc.serve(e) {
+				t.Fatal("served after the rejection")
 			}
 			requireDialectDecline(t, logs.String())
 		})

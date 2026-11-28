@@ -291,6 +291,7 @@ func (e *Engine) CloseWritePool() {
 func (e *Engine) runBootLoad(ctx context.Context) {
 	backoff := fallbackRetryInterval
 	fileTried := false
+	dialectChecked := false
 
 	for {
 		if ctx.Err() != nil || e.bgCtx.Err() != nil {
@@ -321,6 +322,27 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 			case <-time.After(graphResolveRetryInterval):
 			}
 			continue
+		}
+
+		// The startup self-check runs once, here: after the default graph
+		// has resolved, so the caller has created dawgs' schema (dawgs v1.0's
+		// tx.Raw first loads the kind table, the probes' included), and
+		// before either load. A rejected dialect turns the engine off for
+		// good (rejectDialect) and ends the loop without loading anything; a
+		// probe that cannot run counts as a rejection and is not retried. A
+		// Stop during the check is a shutdown, not a verdict.
+		if !dialectChecked {
+			dialectChecked = true
+			mismatches := CheckDialect(e.bgCtx, e.pgDriver, e.cfg.Dialect)
+			if ctx.Err() != nil || e.bgCtx.Err() != nil {
+				e.fallbackRebuilding.Store(false)
+				return
+			}
+			if len(mismatches) > 0 {
+				e.rejectDialect(e.bgCtx, mismatches)
+				e.fallbackRebuilding.Store(false)
+				return
+			}
 		}
 
 		if !fileTried {

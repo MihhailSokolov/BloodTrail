@@ -198,10 +198,10 @@ func buildLogger(settings Settings, base slog.Handler) *slog.Logger {
 // (dialect.Linked). A version missing from the dialect table turns the engine
 // off -- delegate mode, exactly as BLOODTRAIL_ENGINE=off: no replica is
 // loaded and every call goes to PostgreSQL -- and with the engine configured
-// on, Open logs that at Error, naming the version. With the engine on and the
-// version known, Open then runs the startup self-check (engine.CheckDialect)
-// against PostgreSQL and dawgs' translator; any mismatch turns the engine off
-// the same way, logged at Error with every mismatch.
+// on, Open logs that at Error, naming the version. A known version is
+// confirmed later, by the engine's boot load: it runs the startup self-check
+// (engine.CheckDialect) once dawgs' schema exists, before its first load, and
+// a mismatch turns the engine off for good.
 func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	settings, err := SettingsFromEnv(os.LookupEnv)
 	if err != nil {
@@ -231,21 +231,6 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 		logger.ErrorContext(ctx, "bloodtrail: dawgs version not recognised, engine disabled",
 			slog.String("dawgs", version),
 		)
-	}
-
-	// The table picked rules by the version's name; the self-check confirms
-	// them against the behaviour of PostgreSQL and dawgs' translator. A
-	// mismatch makes rules Unknown, which turns the engine off below.
-	if settings.Engine && rules != dialect.Unknown {
-		if mismatches := engine.CheckDialect(ctx, pgDriver, rules); len(mismatches) > 0 {
-			version, _ := dialect.LinkedDawgsVersion()
-			logger.ErrorContext(ctx, "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled",
-				slog.String("dawgs", version),
-				slog.String("dialect", rules.String()),
-				slog.String("mismatches", strings.Join(mismatches, "; ")),
-			)
-			rules = dialect.Unknown
-		}
 	}
 
 	// Every way rules can end up Unknown disables the engine here, in one

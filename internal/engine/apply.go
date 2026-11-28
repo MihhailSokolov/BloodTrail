@@ -179,7 +179,7 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		e.requestTrustRebuild()
 	}
 
-	if !e.cfg.Enabled {
+	if !e.cfg.Enabled || e.dialectOff() {
 		return
 	}
 
@@ -766,7 +766,9 @@ func (e *Engine) startFallbackRebuild() {
 // A disabled engine claims nothing: it declines every query regardless of
 // state, so there is no serving to restore, and rebuilding a replica nobody
 // reads would be pure cost. (This also keeps enterFallback/startFallbackRebuild
-// usable from unit tests holding an Engine with no database behind it.)
+// usable from unit tests holding an Engine with no database behind it.) An
+// engine whose dialect the startup self-check rejected (dialectOff) is
+// disabled for good in the same way.
 //
 // Every winning CAS also bumps rebuildLoopStarts (engine.go), in this same
 // calling goroutine, before the caller's own "go" statement runs the loop --
@@ -774,7 +776,7 @@ func (e *Engine) startFallbackRebuild() {
 // "a relaunch happened" even when the relaunched goroutine goes on to clear
 // fallbackRebuilding again immediately.
 func (e *Engine) claimRebuildLoop() bool {
-	if !e.cfg.Enabled {
+	if !e.cfg.Enabled || e.dialectOff() {
 		return false
 	}
 	won := e.fallbackRebuilding.CompareAndSwap(false, true)
@@ -928,7 +930,7 @@ func trustRebuildDelay(nowNano, lastNano int64) (launchNow bool, wait time.Durat
 // launch anyway (a replica nobody reads is never rebuilt), and spawning a
 // delayed launcher for it would be a goroutine with nothing to ever do.
 func (e *Engine) requestTrustRebuild() {
-	if !e.cfg.Enabled {
+	if !e.cfg.Enabled || e.dialectOff() {
 		return
 	}
 
