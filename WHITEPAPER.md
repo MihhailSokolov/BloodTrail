@@ -666,7 +666,12 @@ func init() { dawgs.Register(DriverName, Open) }
    the build information). A version missing from that table turns the engine off, exactly as
    `BLOODTRAIL_ENGINE=off` does: no replica is loaded and every query goes to PostgreSQL. With the
    engine configured on, `Open` logs `dawgs version not recognised, engine disabled` at Error,
-   naming the version;
+   naming the version. Otherwise, with the engine on, `Open` confirms the table's choice against
+   the behaviour itself (`CheckDialect` in
+   [`dialect_check.go`](internal/engine/dialect_check.go), probes below). Any mismatch, a probe
+   that cannot run included, turns the engine off the same way and is logged as
+   `dawgs behaviour does not match the expected rules, engine disabled` at Error, with every
+   mismatch. A wrong table entry therefore costs speed, never a wrong answer;
 5. calls `engine.Start` with a background context, because the boot goroutine must outlive `Open`.
    `Start` synchronously sweeps stale snapshot temp files, creates the watermark table if it is
    missing and gives it its `lineage` column if that is missing ([Section 13](#13-the-watermark)).
@@ -675,6 +680,24 @@ func init() { dawgs.Register(DriverName, Open) }
    could write through ([§13.6](#136-rows-inserted-behind-the-counter)). Finally it starts the boot
    load in the background ([Section 14](#14-compaction-the-snapshot-file-and-boot));
 6. logs `BloodTrail driver active`, which the installer waits for to confirm the new image runs.
+
+The self-check's probes take one PostgreSQL round trip and two translations. The two value probes
+read constants with `tx.Raw` in a read transaction of the stock driver, on BloodHound's pool, so
+they pass through the connection's JSON codecs and DAWGS's result decoding exactly as a query the
+engine is compared against does. The two translation probes ask DAWGS's translator, as the
+translate gate does ([§11.10](#1110-the-translate-gate)), which SQL functions a query calls:
+
+| Probe | v0.x (`legacy`) | v1.0 (`v1`) |
+|---|---|---|
+| `'5'::jsonb` read back | `float64` | `int64` (v1.0's codecs keep integers) |
+| `'"[1]"'::jsonb` read back | `[]any{1}` (the string decoded a second time) | the string `"[1]"` |
+| `MATCH (n) WHERE n.x < 5 RETURN n` translated | no `cypher_compare` call | a `cypher_compare` call |
+| `MATCH p = allShortestPaths((a)-[*1..]->(b)) RETURN p` translated | `unidirectional_asp_harness` | `unidirectional_asp_harness_v2` |
+
+DAWGS v1.0's `tx.Raw` first loads the kind table while its kind cache is empty, so on a database
+whose graph schema does not exist yet the value probes fail. BloodHound opens the driver before it
+creates that schema, so on its very first start against an empty database with DAWGS v1.0 the
+engine stays off until the next start.
 
 ### 5.3 The wrapper
 
@@ -1329,7 +1352,7 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   briefly wait for each other.)
 
 `BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`, and so does an
-unrecognised DAWGS version, for which `Open` turns the engine off
+unrecognised DAWGS version or a failed startup self-check, for which `Open` turns the engine off
 ([§5.2](#52-registration-and-open)). An engine constructed with an unknown dialect anyway
 short-circuits every entry point right after that check, with `dialect`.
 
@@ -3912,6 +3935,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 |---|---|---|
 | `BloodTrail driver active` (no prefix) | Info | The driver opened |
 | `dawgs version not recognised, engine disabled` | Error | The linked DAWGS version (`dawgs`) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |

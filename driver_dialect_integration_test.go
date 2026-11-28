@@ -138,3 +138,73 @@ func TestOpenWithUnknownDialectNeverLoadsTheReplica(t *testing.T) {
 		t.Fatalf("the read was not declined as disabled:\n%s", added)
 	}
 }
+
+// TestOpenDisablesTheEngineWhenTheDialectCheckFails: a dialect table that maps the linked dawgs to
+// the other dialect is caught by Open's startup self-check, which logs every mismatch at Error and
+// opens in delegate mode. With the linked dialect over the same pool, the check passes and the
+// engine is on, which is what makes the failure mean something.
+func TestOpenDisablesTheEngineWhenTheDialectCheckFails(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	logs := &dialectLogBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	const mismatchMessage = "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled"
+	open := func(t *testing.T) (logged string) {
+		t.Helper()
+		before := logs.String()
+		db, err := dawgs.Open(ctx, DriverName, dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool})
+		if err != nil {
+			t.Fatalf("open bloodtrail: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close(ctx) })
+		return strings.TrimPrefix(logs.String(), before)
+	}
+	lineWith := func(log, text string) string {
+		for _, line := range strings.Split(log, "\n") {
+			if strings.Contains(line, text) {
+				return line
+			}
+		}
+		return ""
+	}
+
+	linked := dialect.Linked()
+	var wrong dialect.Dialect
+	switch linked {
+	case dialect.Legacy:
+		wrong = dialect.V1
+	case dialect.V1:
+		wrong = dialect.Legacy
+	default:
+		t.Fatalf("the test binary's dawgs maps to dialect %s: nothing to confirm", linked)
+	}
+
+	control := open(t)
+	if line := lineWith(control, mismatchMessage); line != "" {
+		t.Fatalf("the linked dialect %s failed the self-check: %s", linked, line)
+	}
+	if line := lineWith(control, "BloodTrail driver active"); !strings.Contains(line, "mode=engine") {
+		t.Fatalf("control: want mode=engine, got %q", line)
+	}
+
+	orig := linkedDialect
+	t.Cleanup(func() { linkedDialect = orig })
+	linkedDialect = func() dialect.Dialect { return wrong }
+
+	logged := open(t)
+	line := lineWith(logged, mismatchMessage)
+	if !strings.Contains(line, "level=ERROR") || !strings.Contains(line, "dialect="+wrong.String()) ||
+		strings.Count(line, "observed") < 2 {
+		t.Fatalf("want an Error log naming dialect=%s and at least 2 observed mismatches, got %q\nlog:\n%s", wrong, line, logged)
+	}
+	if active := lineWith(logged, "BloodTrail driver active"); !strings.Contains(active, "mode=delegate") {
+		t.Fatalf("want mode=delegate after a failed self-check, got %q", active)
+	}
+}

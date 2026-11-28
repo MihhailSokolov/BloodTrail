@@ -121,9 +121,25 @@ func translateGateOK(ctx context.Context, q *cypher.RegularQuery, snap *snapshot
 // itself compiles with (pg.OptimizedTranslationEnabled, drivers/pg/
 // compiler.go), since the optimizer is what picks a shortest-path harness.
 func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View) (result translate.Result, ok bool) {
+	// translateAsPG recovers a panic in the translator; this covers reading
+	// snap.
 	defer func() {
 		if recover() != nil {
 			result, ok = translate.Result{}, false
+		}
+	}()
+
+	result, err := translateAsPG(ctx, q, snapshotKindMapper{kinds: snap.Kinds()}, int32(snap.Base().GraphID))
+	return result, err == nil
+}
+
+// translateAsPG translates q through dawgs' own translator with the
+// optimizer setting the pg driver compiles with, never binding parameters.
+// A panic inside the translator comes back as an error.
+func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32) (result translate.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = translate.Result{}, fmt.Errorf("bloodtrail: translator panic: %v", r)
 		}
 	}()
 
@@ -132,9 +148,7 @@ func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.V
 		options.OptimizerMode = translate.OptimizerEnabled
 	}
 
-	mapper := snapshotKindMapper{kinds: snap.Kinds()}
-	result, err := translate.TranslateWithOptions(ctx, q, mapper, nil, int32(snap.Base().GraphID), options)
-	return result, err == nil
+	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, options)
 }
 
 // allShortestSemantics is how PostgreSQL resolves a query's allShortestPaths()
