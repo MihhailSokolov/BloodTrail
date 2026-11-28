@@ -1021,6 +1021,8 @@ func TestBuilderQueryDifferentialMatrix(t *testing.T) {
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	oracle := openAssertedOracle(t, ctx, cfg, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}})
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
@@ -1040,15 +1042,6 @@ func TestBuilderQueryDifferentialMatrix(t *testing.T) {
 	}
 
 	waitForBootLoad(t, d)
-
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg oracle: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
-		t.Fatalf("assert schema (oracle): %v", err)
-	}
 
 	tally := make(map[string]int, len(allOpFamilies))
 

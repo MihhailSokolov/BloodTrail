@@ -24,11 +24,12 @@ import (
 //
 // It resolves the default graph via the driver's SchemaManager (returning an
 // error if none is set), then runs a single repeatable-read, read-only
-// transaction that scans the global kind id/name table, then streams every
-// node (including its property bag) ordered by id, then every edge, feeding
-// all three into a snapshot.Builder, and finally runs the multi-graph probe
-// (see probeMultiGraph). Build assigns dense NodeIDs in the node scan's
-// ascending order and stamps the snapshot's BuiltAt.
+// transaction that first runs the multi-graph probe (see probeMultiGraph;
+// loadSnapshot says why it goes first), then scans the global kind id/name
+// table, then streams every node (including its property bag) ordered by id,
+// then every edge, feeding all three into a snapshot.Builder. Build assigns
+// dense NodeIDs in the node scan's ascending order and stamps the snapshot's
+// BuiltAt.
 //
 // The result's WatermarkLineage is left zero: only the engine's own rebuild
 // asks for it (loadSnapshot), since only a snapshot that may end up in a
@@ -99,6 +100,19 @@ func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// The probe is the first statement because it reads graph, and this
+	// transaction must lock graph before node and edge. dawgs v1.0's schema
+	// DDL (AssertSchema, schema_up.sql) runs in one transaction that takes
+	// ACCESS EXCLUSIVE on graph and then on node and edge. A load that held
+	// node while it waited for graph deadlocked with it, and PostgreSQL
+	// aborted one of the two. Locking graph first makes the DDL wait for the
+	// load instead. Every statement reads the same repeatable-read snapshot,
+	// so the order changes no result.
+	multiGraph, err := probeMultiGraph(ctx, tx)
+	if err != nil {
+		return nil, loaded, err
+	}
+
 	builder := snapshot.NewBuilder(graphModel.ID)
 
 	if err := loadKinds(ctx, tx, builder); err != nil {
@@ -108,11 +122,6 @@ func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, 
 		return nil, loaded, err
 	}
 	if err := loadEdges(ctx, tx, graphModel.ID, builder); err != nil {
-		return nil, loaded, err
-	}
-
-	multiGraph, err := probeMultiGraph(ctx, tx)
-	if err != nil {
 		return nil, loaded, err
 	}
 
@@ -443,6 +452,9 @@ func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.
 // LIMIT 2 keeps this O(1) regardless of how many graphs or nodes exist: the
 // query stops as soon as a second qualifying graph is found, so it never
 // scans the full `graph` or `node` tables on a large, single-graph database.
+//
+// It is also how the load locks `graph` before anything else, so it has to
+// keep reading `graph`; loadSnapshot says why.
 func probeMultiGraph(ctx context.Context, tx pgx.Tx) (bool, error) {
 	rows, err := tx.Query(ctx, "SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2")
 	if err != nil {

@@ -1264,13 +1264,14 @@ The load (`loadSnapshot` in [`load.go`](internal/engine/load.go)) reads everythi
 `REPEATABLE READ, READ ONLY` transaction, so the kinds, nodes and edges all come from the same
 instant of the database:
 
-1. `SELECT id, name FROM kind`, the global kind table;
-2. `SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id`; the ascending order
-   is what makes dense ids follow database ids;
-3. `SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1`, without edge properties;
-4. a probe
+1. a probe
    (`SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2`)
-   that sets `MultiGraph` when more than one graph holds nodes;
+   that sets `MultiGraph` when more than one graph holds nodes. It comes first because it reads
+   `graph`, which the load must lock before `node` and `edge` (the lock order below);
+2. `SELECT id, name FROM kind`, the global kind table;
+3. `SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id`; the ascending order
+   is what makes dense ids follow database ids;
+4. `SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1`, without edge properties;
 5. the watermark counter (`select counter from bloodtrail_watermark where id = 1`) and, when the
    engine loads with a snapshot directory configured, the watermark lineage
    (`select lineage from bloodtrail_watermark where id = 1`), as the transaction's last
@@ -1281,6 +1282,18 @@ instant of the database:
    `could not read the watermark lineage`, and a counter that could not be read logs
    `could not read the watermark counter during the load`, which is what later refuses saves
    ([§13.4](#134-one-writer)) since nothing rebased the ledger onto it.
+
+**Lock order.** dawgs v1.0's schema DDL (`AssertSchema`, its `schema_up.sql`) runs in one
+transaction that takes `ACCESS EXCLUSIVE` on `graph` and then on `node` and `edge`. Another driver
+can run it while a load is in flight: BloodHound's tool API (`/graph-db/switch/pg`,
+`/pg-migration/neo-to-pg`), a second BloodHound process on the same database, or BloodHound's
+v2.6.3 graph migration on a graph older than that. When the probe ran after the node and edge
+scans, the load held `node` while it waited for `graph`, and the DDL held `graph` while it waited
+for `node`. PostgreSQL then aborted one of the two with a deadlock: either the load, which is
+retried, or the BloodHound operation, which fails. With `graph` read first, the DDL waits for the
+load to finish instead. Every statement reads the same snapshot, so the order changes no result.
+dawgs v0.x takes no strong lock on `graph`, so its DDL waits on `node` either way
+(`TestSnapshotLoadDoesNotDeadlockWithSchemaDDL`).
 
 Decoding each node's JSON properties is the expensive step, so rows stream from a single cursor into
 a pool of parser goroutines (one per CPU core), while a single consumer hands parsed nodes to the
