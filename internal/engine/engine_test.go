@@ -8,6 +8,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestServeStateRequiresSnapshotAndServingState drives Engine's private
@@ -130,7 +131,7 @@ func TestTryAllShortestPathsDeclinesWhenDisabled(t *testing.T) {
 }
 
 func TestTryAllShortestPathsDeclinesWithNoSnapshot(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	if _, served := e.TryAllShortestPaths(context.Background(), nil, recognize.PathQuery{}); served {
 		t.Fatalf("TryAllShortestPaths served before RebuildNow ever ran")

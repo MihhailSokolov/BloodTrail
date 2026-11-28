@@ -12,6 +12,7 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // This file exercises every serving path directly against a genuine overlay
@@ -33,7 +34,7 @@ import (
 func newOverlayTestEngine(t *testing.T, view *snapshot.View, byName map[string]snapshot.KindID, names map[snapshot.KindID]graph.Kind) *Engine {
 	t.Helper()
 
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.mapKind = fakeKindMapper(byName)
 	e.mapKindNames = fakeResolver(t, names)
 	e.snap.Store(view)
@@ -54,11 +55,11 @@ func mustPlanAndExecute(t *testing.T, snap *snapshot.View, query string, b inter
 	if err != nil {
 		t.Fatalf("ParseCypher(%q): %v", query, err)
 	}
-	q, ok := interpret.Plan(rq, snap)
+	q, ok := interpret.Plan(rq, snap, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", query)
 	}
-	rs, err := interpret.Execute(&interpret.Env{Snap: snap}, q, b)
+	rs, err := interpret.Execute(&interpret.Env{Snap: snap, Dialect: graphtest.TestDialect()}, q, b)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", query, err)
 	}

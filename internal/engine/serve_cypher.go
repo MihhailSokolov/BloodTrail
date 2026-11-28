@@ -148,7 +148,8 @@ func collectEdgeIDs(snap *snapshot.View, rs *interpret.ResultSet) []uint64 {
 // itself does not recognize, respectively -- see each sentinel's own doc in
 // interpret/eval.go and interpret/value.go) -> reasonUnsupported, the same
 // "delegate, no further diagnosis needed" bucket Plan's own decline already
-// uses.
+// uses; interpret.ErrUnknownDialect -> reasonDialect, the reason TryCypher
+// itself declines with before executing under dialect.Unknown.
 //
 // Every other error -- including interpret's own unexported
 // errUnsupportedStep sentinel, which exec.go's doc comment deliberately
@@ -167,6 +168,8 @@ func cypherExecReason(err error) string {
 	switch {
 	case errors.Is(err, errCypherPanic):
 		return reasonPanic
+	case errors.Is(err, interpret.ErrUnknownDialect):
+		return reasonDialect
 	case errors.Is(err, interpret.ErrBudget):
 		return reasonBudget
 	case errors.Is(err, interpret.ErrCollation):

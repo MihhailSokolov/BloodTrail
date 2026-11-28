@@ -58,8 +58,9 @@ func TestBuilderServingDeclinesInMultiGraphDatabase(t *testing.T) {
 	requireMarkerDelta(t, buf, builderServedMarker, 1, "single graph: relationship count serves",
 		func() int64 { return relCountByKind(t, ctx, bt, multiGraphBuilderEdgeKind) }, 1)
 
-	// The second graph is written through the raw pg driver, as dawgs
-	// creates a graph lazily on its first node. Its nodes and edges are wiped
+	// The second graph is written through the raw pg driver, after
+	// graphtest.AssertGraph creates it (dawgs v0.x would create it lazily on
+	// its first node, dawgs v1.0 no longer does). Its nodes and edges are wiped
 	// when the test ends so no later test in this database sees a multi-graph
 	// database; the graph's catalog row stays behind, which the engine's
 	// multi-graph probe ignores (it counts only graphs holding a node).
@@ -75,6 +76,7 @@ func TestBuilderServingDeclinesInMultiGraphDatabase(t *testing.T) {
 	// worth.
 	oracle, _ := graphtest.OpenPG(t, graphtest.PGAvailable(t))
 	t.Cleanup(func() { graphtest.WipeGraph(t, oracle) })
+	graphtest.AssertGraph(t, oracle, multiGraphBuilderSecondGraphName)
 
 	var otherA, otherB graph.ID
 	if err := oracle.WriteTransaction(ctx, func(tx graph.Transaction) error {

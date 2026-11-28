@@ -47,7 +47,7 @@ var fileBootKind = graph.StringKind("FileBootNode")
 func seedFileBootSnapshot(t *testing.T, ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, dir string) graph.ID {
 	t.Helper()
 
-	engA := New(pgDriver, pool, Config{Enabled: true, SnapshotDir: dir, Log: testEngineLogger()})
+	engA := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir, Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, engA)
 
 	if err := engA.RebuildNow(ctx, "manual"); err != nil {
@@ -197,7 +197,7 @@ func waitForRebuildCounted(t *testing.T, eng *Engine, what string) {
 func newLogCapturingEngine(pgDriver *pg.Driver, pool *pgxpool.Pool, dir string) (*Engine, *lockedBuffer) {
 	buf := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	return New(pgDriver, pool, Config{Enabled: true, SnapshotDir: dir, Log: logger}), buf
+	return New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir, Log: logger}), buf
 }
 
 // TestFileBootLoadsMatchingWatermarkSnapshot is the core
@@ -453,7 +453,7 @@ func TestFileBootDisabledWhenSnapshotDirEmpty(t *testing.T) {
 	buf := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	eng := New(pgDriver, pool, Config{Enabled: true, SnapshotDir: "", Log: logger})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: "", Log: logger})
 	resetWatermarkTable(t, ctx, eng)
 
 	eng.Start(ctx)

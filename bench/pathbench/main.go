@@ -61,6 +61,7 @@ import (
 	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
@@ -346,6 +347,7 @@ func execute(ctx context.Context, cfg config) (*benchResult, error) {
 	fmt.Printf("\n=== (a, hydrated) same pairs via engine.TryAllShortestPaths ===\n")
 	eng := engine.New(driver, pool, engine.Config{
 		Enabled: true,
+		Dialect: dialect.Linked(),
 		// Warn and above only: TryAllShortestPaths logs an Info line per
 		// served query, which would otherwise print once per pair below.
 		Log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),

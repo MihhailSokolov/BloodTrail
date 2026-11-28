@@ -41,7 +41,7 @@ func TestUnaccountedCounterSchedulesItsOwnRebuild(t *testing.T) {
 	path := snapshotFilePathFor(t, pgDriver, dir)
 
 	// A counter nobody here will ever resolve: a second server's own bump.
-	other := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	other := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if _, err := other.BumpWatermark(ctx); err != nil {
 		t.Fatalf("the other server's bump: %v", err)
 	}

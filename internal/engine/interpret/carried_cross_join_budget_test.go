@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -47,7 +48,7 @@ func TestCarriedCrossJoinChargesLiveRowBudget(t *testing.T) {
 		`MATCH (u:User), (g:Group) WHERE g.v + 0.5 = u.v + 0.5 RETURN u, g`,
 	} {
 		meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 500}}
-		if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
+		if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
 			t.Errorf("%s\n    err = %v, want ErrBudget (a 3600-row product against a 500-row live cap)", query, err)
 		}
 	}
@@ -61,7 +62,7 @@ func TestCarriedCrossJoinFiltersEachSeedBeforeAccumulating(t *testing.T) {
 	snap := carriedCrossJoinFixture(t, 60)
 	const query = `MATCH (u:User) WITH u MATCH (g:Group) WHERE g.v = u.v RETURN u, g`
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 500}}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -87,7 +88,7 @@ func TestCarriedCrossJoinRefusesUnaffordableProductUpFront(t *testing.T) {
 	snap := carriedCrossJoinFixture(t, 60)
 	const query = `MATCH (u:User) WITH u MATCH (g:Group) WHERE g.v = u.v RETURN u, g`
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 2000}}
-	if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
 		t.Fatalf("err = %v, want ErrBudget (a 3600-row product against a 2000-unit work budget)", err)
 	}
 	if meter.work >= meter.budget.MaxWork {
@@ -107,7 +108,7 @@ func TestLimitedDriverChargesAccumulatedRowsToLiveRowBudget(t *testing.T) {
 		`MATCH (u:User)-[:MemberOf]->(g:Group) RETURN u, g LIMIT 100000`,
 	} {
 		meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 2000}}
-		if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
+		if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter); !errors.Is(err, ErrBudget) {
 			t.Errorf("%s\n    err = %v, want ErrBudget (3000 rows against a 2000-row live cap)", query, err)
 		}
 	}

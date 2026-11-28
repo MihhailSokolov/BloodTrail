@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -44,14 +45,14 @@ func TestLiveRowBudgetDeclinesInsteadOfAccumulating(t *testing.T) {
 	q := planQuery(t, snap, `MATCH (u:User)-[:MemberOf]->(g:Group) RETURN u, g`)
 
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 0, MaxLiveRows: 500}}
-	if _, err := runQuery(&Env{Snap: snap}, q, meter); !errors.Is(err, ErrBudget) {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter); !errors.Is(err, ErrBudget) {
 		t.Fatalf("runQuery error = %v, want ErrBudget (2000 rows against a 500-row live cap)", err)
 	}
 
 	// The same query is served whole once the cap admits its row set, so
 	// the bound refuses oversized work rather than the shape itself.
 	meter = &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 0, MaxLiveRows: 5000}}
-	rs, err := runQuery(&Env{Snap: snap}, q, meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter)
 	if err != nil {
 		t.Fatalf("runQuery with a sufficient cap: %v", err)
 	}
@@ -69,7 +70,7 @@ func TestLiveRowBudgetUnlimitedByZero(t *testing.T) {
 	snap := buildFanOutFixture(t, 500)
 	q := planQuery(t, snap, `MATCH (u:User)-[:MemberOf]->(g:Group) RETURN u, g`)
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 0, MaxLiveRows: 0}}
-	if _, err := runQuery(&Env{Snap: snap}, q, meter); err != nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter); err != nil {
 		t.Fatalf("MaxLiveRows=0 must mean unlimited, got %v", err)
 	}
 }

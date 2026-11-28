@@ -7,6 +7,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -130,7 +131,7 @@ func TestPlanDeclinesOrderByNameDAWGSResolvesElsewhere(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseCypher(%q): %v", query, err)
 		}
-		_, ok := Plan(rq, snap)
+		_, ok := Plan(rq, snap, dialect.Legacy)
 		return ok
 	}
 	for _, query := range declined {

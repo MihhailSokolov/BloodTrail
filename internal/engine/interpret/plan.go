@@ -35,6 +35,7 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -514,13 +515,20 @@ type Query struct {
 // label/relationship-type/kind-matcher names to snapshot.KindID); it must be
 // non-nil, matching the invariant that Snapshot.Kinds is never nil after
 // Build.
-func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) {
+//
+// d is the dawgs dialect whose answers the plan must reproduce. Plan declines
+// every query under dialect.Unknown: an unvetted dawgs version may answer any
+// shape differently.
+func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (result *Query, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, ok = nil, false
 		}
 	}()
 
+	if d == dialect.Unknown {
+		return nil, false
+	}
 	if q == nil || snap == nil || snap.Kinds() == nil || q.SingleQuery == nil {
 		return nil, false
 	}

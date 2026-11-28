@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -128,7 +129,7 @@ func TestOverlayOnlyGraphAnswersTheE2EShortestPath(t *testing.T) {
 			if !ok || q == nil {
 				t.Fatal("the planner declined a query it serves on a flat snapshot")
 			}
-			rs, err := Execute(&Env{Snap: view}, q, Budgets{MaxRows: 100000, MaxWork: 10000000, MaxLiveRows: 100000})
+			rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: view}, q, Budgets{MaxRows: 100000, MaxWork: 10000000, MaxLiveRows: 100000})
 			if err != nil {
 				t.Fatalf("declined at run time: %v", err)
 			}

@@ -28,6 +28,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
 // DriverName is the value BloodHound's graph_driver setting selects.
@@ -187,6 +188,11 @@ func buildLogger(settings Settings, base slog.Handler) *slog.Logger {
 
 // Open is the dawgs.DriverConstructor for BloodTrail. It requires the same
 // dawgs.Config BloodHound builds for the PostgreSQL driver, pool included.
+//
+// The engine answers with the rules of the dawgs version this binary links
+// (dialect.Linked). A version missing from the dialect table leaves the engine
+// declining every query (reason "dialect"), and with the engine on, Open logs
+// that at Error, naming the version.
 func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	settings, err := SettingsFromEnv(os.LookupEnv)
 	if err != nil {
@@ -210,8 +216,17 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 
 	logger := buildLogger(settings, slog.Default().Handler())
 
+	linked := dialect.Linked()
+	if settings.Engine && linked == dialect.Unknown {
+		version, _ := dialect.LinkedDawgsVersion()
+		logger.ErrorContext(ctx, "bloodtrail: dawgs version not recognised, engine disabled",
+			slog.String("dawgs", version),
+		)
+	}
+
 	eng := engine.New(pgDriver, cfg.Pool, engine.Config{
 		Enabled:        settings.Engine,
+		Dialect:        linked,
 		MemoryLimit:    settings.MemoryLimit,
 		SnapshotDir:    settings.SnapshotDir,
 		CompactEntries: settings.CompactEntries,

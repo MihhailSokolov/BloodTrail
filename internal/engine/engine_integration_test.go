@@ -101,7 +101,7 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 		ids[k] = v
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestTryAllShortestPathsDeclinesInFallback(t *testing.T) {
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestStartBootLoadsSnapshotWithoutDatapipeStatus(t *testing.T) {
 		t.Fatalf("drop datapipe_status: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 
 	eng.Start(ctx)
 	defer stopEngineAndCloseWritePool(eng)
@@ -431,7 +431,7 @@ func TestStartBootLoadLogsNoFallbackEntered(t *testing.T) {
 	buf := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: logger})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: logger})
 
 	eng.Start(ctx)
 	defer stopEngineAndCloseWritePool(eng)
@@ -491,7 +491,7 @@ func TestTryAllShortestPathsDeclinesSelfEndpoint(t *testing.T) {
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}

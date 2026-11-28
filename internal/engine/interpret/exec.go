@@ -39,12 +39,18 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
 // ErrBudget is returned by Execute when a query's row or work budget (see
 // Budgets) is exceeded during materialization.
 var ErrBudget = errors.New("interpret: budget exceeded")
+
+// ErrUnknownDialect is returned by Execute when Env.Dialect is
+// dialect.Unknown: the linked dawgs version is not one the engine has vetted,
+// so it does not know which answers PostgreSQL gives.
+var ErrUnknownDialect = errors.New("interpret: unknown dawgs dialect")
 
 // errUnsupportedStep marks a query shape this file itself does not handle:
 // a var-length or shortestPath/allShortestPaths Step (expand.go's territory),
@@ -309,7 +315,13 @@ func (m *workMeter) addFinalRow() error {
 // workMeter), with the context's own error in both cases. Without that a
 // cancelled request was computed in full and answered, where PostgreSQL
 // answers it with the cancellation.
+//
+// env.Dialect must be a known dialect; under dialect.Unknown Execute does no
+// work and returns ErrUnknownDialect.
 func Execute(env *Env, q *Query, b Budgets) (*ResultSet, error) {
+	if env != nil && env.Dialect == dialect.Unknown {
+		return nil, ErrUnknownDialect
+	}
 	if env == nil || env.Snap == nil || q == nil {
 		return nil, errUnsupportedStep
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -66,7 +67,7 @@ func TestExecuteHonoursRequestContext(t *testing.T) {
 		"no context (served whole)":   {nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rs, err := Execute(&Env{Snap: snap, Ctx: tc.ctx}, q, Budgets{MaxRows: 100_000, MaxWork: 1 << 28})
+			rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, Ctx: tc.ctx}, q, Budgets{MaxRows: 100_000, MaxWork: 1 << 28})
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("Execute: %v", err)
@@ -109,7 +110,7 @@ func executeContextRowCount(rs *ResultSet) any {
 // row.
 func TestWorkMeterChecksTheContextOnItsOwnCadence(t *testing.T) {
 	snap := executeContextFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	q := planQuery(t, snap, `MATCH (u:User) WHERE u.v >= 0 RETURN u`)
 	budget := Budgets{MaxRows: 100_000, MaxWork: 1 << 28}
 

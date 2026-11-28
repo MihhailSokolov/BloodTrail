@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -49,7 +50,7 @@ func TestKindCountAnswersFromTheBitmap(t *testing.T) {
 	snap := buildKindCountFixture(t, users, groups, 7)
 
 	meter := &workMeter{budget: Budgets{MaxRows: 10, MaxWork: 10, MaxLiveRows: 10}}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (u:User) RETURN COUNT(u)`), meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (u:User) RETURN COUNT(u)`), meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestKindCountMatchesTheCountingPath(t *testing.T) {
 		{"an objectid anchor narrows", `MATCH (u:User) WHERE u.objectid = 'S-1-5-21-1-1-1-2000' RETURN COUNT(u)`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, tc.query), &workMeter{budget: generous})
+			rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, tc.query), &workMeter{budget: generous})
 			if err != nil {
 				t.Fatalf("runQuery: %v", err)
 			}
@@ -117,7 +118,7 @@ func TestKindCountCountsTheOverlay(t *testing.T) {
 	sb.TombstoneNode(1000)
 	ov := base.WithSegment(sb.Build())
 
-	rs, err := runQuery(&Env{Snap: ov}, planQuery(t, ov, `MATCH (u:User) RETURN COUNT(u)`), &workMeter{budget: generous})
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: ov}, planQuery(t, ov, `MATCH (u:User) RETURN COUNT(u)`), &workMeter{budget: generous})
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}

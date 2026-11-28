@@ -152,7 +152,7 @@ func TestPartiallyCommittedFailedBatchEdgeIsFoundByItsEndpoint(t *testing.T) {
 		rekeyedToID   = "S-1-5-21-10-1300"
 	)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 
@@ -333,7 +333,7 @@ func TestWhollyFailedBatchStillReadsBackPresentKeys(t *testing.T) {
 		t.Fatalf("seed the pre-existing endpoint: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 	adoptOneRebuild(t, ctx, eng)
@@ -466,7 +466,7 @@ func TestFlushedFailedBatchCannotTellABenignUnnameableEndpointApart(t *testing.T
 	buffered := [2]string{"S-1-5-21-12-1300", "S-1-5-21-12-1301"}
 	recorded := append(append([][2]string{}, flushed...), buffered)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 	adoptOneRebuild(t, ctx, eng)

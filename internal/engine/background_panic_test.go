@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // panicLogRecorder is a slog.Handler that keeps every record's level, message
@@ -168,7 +170,7 @@ func TestRebuildPanicEntersFallback(t *testing.T) {
 	}
 
 	logs := &panicLogRecorder{}
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(logs)})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(logs)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
 	if _, serving := e.serveState(); !serving {
@@ -233,7 +235,7 @@ const compactionPanicInjected = "compaction panic injected by the test"
 // foldAndAdoptCompaction's recovered extent.
 func TestCompactionPanicEntersFallback(t *testing.T) {
 	logs := &panicLogRecorder{}
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(logs)})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(logs)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
 	loopsBefore := e.rebuildLoopStarts.Load()

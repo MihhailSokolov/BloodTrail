@@ -7,6 +7,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -71,7 +72,7 @@ func servedIDs(t *testing.T, snap *snapshot.View, q string) ([]uint64, bool) {
 	if !ok {
 		return nil, false
 	}
-	rs, err := Execute(&Env{Snap: snap}, pq, generousBudget)
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, pq, generousBudget)
 	if err != nil {
 		return nil, false
 	}

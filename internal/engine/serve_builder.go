@@ -11,6 +11,7 @@ import (
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
@@ -111,10 +112,11 @@ func (e *Engine) servedOp(ctx context.Context, op string, start time.Time, extra
 
 // serveGate is the gate shared by every builder-serving entry point:
 // TryNodeCount/TryNodeFetchIDs/TryNodeFetchKinds here, and the rel-query
-// siblings below. It reports cfg.Enabled (reasonDisabled), a non-nil current
-// View (reasonNoSnapshot), and the engine being in stateServing rather than
-// fallback (reasonFallback) -- exactly the same three reasons, in the same
-// order, as servePathQuery's own step 1, via the same serveState helper --
+// siblings below. It reports cfg.Enabled (reasonDisabled), a known
+// cfg.Dialect (reasonDialect), a non-nil current View (reasonNoSnapshot), and
+// the engine being in stateServing rather than fallback (reasonFallback) --
+// exactly the same four reasons, in the same order, as servePathQuery's own
+// step 1, via the same serveState helper --
 // and then a View loaded from a database holding nodes in more than one graph
 // (reasonMultiGraph): dawgs' PostgreSQL reads are not scoped by graph, so
 // every count or listing there spans all of them while the replica holds only
@@ -138,6 +140,10 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 		e.declineOp(ctx, op, reasonDisabled, nil)
 		return nil, false
 	}
+	if e.cfg.Dialect == dialect.Unknown {
+		e.declineOp(ctx, op, reasonDialect, nil)
+		return nil, false
+	}
 
 	snap, serving := e.serveState()
 	if snap == nil {
@@ -159,9 +165,10 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 // resolveNodeSpec runs the shared gate (serveGate) and matching-set
 // computation behind TryNodeCount, TryNodeFetchIDs, and TryNodeFetchKinds:
 //
-//  1. serveGate: cfg.Enabled, a non-nil snapshot, stateServing, and a
-//     single-graph snapshot (reasonDisabled, reasonNoSnapshot,
-//     reasonFallback, reasonMultiGraph otherwise).
+//  1. serveGate: cfg.Enabled, a known cfg.Dialect, a non-nil snapshot,
+//     stateServing, and a single-graph snapshot (reasonDisabled,
+//     reasonDialect, reasonNoSnapshot, reasonFallback, reasonMultiGraph
+//     otherwise).
 //  2. spec.Constraints non-empty (reasonNoKindConstraint otherwise).
 //  3. Every constraint's kinds mapped to a KindID via e.mapKind
 //     (reasonError on the first failure -- consistent with the path engine's
@@ -587,8 +594,9 @@ type relPlan struct {
 // resolveRelSpec runs the shared gate and per-query setup behind every
 // TryRel* entry point:
 //
-//  1. serveGate: cfg.Enabled, a non-nil snapshot, stateServing, and a
-//     single-graph snapshot (same as resolveNodeSpec's step 1).
+//  1. serveGate: cfg.Enabled, a known cfg.Dialect, a non-nil snapshot,
+//     stateServing, and a single-graph snapshot (same as resolveNodeSpec's
+//     step 1).
 //  2. spec.EdgeKinds mapped to a snapshot.KindMask via buildKindMaskSeam;
 //     spec.StartConstraints and spec.EndConstraints each mapped to a bitmap
 //     via resolveConstraintBitmaps (shared with resolveNodeSpec). Any

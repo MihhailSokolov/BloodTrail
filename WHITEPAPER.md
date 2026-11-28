@@ -660,7 +660,12 @@ func init() { dawgs.Register(DriverName, Open) }
    while the write holds one
    ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). A pool that cannot be created at all
    is logged once at Warn and those statements fall back to BloodHound's pool, which is correct
-   but restores that wait, so the log line is the only warning an operator gets;
+   but restores that wait, so the log line is the only warning an operator gets. The engine is
+   also told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the
+   binary links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from
+   the build information). A version missing from that table leaves the engine declining every
+   query with reason `dialect`, and with the engine on, `Open` logs
+   `dawgs version not recognised, engine disabled` at Error, naming the version;
 5. calls `engine.Start` with a background context, because the boot goroutine must outlive `Open`.
    `Start` synchronously sweeps stale snapshot temp files, creates the watermark table if it is
    missing and gives it its `lineage` column if that is missing ([Section 13](#13-the-watermark)).
@@ -1322,7 +1327,9 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   first use are built under their own small locks, so two queries needing the same new index may
   briefly wait for each other.)
 
-`BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`.
+`BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`. An unrecognised DAWGS
+version short-circuits every entry point the same way, right after that check, with `dialect`
+([§5.2](#52-registration-and-open)).
 
 Every publication of a new view (by a write, a rebuild, a compaction, or the startup file load)
 happens under one mutex, `applyMu`, so publications are strictly ordered; readers never take it.
@@ -1342,6 +1349,7 @@ A decline is logged at Debug level with a `reason`:
 | Reason | Meaning |
 |---|---|
 | `disabled` | `BLOODTRAIL_ENGINE=off` |
+| `dialect` | The linked DAWGS version is not one the engine has vetted ([§5.2](#52-registration-and-open)) |
 | `no_snapshot` | No view has been adopted yet |
 | `fallback` | The engine is in FALLBACK |
 | `unresolvable` | A shortest-path endpoint could not be resolved |
@@ -1732,7 +1740,7 @@ pre-built and selector query in BloodHound's UI, and the queries users type.
 `Engine.TryCypher` ([`engine.go`](internal/engine/engine.go)) takes a query through these steps; any
 of them can decline:
 
-1. `BLOODTRAIL_ENGINE=off` → `disabled`.
+1. `BLOODTRAIL_ENGINE=off` → `disabled`; an unrecognised DAWGS version → `dialect`.
 2. A non-empty parameter map → `params`. BloodHound's Cypher endpoint always sends an empty one.
 3. **Parse** with DAWGS's own parser (`frontend.ParseCypher`), the same one the PostgreSQL driver
    uses; a parse failure → `unsupported`.
@@ -3900,6 +3908,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | Message | Level | Meaning |
 |---|---|---|
 | `BloodTrail driver active` (no prefix) | Info | The driver opened |
+| `dawgs version not recognised, engine disabled` | Error | The linked DAWGS version (`dawgs`) is not in the engine's dialect table, so every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |

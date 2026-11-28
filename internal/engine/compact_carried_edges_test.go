@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // carriedEdgeLogRecorder is a slog.Handler that keeps one named integer
@@ -69,7 +71,7 @@ func TestCompactionFinishedReportsCarriedEdges(t *testing.T) {
 
 	t.Run("an edge waiting for its endpoint", func(t *testing.T) {
 		logs := newCarriedEdgeLogRecorder("carried_edges")
-		e := New(nil, nil, Config{Enabled: true, Log: slog.New(logs)})
+		e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(logs)})
 		e.snap.Store(buildApplyView(t))
 
 		v1 := publishAppend(ctx, e, newEdgeSegment(40, 1, 100, applyKindAdminTo))
@@ -85,7 +87,7 @@ func TestCompactionFinishedReportsCarriedEdges(t *testing.T) {
 
 	t.Run("nothing pending", func(t *testing.T) {
 		logs := newCarriedEdgeLogRecorder("carried_edges")
-		e := New(nil, nil, Config{Enabled: true, Log: slog.New(logs)})
+		e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(logs)})
 		e.snap.Store(buildApplyView(t))
 
 		v1 := publishAppend(ctx, e, newNodeSegment(t, 100))

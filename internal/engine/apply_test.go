@@ -14,6 +14,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // Kind ids for this file's fixture, with names registered in the snapshot's
@@ -418,7 +419,7 @@ func TestEnterFallbackFlipsStateOnceAndStopsServing(t *testing.T) {
 // rebuild's adoption check depends on (adoptRebuiltView). The engine here
 // has no snapshot, so Apply returns before it would ever reach read-back.
 func TestApplyBumpsEpochBeforeAnyEarlyReturn(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	scope := NewWriteScope()
 	scope.Changes().RecordNodeID(7)
@@ -444,7 +445,7 @@ func TestApplyBumpsEpochBeforeAnyEarlyReturn(t *testing.T) {
 // The rebuild-loop gate is held for the test, as nothing here could run a
 // real recovery load.
 func TestApplyPanicEntersFallback(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	e.snap.Store(buildApplyView(t))
 	e.fallbackRebuilding.Store(true)
 
@@ -481,7 +482,7 @@ func TestApplyPanicEntersFallback(t *testing.T) {
 // statements wide. The rebuild-loop gate is held, as nothing here could run
 // a real recovery load.
 func TestApplyPanicBeforeTheEpochBumpStillStopsARacedRebuild(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	applied := buildApplyView(t)
 	e.snap.Store(applied)
 	e.fallbackRebuilding.Store(true)
@@ -549,7 +550,7 @@ func TestApplyPanicBeforeTheEpochBumpStillStopsARacedRebuild(t *testing.T) {
 // before the call is race-free regardless of how the spawned goroutine is
 // scheduled.
 func TestFinishFallbackRebuildRelaunchesWhenStateRacedBackToFallback(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 
 	e.fallbackRebuilding.Store(true) // the "not yet cleared" half of the race
@@ -569,7 +570,7 @@ func TestFinishFallbackRebuildRelaunchesWhenStateRacedBackToFallback(t *testing.
 // finishFallbackRebuild runs (the common case -- nothing raced), it must
 // just clear the flag, not spawn another goroutine.
 func TestFinishFallbackRebuildDoesNothingWhenAlreadyServing(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	e.fallbackRebuilding.Store(true)
 	e.state.Store(stateServing)
@@ -604,7 +605,7 @@ func TestFinishFallbackRebuildDoesNothingWhenAlreadyServing(t *testing.T) {
 // moves backwards, so it proves the relaunch happened regardless of when
 // the spawned goroutine runs.
 func TestApplyEarlyReturnRelaunchesRecoveryWhenNoneIsRunning(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 	e.state.Store(stateFallback)
 
@@ -649,7 +650,7 @@ func TestTrustRebuildDelay(t *testing.T) {
 // rebuildLoopStarts for the same race-freedom reason the F4 tests give.
 // bgCancel keeps the spawned loop from ever reaching a nil database.
 func TestRequestTrustRebuildLaunchesImmediatelyWhenQuiet(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 	e.settledDirtyGen.Store(1) // one settled failure, unresolved
 
@@ -667,7 +668,7 @@ func TestRequestTrustRebuildLaunchesImmediatelyWhenQuiet(t *testing.T) {
 // bgCancel makes it exit promptly instead, which is also what proves the
 // synchronous path launched nothing).
 func TestRequestTrustRebuildCoalescesInsideTheInterval(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 	e.settledDirtyGen.Store(1)
 	e.lastTrustRebuildNano.Store(time.Now().UnixNano())
@@ -703,7 +704,7 @@ func TestRequestTrustRebuildDisabledEngineIsANoOp(t *testing.T) {
 // one when quiet), while the raced-back-to-fallback case in the F4 test
 // above stays immediate unconditionally.
 func TestFinishFallbackRebuildRateLimitsTrustOnlyRelaunch(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 	e.state.Store(stateServing)
 	e.settledDirtyGen.Store(1) // settled after the exiting rebuild's load began

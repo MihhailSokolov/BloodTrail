@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -182,7 +183,7 @@ func TestOptionalMatchRejectedShapes(t *testing.T) {
 			}
 			// Accepted at plan time is only correct if it also declines at
 			// run time; anything else means it is being served.
-			if _, err := Execute(&Env{Snap: snap}, q,
+			if _, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q,
 				Budgets{MaxRows: 1000, MaxWork: 100000, MaxLiveRows: 10000}); err == nil {
 				t.Fatal("served a shape the left join cannot answer correctly")
 			}

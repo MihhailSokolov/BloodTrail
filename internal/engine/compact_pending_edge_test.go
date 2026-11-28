@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // newEdgeSegment builds a one-edge-upsert Segment, the delta a write that
@@ -29,7 +30,7 @@ func newEdgeSegment(id, start, end uint64, kind snapshot.KindID) *snapshot.Segme
 // has to be there to be seen.
 func TestCompactionKeepsADeltaEdgeWhoseEndpointAppliesLater(t *testing.T) {
 	ctx := context.Background()
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(buildApplyView(t))
 
 	// The edge's write applies first: node 100 is not in the replica yet.
@@ -73,7 +74,7 @@ func TestCompactionKeepsADeltaEdgeWhoseEndpointAppliesLater(t *testing.T) {
 // again.
 func TestCompactionCarriesAPendingEdgeUntilItsEndpointArrives(t *testing.T) {
 	ctx := context.Background()
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(buildApplyView(t))
 
 	v1 := publishAppend(ctx, e, newEdgeSegment(40, 1, 100, applyKindAdminTo))

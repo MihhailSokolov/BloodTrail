@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -142,7 +143,7 @@ func TestEdgeKindHintKeepsTheSameAnswer(t *testing.T) {
 func TestEdgeKindHintRankedConsistently(t *testing.T) {
 	const wide = 500
 	snap := buildEdgeHintFixture(t, wide)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	q := planQuery(t, snap, `MATCH (a:Wide)-[:Rare*1..]->(b:Narrow) RETURN a, b`)
 	part := &q.Parts[0]

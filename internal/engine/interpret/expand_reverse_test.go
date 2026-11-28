@@ -8,6 +8,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -87,7 +88,7 @@ func varLengthRowSigs(t *testing.T, snap *snapshot.View, step *Step, rows []*Row
 // agree, and the only one any caller ever observes.
 func runVarLengthBothWays(t *testing.T, snap *snapshot.View, query string) (forward, reverse []string, forwardWork, reverseWork int64) {
 	t.Helper()
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 
 	fwdMeter := &workMeter{budget: generousBudget}
@@ -145,7 +146,7 @@ func assertVarLengthRowsAgree(t *testing.T, snap *snapshot.View, query string) {
 // reverse route for this shape.
 func assertVarLengthDirectionsAgree(t *testing.T, snap *snapshot.View, query string) {
 	t.Helper()
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 	if !varLengthReverseEligible(env, part, step) {
 		t.Fatalf("query %q: varLengthReverseEligible = false; this harness only compares shapes the dispatcher actually reverses", query)
@@ -281,7 +282,7 @@ func TestVarLengthReverseEqualsForwardAcrossShapes(t *testing.T) {
 	// constraint correctly on every node it reaches wherever it is invoked.
 	t.Run("kind-constrained near endpoint (not dispatcher-eligible; primitive correctness only)", func(t *testing.T) {
 		const query = `MATCH (s:Src)-[:E*0..3]->(t:Target) WHERE t.objectid = 'T-516' RETURN s, t`
-		env := &Env{Snap: snap}
+		env := &Env{Dialect: dialect.Legacy, Snap: snap}
 		part, step := varLengthPartAndStep(t, snap, query)
 		if varLengthReverseEligible(env, part, step) {
 			t.Fatalf("query %q: want reverse-ineligible (kind-constrained near side)", query)
@@ -307,7 +308,7 @@ func TestVarLengthReverseMultiplicity(t *testing.T) {
 	requireReversed := func(t *testing.T, query string) {
 		t.Helper()
 		part, step := varLengthPartAndStep(t, snap, query)
-		if !varLengthReverseEligible(&Env{Snap: snap}, part, step) {
+		if !varLengthReverseEligible(&Env{Dialect: dialect.Legacy, Snap: snap}, part, step) {
 			t.Fatalf("query %q: want reverse-eligible", query)
 		}
 	}
@@ -436,7 +437,7 @@ func TestVarLengthReverseZeroLengthBindsSameNode(t *testing.T) {
 		// expandVarLengthComponentReverse's own zero-length arm still checks
 		// the near endpoint's constraint correctly wherever it is invoked.
 		const query = `MATCH (s:Src)-[:E*0..1]->(t:Target) WHERE t.objectid = 'T-516' RETURN s, t`
-		env := &Env{Snap: snap}
+		env := &Env{Dialect: dialect.Legacy, Snap: snap}
 		part, step := varLengthPartAndStep(t, snap, query)
 		if varLengthReverseEligible(env, part, step) {
 			t.Fatalf("query %q: want reverse-ineligible (kind-constrained near side)", query)
@@ -540,7 +541,7 @@ func TestVarLengthReverseMultiSeedDisjointComponents(t *testing.T) {
 // cheaper to enumerate than the near side's.
 func TestVarLengthReverseEligible(t *testing.T) {
 	snap := buildReverseEqualityFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -678,7 +679,7 @@ func buildReverseHighInDegreeHubFixture(t *testing.T, fanIn int) *snapshot.View 
 func TestVarLengthReverseRejectsHighInDegreeHub(t *testing.T) {
 	const fanIn = 500
 	snap := buildReverseHighInDegreeHubFixture(t, fanIn)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	const query = `MATCH (s:Src)-[:E*1..3]->(x) WHERE id(x) = 2 RETURN s, x`
 
 	part, step := varLengthPartAndStep(t, snap, query)
@@ -811,7 +812,7 @@ func TestVarLengthReverseDeclinesOnBudget(t *testing.T) {
 	snap := buildExecSnapshot(t, revKindTable, nodes, edges)
 
 	const query = `MATCH p = (s)-[:E*1..4]->(t:Target) WHERE t.objectid = 'C-516' RETURN p`
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 	if !varLengthReverseEligible(env, part, step) {
 		t.Fatalf("query %q: want reverse-eligible", query)
@@ -852,7 +853,7 @@ func TestVarLengthReverseDeclinesOnBudget(t *testing.T) {
 func TestVarLengthReverseUsedEvenWithALimit(t *testing.T) {
 	const wide = 2*limitChunk + 1
 	snap := buildReverseAsymmetricFixture(t, wide)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	const base = `MATCH (s)-[:E*1..3]->(t:Target) WHERE t.objectid = 'W-516' RETURN s, t`
 	part, step := varLengthPartAndStep(t, snap, base)
@@ -960,7 +961,7 @@ func buildDomainAdminsFixture(t *testing.T, users int) *snapshot.View {
 // is written in the pattern or in WHERE.
 func TestVarLengthReverseEligibleIgnoresKindOnlyPredicates(t *testing.T) {
 	snap := buildDomainAdminsFixture(t, 200)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1030,7 +1031,7 @@ func TestLimitedQueryStillReverseSeeds(t *testing.T) {
 		t.Helper()
 		plan := planQuery(t, snap, query)
 		meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 1 << 34}}
-		rs, err := runQuery(&Env{Snap: snap}, plan, meter)
+		rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, plan, meter)
 		if err != nil {
 			t.Fatalf("runQuery(%q): %v", query, err)
 		}
@@ -1140,7 +1141,7 @@ func buildBaseLabelledFixture(t *testing.T, users, computers, entraUsers int) *s
 // nothing and forward is cheap there regardless.
 func TestVarLengthReverseEligibleWithGraphCoveringKindNearSide(t *testing.T) {
 	snap := buildBaseLabelledFixture(t, 60, 60, 0)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1208,7 +1209,7 @@ func TestVarLengthReverseEligibleWithGraphCoveringKindNearSide(t *testing.T) {
 	// graph against ~20ms of far-side seeding.
 	t.Run("a large-majority kind on a hybrid graph is scan-equivalent", func(t *testing.T) {
 		hybrid := buildBaseLabelledFixture(t, 60, 60, 20) // Base = 125/145 ~ 86%
-		env := &Env{Snap: hybrid}
+		env := &Env{Dialect: dialect.Legacy, Snap: hybrid}
 		part, step := varLengthPartAndStep(t, hybrid,
 			`MATCH p = (:Base)-[:MemberOf*1..]->(g:Group) WHERE g.objectid ENDS WITH '-512' RETURN p`)
 		if !varLengthReverseEligible(env, part, step) {
@@ -1239,7 +1240,7 @@ func TestBaseLabelledPrebuiltDoesNotScan(t *testing.T) {
 		t.Helper()
 		plan := planQuery(t, snap, query)
 		meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 1 << 34}}
-		rs, err := runQuery(&Env{Snap: snap}, plan, meter)
+		rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, plan, meter)
 		if err != nil {
 			t.Fatalf("runQuery(%q): %v", query, err)
 		}
@@ -1277,7 +1278,7 @@ func TestBaseLabelledPrebuiltDoesNotScan(t *testing.T) {
 // measured 3.9x slower than the database this engine replaces.
 func TestVarLengthReverseIgnoresNegatedNearPredicates(t *testing.T) {
 	snap := buildReverseEqualityFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1352,7 +1353,7 @@ func TestVarLengthReverseHonoursTheLimit(t *testing.T) {
 		prev = s
 	}
 	snap := buildExecSnapshot(t, revKindTable, nodes, edges)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	const query = `MATCH (s)-[:E*1..15]->(t:Target) WHERE t.objectid = 'L-516' RETURN s, t LIMIT 5`
 	part, step := varLengthPartAndStep(t, snap, query)

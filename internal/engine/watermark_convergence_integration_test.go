@@ -583,7 +583,7 @@ func TestSaveSnapshotRefusesACounterAnotherServerAdvanced(t *testing.T) {
 	path := snapshotFilePathFor(t, pgDriver, dir)
 
 	// Server B: its own engine bumps, renames X, and applies on its side.
-	engB := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	engB := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	counterB, err := engB.BumpWatermark(ctx)
 	if err != nil {
 		t.Fatalf("B's bump: %v", err)

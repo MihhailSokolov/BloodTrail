@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -168,7 +169,7 @@ func TestNamedBranchingChainServesSamePathsUnderLimitAndDistinct(t *testing.T) {
 // missing binding as dense node 0 and serve whatever node 0 happens to reach.
 func TestFixedStepExpansionRejectsUnboundSymbol(t *testing.T) {
 	snap := branchingChainViews(t)["base"]
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part := &planQuery(t, snap, `MATCH (u:User)-[:AdminTo]->(c:Computer) RETURN u, c`).Parts[0]
 	step := &part.Chains[0]
 

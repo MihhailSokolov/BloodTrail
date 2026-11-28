@@ -19,6 +19,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -30,6 +31,13 @@ type Config struct {
 	// Enabled gates whether TryAllShortestPaths ever attempts to serve a
 	// query. false declines every call immediately (reason "disabled").
 	Enabled bool
+
+	// Dialect is the dawgs dialect whose answers the engine reproduces, the
+	// linked dawgs version's (dialect.Linked, set by the driver's Open). The
+	// zero value, dialect.Unknown, declines every serve attempt of an enabled
+	// engine (reason "dialect"): the engine never serves on behalf of a
+	// dawgs version it has not vetted.
+	Dialect dialect.Dialect
 
 	// MemoryLimit bounds a rebuilt snapshot's approximate resident size
 	// (BLOODTRAIL_MEMORY_LIMIT). Zero means unbounded.
@@ -669,7 +677,12 @@ func (e *Engine) shouldLogRefusal() bool {
 // Decline reasons TryAllShortestPaths and TryCypher log at Debug under the
 // "reason" attr.
 const (
-	reasonDisabled   = "disabled"
+	reasonDisabled = "disabled"
+	// reasonDialect fires on every serving path, right after reasonDisabled,
+	// when cfg.Dialect is dialect.Unknown: the linked dawgs version is not in
+	// the dialect table, so the engine does not know which answers PostgreSQL
+	// gives and must not answer for it.
+	reasonDialect    = "dialect"
 	reasonNoSnapshot = "no_snapshot"
 	// reasonFallback fires whenever the engine is in stateFallback (apply.go):
 	// some write could not be replayed into the in-memory replica, so the
@@ -828,6 +841,8 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //  1. cfg.Enabled -- decline reasonDisabled, matching servePathQuery's own
 //     identical first check: an operator disabling the engine must disable
 //     every serving path, cypher included, not just TryAllShortestPaths.
+//     Then cfg.Dialect -- decline reasonDialect under dialect.Unknown, the
+//     same pair of checks every serving path opens with.
 //
 //  2. len(params) > 0 -- decline reasonParams.
 //
@@ -840,7 +855,8 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //  4. no snapshot has ever been adopted (serveState returns a nil View) --
 //     decline reasonNoSnapshot.
 //
-//  5. interpret.Plan(rq, snap) not ok -- decline reasonUnsupported.
+//  5. interpret.Plan(rq, snap, cfg.Dialect) not ok -- decline
+//     reasonUnsupported.
 //
 //  6. snap.MultiGraph -- decline reasonMultiGraph.
 //
@@ -906,6 +922,10 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		e.decline(ctx, reasonDisabled, nil)
 		return nil, false
 	}
+	if e.cfg.Dialect == dialect.Unknown {
+		e.decline(ctx, reasonDialect, nil)
+		return nil, false
+	}
 
 	if len(params) > 0 {
 		e.decline(ctx, reasonParams, nil)
@@ -924,7 +944,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	q, ok := interpret.Plan(rq, snap)
+	q, ok := interpret.Plan(rq, snap, e.cfg.Dialect)
 	if !ok {
 		e.decline(ctx, reasonUnsupported, nil)
 		return nil, false
@@ -958,7 +978,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	env := &interpret.Env{Snap: snap, Now: time.Now(), AllShortestPerPair: perPair, Ctx: ctx}
+	env := &interpret.Env{Snap: snap, Now: time.Now(), Dialect: e.cfg.Dialect, AllShortestPerPair: perPair, Ctx: ctx}
 	rs, err := safeExecuteCypher(env, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork, MaxLiveRows: maxCypherLiveRows})
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)
@@ -1011,8 +1031,9 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 //     its cancellation -- which is what the wrapper's fallback then
 //     returns. Checked first, mirroring TryNodeCount/TryRelCount
 //     (serve_builder.go).
-//  1. cfg.Enabled, then serveState() -- decline "disabled" / "no_snapshot" /
-//     "fallback" -- then snap.MultiGraph() -- decline "multi_graph".
+//  1. cfg.Enabled, cfg.Dialect, then serveState() -- decline "disabled" /
+//     "dialect" / "no_snapshot" / "fallback" -- then snap.MultiGraph() --
+//     decline "multi_graph".
 //  2. Resolve pq.Start/pq.End into traverse.Endpoint values (decline
 //     "unresolvable" on error, including a kindMapper.MapKind failure for a
 //     Kinds-constrained endpoint -- see resolveKindsEndpoint's doc).
@@ -1041,6 +1062,10 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 
 	if !e.cfg.Enabled {
 		e.decline(ctx, reasonDisabled, nil)
+		return nil, false
+	}
+	if e.cfg.Dialect == dialect.Unknown {
+		e.decline(ctx, reasonDialect, nil)
 		return nil, false
 	}
 

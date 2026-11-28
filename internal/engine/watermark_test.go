@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestMaxWatermark pins the adoptions' resolvedDirtyGen comparison in
@@ -669,7 +670,7 @@ func TestEnsureWatermarkTableIsNoOpWithNoPool(t *testing.T) {
 // must still open the generation; the removal is best effort.
 func TestNoteWatermarkBumpFailureInvalidatesTheSnapshotFile(t *testing.T) {
 	dir := t.TempDir()
-	e := New(nil, nil, Config{Enabled: true, SnapshotDir: dir})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir})
 
 	if opened := e.NoteWatermarkBumpFailure(context.Background(), NewWriteScope(), errors.New("boom")); !opened {
 		t.Fatal("a bump failure must open a watermark generation")
@@ -687,7 +688,7 @@ func TestInvalidateSnapshotFileRemovesTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e := New(nil, nil, Config{Enabled: true, SnapshotDir: dir})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir})
 
 	e.removeSnapshotFile(context.Background(), path, invalidateUncountedWrite)
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {

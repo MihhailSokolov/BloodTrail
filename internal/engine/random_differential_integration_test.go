@@ -69,7 +69,7 @@ func TestRandomDifferential(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 
 	for seed := int64(1); seed <= randomDifferentialSeeds; seed++ {
 		graphtest.WipeGraph(t, pgDriver)

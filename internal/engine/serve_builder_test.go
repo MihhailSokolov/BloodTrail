@@ -18,6 +18,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // Kind ids used throughout this file's hand-built snapshot: arbitrary, but
@@ -127,7 +128,7 @@ func buildNodeSpecSnapshot(t *testing.T) *snapshot.Snapshot {
 func newNodeSpecEngine(t *testing.T, snap *snapshot.Snapshot) *Engine {
 	t.Helper()
 
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.mapKind = fakeKindMapper(nodeSpecKindByName())
 	e.mapKindNames = fakeResolver(t, nodeSpecKindNames())
 	e.snap.Store(snapshot.NewView(snap))
@@ -705,7 +706,7 @@ func buildRelSpecSnapshot(t *testing.T) *snapshot.Snapshot {
 func newRelSpecEngine(t *testing.T, snap *snapshot.Snapshot) *Engine {
 	t.Helper()
 
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.mapKind = fakeKindMapper(relSpecKindByName())
 	e.mapKindNames = fakeResolver(t, relSpecKindNames())
 	e.snap.Store(snapshot.NewView(snap))
@@ -1403,7 +1404,7 @@ func TestTryRelQueriesResolveOnlyExistingKindIDs(t *testing.T) {
 		t.Fatalf("snapshot MaxKindID = %d, want %d", snap.MaxKindID, gapAdminTo)
 	}
 
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.mapKind = fakeKindMapper(map[string]snapshot.KindID{"User": gapUser, "AdminTo": gapAdminTo})
 	var resolved []snapshot.KindID
 	e.mapKindNames = func(_ context.Context, ids []snapshot.KindID) (graph.Kinds, error) {

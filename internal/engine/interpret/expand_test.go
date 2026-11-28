@@ -9,6 +9,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
@@ -74,7 +75,7 @@ func assertPathSigs(t *testing.T, snap *snapshot.View, query string, col int, wa
 func execExpectErr(t *testing.T, snap *snapshot.View, query string, b Budgets) error {
 	t.Helper()
 	q := planQuery(t, snap, query)
-	_, err := Execute(&Env{Snap: snap}, q, b)
+	_, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, b)
 	if err == nil {
 		t.Fatalf("Execute(%q): want error, got nil", query)
 	}
@@ -266,7 +267,7 @@ func TestExpandVarLengthReverseZeroLengthPathIsOneNode(t *testing.T) {
 
 	const query = `MATCH p = (s)-[:E*0..1]->(t:Target) WHERE t.objectid = 'T-516' RETURN p`
 	part, step := varLengthPartAndStep(t, snap, query)
-	if !varLengthReverseEligible(&Env{Snap: snap}, part, step) {
+	if !varLengthReverseEligible(&Env{Dialect: dialect.Legacy, Snap: snap}, part, step) {
 		t.Fatalf("query %q: want the reverse route, so its zero-length arm is the one under test", query)
 	}
 
@@ -410,7 +411,7 @@ func TestExpandVarLengthNamedRelationshipVariableDeclined(t *testing.T) {
 	)
 
 	q := planQuery(t, snap, `MATCH (a:Root)-[r:E*1..3]->(b) RETURN b`)
-	if _, err := Execute(&Env{Snap: snap}, q, generousBudget); !errors.Is(err, errUnsupportedStep) {
+	if _, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, generousBudget); !errors.Is(err, errUnsupportedStep) {
 		t.Fatalf("Execute() error = %v, want errUnsupportedStep", err)
 	}
 }
@@ -432,7 +433,7 @@ func TestExpandMixedComponentDeclined(t *testing.T) {
 	)
 
 	q := planQuery(t, snap, `MATCH (a:Root)-[:E*1..2]->(b), (a)-[:E]->(c) RETURN b, c`)
-	if _, err := Execute(&Env{Snap: snap}, q, generousBudget); !errors.Is(err, errUnsupportedStep) {
+	if _, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, generousBudget); !errors.Is(err, errUnsupportedStep) {
 		t.Fatalf("Execute() error = %v, want errUnsupportedStep", err)
 	}
 }
@@ -594,7 +595,7 @@ func TestExpandAllShortestPathsFollowsEnvPairSemantics(t *testing.T) {
 		{"per pair", true, []string{"N:1,3,4,|E:400,401,", "N:2,4,|E:402,"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rs, err := Execute(&Env{Snap: snap, AllShortestPerPair: tc.perPair}, planQuery(t, snap, query), generousBudget)
+			rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, AllShortestPerPair: tc.perPair}, planQuery(t, snap, query), generousBudget)
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
@@ -772,7 +773,7 @@ func TestExpandShortestPathKindsOnlySideNotMaterialized(t *testing.T) {
 	// than assumed.
 	calibMeter := &workMeter{budget: generousBudget}
 	baseNC := &NodeConstraint{Kinds: []snapshot.KindID{kindBase}}
-	if _, err := resolveEndpointSet(&Env{Snap: snap}, calibMeter, "s", baseNC); err != nil {
+	if _, err := resolveEndpointSet(&Env{Dialect: dialect.Legacy, Snap: snap}, calibMeter, "s", baseNC); err != nil {
 		t.Fatalf("resolveEndpointSet calibration: %v", err)
 	}
 	materializedCost := calibMeter.work
@@ -782,7 +783,7 @@ func TestExpandShortestPathKindsOnlySideNotMaterialized(t *testing.T) {
 
 	q := planQuery(t, snap, `MATCH p = shortestPath((s:Base)-[:E*1..]->(t:Target)) WHERE t.objectid = 'target-300' AND s<>t RETURN p`)
 	meter := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, q, meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -1398,7 +1399,7 @@ func TestExpandShortestPathBudgetDeclinesOnHighFanOut(t *testing.T) {
 	step := &part.Chains[comps[0].stepIdxs[0]]
 
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 10}}
-	_, err := expandShortestPathComponent(&Env{Snap: snap}, meter, part, step)
+	_, err := expandShortestPathComponent(&Env{Dialect: dialect.Legacy, Snap: snap}, meter, part, step)
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("expandShortestPathComponent() error = %v, want ErrBudget", err)
 	}
@@ -1644,7 +1645,7 @@ func TestExpandConvertPathErrorsOnNoMatchingForwardEdge(t *testing.T) {
 		[]execNodeSpec{{id: 1}, {id: 2}},
 		[]execEdgeSpec{{id: 1, start: 1, end: 2, kind: kindE}},
 	)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	n1, ok := snap.Dense(1)
 	if !ok {
@@ -1730,7 +1731,7 @@ func TestExpandAllShortestSharedEndpointInequalityDeclines(t *testing.T) {
 		t.Fatalf("Execute(%q) error = %v, want ErrSelfEndpoint", query, err)
 	}
 
-	rs, err := Execute(&Env{Snap: snap, AllShortestPerPair: true}, planQuery(t, snap, query), generousBudget)
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, AllShortestPerPair: true}, planQuery(t, snap, query), generousBudget)
 	if err != nil {
 		t.Fatalf("Execute(%q) per pair: %v", query, err)
 	}

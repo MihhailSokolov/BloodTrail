@@ -117,7 +117,7 @@ func openKindResolutionEngine(t *testing.T, ctx context.Context, laterKinds ...s
 		t.Fatal("no default graph is set")
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	t.Cleanup(eng.CloseWritePool)
 	t.Cleanup(eng.Stop)
 	resetWatermarkTable(t, ctx, eng)

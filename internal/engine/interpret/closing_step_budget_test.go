@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -36,13 +37,13 @@ func TestClosingStepFanOutChargesLiveRowBudget(t *testing.T) {
 	q := planQuery(t, snap, `MATCH (x:A)-[:E]->(y:B), (y)-->(x) RETURN x, y`)
 
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 500}}
-	if _, err := runQuery(&Env{Snap: snap}, q, meter); !errors.Is(err, ErrBudget) {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter); !errors.Is(err, ErrBudget) {
 		t.Fatalf("err = %v, want ErrBudget (%d closing-step rows against a 500-row live cap)", err, back)
 	}
 
 	// Served whole once the cap admits it: the bound refuses the size, not
 	// the shape.
-	rs, err := runQuery(&Env{Snap: snap}, q, &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 1000}})
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: 1000}})
 	if err != nil {
 		t.Fatalf("runQuery with a sufficient cap: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -38,7 +39,7 @@ func TestDistinctStreamsInsteadOfDeclining(t *testing.T) {
 
 	// A row budget two orders of magnitude below the candidate count.
 	meter := &workMeter{budget: Budgets{MaxRows: 100, MaxWork: 10_000_000, MaxLiveRows: 100}}
-	rs, err := runQuery(&Env{Snap: snap},
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap},
 		planQuery(t, snap, `MATCH (u:User) RETURN DISTINCT u.enabled LIMIT 1000`), meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
@@ -74,7 +75,7 @@ func TestDistinctStreamingSelectsTheRightRows(t *testing.T) {
 		{`MATCH (u:User) RETURN DISTINCT u.name`, 400},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, tc.query), &workMeter{budget: generous})
+			rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, tc.query), &workMeter{budget: generous})
 			if err != nil {
 				t.Fatalf("runQuery: %v", err)
 			}
@@ -83,7 +84,7 @@ func TestDistinctStreamingSelectsTheRightRows(t *testing.T) {
 			}
 			seen := map[string]struct{}{}
 			for _, r := range rs.Rows {
-				k := rowDistinctKey(&Env{Snap: snap}, r)
+				k := rowDistinctKey(&Env{Dialect: dialect.Legacy, Snap: snap}, r)
 				if _, dup := seen[k]; dup {
 					t.Fatalf("a DISTINCT projection yielded the same tuple twice")
 				}
@@ -101,13 +102,13 @@ func TestDistinctStreamingStopsEarly(t *testing.T) {
 	snap := buildDistinctFixture(t, users)
 
 	full := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 100_000_000, MaxLiveRows: 1_000_000}}
-	if _, err := runQuery(&Env{Snap: snap},
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap},
 		planQuery(t, snap, `MATCH (u:User) RETURN DISTINCT u.dept`), full); err != nil {
 		t.Fatalf("full: %v", err)
 	}
 
 	early := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 100_000_000, MaxLiveRows: 1_000_000}}
-	rs, err := runQuery(&Env{Snap: snap},
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap},
 		planQuery(t, snap, `MATCH (u:User) RETURN DISTINCT u.dept LIMIT 2`), early)
 	if err != nil {
 		t.Fatalf("early: %v", err)

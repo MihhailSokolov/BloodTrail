@@ -31,6 +31,9 @@ import (
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
+
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
 )
 
@@ -63,6 +66,11 @@ var (
 // Both writes must be reflected in the replica with no rebuild, and the
 // watermark counter must advance by exactly 2 and reach convergence once
 // both scopes have resolved.
+//
+// Under dawgs v1.0 the nested batch runs before the outer transaction's
+// first write instead of after it (see the delegate), so the batch bumps and
+// resolves before the outer transaction bumps; the two scopes are still
+// independent, and both still resolve.
 func TestNestedBatchOperationInsideWriteTransactionResolvesBothScopes(t *testing.T) {
 	d, bt, buf, ctx := openApplyDriver(t)
 
@@ -78,21 +86,41 @@ func TestNestedBatchOperationInsideWriteTransactionResolvesBothScopes(t *testing
 
 	const innerObjectID = "WATERMARK-WIRING-NESTED-1"
 
-	if err := bt.WriteTransaction(ctx, func(tx graph.Transaction) error {
-		if _, err := tx.CreateNode(graph.NewProperties().Set("name", "outer"), watermarkWiringOuterKind); err != nil {
-			return err
-		}
-
-		// Nested: the driver's own BatchOperation, called from inside this
-		// WriteTransaction's delegate -- mirroring BloodHound's
-		// queries/graph.go, which reaches s.Graph.BatchOperation (the
-		// driver) rather than anything on tx for a batched node update.
+	createOuter := func(tx graph.Transaction) error {
+		_, err := tx.CreateNode(graph.NewProperties().Set("name", "outer"), watermarkWiringOuterKind)
+		return err
+	}
+	// Nested: the driver's own BatchOperation, called from inside this
+	// WriteTransaction's delegate -- mirroring BloodHound's
+	// queries/graph.go, which reaches s.Graph.BatchOperation (the
+	// driver) rather than anything on tx for a batched node update.
+	createNested := func() error {
 		return d.BatchOperation(ctx, func(batch graph.Batch) error {
 			return batch.CreateNode(graph.PrepareNode(
 				graph.NewProperties().Set("objectid", innerObjectID).Set("name", "inner"),
 				watermarkWiringInnerKind,
 			))
 		})
+	}
+
+	if err := bt.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		if graphtest.TestDialect() == dialect.V1 {
+			// dawgs v1.0's node triggers update the graph's
+			// graph_traversal_epoch row in every writing transaction, so
+			// once the outer transaction has written, the nested batch's
+			// own connection waits on that row until the outer commits,
+			// while the outer waits on the batch. Under v1.0 the batch can
+			// only run nested before the outer transaction's first write.
+			if err := createNested(); err != nil {
+				return err
+			}
+			return createOuter(tx)
+		}
+
+		if err := createOuter(tx); err != nil {
+			return err
+		}
+		return createNested()
 	}); err != nil {
 		t.Fatalf("WriteTransaction (nested BatchOperation): %v", err)
 	}

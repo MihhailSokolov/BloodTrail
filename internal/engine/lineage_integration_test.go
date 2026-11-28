@@ -508,7 +508,7 @@ insert into bloodtrail_watermark (id, counter) values (1, 7);`); err != nil {
 		t.Fatalf("create a pre-lineage table: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	eng.ensureWatermarkTable(ctx)
 
 	var (

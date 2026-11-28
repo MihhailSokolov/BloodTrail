@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -93,7 +94,7 @@ func TestReverseTrailCapCountsOnlyAdmittedNearEndpoints(t *testing.T) {
 			unlimited := `MATCH p = (t:Group)<-[:MemberOf*1..]-(a) WHERE ` + where + ` ` + ret
 			t.Run(unlimited, func(t *testing.T) {
 				part, step := varLengthPartAndStep(t, snap, unlimited)
-				if !varLengthReverseEligible(&Env{Snap: snap}, part, step) {
+				if !varLengthReverseEligible(&Env{Dialect: dialect.Legacy, Snap: snap}, part, step) {
 					t.Fatalf("not routed through the reverse walk; this test would be vacuous")
 				}
 				if got := reverseTrailRowCap(&workMeter{limitTargetSet: true, limitTarget: 5}, part, step); got != 5 {
@@ -131,7 +132,7 @@ func TestReverseTrailCapLeavesEndpointInequalityResidual(t *testing.T) {
 
 	unlimited := `MATCH (t:Group)<-[:MemberOf*1..]-(a) WHERE t.objectid ENDS WITH '-512' AND a <> t RETURN a`
 	part, step := varLengthPartAndStep(t, snap, unlimited)
-	if !varLengthReverseEligible(&Env{Snap: snap}, part, step) {
+	if !varLengthReverseEligible(&Env{Dialect: dialect.Legacy, Snap: snap}, part, step) {
 		t.Fatalf("not routed through the reverse walk; this test would be vacuous")
 	}
 	if got := reverseTrailRowCap(&workMeter{limitTargetSet: true, limitTarget: 2}, part, step); got != 0 {
@@ -195,7 +196,7 @@ func TestShortestPathLimitCountsOnlyEnforcedEndpoints(t *testing.T) {
 // traverse early.
 func TestResolveEndpointReportsPredicateEnforcement(t *testing.T) {
 	snap := buildShortestPathTerminalFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		query    string

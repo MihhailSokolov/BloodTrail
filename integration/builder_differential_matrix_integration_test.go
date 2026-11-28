@@ -836,6 +836,17 @@ func firstNodeKindOf(t *testing.T, ctx context.Context, oracle graph.Database, i
 func runBuilderQueryDifferentialMatrix(t *testing.T, ctx context.Context, bt, oracle graph.Database, buf *lockedBuffer, tally map[string]int, nodeKinds, edgeKinds graph.Kinds) {
 	t.Helper()
 
+	// The oracle maps kind ids to names through its own kind cache, which
+	// misses a kind another driver defined since it last refreshed: the
+	// fixture and random loads write through pgDriver, the write-through
+	// preamble through bt. dawgs v0.x refreshes the cache on a miss; dawgs
+	// v1.0 fails the read instead ("unable to marshal next value
+	// pg.nodeComposite into target *graph.Node") and refreshes only on the
+	// next one.
+	if err := oracle.RefreshKinds(ctx); err != nil {
+		t.Fatalf("refresh the oracle's kinds: %v", err)
+	}
+
 	assertSentinelIDAbsent(t, ctx, oracle)
 
 	graphServed := 0

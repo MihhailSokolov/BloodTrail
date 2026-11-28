@@ -78,12 +78,22 @@ func PGAvailable(t *testing.T) string {
 	return dsn
 }
 
+// unlimitedTraversalBudget is the value OpenPG gives dawgs v1.0's traversal
+// budget settings: far beyond anything a test graph needs, and inside int8.
+const unlimitedTraversalBudget = "9000000000000000000"
+
 // OpenPG opens a pg.Driver and pgxpool.Pool against dsn and asserts a
 // BloodHound-ish schema with GraphName as the default graph. Node and edge
 // kinds are not predeclared here: LoadDataset asserts each dataset's own
 // kind alphabet immediately before loading it (see its doc for why that
 // can't simply be left to lazy definition), and LoadRandom does the same
 // for its fixed kind alphabet.
+//
+// Every connection of the pool starts with dawgs.traversal_state_limit and
+// dawgs.traversal_byte_limit set to unlimitedTraversalBudget. dawgs v1.0's
+// traversal functions stop a query that exceeds them with an error; lifting
+// them makes PostgreSQL the oracle for the query itself rather than for its
+// budget. dawgs v0.x reads neither setting.
 //
 // t.Cleanup closes the pool.
 func OpenPG(t *testing.T, dsn string) (*pg.Driver, *pgxpool.Pool) {
@@ -94,6 +104,11 @@ func OpenPG(t *testing.T, dsn string) (*pg.Driver, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatalf("graphtest: parse dsn: %v", err)
 	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["dawgs.traversal_state_limit"] = unlimitedTraversalBudget
+	cfg.ConnConfig.RuntimeParams["dawgs.traversal_byte_limit"] = unlimitedTraversalBudget
 
 	pool, err := pg.NewPool(cfg)
 	if err != nil {
@@ -109,6 +124,25 @@ func OpenPG(t *testing.T, dsn string) (*pg.Driver, *pgxpool.Pool) {
 	}
 
 	return driver, pool
+}
+
+// AssertGraph creates the graph named name, besides GraphName, so a
+// transaction can then target it with WithGraph. dawgs v1.0's WithGraph only
+// selects an existing graph, and a write to a missing one fails with "no rows
+// in result set"; its AssertSchema creates every graph the schema lists, with
+// its partitions. dawgs v0.x creates the graph lazily on the first write
+// instead, and its AssertSchema leaves non-default graphs alone, so this is
+// harmless there.
+func AssertGraph(t *testing.T, d *pg.Driver, name string) {
+	t.Helper()
+
+	schema := graph.Schema{
+		Graphs:       []graph.Graph{{Name: name}},
+		DefaultGraph: graph.Graph{Name: GraphName},
+	}
+	if err := d.AssertSchema(context.Background(), schema); err != nil {
+		t.Fatalf("graphtest: assert graph %s: %v", name, err)
+	}
 }
 
 // WipeGraph truncates every node and edge across all graphs, leaving the

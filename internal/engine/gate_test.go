@@ -13,6 +13,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // corpusAggregationQueryText mirrors interpret/plan_test.go's unexported
@@ -266,7 +267,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 
-	q, ok := interpret.Plan(rq, view)
+	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
@@ -283,7 +284,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 		t.Fatalf("rq was mutated by translateGateOK despite being handed only a copy:\nbefore: %#v\nafter:  %#v", pristine, rq)
 	}
 
-	rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, generousBudgetForGateTest)
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, generousBudgetForGateTest)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}
@@ -344,7 +345,7 @@ func TestQueryIRIndependentOfASTCopyMutation(t *testing.T) {
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 
-	q, ok := interpret.Plan(rq, view)
+	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
@@ -356,7 +357,7 @@ func TestQueryIRIndependentOfASTCopyMutation(t *testing.T) {
 		t.Fatalf("rq.ReadingClauses is nil after mutating an unrelated copy, want the original list untouched")
 	}
 
-	rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, generousBudgetForGateTest)
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, generousBudgetForGateTest)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}

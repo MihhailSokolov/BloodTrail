@@ -29,6 +29,7 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -365,9 +366,14 @@ func (r *Row) trailEdgeUsed(pattern int, identity uint64) bool {
 // only when its translation resolves pairs through a pair filter, so a
 // caller serving on PostgreSQL's behalf must set it from that translation
 // (engine.translateGate).
+//
+// Dialect is the dawgs dialect whose answers the query must reproduce, the
+// one it was planned under. Execute refuses to run under dialect.Unknown
+// (ErrUnknownDialect).
 type Env struct {
-	Snap *snapshot.View
-	Now  time.Time
+	Snap    *snapshot.View
+	Now     time.Time
+	Dialect dialect.Dialect
 
 	AllShortestPerPair bool
 

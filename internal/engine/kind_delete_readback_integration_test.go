@@ -10,6 +10,7 @@ import (
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -48,7 +49,7 @@ func seedKindDeleteOrderGraph(t *testing.T, ctx context.Context, nodeKind, edgeK
 		t.Fatalf("seed: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -130,7 +131,7 @@ func TestSourcelessNodeDeleteAppliedAfterLaterCreateKeepsTheCreatedNodes(t *test
 		t.Fatalf("seed: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -177,7 +178,9 @@ func TestSourcelessNodeDeleteAppliedAfterLaterCreateKeepsTheCreatedNodes(t *test
 // a node inside a transaction that stays open; D bumps after it, deletes
 // every node of that kind -- which cannot see B's uncommitted row -- and
 // commits first; B commits last. PostgreSQL keeps B's node, and so must the
-// adopted replica, although the replay runs B before D.
+// adopted replica, although the replay runs B before D. Under dawgs v1.0, B
+// inserts only after D commits (see the body for why); its counter still
+// precedes D's and its commit still follows D's.
 func TestBootReplayKeepsNodeCommittedAfterKindDeleteWithEarlierCounter(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
@@ -196,21 +199,52 @@ func TestBootReplayKeepsNodeCommittedAfterKindDeleteWithEarlierCounter(t *testin
 	if err != nil {
 		t.Fatalf("B's bump: %v", err)
 	}
-	created := make(chan graph.ID, 1)
-	release := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
-			n, err := tx.CreateNode(graph.NewProperties().Set("name", "late").Set("objectid", "late-commit"), fileBootKind)
-			if err != nil {
-				return err
+	var (
+		nodeB   graph.ID
+		commitB func()
+	)
+	if graphtest.TestDialect() == dialect.V1 {
+		// dawgs v1.0's node triggers update the graph's
+		// graph_traversal_epoch row in every writing transaction, so B's
+		// open insert would hold the row D's delete has to update: D waits
+		// on B while the test waits on D. Under v1.0 B can still take its
+		// counter first and commit last, but its insert has to follow D's
+		// commit, so B writes in full after D.
+		commitB = func() {
+			if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+				n, err := tx.CreateNode(graph.NewProperties().Set("name", "late").Set("objectid", "late-commit"), fileBootKind)
+				if err != nil {
+					return err
+				}
+				nodeB = n.ID
+				return nil
+			}); err != nil {
+				t.Fatalf("B's commit: %v", err)
 			}
-			created <- n.ID
-			<-release
-			return nil
-		})
-	}()
-	nodeB := <-created
+		}
+	} else {
+		created := make(chan graph.ID, 1)
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+				n, err := tx.CreateNode(graph.NewProperties().Set("name", "late").Set("objectid", "late-commit"), fileBootKind)
+				if err != nil {
+					return err
+				}
+				created <- n.ID
+				<-release
+				return nil
+			})
+		}()
+		nodeB = <-created
+		commitB = func() {
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("B's commit: %v", err)
+			}
+		}
+	}
 
 	counterD, err := eng.BumpWatermark(ctx)
 	if err != nil {
@@ -224,10 +258,7 @@ func TestBootReplayKeepsNodeCommittedAfterKindDeleteWithEarlierCounter(t *testin
 	scopeD.Changes().RecordDeleteNodesByKinds(graph.Kinds{fileBootKind}, nil)
 	eng.Apply(ctx, scopeD)
 
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("B's commit: %v", err)
-	}
+	commitB()
 	scopeB := NewWriteScope()
 	scopeB.SetWatermark(counterB)
 	scopeB.Changes().RecordNodeID(nodeB)

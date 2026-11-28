@@ -45,27 +45,23 @@ func newMultiGraphServingEngine(t *testing.T, multiGraph bool) (*Engine, *string
 	return e, logs
 }
 
-// TestServingDeclinesOnMultiGraphSnapshot: dawgs' PostgreSQL reads are not
-// scoped by graph (only its create statements use the graph id), so once a
-// second graph holds nodes a builder count or shortest path spans every
-// graph while the replica holds only the default one -- serving from it
-// would return SHORT answers. Every builder-serving entry point and the
-// shortest-path pipeline must decline reasonMultiGraph on such a snapshot,
-// exactly as TryCypher does, and must still serve the same call on a
-// single-graph snapshot.
-func TestServingDeclinesOnMultiGraphSnapshot(t *testing.T) {
-	ctx := context.Background()
+// servingEntry is one engine entry point a builder or path query reaches, reporting whether it
+// served.
+type servingEntry struct {
+	name  string
+	serve func(e *Engine) bool
+}
 
+// builderAndPathEntryPoints is every builder-serving entry point and the shortest-path pipeline,
+// each called with a query the relationship fixture (buildRelSpecSnapshot) serves.
+func builderAndPathEntryPoints(ctx context.Context) []servingEntry {
 	nodeSpec := recognize.NodeSpec{Constraints: []recognize.KindConstraint{kindConstraint(false, "User")}}
 	relSpec := recognize.RelSpec{EdgeKinds: edgeKinds("AdminTo")}
 	// Node 5 has no outgoing edge, so the (5 -> 1) query serves an empty
 	// answer without hydrating anything from PostgreSQL.
 	pathQuery := recognize.PathQuery{Start: recognize.Endpoint{IDs: []graph.ID{5}}, End: recognize.Endpoint{IDs: []graph.ID{1}}}
 
-	entries := []struct {
-		name  string
-		serve func(e *Engine) bool
-	}{
+	return []servingEntry{
 		{"TryNodeCount", func(e *Engine) bool { _, ok := e.TryNodeCount(ctx, nodeSpec); return ok }},
 		{"TryNodeFetchIDs", func(e *Engine) bool {
 			cursor, ok := e.TryNodeFetchIDs(ctx, nodeSpec)
@@ -112,8 +108,18 @@ func TestServingDeclinesOnMultiGraphSnapshot(t *testing.T) {
 		}},
 		{"TryAllShortestPaths", func(e *Engine) bool { _, ok := e.TryAllShortestPaths(ctx, multiGraphStubTx{}, pathQuery); return ok }},
 	}
+}
 
-	for _, tc := range entries {
+// TestServingDeclinesOnMultiGraphSnapshot: dawgs' PostgreSQL reads are not
+// scoped by graph (only its create statements use the graph id), so once a
+// second graph holds nodes a builder count or shortest path spans every
+// graph while the replica holds only the default one -- serving from it
+// would return SHORT answers. Every builder-serving entry point and the
+// shortest-path pipeline must decline reasonMultiGraph on such a snapshot,
+// exactly as TryCypher does, and must still serve the same call on a
+// single-graph snapshot.
+func TestServingDeclinesOnMultiGraphSnapshot(t *testing.T) {
+	for _, tc := range builderAndPathEntryPoints(context.Background()) {
 		t.Run(tc.name, func(t *testing.T) {
 			single, _ := newMultiGraphServingEngine(t, false)
 			if !tc.serve(single) {

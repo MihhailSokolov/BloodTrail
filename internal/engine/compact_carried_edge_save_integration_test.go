@@ -102,6 +102,7 @@ func seedCarriedEdgeEngine(t *testing.T, ctx context.Context) carriedEdgeFixture
 	buf := &lockedBuffer{}
 	eng := New(pgDriver, pool, Config{
 		Enabled:        true,
+		Dialect:        graphtest.TestDialect(),
 		SnapshotDir:    dir,
 		CompactEntries: carriedSaveCompactEntries,
 		Log:            slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})),

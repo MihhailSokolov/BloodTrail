@@ -142,7 +142,7 @@ func TestWritePathPoolDoesNotOutliveTheTestThatCreatedIt(t *testing.T) {
 			graphtest.PGAvailable(t)
 			pgDriver, pool := graphtest.OpenPG(t, dsn)
 
-			eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+			eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 
 			// A real write-path statement, which is what creates the pool on
 			// any server that has ingested anything: an eager watermark bump,

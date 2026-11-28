@@ -18,6 +18,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestCypherBudgetConstants pins the exact values of maxCypherRows/
@@ -500,11 +501,11 @@ func TestServedTextColumnsAreNotDecoded(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseCypher: %v", err)
 			}
-			q, ok := interpret.Plan(rq, view)
+			q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 			if !ok {
 				t.Fatalf("Plan declined a shape this test serves")
 			}
-			rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
+			rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
@@ -681,11 +682,11 @@ func planAndExec(t *testing.T, snap *snapshot.Snapshot, text string) plannedQuer
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 	view := snapshot.NewView(snap)
-	q, ok := interpret.Plan(rq, view)
+	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
-	rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}
