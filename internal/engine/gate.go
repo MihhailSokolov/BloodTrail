@@ -33,6 +33,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -166,36 +167,113 @@ const (
 	allShortestPerPair
 	// allShortestMixed: the query has harnesses of both kinds.
 	allShortestMixed
+	// allShortestUnknown: the query calls an all-shortest-paths function
+	// whose answer the engine does not reproduce (dialect.V1 only).
+	allShortestUnknown
 )
 
-// harnessSemantics classifies every asp harness call in stmt.
-// bidirectional_asp_harness resolves pairs one by one exactly when its
-// eighth argument, the pair filter, is non-empty (use_pair_filter in
-// drivers/pg/query/sql/schema_up.sql, dawgs v0.8.0); the translator passes
-// that argument only when it builds a pair filter (boundEndpointFilter
-// Parameters, translate/expansion.go). unidirectional_asp_harness and a
-// filterless bidirectional_asp_harness both stop at the query's first
-// satisfied depth.
-func harnessSemantics(stmt pgsql.Statement) allShortestSemantics {
+// harnessSemantics classifies every all-shortest-paths function call in
+// stmt under d's rules. The same function name can mean different answers
+// in different dialects (S5 below), so d decides, never the name alone.
+//
+// dialect.Legacy (dawgs v0.x): bidirectional_asp_harness resolves pairs one
+// by one exactly when its eighth argument, the pair filter, is non-empty
+// (use_pair_filter in drivers/pg/query/sql/schema_up.sql, dawgs v0.8.0); the
+// translator passes that argument only when it builds a pair filter
+// (boundEndpointFilterParameters, translate/expansion.go).
+// unidirectional_asp_harness and a filterless bidirectional_asp_harness both
+// stop at the query's first satisfied depth. No other name is classified.
+//
+// dialect.V1 (dawgs v1.0). Which functions v1.0.0's and v1.0.2's translators
+// emit was read off every query the engine served under dawgs v0.9.3 in a
+// corpus of the Cypher BloodTrail and DAWGS carry (65 allShortestPaths and 83
+// shortestPath queries); each function's answer was then pinned by running
+// PostgreSQL on fixtures whose pairs sit at different distances (r0/r4/r6/r7
+// -> t9 at 3/2/1/1 hops; a0/a1 -> z0/z1 at 1/2/4/2 hops with a z0 -> z1
+// edge), in autocommit (how BloodHound reads), in an explicit REPEATABLE READ
+// transaction, and in an explicit READ COMMITTED one:
+//
+//	function (shapes it is emitted for)     v1.0.0          v1.0.2          READ COMMITTED
+//	unidirectional_asp_harness_v2           per pair        per pair        refused
+//	  (unbounded: kind-only, one-sided
+//	  property or id, and on v1.0.0 also
+//	  both sides bound)
+//	unidirectional_asp_harness (S5)         per pair        per pair        refused
+//	  (bounded *1..n; v0.x's SQL text,
+//	  v1.0's body)
+//	all_shortest_paths_dag_v2               not emitted     per pair        not emitted
+//	  (v1.0.2, autocommit/REPEATABLE READ:
+//	  property or id bound on both sides)
+//	bidirectional_asp_harness               see below       not emitted     refused
+//	  (v1.0.0: bounded, both sides bound;
+//	  v1.0.2: READ COMMITTED only)
+//	any other all_shortest_paths_* name     never emitted by either translator
+//
+// Per pair means traverse.ModeAllPerPair's answer: every shortest path of
+// every pair, each at its own length (unidirectional_asp_harness no longer
+// exits at the first satisfied depth but records resolved pairs in
+// dawgs_asp_resolved_v2 and keeps expanding). REPEATABLE READ answered
+// exactly as autocommit for every shape. An explicit transaction below
+// REPEATABLE READ is READ ONLY under v1.0, and every shortest-path function
+// creates temporary tables, so PostgreSQL refuses every shortestPath and
+// allShortestPaths query there (SQLSTATE 25006); TryCypher declines those
+// before it gets here (shortestPathTxStable). shortestPath's functions
+// (unidirectional_sp_harness_v2, unidirectional_sp_harness,
+// bidirectional_sp_harness) still answer one path per pair, as under v0.x.
+//
+// bidirectional_asp_harness's body is v0.x's, and resolves pairs one by one,
+// but v1.0.0 assembles each returned path with ordered_edge_ids_to_path from
+// the Cypher start node: when the translator walks the pattern from its end
+// (the more selective side), a path of more than one hop comes back in
+// end-first order, ordered_edge_ids_to_path yields NULL, and PostgreSQL's
+// answer silently loses it. Only a call whose depth bound is a literal 1 is
+// classified (every answer is then one hop, and per pair and overall
+// coincide); any other is allShortestUnknown, as is every all-shortest-paths
+// name the table does not list, so the query declines.
+//
+// The gate tests (TestTranslateGateAllShortestSemantics,
+// TestHarnessSemanticsRules) pin the names and rules, and the integration
+// suites (TestShortestPathLevelParity, TestV1AllShortestPathsServedAndMatch)
+// the answers against PostgreSQL.
+func harnessSemantics(stmt pgsql.Statement, d dialect.Dialect) allShortestSemantics {
 	semantics := allShortestNone
 	note := func(s allShortestSemantics) {
-		if semantics == allShortestNone || semantics == s {
+		switch {
+		case semantics == allShortestUnknown || s == allShortestUnknown:
+			semantics = allShortestUnknown
+		case semantics == allShortestNone || semantics == s:
 			semantics = s
-		} else {
+		default:
 			semantics = allShortestMixed
 		}
 	}
 
 	for _, call := range functionCalls(stmt) {
-		switch call.Function {
-		case pgsql.FunctionUnidirectionalASPHarness:
-			note(allShortestOverall)
-		case pgsql.FunctionBidirectionalASPHarness:
-			if len(call.Parameters) >= 8 && nonEmptyTextArgument(call.Parameters[7]) {
+		if d == dialect.Legacy {
+			switch call.Function {
+			case pgsql.FunctionUnidirectionalASPHarness:
+				note(allShortestOverall)
+			case pgsql.FunctionBidirectionalASPHarness:
+				if len(call.Parameters) >= 8 && nonEmptyTextArgument(call.Parameters[7]) {
+					note(allShortestPerPair)
+				} else {
+					note(allShortestOverall)
+				}
+			}
+			continue
+		}
+
+		switch name := string(call.Function); {
+		case name == "unidirectional_asp_harness", name == "unidirectional_asp_harness_v2", name == "all_shortest_paths_dag_v2":
+			note(allShortestPerPair)
+		case name == "bidirectional_asp_harness":
+			if len(call.Parameters) >= 5 && integerLiteral(call.Parameters[4]) == 1 {
 				note(allShortestPerPair)
 			} else {
-				note(allShortestOverall)
+				note(allShortestUnknown)
 			}
+		case strings.Contains(name, "_asp_"), strings.HasPrefix(name, "all_shortest_paths"):
+			note(allShortestUnknown)
 		}
 	}
 	return semantics
@@ -264,4 +342,33 @@ func nonEmptyTextArgument(expr pgsql.Expression) bool {
 		return isText && text != ""
 	}
 	return false
+}
+
+// integerLiteral returns the value of expr when it is an integer literal
+// (possibly wrapped in a type cast), and -1 otherwise.
+func integerLiteral(expr pgsql.Expression) int64 {
+	var value any
+	switch typed := expr.(type) {
+	case pgsql.TypeCast:
+		return integerLiteral(typed.Expression)
+	case *pgsql.TypeCast:
+		return integerLiteral(typed.Expression)
+	case pgsql.Literal:
+		value = typed.Value
+	case *pgsql.Literal:
+		value = typed.Value
+	default:
+		return -1
+	}
+	switch n := value.(type) {
+	case int:
+		return int64(n)
+	case int16:
+		return int64(n)
+	case int32:
+		return int64(n)
+	case int64:
+		return n
+	}
+	return -1
 }

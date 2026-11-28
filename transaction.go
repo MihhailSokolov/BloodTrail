@@ -75,7 +75,21 @@ type wrappedTransaction struct {
 	// out, WithGraph's included -- see readWrites' doc. nil only for a
 	// wrapper a unit test builds directly.
 	writes *readWrites
+
+	// stableOrAutocommit is readIsolationStable's verdict on the options
+	// Driver.ReadTransaction was called with: true when the read runs
+	// autocommit (no isolation option) or in a REPEATABLE READ or
+	// SERIALIZABLE transaction. Under dawgs v1.0 the engine serves a
+	// shortest-path query only when it is true (StableOrAutocommit). The
+	// zero value, false, is the conservative one.
+	stableOrAutocommit bool
 }
+
+// StableOrAutocommit reports stableOrAutocommit to the engine, which reads
+// it through its own interface (engine.shortestPathTxStable): dawgs v1.0's
+// PostgreSQL refuses shortest-path queries in an explicit transaction below
+// REPEATABLE READ.
+func (t *wrappedTransaction) StableOrAutocommit() bool { return t.stableOrAutocommit }
 
 // readWrites records the writes made through one Driver.ReadTransaction
 // call.
@@ -163,11 +177,12 @@ func (t *wrappedTransaction) WithGraph(g graph.Graph) graph.Transaction {
 	inner := t.Transaction.WithGraph(g)
 	t.declined = true
 	return &wrappedTransaction{
-		Transaction: inner,
-		engine:      t.engine,
-		ctx:         t.ctx,
-		declined:    true,
-		writes:      t.writes,
+		Transaction:        inner,
+		engine:             t.engine,
+		ctx:                t.ctx,
+		declined:           true,
+		writes:             t.writes,
+		stableOrAutocommit: t.stableOrAutocommit,
 	}
 }
 

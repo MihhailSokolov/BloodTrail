@@ -383,6 +383,23 @@ follows.
   `allShortestPaths((u:User)-[*1..]->(r:Repo))` with `WHERE r.objectid = 'X'` returns only the paths
   of the users nearest to the repository, while adding `AND u.objectid IN ['A', 'B']` returns the
   shortest paths of both listed users, each at its own length.
+
+  **DAWGS v1.0** settles the choice: every `allShortestPaths` function it calls finishes each pair
+  at its own distance. That includes `unidirectional_asp_harness`, which v1.0 still calls with the
+  same name and the same arguments as v0.x for a bounded range (`*1..4`), but whose body now records
+  each resolved pair and keeps searching instead of stopping at the first ring. For an unbounded
+  range v1.0 calls `unidirectional_asp_harness_v2`, and v1.0.2 mostly replaces the search for
+  endpoints bound on both sides with `all_shortest_paths_dag_v2`, run once per resolved pair.
+  v1.0.0 still calls the bidirectional function for a bounded range with both sides bound, and
+  loses an answer there: when it searches from the pattern's end, every path of more than one hop
+  comes back in the wrong order, the function that assembles it returns `NULL`, and the path is
+  silently dropped.
+  Two more changes matter. v1.0 opens an explicit read transaction below `REPEATABLE READ` as
+  `READ ONLY`, where the shortest-path functions cannot create their temporary tables, so
+  PostgreSQL refuses every `shortestPath` and `allShortestPaths` query there (SQLSTATE `25006`); a
+  read with no isolation option, which is how BloodHound reads, opens no explicit transaction and is
+  unaffected. And v1.0.2's `FetchAllShortestPaths` refuses a start that is also the end whether or
+  not the node has an outgoing edge.
 - **Property conditions** are mostly evaluated on the **text** form of the property. `STARTS WITH`,
   `ENDS WITH`, `CONTAINS`, `=~`, `IN [...]`, `coalesce(...)`, `<`/`>` comparisons and arithmetic all
   read `properties ->> 'k'` and cast it to the type of the other operand when needed:
@@ -745,7 +762,8 @@ driver, so the assertion lands on `*bloodtrail.Driver` and the methods must be d
 
 `Driver.ReadTransaction` hands BloodHound's code a `wrappedTransaction`
 ([`transaction.go`](transaction.go)) around the PostgreSQL transaction. The wrapper carries the
-engine, the caller's context, a `declined` flag, and a record of any writes made through it.
+engine, the caller's context, a `declined` flag, a record of any writes made through it, and
+whether the read is autocommit or `REPEATABLE READ` or stronger (**Isolation**, below).
 
 **What it intercepts.**
 
@@ -784,6 +802,16 @@ and a 1,024-row check inside the builder's row projections, whose rows are produ
 reads them. Either way the query goes to PostgreSQL, which returns the context's own error. The one
 case nothing reports is a cancellation that arrives when fewer rows than those cadences are left to
 deliver, which is also when PostgreSQL has already sent them.
+
+**Isolation.** `ReadTransaction` applies its options to a fresh PostgreSQL driver configuration, as
+the driver itself does, and records whether they leave the read with no isolation level
+(autocommit, which is how BloodHound reads) or at `REPEATABLE READ` or `SERIALIZABLE`
+(`readIsolationStable`, `wrappedTransaction.StableOrAutocommit`); an option that fails or replaces
+the configuration counts as neither. Under DAWGS v1.0, an explicit transaction at a lower level is
+`READ ONLY`, and PostgreSQL refuses every shortest-path query in it
+([§2.6](#26-cypher-and-how-dawgs-translates-it)), so the engine declines those queries there
+(`shortest_semantics`) and the caller gets PostgreSQL's error. Under v0.x the isolation level does
+not matter.
 
 **Writes made through a read transaction.** DAWGS's PostgreSQL `ReadTransaction` does not actually
 open a database transaction: it runs each statement on its own, committing immediately. So a write
@@ -1417,7 +1445,7 @@ A decline is logged at Debug level with a `reason`:
 | `unsupported` | The query shape, or a value met during execution, is outside what the engine reproduces exactly |
 | `multi_graph` | The database holds more than one populated graph (on every serving path) |
 | `translate_gate` | DAWGS's own translator would reject the query ([§11.10](#1110-the-translate-gate)) |
-| `shortest_semantics` | The query has an `allShortestPaths` pattern, but DAWGS's translation does not settle which of PostgreSQL's two answers it gets: it calls no all-shortest-paths function, or functions of both kinds ([§11.7](#117-executing-the-pattern)) |
+| `shortest_semantics` | The query has an `allShortestPaths` pattern, but DAWGS's translation does not settle which of PostgreSQL's answers it gets: it calls no all-shortest-paths function, functions of both kinds, or (DAWGS v1.0) one whose answer the engine does not reproduce ([§11.7](#117-executing-the-pattern)); or, under DAWGS v1.0, a shortest-path query runs in a read transaction PostgreSQL refuses it in ([§5.4](#54-the-read-side)) |
 | `budget` | A row, work or memory budget was exceeded |
 | `collation` | The answer depends on PostgreSQL's text ordering |
 | `panic` | A recovered panic during execution or result building |
@@ -1499,6 +1527,8 @@ ends is not recognized and goes to PostgreSQL.
 `servePathQuery` ([`engine.go`](internal/engine/engine.go)) runs six steps:
 
 1. **Gate** ([§8.1](#81-the-serving-gate-and-the-two-states)), including the multi-graph check.
+   Under DAWGS v1.0, a read in an explicit transaction below `REPEATABLE READ` declines
+   (`shortest_semantics`, [§5.4](#54-the-read-side)): PostgreSQL refuses the search there.
 2. **Resolve the endpoints.** Database ids map to dense ids through `View.Dense`. An id the view
    does not know is *dropped*, which can only make the answer smaller, never larger.
 3. **Check for a shared endpoint.** PostgreSQL's shortest-path functions raise SQLSTATE 22023
@@ -1509,7 +1539,9 @@ ends is not recognized and goes to PostgreSQL.
    pathfinding and builder paths BloodTrail never answers a query PostgreSQL would refuse (Cypher's
    `shortestPath`, whose PostgreSQL error depends on the query plan, is covered in
    [§11.7](#117-executing-the-pattern)); it may occasionally decline one PostgreSQL would have
-   answered.
+   answered. Under DAWGS v1.0 any shared node declines, outgoing edge or not
+   (`traverse.EndpointsIntersect`): v1.0.2 refuses every such pair, and v1.0.0's answer for a node
+   without one (nothing) is what PostgreSQL gives the declined call.
 4. **Build an edge-kind mask**: a bit vector over kind ids. No kind filter at all means every kind.
    The mask is sized from the view's `MaxKindID`, which includes kinds first introduced by segments.
 5. **Search** (`traverse.AllShortestPaths`, [§9.3](#93-the-search-strategies)), with BloodHound's
@@ -1569,10 +1601,10 @@ goroutine finished first.
   end) pair, however long;
 - **all, per pair** (`ModeAllPerPair`): every shortest path of every connected pair, each at its own
   length. The pathfinding page uses it, and so does Cypher `allShortestPaths` when DAWGS's
-  translation resolves pairs one by one;
+  translation resolves pairs one by one, which under DAWGS v1.0 is always;
 - **all, overall shortest** (`ModeAll`): every path whose length equals the shortest length of any
   pair; a pair whose own shortest path is longer contributes nothing. This is Cypher
-  `allShortestPaths` in every other case.
+  `allShortestPaths` in every other case under DAWGS v0.x.
 
 With a single start/end pair, the two "all" modes give the same answer. With several, the difference
 is easy to see on a small graph, where four starts lie at three distances from one end:
@@ -1589,8 +1621,9 @@ with kind-only endpoints returns only `r6 → t9` and `r7 → t9`, the paths of 
 length; restricted to `r0` and `r4` by a property condition on the start alone, it returns only
 `r4 → i5 → t9`. With an `IN` condition on the starts and an equality on the end
 (`s.name IN ['r0', 'r4', 'r6', 'r7']`, `e.name = 't9'`), which makes DAWGS use a pair filter, it
-returns all four starts' paths, each at its own length. The integration suite checks each of these
-answers against PostgreSQL.
+returns all four starts' paths, each at its own length. Under DAWGS v1.0 every one of these
+`allShortestPaths` queries returns each start's paths at its own length: all four, or `r0`'s and
+`r4`'s. The integration suite checks each of these answers against PostgreSQL.
 
 The strategies meet pairs in (start, end) order, not in order of length, so the overall-shortest
 mode keeps a running best length (`shortestLevel`): a pair shorter than every earlier one discards
@@ -1677,7 +1710,7 @@ reported as a path to itself, matching BloodHound's own filter.
 **Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`, `Query`, `Mode`
 (`ModeOne`, `ModeAllPerPair`, `ModeAll`), `shortestLevel`, `Endpoint`, `MaxDepth`,
 `MaxRepresentableDepth`, `PairBudget`, `SideBudget`, `strategyPairs`, `strategySmallSide`,
-`cancelCheck`, `memBudget`, `SelfEndpointConflict`, the scratch pool.
+`cancelCheck`, `memBudget`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
 [`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `pairShortest`, `pairEnumerate`,
 `enumerate`, `frame`. [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
 [`engine.go`](internal/engine/engine.go):
@@ -1811,8 +1844,10 @@ of them can decline:
    ([§8.1](#81-the-serving-gate-and-the-two-states)).
 7. **Translate gate**: DAWGS's real SQL translator must accept the query → otherwise
    `translate_gate` ([§11.10](#1110-the-translate-gate)). For a query with an `allShortestPaths`
-   pattern, the same translation must also show which of PostgreSQL's two answers applies →
-   otherwise `shortest_semantics` ([§11.7](#117-executing-the-pattern)).
+   pattern, the same translation must also show which of PostgreSQL's answers applies →
+   otherwise `shortest_semantics` ([§11.7](#117-executing-the-pattern)). Under DAWGS v1.0, a query
+   whose text names a shortest path, in a read transaction PostgreSQL refuses shortest paths in, is
+   `shortest_semantics` too ([§5.4](#54-the-read-side)).
 8. The engine is in FALLBACK → `fallback`.
 9. **Execute** under budgets and the request's context (`interpret.Execute`,
    [§11.9](#119-budgets)); an execution error maps to a decline reason (`budget`, `collation`,
@@ -2289,11 +2324,18 @@ of [Section 9](#9-the-shortest-path-engine). `shortestPath` uses the one-per-pai
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), and it does not predict DAWGS's choice: it reads
 it. The translate gate ([§11.10](#1110-the-translate-gate)) has just produced the SQL PostgreSQL
 would run, and `TryCypher` finds the calls to DAWGS's all-shortest-paths functions in it
-(`harnessSemantics`). A call to the bidirectional function with a non-empty pair filter means
-per-pair answers; a call to the unidirectional function, or to the bidirectional one without a pair
-filter, means the overall-shortest answer. If the SQL contains no such call, or calls of both kinds,
-the query declines (`shortest_semantics`). The choice reaches the interpreter as
-`Env.AllShortestPerPair`.
+(`harnessSemantics`), under the dialect's rules, since the same function name can mean different
+answers in v0.x and v1.0. Under DAWGS v0.x, a call to the bidirectional function with a non-empty
+pair filter means per-pair answers; a call to the unidirectional function, or to the bidirectional
+one without a pair filter, means the overall-shortest answer. Under DAWGS v1.0,
+`unidirectional_asp_harness`, `unidirectional_asp_harness_v2` and `all_shortest_paths_dag_v2` all
+mean per-pair answers, as PostgreSQL showed for every shape probed, in autocommit and in a
+`REPEATABLE READ` transaction; the table above `harnessSemantics` records the evidence. v1.0.0's
+bidirectional function counts only when its depth bound is 1, where every answer is one hop and the
+paths it loses ([§2.6](#26-cypher-and-how-dawgs-translates-it)) cannot occur; any other call to it,
+or to an all-shortest-paths function the table does not list, declines. If the SQL contains no such
+call, or calls of both kinds, the query declines (`shortest_semantics`). The choice reaches the
+interpreter as `Env.AllShortestPerPair`.
 
 In the overall-shortest mode, which pairs exist decides the answer, so the endpoint sets must be
 exactly the ones PostgreSQL's search starts from, already filtered by the `WHERE` clause. An

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -771,11 +772,15 @@ const (
 	// PostgreSQL itself would never return. See gate.go's package doc for
 	// why this check exists at all.
 	reasonTranslateGate = "translate_gate"
-	// reasonShortestSemantics is TryCypher-only: the query plans an
-	// allShortestPaths() step, but its translation does not say which of
-	// PostgreSQL's two answers it gets (traverse.ModeAll or
-	// traverse.ModeAllPerPair) -- its asp harnesses disagree, or it has
-	// none (harnessSemantics, gate.go).
+	// reasonShortestSemantics: PostgreSQL's answer to the query's shortest
+	// paths is not one the engine reproduces. In TryCypher, the query plans
+	// an allShortestPaths() step but its translation does not say which of
+	// PostgreSQL's answers it gets (traverse.ModeAll or
+	// traverse.ModeAllPerPair) -- its asp harnesses disagree, it has none,
+	// or (dialect.V1) it calls one whose answer the engine does not
+	// reproduce (harnessSemantics, gate.go). Under dialect.V1 it also covers
+	// a shortest-path query, Cypher or FetchAllShortestPaths, in a read
+	// transaction PostgreSQL refuses shortest paths in (shortestPathTxStable).
 	reasonShortestSemantics = "shortest_semantics"
 	// reasonBudget is TryCypher-only: interpret.Execute reported
 	// interpret.ErrBudget -- the query's row or work budget (maxCypherRows/
@@ -924,6 +929,9 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     (translatedColumnNames), since an optimizer lowering can name one
 //     differently from the projection path the planner models; names it
 //     cannot read decline reasonColumnNames.
+//     Under dialect.V1, a query whose text names a shortest path, run in a
+//     read transaction PostgreSQL refuses shortest paths in, declines
+//     reasonShortestSemantics first (shortestPathTxStable).
 //
 //  8. the engine is in fallback (serveState's own bool, captured at step 4
 //     alongside the View) -- decline reasonFallback. Deliberately checked
@@ -1011,9 +1019,13 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		e.decline(ctx, reasonTranslateGate, nil)
 		return nil, false
 	}
+	if e.cfg.Dialect != dialect.Legacy && !shortestPathTxStable(tx) && mentionsShortestPath(text) {
+		e.decline(ctx, reasonShortestSemantics, nil)
+		return nil, false
+	}
 	perPair := false
 	if q.HasAllShortestPaths() {
-		switch harnessSemantics(translation.Statement) {
+		switch harnessSemantics(translation.Statement, e.cfg.Dialect) {
 		case allShortestOverall:
 		case allShortestPerPair:
 			perPair = true
@@ -1077,6 +1089,43 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	return result, true
 }
 
+// stableReadReporter is implemented by the root package's read wrapper,
+// which knows the options its ReadTransaction was opened with.
+type stableReadReporter interface {
+	// StableOrAutocommit reports whether the read runs with no explicit
+	// transaction or in a REPEATABLE READ or SERIALIZABLE one.
+	StableOrAutocommit() bool
+}
+
+// shortestPathTxStable reports whether dawgs v1.0's PostgreSQL runs
+// shortest-path queries in the read transaction tx belongs to. A read opened
+// with no isolation option runs autocommit there, and one at REPEATABLE READ
+// or SERIALIZABLE gets a READ WRITE transaction; both run them. An explicit
+// transaction at a lower level is READ ONLY, and every v1.0 shortest-path
+// function creates temporary tables, so PostgreSQL refuses each such query
+// with SQLSTATE 25006 (and, in dawgs v1.0.2, would translate
+// allShortestPaths with its legacy lowering besides). The engine must not
+// answer what PostgreSQL refuses. A transaction that does not report (a bare
+// dawgs transaction a test or tool passes in) counts as stable: production
+// reads always reach the engine through the reporting wrapper, and those
+// callers open their reads without options. Under dialect.Legacy the
+// transaction does not matter and this is not consulted.
+func shortestPathTxStable(tx graph.Transaction) bool {
+	if reporter, ok := tx.(stableReadReporter); ok {
+		return reporter.StableOrAutocommit()
+	}
+	return true
+}
+
+// mentionsShortestPath reports whether Cypher text contains "shortestpath"
+// in any letter case: the test dawgs v1.0's transaction.Query applies
+// (sqlGenerationQueryClass) before it prepares the shortest-path workspaces,
+// which already fails in a READ ONLY transaction. Every shortestPath() and
+// allShortestPaths() pattern passes it.
+func mentionsShortestPath(text string) bool {
+	return strings.Contains(strings.ToLower(text), "shortestpath")
+}
+
 // servePathQuery is the pipeline TryAllShortestPaths and TryCypher both
 // serve a recognized recognize.PathQuery through, returning (paths, true) on
 // success and (nil, false) the instant any step declines (each decline
@@ -1096,6 +1145,9 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 //  1. cfg.Enabled, cfg.Dialect, then serveState() -- decline "disabled" /
 //     "dialect" / "no_snapshot" / "fallback" -- then snap.MultiGraph() --
 //     decline "multi_graph".
+//     Under dialect.V1, also decline "shortest_semantics" in a read
+//     transaction PostgreSQL refuses shortest paths in
+//     (shortestPathTxStable).
 //  2. Resolve pq.Start/pq.End into traverse.Endpoint values (decline
 //     "unresolvable" on error, including a kindMapper.MapKind failure for a
 //     Kinds-constrained endpoint -- see resolveKindsEndpoint's doc).
@@ -1103,7 +1155,11 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 //     and terminals share a node with an outgoing edge
 //     (traverse.SelfEndpointConflict): PostgreSQL's own shortest-path query
 //     cannot serve that request either, so the engine defers rather than
-//     risk an answer PostgreSQL itself would refuse.
+//     risk an answer PostgreSQL itself would refuse. Under dialect.V1 a
+//     shared node declines whether or not it has an outgoing edge
+//     (traverse.EndpointsIntersect): dawgs v1.0.2 refuses every such pair,
+//     and v1.0.0's answer for one without an edge (nothing) is what
+//     PostgreSQL gives the declined call.
 //  4. Build the edge KindMask from pq.EdgeKinds (decline "error" if mapping
 //     one of pq.EdgeKinds through kindMapper.MapKind fails).
 //  5. traverse.AllShortestPaths (decline "too_large" / "memory_limit" /
@@ -1146,6 +1202,11 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
+	if e.cfg.Dialect != dialect.Legacy && !shortestPathTxStable(tx) {
+		e.decline(ctx, reasonShortestSemantics, nil)
+		return nil, false
+	}
+
 	kindMapper := e.pgDriver.KindMapper()
 
 	roots, err := resolveEndpoint(ctx, tx, kindMapper, snap, pq.Start)
@@ -1159,9 +1220,15 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
-	if !pq.ExcludeSelf && traverse.SelfEndpointConflict(snap, roots, terminals) {
-		e.decline(ctx, reasonSelfEndpoint, nil)
-		return nil, false
+	if !pq.ExcludeSelf {
+		conflict := traverse.SelfEndpointConflict
+		if e.cfg.Dialect != dialect.Legacy {
+			conflict = traverse.EndpointsIntersect
+		}
+		if conflict(snap, roots, terminals) {
+			e.decline(ctx, reasonSelfEndpoint, nil)
+			return nil, false
+		}
 	}
 
 	edgeKinds, err := buildKindMask(ctx, kindMapper, snap.MaxKindID(), pq.EdgeKinds)

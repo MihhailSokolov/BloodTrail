@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -211,4 +213,128 @@ func TestUnknownDialectIsRejectedWithoutProbing(t *testing.T) {
 	if logs.Len() != 0 {
 		t.Fatalf("the rejection of an Unknown dialect logged:\n%s", logs.String())
 	}
+}
+
+// readIsolationStubTx is a transaction that reports whether its read runs
+// autocommit or at REPEATABLE READ/SERIALIZABLE (StableOrAutocommit), the
+// way the root package's read wrapper does. An ID-endpoint path query reads
+// only the memory limit from it.
+type readIsolationStubTx struct {
+	graph.Transaction
+	stable bool
+}
+
+func (readIsolationStubTx) GraphQueryMemoryLimit() size.Size { return size.Gibibyte }
+
+func (s readIsolationStubTx) StableOrAutocommit() bool { return s.stable }
+
+// requireOnlyDecline fails t unless logs' only decline names reason.
+func requireOnlyDecline(t *testing.T, logs, reason string) {
+	t.Helper()
+
+	matches := declineReasonAttr.FindAllStringSubmatch(logs, -1)
+	if len(matches) != 1 || matches[0][1] != reason {
+		t.Fatalf("decline reasons = %v, want exactly one %q\nlog:\n%s", matches, reason, logs)
+	}
+}
+
+// TestShortestPathsNeedAStableReadUnderV1: under dawgs v1.0, PostgreSQL
+// refuses every shortest-path query in an explicit transaction below
+// REPEATABLE READ (v1.0 opens it READ ONLY, and its shortest-path functions
+// create temporary tables), so the engine declines those queries there
+// (shortest_semantics) rather than answer them; other queries still serve.
+// A transaction that reports nothing, as a test's bare dawgs transaction,
+// counts as autocommit. Under dawgs v0.x the transaction does not matter.
+func TestShortestPathsNeedAStableReadUnderV1(t *testing.T) {
+	ctx := context.Background()
+	d := graphtest.TestDialect()
+
+	cypherCases := []struct{ name, text string }{
+		{"allShortestPaths", `MATCH p = allShortestPaths((s:User)-[:AdminTo*1..]->(e:Computer)) RETURN s, e`},
+		{"shortestPath", `MATCH p = shortestPath((s:User)-[:AdminTo*1..]->(e:Computer)) RETURN e`},
+	}
+	for _, tc := range cypherCases {
+		t.Run("cypher/"+tc.name, func(t *testing.T) {
+			for _, tx := range []graph.Transaction{nil, readIsolationStubTx{stable: true}} {
+				e, logs := newDialectServingEngine(t, d)
+				result, ok := e.TryCypher(ctx, tx, tc.text, nil)
+				if !ok {
+					t.Fatalf("declined in a stable read (%T):\n%s", tx, logs.String())
+				}
+				result.Close()
+			}
+
+			e, logs := newDialectServingEngine(t, d)
+			result, ok := e.TryCypher(ctx, readIsolationStubTx{stable: false}, tc.text, nil)
+			if d == dialect.Legacy {
+				if !ok {
+					t.Fatalf("declined under dawgs v0.x, whose shortest paths do not depend on the transaction:\n%s", logs.String())
+				}
+				result.Close()
+				return
+			}
+			if ok {
+				result.Close()
+				t.Fatalf("served in a read PostgreSQL refuses shortest paths in")
+			}
+			requireOnlyDecline(t, logs.String(), reasonShortestSemantics)
+		})
+	}
+
+	t.Run("cypher/no shortest path", func(t *testing.T) {
+		e, logs := newDialectServingEngine(t, d)
+		result, ok := e.TryCypher(ctx, readIsolationStubTx{stable: false}, `MATCH (n:User) RETURN count(n)`, nil)
+		if !ok {
+			t.Fatalf("declined a query without a shortest path:\n%s", logs.String())
+		}
+		result.Close()
+	})
+
+	// Node 5 has no outgoing edge, so (5 -> 1) serves an empty answer
+	// without hydrating anything from PostgreSQL.
+	pathQuery := recognize.PathQuery{Start: recognize.Endpoint{IDs: []graph.ID{5}}, End: recognize.Endpoint{IDs: []graph.ID{1}}}
+	t.Run("builder", func(t *testing.T) {
+		e, logs := newDialectServingEngine(t, d)
+		if _, ok := e.TryAllShortestPaths(ctx, readIsolationStubTx{stable: true}, pathQuery); !ok {
+			t.Fatalf("declined in a stable read:\n%s", logs.String())
+		}
+
+		e, logs = newDialectServingEngine(t, d)
+		_, ok := e.TryAllShortestPaths(ctx, readIsolationStubTx{stable: false}, pathQuery)
+		if d == dialect.Legacy {
+			if !ok {
+				t.Fatalf("declined under dawgs v0.x:\n%s", logs.String())
+			}
+			return
+		}
+		if ok {
+			t.Fatalf("served in a read PostgreSQL refuses shortest paths in")
+		}
+		requireOnlyDecline(t, logs.String(), reasonShortestSemantics)
+	})
+}
+
+// TestBuilderSelfPairUnderV1: dawgs v1.0.2's FetchAllShortestPaths refuses
+// every pair whose start is its end (SQLSTATE 22023), outgoing edge or not;
+// v0.x and v1.0.0 refuse one only when the node has an outgoing edge. Node 5
+// has none, so under v1.0 the engine declines the pair (self_endpoint),
+// which hands the caller whichever answer the linked dawgs gives, and under
+// v0.x it serves the empty answer as before.
+func TestBuilderSelfPairUnderV1(t *testing.T) {
+	ctx := context.Background()
+	d := graphtest.TestDialect()
+	pathQuery := recognize.PathQuery{Start: recognize.Endpoint{IDs: []graph.ID{5}}, End: recognize.Endpoint{IDs: []graph.ID{5}}}
+
+	e, logs := newDialectServingEngine(t, d)
+	paths, ok := e.TryAllShortestPaths(ctx, readIsolationStubTx{stable: true}, pathQuery)
+	if d == dialect.Legacy {
+		if !ok || len(paths) != 0 {
+			t.Fatalf("TryAllShortestPaths = %v, %v; want an empty served answer under dawgs v0.x:\n%s", paths, ok, logs.String())
+		}
+		return
+	}
+	if ok {
+		t.Fatalf("served a pair whose start is its end")
+	}
+	requireOnlyDecline(t, logs.String(), reasonSelfEndpoint)
 }

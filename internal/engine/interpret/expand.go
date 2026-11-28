@@ -1883,26 +1883,13 @@ func kindsEndpointBitmap(env *Env, kinds []snapshot.KindID) *snapshot.Bitset {
 // overlap test) rather than traverse.SelfEndpointConflict's additional
 // out-degree>0 requirement: see ErrSelfEndpoint's own doc comment for why
 // this package's self-endpoint rule must stay exactly what it always was.
-// Iterates whichever side Count(total) reports as smaller and probes it
-// against the other via Has, so a Bits-vs-Bits or Bits-vs-IDs pair costs at
-// most the smaller side's own population, and neither side is ever
-// materialized purely to run this check.
+// traverse.EndpointsIntersect does the work: it iterates whichever side
+// Count(total) reports as smaller and probes it against the other via Has,
+// so a Bits-vs-Bits or Bits-vs-IDs pair costs at most the smaller side's own
+// population, and neither side is ever materialized purely to run this
+// check.
 func endpointsIntersect(snap *snapshot.View, roots, terminals traverse.Endpoint) bool {
-	total := snap.NodeCount()
-	small, big := roots, terminals
-	if terminals.Count(total) < roots.Count(total) {
-		small, big = terminals, roots
-	}
-
-	found := false
-	small.Iterate(snap, func(id snapshot.NodeID) bool {
-		if big.Has(id) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+	return traverse.EndpointsIntersect(snap, roots, terminals)
 }
 
 // kindLevelSelfEndpoint reports whether a node could trip dawgs' primer

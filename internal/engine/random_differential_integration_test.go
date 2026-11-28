@@ -13,6 +13,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -56,7 +57,8 @@ const randomDifferentialQueriesPerSeed = 10
 // call entirely -- see assertSelfEndpointQuery, which also covers the
 // complementary case (the shared node has no outgoing edge, so PostgreSQL
 // itself never reaches the guard and the engine must still serve, trivially
-// empty).
+// empty). Under dawgs v1.0 a same-node query always declines: v1.0.2
+// refuses every same-node pair, outgoing edge or not.
 //
 // Every query runs in its own "seed=N/query=M" subtest so a failure
 // reproduces by rerunning just that subtest (-run
@@ -102,7 +104,7 @@ func TestRandomDifferential(t *testing.T) {
 
 				startIDs := oracleEndpointIDs(t, ctx, pgDriver, pq.Start)
 				endIDs := oracleEndpointIDs(t, ctx, pgDriver, pq.End)
-				oracleByPair := oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, pq.EdgeKinds)
+				oracleByPair := oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, pq.EdgeKinds, false)
 
 				var (
 					engineOut graph.PathSet
@@ -178,7 +180,8 @@ func randomEdgeKindSubset(rng *rand.Rand) graph.Kinds {
 // otherwise -- can exist from the node back to itself, so the engine must
 // still serve, with zero paths (and PostgreSQL, asked the same question,
 // would silently agree, since the guard's join never produces a row to
-// check in the first place).
+// check in the first place). That is dawgs v0.x; under v1.0 the engine
+// declines every same-node query, since v1.0.2 refuses every same-node pair.
 //
 // Whether the node has an outgoing edge is read directly off the engine's
 // own current snapshot (Engine.Fresh -> Snapshot.Out) rather than a second
@@ -211,9 +214,9 @@ func assertSelfEndpointQuery(t *testing.T, ctx context.Context, pgDriver *pg.Dri
 		t.Fatalf("ReadTransaction: %v", err)
 	}
 
-	if hasOutgoingEdge {
+	if hasOutgoingEdge || graphtest.TestDialect() != dialect.Legacy {
 		if served {
-			t.Fatalf("TryAllShortestPaths served a same-node query (start=end=%d) whose node has an outgoing edge, want declined", id)
+			t.Fatalf("TryAllShortestPaths served a same-node query (start=end=%d, outgoing edge: %v), want declined", id, hasOutgoingEdge)
 		}
 		return
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
@@ -1689,5 +1690,87 @@ func TestDriverReadTransactionWithoutWritesDoesNotApply(t *testing.T) {
 	}
 	if got := eng.ApplyCount(); got != 0 {
 		t.Fatalf("ApplyCount = %d, want 0 for a transaction that only read", got)
+	}
+}
+
+// isolationOption sets the isolation level of a dawgs pg transaction the
+// way dawgs v1.0's pg.OptionSetTransactionIsolation does, built by hand so
+// this file compiles against dawgs v0.x too.
+func isolationOption(level pgx.TxIsoLevel) graph.TransactionOption {
+	return func(cfg *graph.TransactionConfig) {
+		if pgCfg, ok := cfg.DriverConfig.(*pg.Config); ok {
+			pgCfg.Options.IsoLevel = level
+			if level == pgx.RepeatableRead || level == pgx.Serializable {
+				pgCfg.Options.AccessMode = pgx.ReadWrite
+			}
+		}
+	}
+}
+
+// TestReadIsolationStable pins which ReadTransaction options leave a read
+// whose shortest-path queries dawgs v1.0's PostgreSQL can run: no explicit
+// transaction (dawgs v1.0 runs a read with no isolation option autocommit),
+// or a REPEATABLE READ or SERIALIZABLE one. An explicit transaction at any
+// other level is READ ONLY there, and v1.0's shortest-path functions, which
+// create temporary tables, fail in it.
+func TestReadIsolationStable(t *testing.T) {
+	tests := []struct {
+		name    string
+		options []graph.TransactionOption
+		want    bool
+	}{
+		{"no options", nil, true},
+		{"query exec mode only", []graph.TransactionOption{pg.OptionSetQueryExecMode(pgx.QueryExecModeSimpleProtocol)}, true},
+		{"repeatable read", []graph.TransactionOption{isolationOption(pgx.RepeatableRead)}, true},
+		{"serializable", []graph.TransactionOption{isolationOption(pgx.Serializable)}, true},
+		{"read committed", []graph.TransactionOption{isolationOption(pgx.ReadCommitted)}, false},
+		{"read uncommitted", []graph.TransactionOption{isolationOption(pgx.ReadUncommitted)}, false},
+		{"read committed, then repeatable read", []graph.TransactionOption{isolationOption(pgx.ReadCommitted), isolationOption(pgx.RepeatableRead)}, true},
+		{"a nil option", []graph.TransactionOption{nil}, true},
+		{"an option that panics", []graph.TransactionOption{func(*graph.TransactionConfig) { panic("boom") }}, false},
+		{"an option that replaces the driver config", []graph.TransactionOption{func(cfg *graph.TransactionConfig) { cfg.DriverConfig = "other" }}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := readIsolationStable(tc.options); got != tc.want {
+				t.Fatalf("readIsolationStable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDriverReadTransactionRecordsItsIsolation: Driver.ReadTransaction puts
+// readIsolationStable's verdict on the wrapper it hands the delegate, which
+// is where the engine reads it (StableOrAutocommit), and WithGraph keeps it.
+func TestDriverReadTransactionRecordsItsIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options []graph.TransactionOption
+		want    bool
+	}{
+		{"no options", nil, true},
+		{"read committed", []graph.TransactionOption{isolationOption(pgx.ReadCommitted)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Driver{engine: disabledEngine(), pgOverride: &fakePGBackend{tx: &mockTransaction{}}}
+			err := d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+				wrapped, ok := tx.(*wrappedTransaction)
+				if !ok {
+					t.Fatalf("delegate got %T, want *wrappedTransaction", tx)
+				}
+				if got := wrapped.StableOrAutocommit(); got != tc.want {
+					t.Fatalf("StableOrAutocommit = %v, want %v", got, tc.want)
+				}
+				return nil
+			}, tc.options...)
+			if err != nil {
+				t.Fatalf("ReadTransaction: %v", err)
+			}
+		})
+	}
+
+	retargeted := (&wrappedTransaction{Transaction: &mockTransaction{}, engine: disabledEngine(), stableOrAutocommit: true}).WithGraph(graph.Graph{Name: "other"})
+	if !retargeted.(*wrappedTransaction).StableOrAutocommit() {
+		t.Fatalf("WithGraph dropped the read's isolation")
 	}
 }

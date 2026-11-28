@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/pg"
@@ -289,12 +290,53 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 // The settle is deferred so it also runs while a panic from the delegate
 // unwinds through here: the writes it made are just as durable, and the
 // panic, which is never recovered here, reaches the caller unchanged.
+//
+// Every wrapper also carries whether options leave the read autocommit or in
+// a REPEATABLE READ or SERIALIZABLE transaction (readIsolationStable): under
+// dawgs v1.0 PostgreSQL refuses shortest-path queries in any other explicit
+// transaction, so the engine declines them there.
 func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	writes := &readWrites{eng: d.engine, ctx: ctx}
 	defer writes.settle()
+	stable := readIsolationStable(options)
 	return d.backend().ReadTransaction(ctx, func(tx graph.Transaction) error {
-		return txDelegate(&wrappedTransaction{Transaction: tx, engine: d.engine, ctx: ctx, writes: writes})
+		return txDelegate(&wrappedTransaction{Transaction: tx, engine: d.engine, ctx: ctx, writes: writes, stableOrAutocommit: stable})
 	}, options...)
+}
+
+// readIsolationStable reports whether a ReadTransaction opened with options
+// runs autocommit or in a REPEATABLE READ or SERIALIZABLE transaction. It
+// applies options to a fresh pg.Config the way the pg driver's renderConfig
+// does (read-only access, no isolation level) and reads the isolation level
+// they leave: dawgs v1.0 opens an explicit transaction exactly when that
+// level is set, READ WRITE for REPEATABLE READ and SERIALIZABLE and READ
+// ONLY otherwise, and refuses shortest-path queries in a READ ONLY one
+// (engine.shortestPathTxStable). An option that panics or replaces the
+// driver config leaves the read's isolation unknown, which counts as not
+// stable. dawgs v0.x reads with the same Config, and the engine ignores the
+// verdict under it.
+func readIsolationStable(options []graph.TransactionOption) (stable bool) {
+	defer func() {
+		if recover() != nil {
+			stable = false
+		}
+	}()
+
+	cfg := graph.TransactionConfig{DriverConfig: &pg.Config{Options: pgx.TxOptions{AccessMode: pgx.ReadOnly}}}
+	for _, option := range options {
+		if option != nil {
+			option(&cfg)
+		}
+	}
+	pgCfg, ok := cfg.DriverConfig.(*pg.Config)
+	if !ok || pgCfg == nil {
+		return false
+	}
+	switch pgCfg.Options.IsoLevel {
+	case "", pgx.RepeatableRead, pgx.Serializable:
+		return true
+	}
+	return false
 }
 
 // WriteTransaction runs txDelegate against the embedded PostgreSQL driver --
