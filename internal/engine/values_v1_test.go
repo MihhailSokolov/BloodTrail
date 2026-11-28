@@ -20,6 +20,7 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestNormalizeNumbersV1 pins the value rule for numbers the interpreter
@@ -176,11 +177,22 @@ func v1ValuesEngine(t *testing.T, view *snapshot.View, d dialect.Dialect) (*Engi
 
 // servedRows runs text through e.TryCypher, failing t on a decline, and
 // returns every row's values.
+//
+// An engine under dialect.V1 on a dawgs v0.x build reads its column names
+// off a v0.x translation, which leaves a property read bare, so it declines
+// (column_names) rather than guess the name. That pairing never runs in
+// production, so such a decline skips the case there; on a v1.0 build it
+// fails as any other decline does.
 func servedRows(t *testing.T, e *Engine, logs *strings.Builder, text string) [][]any {
 	t.Helper()
 
 	result, ok := e.TryCypher(context.Background(), nil, text, nil)
 	if !ok {
+		matches := declineReasonAttr.FindAllStringSubmatch(logs.String(), -1)
+		if e.cfg.Dialect == dialect.V1 && graphtest.TestDialect() != dialect.V1 &&
+			len(matches) == 1 && matches[0][1] == reasonColumnNames {
+			t.Skipf("dialect.V1 on a %s build: the column names come from a dawgs v1.0 translation", graphtest.TestDialect())
+		}
 		t.Fatalf("TryCypher declined %q, want served\nlog:\n%s", text, logs.String())
 	}
 	defer result.Close()
@@ -367,7 +379,9 @@ func TestMaterializeScalarV1Columns(t *testing.T) {
 	// 5.0, alone or in a list, is a float64 there and the same float64 as 5
 	// here. The planner refuses to read a property holding a non-canonical
 	// spelling (checkPropertyLookup, View.NumbersCanonical), so these
-	// decline rather than serve an int64 PostgreSQL would not.
+	// decline rather than serve an int64 PostgreSQL would not. The decline
+	// is pinned to the planner: `unsupported` alone is also the reason an
+	// executor error maps to (cypherExecReason).
 	for _, tc := range []struct{ bag, query string }{
 		{`{"l":[5.0]}`, `MATCH (n:V) RETURN n.l`},
 		{`{"x":5.0}`, `MATCH (n:V) RETURN n.x`},
@@ -380,7 +394,16 @@ func TestMaterializeScalarV1Columns(t *testing.T) {
 			{"overlay", func() *snapshot.View { return v1ValuesOverlay(t, tc.bag) }},
 		} {
 			t.Run(fmt.Sprintf("%s/%s/%s/declines", dialect.V1, tc.bag, layout.name), func(t *testing.T) {
-				e, logs := v1ValuesEngine(t, layout.view(), dialect.V1)
+				view := layout.view()
+				rq, err := frontend.ParseCypher(frontend.NewContext(), tc.query)
+				if err != nil {
+					t.Fatalf("ParseCypher: %v", err)
+				}
+				if _, planned := interpret.Plan(rq, view, dialect.V1); planned {
+					t.Fatalf("interpret.Plan(%q) over %s under V1 = ok, want the planner to decline", tc.query, tc.bag)
+				}
+
+				e, logs := v1ValuesEngine(t, view, dialect.V1)
 				if result, ok := e.TryCypher(context.Background(), nil, tc.query, nil); ok {
 					var rows [][]any
 					for result.Next() {

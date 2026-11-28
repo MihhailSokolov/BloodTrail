@@ -10,8 +10,7 @@ import (
 
 // translatedColumnNames returns the column names PostgreSQL reports for a
 // dawgs v1.0 translation, one per RETURN item, read off the statement's
-// final SELECT. planned holds the names the planner gave the same items
-// (interpret.ProjectionOutput.OutputNameV1), in RETURN order.
+// final SELECT. columns is the number of RETURN items.
 //
 // dawgs v1.0's projection path aliases every RETURN item: its alias, or its
 // own Cypher text (translateProjectionItem, translate/projection.go), which
@@ -26,14 +25,16 @@ import (
 //   - an aliased column is named by its alias, read as PostgreSQL reads it
 //     (interpret.PGColumnNameV1);
 //   - a bare function call is named after the function;
-//   - any other bare column keeps the planner's name. A v1.0 translation
-//     writes none, so this only covers a test pairing dialect.V1 with an
-//     older dawgs build, whose translator leaves some columns bare.
+//   - any other bare column has no name read here, and the whole statement
+//     gives none. A v1.0 translation writes no such column; if a later
+//     lowering did, guessing its name could serve a wrong one.
 //
 // It returns false when the statement is not a query over one SELECT, when
-// its select list does not line up with planned, or when an alias is one
-// PostgreSQL would reject; the caller declines then.
-func translatedColumnNames(stmt pgsql.Statement, planned []string) ([]string, bool) {
+// its select list does not have one column per RETURN item, or when a
+// column's name cannot be read as above; the caller declines then. (A test
+// pairing dialect.V1 with an older dawgs build meets that last case, since
+// those translators leave property reads bare.)
+func translatedColumnNames(stmt pgsql.Statement, columns int) ([]string, bool) {
 	var body pgsql.SetExpression
 	switch typed := stmt.(type) {
 	case pgsql.Query:
@@ -59,13 +60,13 @@ func translatedColumnNames(stmt pgsql.Statement, planned []string) ([]string, bo
 	default:
 		return nil, false
 	}
-	if len(projection) != len(planned) {
+	if len(projection) != columns {
 		return nil, false
 	}
 
 	names := make([]string, len(projection))
 	for i, item := range projection {
-		name, ok := translatedColumnName(item, planned[i])
+		name, ok := translatedColumnName(item)
 		if !ok {
 			return nil, false
 		}
@@ -77,13 +78,13 @@ func translatedColumnNames(stmt pgsql.Statement, planned []string) ([]string, bo
 // translatedColumnName is translatedColumnNames for one select item. An
 // AliasedExpression whose alias is unset is written bare, so its expression
 // is named as a bare column would be.
-func translatedColumnName(item pgsql.Expression, planned string) (string, bool) {
+func translatedColumnName(item pgsql.Expression) (string, bool) {
 	switch typed := item.(type) {
 	case pgsql.AliasedExpression:
 		if typed.Alias.Set {
 			return interpret.PGColumnNameV1(typed.Alias.Value.String())
 		}
-		return translatedColumnName(typed.Expression, planned)
+		return translatedColumnName(typed.Expression)
 	case *pgsql.AliasedExpression:
 		if typed == nil {
 			return "", false
@@ -91,7 +92,7 @@ func translatedColumnName(item pgsql.Expression, planned string) (string, bool) 
 		if typed.Alias.Set {
 			return interpret.PGColumnNameV1(typed.Alias.Value.String())
 		}
-		return translatedColumnName(typed.Expression, planned)
+		return translatedColumnName(typed.Expression)
 	case pgsql.FunctionCall:
 		return bareFunctionColumnName(typed)
 	case *pgsql.FunctionCall:
@@ -100,7 +101,7 @@ func translatedColumnName(item pgsql.Expression, planned string) (string, bool) 
 		}
 		return bareFunctionColumnName(*typed)
 	default:
-		return planned, true
+		return "", false
 	}
 }
 

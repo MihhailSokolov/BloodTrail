@@ -18,9 +18,9 @@ import (
 // translation's final SELECT: an aliased column by its alias, read as
 // PostgreSQL reads it (interpret.PGColumnNameV1); a bare function call by
 // its function's name, as PostgreSQL names it (FigureColname; the cast
-// dawgs adds does not change that); and any other bare column by the name
-// the planner gave it. A select list that does not line up with the
-// RETURN items, or a statement that is not one SELECT, gives no names.
+// dawgs adds does not change that). Any other bare column, a select list
+// that does not line up with the RETURN items, or a statement that is not
+// one SELECT gives no names: the caller declines rather than guess.
 func TestTranslatedColumnNames(t *testing.T) {
 	property := &pgsql.BinaryExpression{
 		LOperand: pgsql.CompoundIdentifier{"n0", "properties"},
@@ -38,28 +38,33 @@ func TestTranslatedColumnNames(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		stmt    pgsql.Statement
-		planned []string
+		columns int
 		want    []string
 		ok      bool
 	}{
-		{"aliased", query(aliased("n.name", property), aliased("Total", count)), []string{"n.name", "Total"}, []string{"n.name", "Total"}, true},
-		{"backticked alias", query(aliased("`object id`", property)), []string{"object id"}, []string{"object id"}, true},
-		{"value alias", query(pgsql.AliasedExpression{Expression: count, Alias: pgsql.AsOptionalIdentifier("adminCount")}), []string{"adminCount"}, []string{"adminCount"}, true},
-		{"truncated alias", query(aliased("n.averyveryveryveryveryveryveryveryveryveryveryverylongpropertyname", property)), []string{"x"},
+		{"aliased", query(aliased("n.name", property), aliased("Total", count)), 2, []string{"n.name", "Total"}, true},
+		{"backticked alias", query(aliased("`object id`", property)), 1, []string{"object id"}, true},
+		{"value alias", query(pgsql.AliasedExpression{Expression: count, Alias: pgsql.AsOptionalIdentifier("adminCount")}), 1, []string{"adminCount"}, true},
+		{"truncated alias", query(aliased("n.averyveryveryveryveryveryveryveryveryveryveryverylongpropertyname", property)), 1,
 			[]string{"n.averyveryveryveryveryveryveryveryveryveryveryverylongproperty"}, true},
 		// The count-store fast path writes `count(*)::int8` with no alias.
-		{"bare count", query(count), []string{"count(n)"}, []string{"count"}, true},
-		{"bare count pointer", query(&count), []string{"COUNT(n)"}, []string{"count"}, true},
-		{"bare other keeps the planned name", query(property), []string{"n.name"}, []string{"n.name"}, true},
-		{"query pointer", &pgsql.Query{Body: &pgsql.Select{Projection: []pgsql.SelectItem{aliased("n", pgsql.Identifier("n0"))}}}, []string{"n"}, []string{"n"}, true},
-		{"fewer columns than items", query(aliased("n", pgsql.Identifier("n0"))), []string{"n", "m"}, nil, false},
-		{"more columns than items", query(aliased("n", pgsql.Identifier("n0")), aliased("m", pgsql.Identifier("n1"))), []string{"n"}, nil, false},
-		{"alias PostgreSQL rejects", query(aliased("``", property)), []string{"x"}, nil, false},
-		{"not a select", pgsql.Query{Body: pgsql.SetOperation{}}, []string{"n"}, nil, false},
-		{"not a query", pgsql.Insert{}, []string{"n"}, nil, false},
+		{"bare count", query(count), 1, []string{"count"}, true},
+		{"bare count pointer", query(&count), 1, []string{"count"}, true},
+		{"bare count beside an alias", query(aliased("n", pgsql.Identifier("n0")), count), 2, []string{"n", "count"}, true},
+		{"bare property", query(property), 1, nil, false},
+		{"bare identifier", query(pgsql.Identifier("n0")), 1, nil, false},
+		{"unset alias on a property", query(&pgsql.AliasedExpression{Expression: property}), 1, nil, false},
+		{"unset alias on a count", query(&pgsql.AliasedExpression{Expression: count}), 1, []string{"count"}, true},
+		{"bare keyword call", query(pgsql.FunctionCall{Bare: true, Function: "current_date"}), 1, nil, false},
+		{"query pointer", &pgsql.Query{Body: &pgsql.Select{Projection: []pgsql.SelectItem{aliased("n", pgsql.Identifier("n0"))}}}, 1, []string{"n"}, true},
+		{"fewer columns than items", query(aliased("n", pgsql.Identifier("n0"))), 2, nil, false},
+		{"more columns than items", query(aliased("n", pgsql.Identifier("n0")), aliased("m", pgsql.Identifier("n1"))), 1, nil, false},
+		{"alias PostgreSQL rejects", query(aliased("``", property)), 1, nil, false},
+		{"not a select", pgsql.Query{Body: pgsql.SetOperation{}}, 1, nil, false},
+		{"not a query", pgsql.Insert{}, 1, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := translatedColumnNames(tc.stmt, tc.planned)
+			got, ok := translatedColumnNames(tc.stmt, tc.columns)
 			if ok != tc.ok || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("translatedColumnNames = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
 			}

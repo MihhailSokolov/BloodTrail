@@ -809,8 +809,9 @@ const (
 	reasonNumberSpelling = "number_spelling"
 	// reasonColumnNames is TryCypher-only, under dialect.V1: the column
 	// names cannot be read off the query's translation -- its final SELECT
-	// does not list one column per RETURN item, or names one with an alias
-	// PostgreSQL would reject (translatedColumnNames, keys_v1.go).
+	// does not list one column per RETURN item, names one with an alias
+	// PostgreSQL would reject, or leaves one bare that is not a function
+	// call (translatedColumnNames, keys_v1.go).
 	reasonColumnNames = "column_names"
 )
 
@@ -1023,11 +1024,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 	var columnNames []string
 	if e.cfg.Dialect == dialect.V1 {
-		planned := make([]string, len(q.Returning.Items))
-		for i, item := range q.Returning.Items {
-			planned[i] = item.OutputNameV1
-		}
-		names, named := translatedColumnNames(translation.Statement, planned)
+		names, named := translatedColumnNames(translation.Statement, len(q.Returning.Items))
 		if !named {
 			e.decline(ctx, reasonColumnNames, nil)
 			return nil, false
