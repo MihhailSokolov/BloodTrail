@@ -16,9 +16,9 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 )
 
-// multiGraphDeclineReason extracts the reason attr of the last decline event
-// (path or builder) in a captured log.
-var multiGraphDeclineReason = regexp.MustCompile(`reason=(\S+)`)
+// declineReasonAttr matches the reason attr of a decline event (path or
+// builder) in a captured log.
+var declineReasonAttr = regexp.MustCompile(`reason=(\S+)`)
 
 // multiGraphStubTx is the transaction handed to TryAllShortestPaths: an
 // ID-endpoint query reads only the memory limit from it, so every other
@@ -130,7 +130,7 @@ func TestServingDeclinesOnMultiGraphSnapshot(t *testing.T) {
 			if tc.serve(multi) {
 				t.Fatalf("served from a multi-graph snapshot, whose replica holds only one of the graphs PostgreSQL reads span")
 			}
-			matches := multiGraphDeclineReason.FindStringSubmatch(logs.String())
+			matches := declineReasonAttr.FindStringSubmatch(logs.String())
 			if matches == nil || matches[1] != reasonMultiGraph {
 				t.Fatalf("decline reason = %v, want %q\nlog:\n%s", matches, reasonMultiGraph, logs.String())
 			}

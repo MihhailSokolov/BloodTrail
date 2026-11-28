@@ -88,8 +88,18 @@ func TestOpenWithUnknownDialectNeverLoadsTheReplica(t *testing.T) {
 	linkedDialect = func() dialect.Dialect { return dialect.Unknown }
 
 	d := open(t)
-	if !strings.Contains(logs.String(), "bloodtrail: dawgs version not recognised, engine disabled") {
-		t.Fatalf("no error log for the unrecognised dawgs version:\n%s", logs.String())
+	version, ok := dialect.LinkedDawgsVersion()
+	if !ok {
+		t.Fatal("no dawgs version in build info: the log's dawgs attribute below would be empty")
+	}
+	var logged string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "bloodtrail: dawgs version not recognised, engine disabled") {
+			logged = line
+		}
+	}
+	if !strings.Contains(logged, "level=ERROR") || !strings.Contains(logged, "dawgs="+version) {
+		t.Fatalf("want an Error log for the unrecognised dawgs version carrying dawgs=%s, got %q\nlog:\n%s", version, logged, logs.String())
 	}
 
 	kind := graph.StringKind("UnknownDialectNode")

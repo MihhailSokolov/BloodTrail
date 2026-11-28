@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/query"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
@@ -67,10 +68,10 @@ var (
 // watermark counter must advance by exactly 2 and reach convergence once
 // both scopes have resolved.
 //
-// Under dawgs v1.0 the nested batch runs before the outer transaction's
-// first write instead of after it (see the delegate), so the batch bumps and
-// resolves before the outer transaction bumps; the two scopes are still
-// independent, and both still resolve.
+// Under dawgs v1.0 the outer transaction's first mutating call is a delete
+// that matches no row, and its node write follows the nested batch (see the
+// delegate for why); the outer counter is still outstanding while the nested
+// scope bumps and resolves.
 func TestNestedBatchOperationInsideWriteTransactionResolvesBothScopes(t *testing.T) {
 	d, bt, buf, ctx := openApplyDriver(t)
 
@@ -104,13 +105,20 @@ func TestNestedBatchOperationInsideWriteTransactionResolvesBothScopes(t *testing
 	}
 
 	if err := bt.WriteTransaction(ctx, func(tx graph.Transaction) error {
-		if graphtest.TestDialect() == dialect.V1 {
-			// dawgs v1.0's node triggers update the graph's
-			// graph_traversal_epoch row in every writing transaction, so
-			// once the outer transaction has written, the nested batch's
-			// own connection waits on that row until the outer commits,
-			// while the outer waits on the batch. Under v1.0 the batch can
-			// only run nested before the outer transaction's first write.
+		if graphtest.TestDialect() != dialect.Legacy {
+			// dawgs v1.0's statement triggers update the
+			// graph_traversal_epoch row of each graph whose rows a
+			// statement touched, and the row stays locked until commit.
+			// Once the outer transaction has written a node, the nested
+			// batch's own connection waits on that row while the outer
+			// waits on the batch. A statement that touches no row locks
+			// nothing, so the outer's first mutating call deletes a node
+			// that cannot exist: its counter is outstanding while the
+			// nested scope bumps and resolves, as under v0.x, and only its
+			// node write follows the batch.
+			if err := tx.Nodes().Filter(query.InIDs(query.NodeID(), nonexistentID)).Delete(); err != nil {
+				return err
+			}
 			if err := createNested(); err != nil {
 				return err
 			}

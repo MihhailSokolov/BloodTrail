@@ -39,7 +39,7 @@ func newDialectServingEngine(t *testing.T, d dialect.Dialect) (*Engine, *strings
 func requireDialectDecline(t *testing.T, logs string) {
 	t.Helper()
 
-	matches := multiGraphDeclineReason.FindAllStringSubmatch(logs, -1)
+	matches := declineReasonAttr.FindAllStringSubmatch(logs, -1)
 	if len(matches) != 1 || matches[0][1] != reasonDialect {
 		t.Fatalf("decline reasons = %v, want exactly one %q\nlog:\n%s", matches, reasonDialect, logs)
 	}

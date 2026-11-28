@@ -203,7 +203,7 @@ func TestBootReplayKeepsNodeCommittedAfterKindDeleteWithEarlierCounter(t *testin
 		nodeB   graph.ID
 		commitB func()
 	)
-	if graphtest.TestDialect() == dialect.V1 {
+	if graphtest.TestDialect() != dialect.Legacy {
 		// dawgs v1.0's node triggers update the graph's
 		// graph_traversal_epoch row in every writing transaction, so B's
 		// open insert would hold the row D's delete has to update: D waits

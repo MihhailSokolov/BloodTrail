@@ -105,7 +105,7 @@ func TestBuilderServingDeclinesInMultiGraphDatabase(t *testing.T) {
 	wantRels := relCountByKind(t, ctx, oracle, multiGraphBuilderEdgeKind)
 	wantPaths := shortestPathCount(t, ctx, oracle, otherA, otherB)
 	fixtureNodes, fixtureRels, fixturePaths := int64(4), int64(2), 1
-	if graphtest.TestDialect() == dialect.V1 {
+	if graphtest.TestDialect() != dialect.Legacy {
 		// dawgs v1.0 scopes reads to the transaction's target graph, so PostgreSQL sees only
 		// the default graph's two nodes and one edge, and no path between the other graph's.
 		fixtureNodes, fixtureRels, fixturePaths = 2, 1, 0
