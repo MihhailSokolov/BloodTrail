@@ -587,6 +587,8 @@ func requireServedRowPairing(t *testing.T, gotRows []string, want []any, width i
 // integer default to int8 (`coalesce((properties ->> 'x')::int8, 0)::int8`),
 // so the column is an int64 in pg, not the float64 this package computes
 // with -- and a string property holding a number's text is cast, not kept.
+// That is dawgs v0.x, so this runs under dialect.Legacy in every build; v1.0
+// keeps coalesce() jsonb (TestMaterializeSizeAndCoalesceV1).
 func TestProjectionValueKindsCoalesceInt8(t *testing.T) {
 	snap := buildCypherTestSnapshot(t,
 		map[snapshot.KindID]string{1: "User"},
@@ -602,7 +604,7 @@ func TestProjectionValueKindsCoalesceInt8(t *testing.T) {
 		{`MATCH (u:User) RETURN coalesce(u.missing, 0) AS c`, int64(0)},
 		{`MATCH (u:User) RETURN coalesce(u.x, '') AS c`, "5"},
 	} {
-		q := planAndExec(t, snap, tc.query)
+		q := planAndExecAs(t, snap, tc.query, dialect.Legacy)
 		kinds := projectionValueKinds(q.query)
 		got := materializeScalar(q.rs.Rows[0][0].Scalar, kinds[0])
 		if got != tc.want {
@@ -641,32 +643,40 @@ func TestProjectionValueKindsPropertyStaysDefault(t *testing.T) {
 // and mirrors the pg driver's own behavior exactly (pinned live by
 // TestTryCypherKeysMatchOracle): nil before the first Next() call, the
 // pg-named columns afterwards -- an UNALIASED property lookup is pg's
-// `?column?` placeholder (dawgs emits it with no SQL alias), a bare
-// variable keeps its symbol -- and the names persist past exhaustion.
+// `?column?` placeholder under dawgs v0.x (dawgs emits it with no SQL
+// alias) and its own text under v1.0, a bare variable keeps its symbol --
+// and the names persist past exhaustion.
 func TestProjectionValueKindsKeysOrder(t *testing.T) {
 	snap := buildCypherTestSnapshot(t, nil,
 		[]cypherTestNode{{id: 1, props: map[string]any{"age": float64(30), "name": "Alice"}}}, nil,
 	)
-	q := planAndExec(t, snap, `MATCH (n) RETURN n.name, n.age, n`)
+	for _, tc := range []struct {
+		d    dialect.Dialect
+		want []string
+	}{
+		{dialect.Legacy, []string{"?column?", "?column?", "n"}},
+		{dialect.V1, []string{"n.name", "n.age", "n"}},
+	} {
+		q := planAndExecAs(t, snap, `MATCH (n) RETURN n.name, n.age, n`, tc.d)
 
-	result, err := newCypherRowsResult(snapshot.NewView(snap), q.rs, projectionValueKinds(q.query), nil, graphtest.TestDialect())
-	if err != nil {
-		t.Fatalf("newCypherRowsResult: %v", err)
-	}
-	if got := result.Keys(); got != nil {
-		t.Fatalf("Keys() before the first Next() = %v, want nil (pg driver populates keys in Next)", got)
-	}
-	if !result.Next() {
-		t.Fatal("Next() = false, want a row")
-	}
-	want := []string{"?column?", "?column?", "n"}
-	if got := result.Keys(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("Keys() = %v, want %v", got, want)
-	}
-	for result.Next() {
-	}
-	if got := result.Keys(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("Keys() after exhaustion = %v, want %v (names persist once a row was read)", got, want)
+		result, err := newCypherRowsResult(snapshot.NewView(snap), q.rs, projectionValueKindsAs(q.query, tc.d), nil, tc.d)
+		if err != nil {
+			t.Fatalf("%s: newCypherRowsResult: %v", tc.d, err)
+		}
+		if got := result.Keys(); got != nil {
+			t.Fatalf("%s: Keys() before the first Next() = %v, want nil (pg driver populates keys in Next)", tc.d, got)
+		}
+		if !result.Next() {
+			t.Fatalf("%s: Next() = false, want a row", tc.d)
+		}
+		if got := result.Keys(); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: Keys() = %v, want %v", tc.d, got, tc.want)
+		}
+		for result.Next() {
+		}
+		if got := result.Keys(); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: Keys() after exhaustion = %v, want %v (names persist once a row was read)", tc.d, got, tc.want)
+		}
 	}
 }
 
@@ -681,19 +691,25 @@ type plannedQuery struct {
 // test on any error -- the engine-package counterpart to interpret/
 // exec_test.go's mustExec, needed here because plan/exec details
 // (interpret.Query, interpret.ResultSet) are what projectionValueKinds and
-// cypherRowsResult actually consume.
+// cypherRowsResult actually consume. It runs under the build's dialect.
 func planAndExec(t *testing.T, snap *snapshot.Snapshot, text string) plannedQuery {
+	t.Helper()
+	return planAndExecAs(t, snap, text, graphtest.TestDialect())
+}
+
+// planAndExecAs is planAndExec under dialect d.
+func planAndExecAs(t *testing.T, snap *snapshot.Snapshot, text string, d dialect.Dialect) plannedQuery {
 	t.Helper()
 	rq, err := frontend.ParseCypher(frontend.NewContext(), text)
 	if err != nil {
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 	view := snapshot.NewView(snap)
-	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
+	q, ok := interpret.Plan(rq, view, d)
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
-	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: d}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}

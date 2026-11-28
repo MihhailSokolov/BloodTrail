@@ -361,6 +361,105 @@ func TestMaterializeScalarV1Columns(t *testing.T) {
 			})
 		}
 	}
+
+	// A property read hands the interpreter's float64 to the column, and the
+	// float64 has lost the spelling dawgs v1.0's codec types a number by:
+	// 5.0, alone or in a list, is a float64 there and the same float64 as 5
+	// here. The planner refuses to read a property holding a non-canonical
+	// spelling (checkPropertyLookup, View.NumbersCanonical), so these
+	// decline rather than serve an int64 PostgreSQL would not.
+	for _, tc := range []struct{ bag, query string }{
+		{`{"l":[5.0]}`, `MATCH (n:V) RETURN n.l`},
+		{`{"x":5.0}`, `MATCH (n:V) RETURN n.x`},
+	} {
+		for _, layout := range []struct {
+			name string
+			view func() *snapshot.View
+		}{
+			{"base", func() *snapshot.View { return snapshot.NewView(v1ValuesBase(t, tc.bag)) }},
+			{"overlay", func() *snapshot.View { return v1ValuesOverlay(t, tc.bag) }},
+		} {
+			t.Run(fmt.Sprintf("%s/%s/%s/declines", dialect.V1, tc.bag, layout.name), func(t *testing.T) {
+				e, logs := v1ValuesEngine(t, layout.view(), dialect.V1)
+				if result, ok := e.TryCypher(context.Background(), nil, tc.query, nil); ok {
+					var rows [][]any
+					for result.Next() {
+						rows = append(rows, append([]any(nil), result.Values()...))
+					}
+					result.Close()
+					t.Fatalf("V1 served %q over %s: %#v, want a decline", tc.query, tc.bag, rows)
+				}
+				matches := declineReasonAttr.FindAllStringSubmatch(logs.String(), -1)
+				if len(matches) != 1 || matches[0][1] != reasonUnsupported {
+					t.Fatalf("decline reasons = %v, want exactly one %q (the planner)\nlog:\n%s", matches, reasonUnsupported, logs.String())
+				}
+			})
+		}
+	}
+}
+
+// TestMaterializeSizeAndCoalesceV1 checks the two column types dawgs v1.0
+// changed (spec 3.2, S13 and S15). size() of a property is
+// `cypher_size(...)::int8` there, an int64, where v0.x's
+// `jsonb_array_length(...)::int` is an int32. coalesce() is jsonb there:
+// `coalesce(nullif(p -> 'x', 'null'), ..., to_jsonb(<literal>))`, the first
+// argument present and not JSON null, as stored, typed by v1.0's codec;
+// v0.x casts every argument's text to the literal's type, so the number 0
+// under a string default is the text "0" and a list declines. Under V1 an
+// integral float literal declines when it is the answer: PostgreSQL returns
+// the jsonb 2.0, a float64 by its spelling, which the value model cannot
+// tell from the integer 2. A nil want means the dialect declines.
+func TestMaterializeSizeAndCoalesceV1(t *testing.T) {
+	view := snapshot.NewView(v1ValuesBase(t,
+		`{"z":0,"i":5,"f":1.5,"t":"7","l":[1,2.5],"m":{"a":1},"s":"[1]","nul":null}`))
+
+	for _, tc := range []struct {
+		query      string
+		wantV1     []any
+		wantLegacy []any
+	}{
+		{`MATCH (n:V) RETURN size(n.l) AS s`, []any{int64(2)}, []any{int32(2)}},
+		{`MATCH (n:V) RETURN size(n.l)`, []any{int64(2)}, nil},
+		{`MATCH (n:V) RETURN n.i, size(n.l) AS s`, []any{int64(5), int64(2)}, []any{float64(5), int32(2)}},
+		{`MATCH (n:V) RETURN coalesce(n.z, 'none') AS c`, []any{int64(0)}, []any{"0"}},
+		{`MATCH (n:V) RETURN coalesce(n.z, 'none')`, []any{int64(0)}, nil},
+		{`MATCH (n:V) RETURN coalesce(n.missing, 'none') AS c`, []any{"none"}, []any{"none"}},
+		{`MATCH (n:V) RETURN coalesce(n.nul, 'none') AS c`, []any{"none"}, []any{"none"}},
+		{`MATCH (n:V) RETURN coalesce(n.f, 'none') AS c`, []any{1.5}, []any{"1.5"}},
+		{`MATCH (n:V) RETURN coalesce(n.t, 0) AS c`, []any{"7"}, []any{int64(7)}},
+		{`MATCH (n:V) RETURN coalesce(n.i, 0) AS c`, []any{int64(5)}, []any{int64(5)}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, 0) AS c`, []any{int64(0)}, []any{int64(0)}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, n.i) AS c`, []any{int64(5)}, []any{"5"}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, n.nul) AS c`, []any{nil}, []any{nil}},
+		{`MATCH (n:V) RETURN coalesce(n.l, 'none') AS c`, []any{[]any{int64(1), 2.5}}, nil},
+		{`MATCH (n:V) RETURN coalesce(n.m, 'none') AS c`, []any{map[string]any{"a": int64(1)}}, nil},
+		{`MATCH (n:V) RETURN coalesce(n.s, 'none') AS c`, []any{"[1]"}, []any{"[1]"}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, true) AS c`, []any{true}, []any{true}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, 1.5) AS c`, []any{1.5}, []any{1.5}},
+		{`MATCH (n:V) RETURN coalesce(n.missing, 2.0) AS c`, nil, []any{float64(2)}},
+		{`MATCH (n:V) RETURN coalesce(n.i, 2.0) AS c`, []any{int64(5)}, []any{float64(5)}},
+	} {
+		for _, d := range []dialect.Dialect{dialect.V1, dialect.Legacy} {
+			want := tc.wantLegacy
+			if d == dialect.V1 {
+				want = tc.wantV1
+			}
+			t.Run(fmt.Sprintf("%s/%s", d, tc.query), func(t *testing.T) {
+				e, logs := v1ValuesEngine(t, view, d)
+				if want == nil {
+					if result, ok := e.TryCypher(context.Background(), nil, tc.query, nil); ok {
+						result.Close()
+						t.Fatalf("served, want a decline")
+					}
+					return
+				}
+				rows := servedRows(t, e, logs, tc.query)
+				if len(rows) != 1 || !reflect.DeepEqual(rows[0], want) {
+					t.Fatalf("served %#v, want one row %#v", rows, want)
+				}
+			})
+		}
+	}
 }
 
 // TestMaterializePathV1 checks a path's nodes take the same rules as a
@@ -438,7 +537,7 @@ func planAndExecuteAs(t *testing.T, view *snapshot.View, text string, d dialect.
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}
-	return rs, projectionValueKinds(q)
+	return rs, projectionValueKindsAs(q, d)
 }
 
 // TestJSONObjectMapperV1 pins how the V1 mapper files a decoded JSON object,

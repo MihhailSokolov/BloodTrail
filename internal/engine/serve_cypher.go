@@ -504,12 +504,14 @@ const (
 	// WITH-carried string constant (projectionValueKinds). It carries no
 	// numeric conversion; what it changes is that the scalar double-decode
 	// is NOT applied, matching dawgs' own decode-by-column-type rule.
+	// (dawgs v1.0 keeps coalesce() jsonb: projectionValueKindsAs.)
 	valueText
 	// valueInt64 applies to id(), to a coalesce() dawgs types int8
 	// (interpret.CoalesceIsInt8), and to any bare reference (renamed or not)
-	// to a COUNT alias, a WITH's or a RETURN aggregate's -- all int8 in pg.
+	// to a COUNT alias, a WITH's or a RETURN aggregate's -- all int8 in pg --
+	// and, under dialect.V1, to size() (projectionValueKindsAs).
 	valueInt64
-	// valueInt32 applies to size() -- pg-parity int32.
+	// valueInt32 applies to size() under dialect.Legacy -- pg-parity int32.
 	valueInt32
 	// valueFloat8 applies to arithmetic, which Plan serves only where
 	// PostgreSQL computes it in double precision (interpret's
@@ -610,6 +612,36 @@ func projectionValueKinds(q *interpret.Query) []valueKind {
 		}
 		if projectsFloat8(item.Expr) {
 			kinds[i] = valueFloat8
+		}
+	}
+	return kinds
+}
+
+// projectionValueKindsAs is projectionValueKinds under dialect d. Under
+// dialect.Legacy it is projectionValueKinds. dawgs v1.0 changes two column
+// types (spec 3.2, S13 and S15):
+//
+//   - size() is `cypher_size(...)::int8`, an int8 column, where v0.x's
+//     `jsonb_array_length(...)::int` is int4. Plan serves size() of a
+//     property lookup only, which is the argument v1.0 hands cypher_size;
+//     an array-typed argument (`size(split(...))`) would still be
+//     `cardinality(...)::int` there.
+//   - coalesce() is jsonb (`coalesce(nullif(p -> 'x', 'null'), ...)::jsonb`),
+//     where v0.x casts it to text or to the literal's type. Its value is the
+//     stored one (interpret's evalCoalesceV1), so the column takes the jsonb
+//     rules, valueDefault.
+func projectionValueKindsAs(q *interpret.Query, d dialect.Dialect) []valueKind {
+	kinds := projectionValueKinds(q)
+	if d != dialect.V1 {
+		return kinds
+	}
+	for i, item := range q.Returning.Items {
+		if item.BareCallKind == "size" {
+			kinds[i] = valueInt64
+			continue
+		}
+		if fi, ok := unwrapParens(item.Expr).(*cypher.FunctionInvocation); ok && fi != nil && strings.EqualFold(fi.Name, cypher.CoalesceFunction) {
+			kinds[i] = valueDefault
 		}
 	}
 	return kinds
@@ -890,7 +922,9 @@ func (r *cypherRowsResult) materializeValue(v interpret.OutVal, vk valueKind) (a
 
 // Keys names each projection column, in RETURN order -- interpret.
 // ResultSet.Keys carries the names (pg's own column naming, see
-// ProjectionOutput.OutputName), and this mirrors the pg driver's LIFECYCLE
+// ProjectionOutput.OutputName and OutputNameV1; under dialect.V1 TryCypher
+// replaces them with the names read off the translation,
+// translatedColumnNames), and this mirrors the pg driver's LIFECYCLE
 // too (pinned live by TestTryCypherKeysMatchOracle): the pg queryResult only
 // populates its keys inside Next(), so Keys() is nil before the first
 // Next() call and stays nil forever on a zero-row result; once a row has

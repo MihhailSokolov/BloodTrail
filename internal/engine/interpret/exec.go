@@ -2445,12 +2445,18 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 // --- RETURN projection -----------------------------------------------------
 
 // projectionKeys returns proj's RETURN column names in projection order --
-// the caller-observable names (ProjectionOutput.OutputName, pg's own
-// naming), not the Cypher-side aliases planning resolves against.
-func projectionKeys(proj Projection) []string {
+// the caller-observable names PostgreSQL reports under dialect d
+// (ProjectionOutput.OutputName under dialect.Legacy, OutputNameV1 under
+// dialect.V1), not the Cypher-side aliases planning resolves against. proj
+// must have been planned under d.
+func projectionKeys(proj Projection, d dialect.Dialect) []string {
 	keys := make([]string, len(proj.Items))
 	for i, item := range proj.Items {
-		keys[i] = item.OutputName
+		if d == dialect.V1 {
+			keys[i] = item.OutputNameV1
+		} else {
+			keys[i] = item.OutputName
+		}
 	}
 	return keys
 }

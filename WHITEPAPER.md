@@ -1422,6 +1422,7 @@ A decline is logged at Debug level with a `reason`:
 | `collation` | The answer depends on PostgreSQL's text ordering |
 | `panic` | A recovered panic during execution or result building |
 | `number_spelling` | Under DAWGS v1.0, the answer returns a node holding a number stored in a spelling the replica cannot give back ([§11.2](#112-matching-dawgss-semantics)) |
+| `column_names` | Under DAWGS v1.0, the column names cannot be read off the query's translation ([§11.2](#112-matching-dawgss-semantics)) |
 | `error` | Anything else (for example, a kind name that could not be mapped, or a request whose context was cancelled) |
 
 The query-builder path adds `no_kind_constraint`, `unsupported_order` and `projection_mismatch`, and
@@ -1845,10 +1846,11 @@ and declines where it cannot.
 shapes Go's JSON decoder produces, plus the absent/null distinction). All numbers are
 double-precision floats internally. At the output boundary, BloodTrail restores the integer types
 PostgreSQL would report: `id(...)` comes back as a 64-bit integer, `size(...)` as a 32-bit integer,
-`COUNT` results as 64-bit integers, and `coalesce(n.x, 0)` (an integer default) as a 64-bit integer.
-Where a `RETURN` item would carry an integer or exact-decimal type in PostgreSQL that BloodTrail
-does not reproduce, the query declines: integer arithmetic, numeric literals, arithmetic over float
-literals alone (`1.5 * 2.0` is an exact decimal in PostgreSQL), and
+`COUNT` results as 64-bit integers, and `coalesce(n.x, 0)` (an integer default) as a 64-bit integer
+(DAWGS v1.0 changes `size()` and `coalesce()`, below). Where a `RETURN` item would carry an
+integer or exact-decimal type in PostgreSQL that BloodTrail does not reproduce, the query declines:
+integer arithmetic, numeric literals, arithmetic over float literals alone (`1.5 * 2.0` is an exact
+decimal in PostgreSQL), and
 `datetime().epochseconds`/`.epochmillis`, which PostgreSQL returns as exact decimals with fractional
 seconds. Arithmetic in `RETURN` is served only when it is built from properties and float literals,
 with at least one of each, which PostgreSQL computes in double precision just as BloodTrail does.
@@ -1875,6 +1877,16 @@ BloodTrail applies the same rules where a value leaves the engine
   `nodes` makes a path of those nodes (`mapJSONPathCompositeV1`).
 - **An integer beyond 64 bits** fails the whole query in v1.0. BloodTrail returns it as a float, as
   DAWGS v0.x did ([Section 19](#19-limitations)).
+- **`size()`** of a property is `cypher_size(...)::int8` in v1.0, so it comes back as a 64-bit
+  integer, not v0.x's 32-bit one (`projectionValueKindsAs`). `cypher_size` also answers null for a
+  JSON null and a character count for a text value, where v0.x fails both; BloodTrail declines
+  those, as before.
+- **`coalesce()`** is `jsonb` in v1.0: absent and JSON-null arguments drop out, and the first one
+  left is the answer as stored, with no cast to the literal default's type (`evalCoalesceV1`).
+  `RETURN coalesce(n.x, 'none')` is the number 0 for `x = 0`, not v0.x's text `"0"`, and a list
+  or object is served as one, where v0.x declines it. The same value is what a condition
+  compares. One answer declines: an integral float default such as `2.0`, which v1.0 returns as
+  the float 2 and BloodTrail cannot tell from the integer 2.
 
 Under the `legacy` dialect none of this applies, and every number is a float as before.
 
@@ -1973,6 +1985,17 @@ quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS
 column `total`. An unaliased property lookup is named `?column?`, an unaliased count `count`. The
 same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases differ only in
 case, so that declines (`orderByNameMisresolved`, below).
+
+DAWGS v1.0 names every column itself (`translateProjectionItem`). An alias keeps its case
+(`Total`), and a backticked alias is decoded (`` `object id` `` is `object id`). An unaliased item
+is named by its own Cypher text as DAWGS's Cypher printer writes it: `n.name`, `(n.name)`,
+`count(distinct n)`, `COUNT(u)`, `toLower(n.name)`, `coalesce(n.x, 'none')`. PostgreSQL keeps the
+first 63 bytes of a longer name. Under the `v1` dialect the planner names columns this way
+(`v1RawColumnName`, `PGColumnNameV1`), so it also serves unaliased function calls, which the
+`legacy` planner declines. The engine then reads the names back from the query's translation
+(`translatedColumnNames`), because an optimizer rewrite can name a column differently: v1.0's
+count shortcut turns `MATCH (n:User) RETURN count(n)` into a bare `count(*)`, which PostgreSQL
+names `count`. If the names cannot be read, the query declines (`column_names`).
 
 **Collation.** Text is never ordered locally; any comparison or `ORDER BY` whose result depends on
 text order is declined ([§2.6](#26-cypher-and-how-dawgs-translates-it)).
@@ -2463,13 +2486,15 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 [`eval.go`](internal/engine/interpret/eval.go) and [`value.go`](internal/engine/interpret/value.go):
 expression evaluation and the value model (`Env.AllShortestPerPair`, `Env.Ctx`,
 `evalArithmeticTyped`, `parseFloat8Text`, `likeNeedle`, `inCastProperty`, `hasKindedNeighbor`,
-`evalListLiteralEquality`, `untypedCoalesce`, `parseLikePattern`).
+`evalListLiteralEquality`, `untypedCoalesce`, `evalCoalesceV1`, `parseLikePattern`).
+[`names_v1.go`](internal/engine/interpret/names_v1.go): `v1RawColumnName`, `PGColumnNameV1`.
 [`regexfast.go`](internal/engine/interpret/regexfast.go): `RegexMatcher`, `PgRegexCompatible`,
 `pgBracketsAndBoundsAgree`, `pgFoldSubject`. [`serve_cypher.go`](internal/engine/serve_cypher.go):
-budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`, `projectsTextColumn`,
-`buildCypherRowsResult`, `materializeNodeAs`, `mapCypherJSONObjectValue`.
-[`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`, `decodeJSONV1`,
-`materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
+budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
+`projectionValueKindsAs`, `projectsTextColumn`, `buildCypherRowsResult`, `materializeNodeAs`,
+`mapCypherJSONObjectValue`. [`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`,
+`decodeJSONV1`, `materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
+[`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`.
 [`gate.go`](internal/engine/gate.go): `translateGate`, `harnessSemantics`, `snapshotKindMapper`.
 
 ---
@@ -4059,12 +4084,13 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/serve_builder.go`](internal/engine/serve_builder.go) | Query-builder serving |
 | [`internal/engine/serve_cypher.go`](internal/engine/serve_cypher.go) | Cypher budgets, result building, column typing |
 | [`internal/engine/values_v1.go`](internal/engine/values_v1.go) | The DAWGS v1.0 value rules: number types, decoding stored JSON by spelling, the v1.0 object mapper |
+| [`internal/engine/keys_v1.go`](internal/engine/keys_v1.go) | Reading DAWGS v1.0's column names off a query's translation |
 | [`internal/engine/hydrate.go`](internal/engine/hydrate.go) | Fetching node and edge properties for answers |
 | [`internal/engine/result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go) | Result cursors handed back to DAWGS |
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
 | [`internal/engine/traverse/`](internal/engine/traverse) | The shortest-path engine |
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
-| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), regex support (`regexfast.go`) |
+| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names (`names_v1.go`), regex support (`regexfast.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
 | `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |

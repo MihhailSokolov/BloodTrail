@@ -807,6 +807,11 @@ const (
 	// Under dialect.Legacy PostgreSQL returns the float64 too, so this never
 	// fires there.
 	reasonNumberSpelling = "number_spelling"
+	// reasonColumnNames is TryCypher-only, under dialect.V1: the column
+	// names cannot be read off the query's translation -- its final SELECT
+	// does not list one column per RETURN item, or names one with an alias
+	// PostgreSQL would reject (translatedColumnNames, keys_v1.go).
+	reasonColumnNames = "column_names"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -914,6 +919,10 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     TestTranslateGateOKCopyLeavesOriginalASTUntouched and
 //     TestQueryIRIndependentOfASTCopyMutation (gate_test.go) for the
 //     regression tests proving this can never leak into a served result.
+//     Under dialect.V1 the same translation also names the columns
+//     (translatedColumnNames), since an optimizer lowering can name one
+//     differently from the projection path the planner models; names it
+//     cannot read decline reasonColumnNames.
 //
 //  8. the engine is in fallback (serveState's own bool, captured at step 4
 //     alongside the View) -- decline reasonFallback. Deliberately checked
@@ -1012,6 +1021,19 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 			return nil, false
 		}
 	}
+	var columnNames []string
+	if e.cfg.Dialect == dialect.V1 {
+		planned := make([]string, len(q.Returning.Items))
+		for i, item := range q.Returning.Items {
+			planned[i] = item.OutputNameV1
+		}
+		names, named := translatedColumnNames(translation.Statement, planned)
+		if !named {
+			e.decline(ctx, reasonColumnNames, nil)
+			return nil, false
+		}
+		columnNames = names
+	}
 
 	if !serving {
 		e.decline(ctx, reasonFallback, nil)
@@ -1023,6 +1045,9 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)
 		return nil, false
+	}
+	if columnNames != nil {
+		rs.Keys = columnNames
 	}
 
 	var edgeProps map[uint64]*graph.Properties
@@ -1040,7 +1065,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		}
 	}
 
-	result, err := buildCypherRowsResult(snap, rs, projectionValueKinds(q), edgeProps, e.cfg.Dialect)
+	result, err := buildCypherRowsResult(snap, rs, projectionValueKindsAs(q, e.cfg.Dialect), edgeProps, e.cfg.Dialect)
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)
 		return nil, false

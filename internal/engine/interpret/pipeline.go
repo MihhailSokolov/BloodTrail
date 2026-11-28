@@ -364,7 +364,7 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 		return nil, err
 	}
 
-	return &ResultSet{Keys: projectionKeys(q.Returning), Rows: outRows}, nil
+	return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect), Rows: outRows}, nil
 }
 
 // absentableAliases returns every computed alias of q's RETURN aggregate
@@ -1974,7 +1974,7 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 		return nil, false, nil
 	}
 	if partCannotMatch(env, part) {
-		return &ResultSet{Keys: projectionKeys(q.Returning)}, true, nil
+		return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect)}, true, nil
 	}
 	comp, anchor, ok := limitEligibleComponent(env, meter, part)
 	if !ok {
@@ -2115,7 +2115,7 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 		return nil, true, err
 	}
 	return &ResultSet{
-		Keys: projectionKeys(q.Returning),
+		Keys: projectionKeys(q.Returning, env.Dialect),
 		Rows: applySkipLimit(outRows, q.Skip, q.Limit),
 	}, true, nil
 }
@@ -2168,7 +2168,7 @@ func runKindCount(env *Env, q *Query) (*ResultSet, bool) {
 
 	n := float64(env.Snap.NodesOfKind(nc.Kinds[0]).Count())
 	rows := applySkipLimit([][]OutVal{{{Kind: OutScalar, Scalar: n}}}, q.Skip, q.Limit)
-	return &ResultSet{Keys: projectionKeys(q.Returning), Rows: rows}, true
+	return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect), Rows: rows}, true
 }
 
 // seedOptionalPart returns opt with each shared symbol restricted to the

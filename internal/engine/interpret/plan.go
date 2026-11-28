@@ -399,7 +399,18 @@ type ProjectionOutput struct {
 	// duplicate detection and planOrder's alias resolution both key off the
 	// name ORDER BY can actually reference, and pg's own placeholder is not
 	// referenceable from Cypher.
+	//
+	// This is the name under dialect.Legacy; a plan made under dialect.V1
+	// leaves it empty and sets OutputNameV1 instead. projectionKeys picks.
 	OutputName string
+
+	// OutputNameV1 is the column name under dialect.V1, set only by a plan
+	// made under it. dawgs v1.0 aliases every RETURN item: an explicit alias
+	// as written, case kept, and an unaliased item by its own Cypher text
+	// (`n.name`, `count(distinct n)`, `toLower(n.name)`), decoded and
+	// truncated as PostgreSQL reads the alias -- see v1RawColumnName and
+	// PGColumnNameV1.
+	OutputNameV1 string
 }
 
 // Projection is the compiled RETURN clause: Distinct is RETURN DISTINCT
@@ -596,7 +607,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 			if orderByNameMisresolved(known, st.ret) {
 				return nil, false
 			}
-			ret, returnGroup, groupKnown, ok := desugarReturnAggregates(known, st.ret)
+			ret, returnGroup, groupKnown, ok := desugarReturnAggregates(known, st.ret, d)
 			if !ok {
 				return nil, false
 			}
@@ -613,7 +624,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				numericScalars = numericScalarSet(*returnGroup)
 				textScalars = textScalarSet(*returnGroup)
 			}
-			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, textScalars, ret)
+			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, textScalars, ret, d)
 			if !ok {
 				return nil, false
 			}
@@ -4900,8 +4911,12 @@ func isAggregateName(name string) bool {
 // it does by aliasing every rewritten item explicitly and letting
 // ProjectionOutput.OutputName carry pg's name.
 //
+// Under dialect.V1 the alias carried is the one dawgs v1.0 writes for the
+// original item (v1RawColumnName: `count(n)`, `n.name`, or the explicit
+// alias), which planReturn then reads as PostgreSQL does.
+//
 // Returns (ret, nil, nil, true) unchanged when RETURN has no aggregate.
-func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return) (*cypher.Return, *WithClause, map[string]symKind, bool) {
+func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return, d dialect.Dialect) (*cypher.Return, *WithClause, map[string]symKind, bool) {
 	if ret == nil || ret.Projection == nil || ret.Projection.All {
 		return ret, nil, nil, true
 	}
@@ -4931,6 +4946,9 @@ func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return) (*cyp
 		// pg's own column name for this item, computed from the ORIGINAL
 		// expression before it is swapped out.
 		outName, ok := aggregateOutputName(item)
+		if d == dialect.V1 {
+			outName, ok = v1RawColumnName(item)
+		}
 		if !ok {
 			return nil, nil, nil, false
 		}
@@ -5096,8 +5114,11 @@ func aggregateOutputName(item *cypher.ProjectionItem) (string, bool) {
 // isStaticallyNumericScalar admission needs this exactly like
 // relationalComparisonSafe's WHERE-side check does, for a RETURN item
 // referencing a carried numeric alias, however deeply nested inside
-// arithmetic); both empty when there was no preceding WITH.
-func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars, textScalars map[string]bool, ret *cypher.Return) (Projection, []OrderKey, int64, int64, bool) {
+// arithmetic); both empty when there was no preceding WITH. d decides how
+// each column is named (ProjectionOutput.OutputName, OutputNameV1); under
+// dialect.V1 an unaliased item is servable whatever its shape, since dawgs
+// v1.0 names it by its own text.
+func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars, textScalars map[string]bool, ret *cypher.Return, d dialect.Dialect) (Projection, []OrderKey, int64, int64, bool) {
 	if ret == nil || ret.Projection == nil {
 		return Projection{}, nil, 0, -1, false
 	}
@@ -5156,6 +5177,22 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 		}
 
 		name, ok := projectionName(item)
+		var outputNameV1 string
+		if d == dialect.V1 {
+			raw, named := v1RawColumnName(item)
+			if !named {
+				return Projection{}, nil, 0, -1, false
+			}
+			if outputNameV1, named = PGColumnNameV1(raw); !named {
+				return Projection{}, nil, 0, -1, false
+			}
+			if !ok {
+				// projectionName names an alias, a variable and a property
+				// lookup only; dawgs v1.0 names every item, and the item is
+				// known by that name here too.
+				name, ok = raw, true
+			}
+		}
 		if !ok || projectedAliases[name] {
 			return Projection{}, nil, 0, -1, false
 		}
@@ -5178,20 +5215,23 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 			}
 		}
 
-		outputName := name
-		if item.Alias == nil || item.Alias.Symbol == "" {
-			// An unaliased property lookup reaches PostgreSQL with no SQL
-			// alias, so pg names the column `?column?` -- see
-			// ProjectionOutput.OutputName's doc. A bare variable is the other
-			// unaliased shape Plan accepts, and dawgs DOES alias that one to
-			// the symbol itself.
-			if _, isProp := unwrapParens(item.Expression).(*cypher.PropertyLookup); isProp {
-				outputName = pgPlaceholderColumn
+		var outputName string
+		if d != dialect.V1 {
+			outputName = name
+			if item.Alias == nil || item.Alias.Symbol == "" {
+				// An unaliased property lookup reaches PostgreSQL with no SQL
+				// alias, so pg names the column `?column?` -- see
+				// ProjectionOutput.OutputName's doc. A bare variable is the other
+				// unaliased shape Plan accepts, and dawgs DOES alias that one to
+				// the symbol itself.
+				if _, isProp := unwrapParens(item.Expression).(*cypher.PropertyLookup); isProp {
+					outputName = pgPlaceholderColumn
+				}
 			}
-		}
-		if outputName != pgPlaceholderColumn {
-			if outputName, ok = pgColumnName(outputName); !ok {
-				return Projection{}, nil, 0, -1, false
+			if outputName != pgPlaceholderColumn {
+				if outputName, ok = pgColumnName(outputName); !ok {
+					return Projection{}, nil, 0, -1, false
+				}
 			}
 		}
 
@@ -5200,6 +5240,7 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 			Expr:         item.Expression,
 			BareCallKind: bareCallKind(item.Expression),
 			OutputName:   outputName,
+			OutputNameV1: outputNameV1,
 		})
 	}
 

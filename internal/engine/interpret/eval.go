@@ -2337,12 +2337,13 @@ func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper b
 // plain "first non-null jsonb value": every property argument is extracted as
 // `->>` TEXT and cast to the type of the call's literal arguments --
 // `coalesce(n.x, 0)` is `coalesce((properties ->> 'x')::int8, 0)::int8`,
-// `coalesce(n.x, '')` is `coalesce(properties ->> 'x', '')::text`, and with
-// no literal at all the result is the text. So the number 5 under a string
-// default is '5', the string '5' under a numeric default is 5, and a value
-// the cast rejects is a PostgreSQL error. Returning the raw jsonb value, as
-// this once did, made `coalesce(n.x, '') = '5'` miss a numeric 5 and
-// `coalesce(n.x, 0) = 5` miss a string '5'.
+// `coalesce(n.x, 'none')` is `coalesce(properties ->> 'x', 'none')::text`,
+// and with no literal at all the result is the text. So the number 5 under a
+// string default is '5', the string '5' under a numeric default is 5, and a
+// value the cast rejects is a PostgreSQL error. Returning the raw jsonb
+// value, as this once did, made `coalesce(n.x, 'none') = '5'` miss a numeric
+// 5 and `coalesce(n.x, 0) = 5` miss a string '5'. That is dawgs v0.x; v1.0
+// does return the raw jsonb value (evalCoalesceV1).
 //
 // coalesceCastKind (checked at plan time too) admits only property lookups
 // and literals of one kind; anything else, and any value this cannot cast
@@ -2360,7 +2361,12 @@ func evalCoalesce(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool,
 // which dawgs types by its context (untypedCoalesce) -- the kind of the
 // literal it is compared against. The caller has already checked fi's shape
 // with coalesceCastKind.
+//
+// Under dialect.V1 there is no cast to apply: see evalCoalesceV1.
 func evalCoalesceAs(env *Env, row *Row, fi *cypher.FunctionInvocation, kind coalesceKind) (any, bool, error) {
+	if env.Dialect == dialect.V1 {
+		return evalCoalesceV1(env, row, fi)
+	}
 	for _, arg := range fi.Arguments {
 		if lit, isLit := asLiteral(arg); isLit {
 			val, _, err := evalLiteralValue(lit)
@@ -2388,6 +2394,48 @@ func evalCoalesceAs(env *Env, row *Row, fi *cypher.FunctionInvocation, kind coal
 			return nil, false, err
 		}
 		return cast, true, nil
+	}
+	return nil, false, nil
+}
+
+// evalCoalesceV1 implements coalesce() as dawgs v1.0 translates it, over
+// jsonb, in every position (RETURN, WITH, a comparison):
+//
+//	coalesce(nullif(nullif(properties -> 'x', 'null'::jsonb), 'null'::jsonb),
+//	         nullif(to_jsonb('none'::text), 'null'::jsonb))::jsonb
+//
+// Absent and JSON null both drop out, and the first argument left is the
+// answer as stored -- the number 0 under a string default is the number 0,
+// a list is the list -- with no cast to the literal's type; a literal is
+// to_jsonb of itself. The column is jsonb, so the engine types its numbers
+// as dawgs v1.0's codec does.
+//
+// One answer has no faithful value here: an integral float literal. dawgs
+// writes 2.0 as `to_jsonb(2.0::numeric + 0.0)`, the jsonb 2.0, which the
+// codec decodes as a float64 by its spelling; the value model holds the
+// float64 2, which a jsonb column gives back as the integer 2. So choosing
+// one declines. (A property holding 2.0 is refused at plan time:
+// View.NumbersCanonical.)
+func evalCoalesceV1(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool, error) {
+	for _, arg := range fi.Arguments {
+		if lit, isLit := asLiteral(arg); isLit {
+			val, _, err := evalLiteralValue(lit)
+			if err != nil {
+				return nil, false, err
+			}
+			if f, isFloat := lit.Value.(float64); isFloat && f == math.Trunc(f) {
+				return nil, false, ErrUnsupported
+			}
+			return val, true, nil
+		}
+		val, ok, err := EvalValue(env, row, arg)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok || val == nil {
+			continue
+		}
+		return val, true, nil
 	}
 	return nil, false, nil
 }
@@ -2578,12 +2626,12 @@ func castTextAs(text string, kind coalesceKind) (any, error) {
 // result here would silently break `WHERE size(n.spns) = 3`,
 // `size(n.spns) > 2`, and `size(n.spns) IN [3, 4]` -- each would compare an
 // int32 against a float64 literal and always come out false/no-match rather
-// than erroring loudly. A later projection layer (a future task, once
-// RETURN values are serialized back to callers) is expected to convert a
-// bare, top-level size() result to a pg-parity int32 at that boundary --
-// this function's job is only to make size() compose correctly with every
-// other primitive inside WHERE/comparison/arithmetic evaluation, which
-// requires float64 here.
+// than erroring loudly. The serve layer converts a bare, top-level size()
+// result at the output boundary (engine's projectionValueKindsAs): to the
+// int32 of dawgs v0.x's `jsonb_array_length(...)::int`, or to the int64 of
+// dawgs v1.0's `cypher_size(...)::int8` -- this function's job is only to
+// make size() compose correctly with every other primitive inside
+// WHERE/comparison/arithmetic evaluation, which requires float64 here.
 //
 // size() of a string is a different pg rendering (character length, not
 // array length) that this evaluator does not attempt to
@@ -2591,6 +2639,11 @@ func castTextAs(text string, kind coalesceKind) (any, error) {
 // size(<string-typed operand>) to delegation at plan time rather than ever
 // construct a call this function would see, so a non-list, non-absent
 // argument here is ErrUnsupported rather than a silent wrong answer.
+//
+// Both dialects take this path unchanged, so under dialect.V1 two answers
+// decline where v1.0's cypher_size gives one: a JSON null, which v1.0 turns
+// into SQL NULL first (`nullif(p -> 'k', 'null')`), and a string, whose
+// character count it returns. Neither is a wrong answer.
 func evalSizeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported

@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package engine
+
+import (
+	"context"
+	"reflect"
+	"testing"
+
+	"github.com/specterops/dawgs/cypher/models/pgsql"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
+)
+
+// TestTranslatedColumnNames pins how the column names are read off a
+// translation's final SELECT: an aliased column by its alias, read as
+// PostgreSQL reads it (interpret.PGColumnNameV1); a bare function call by
+// its function's name, as PostgreSQL names it (FigureColname; the cast
+// dawgs adds does not change that); and any other bare column by the name
+// the planner gave it. A select list that does not line up with the
+// RETURN items, or a statement that is not one SELECT, gives no names.
+func TestTranslatedColumnNames(t *testing.T) {
+	property := &pgsql.BinaryExpression{
+		LOperand: pgsql.CompoundIdentifier{"n0", "properties"},
+		Operator: pgsql.OperatorJSONField,
+		ROperand: pgsql.NewLiteral("name", pgsql.Text),
+	}
+	count := pgsql.FunctionCall{Function: pgsql.FunctionCount, Parameters: []pgsql.Expression{pgsql.Wildcard{}}, CastType: pgsql.Int8}
+	aliased := func(alias string, expr pgsql.Expression) *pgsql.AliasedExpression {
+		return &pgsql.AliasedExpression{Expression: expr, Alias: pgsql.AsOptionalIdentifier(pgsql.Identifier(alias))}
+	}
+	query := func(items ...pgsql.SelectItem) pgsql.Query {
+		return pgsql.Query{Body: pgsql.Select{Projection: items}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		stmt    pgsql.Statement
+		planned []string
+		want    []string
+		ok      bool
+	}{
+		{"aliased", query(aliased("n.name", property), aliased("Total", count)), []string{"n.name", "Total"}, []string{"n.name", "Total"}, true},
+		{"backticked alias", query(aliased("`object id`", property)), []string{"object id"}, []string{"object id"}, true},
+		{"value alias", query(pgsql.AliasedExpression{Expression: count, Alias: pgsql.AsOptionalIdentifier("adminCount")}), []string{"adminCount"}, []string{"adminCount"}, true},
+		{"truncated alias", query(aliased("n.averyveryveryveryveryveryveryveryveryveryveryverylongpropertyname", property)), []string{"x"},
+			[]string{"n.averyveryveryveryveryveryveryveryveryveryveryverylongproperty"}, true},
+		// The count-store fast path writes `count(*)::int8` with no alias.
+		{"bare count", query(count), []string{"count(n)"}, []string{"count"}, true},
+		{"bare count pointer", query(&count), []string{"COUNT(n)"}, []string{"count"}, true},
+		{"bare other keeps the planned name", query(property), []string{"n.name"}, []string{"n.name"}, true},
+		{"query pointer", &pgsql.Query{Body: &pgsql.Select{Projection: []pgsql.SelectItem{aliased("n", pgsql.Identifier("n0"))}}}, []string{"n"}, []string{"n"}, true},
+		{"fewer columns than items", query(aliased("n", pgsql.Identifier("n0"))), []string{"n", "m"}, nil, false},
+		{"more columns than items", query(aliased("n", pgsql.Identifier("n0")), aliased("m", pgsql.Identifier("n1"))), []string{"n"}, nil, false},
+		{"alias PostgreSQL rejects", query(aliased("``", property)), []string{"x"}, nil, false},
+		{"not a select", pgsql.Query{Body: pgsql.SetOperation{}}, []string{"n"}, nil, false},
+		{"not a query", pgsql.Insert{}, []string{"n"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := translatedColumnNames(tc.stmt, tc.planned)
+			if ok != tc.ok || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("translatedColumnNames = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// TestTryCypherColumnNamesV1 checks the names TryCypher serves under V1
+// against the ones dawgs v1.0's translation gives PostgreSQL, the
+// count-store fast path included: `MATCH (n:V) RETURN count(n)` is lowered
+// to a bare `count(*)`, which PostgreSQL names `count`, where the same
+// count under a WHERE keeps the translator's `count(n)`. The translation is
+// the running build's, so this runs on a dawgs v1.0 build only; the names
+// against PostgreSQL itself are pinned by TestTryCypherKeysMatchOracle.
+func TestTryCypherColumnNamesV1(t *testing.T) {
+	if graphtest.TestDialect() != dialect.V1 {
+		t.Skip("the names come from a dawgs v1.0 translation")
+	}
+	view := snapshot.NewView(v1ValuesBase(t, `{"name":"a","l":[1,2]}`, `{"name":"b"}`))
+
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{`MATCH (n:V) RETURN count(n)`, []string{"count"}},
+		{`MATCH (n:V) RETURN COUNT(n)`, []string{"count"}},
+		{`MATCH (n:V) RETURN count(*)`, []string{"count"}},
+		{`MATCH (n:V) RETURN count(n) AS adminCount`, []string{"adminCount"}},
+		{`MATCH (n:V) WHERE n.name = 'a' RETURN count(n)`, []string{"count(n)"}},
+		{`MATCH (n:V) WHERE n.name = 'a' RETURN COUNT(n)`, []string{"COUNT(n)"}},
+		{`MATCH (n:V) RETURN count(DISTINCT n)`, []string{"count(distinct n)"}},
+		{`MATCH (n:V) RETURN n.name, count(n)`, []string{"n.name", "count(n)"}},
+		{`MATCH ()-[r:R]->() RETURN count(r)`, []string{"count"}},
+		{`MATCH (n:V) WHERE n.name = 'a' RETURN n.name, id(n), size(n.l)`, []string{"n.name", "id(n)", "size(n.l)"}},
+		{"MATCH (n:V) WHERE n.name = 'a' RETURN n.name AS `object id`, n AS Foo", []string{"object id", "Foo"}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			e, logs := v1ValuesEngine(t, view, dialect.V1)
+			result, ok := e.TryCypher(context.Background(), nil, tc.query, nil)
+			if !ok {
+				t.Fatalf("TryCypher declined, want served\nlog:\n%s", logs.String())
+			}
+			defer result.Close()
+			if !result.Next() {
+				t.Fatal("no row")
+			}
+			if got := result.Keys(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Keys() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
