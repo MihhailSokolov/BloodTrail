@@ -10,11 +10,11 @@ permissions:
 jobs:
   # Without timeout-minutes a hung step runs for GitHub's default 360 minutes,
   # and ci-ok, which waits for every other job, cannot report until it ends.
-  # The two long jobs are bounded at about three times their normal run: `test`
-  # takes about 7 minutes; `dawgs` takes about 2 to clone and tidy every
-  # supported release, then about 6.5 per dawgs version it runs the same two
-  # suites against (15 minutes for two versions in October 2026, so about 22
-  # for the three it runs now), and grows by that much with each version listed.
+  # The long jobs are bounded at about three times their normal run: `test`
+  # takes about 7 minutes; each `dawgs` matrix leg (one dawgs version, both
+  # suites) takes about 7 to 10, so 30. `dawgs-versions`, which resolves every
+  # supported release, takes about 2 to 5 (bound 15). The legs run in parallel,
+  # so adding a dawgs version adds a leg, not wall-clock time.
   # The short ones -- a release list, a shallow clone per release, ci-ok's own
   # check -- get a bound of minutes, so a hung clone fails instead of holding
   # ci-ok.
@@ -92,16 +92,42 @@ jobs:
   # supported upstream release: upstream's own pin, or the driver's when that is
   # higher. `test` runs the suites against the version go.mod names; v9.7.1 pins
   # a newer one, and its image shipped a dawgs no suite had ever run against.
-  # This job runs them against every OTHER version the supported releases
-  # resolve to. It fails for a release that resolves a dawgs that is neither
-  # go.mod's nor in dawgs_tested_versions in build/build-image.sh (the rule that
-  # also stops the release and weekly image builds, which run no suite of their
-  # own), and for one whose resolved dawgs differs from its own pin without
+  # dawgs-versions lists every OTHER version the supported releases resolve to,
+  # and `dawgs` runs the suites against each, one matrix leg per version. The
+  # list step fails for a release that resolves a dawgs that is neither go.mod's
+  # nor in dawgs_tested_versions in build/build-image.sh (the rule that also
+  # stops the release and weekly image builds, which run no suite of their own),
+  # and for one whose resolved dawgs differs from its own pin without
   # dawgs_shift_reason listing why (see build/README.md).
-  dawgs:
+  dawgs-versions:
     needs: upstreams
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 15
+    outputs:
+      versions: ${{ steps.list.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - id: list
+        env:
+          TAGS: ${{ needs.upstreams.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
+        # Assigned before it is echoed, so a failing --list fails this step
+        # instead of publishing an empty list.
+        run: |
+          versions=$(./build/dawgs-suites.sh --list "$TAGS")
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+  # Skipped when there is no extra version; ci-ok counts that as success.
+  dawgs:
+    needs: dawgs-versions
+    if: needs.dawgs-versions.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dawgs: ${{ fromJson(needs.dawgs-versions.outputs.versions) }}
     services:
       postgres:
         image: postgres:18
@@ -112,9 +138,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
-      - run: ./build/dawgs-suites.sh "$TAGS"
+      - run: ./build/dawgs-suites.sh --dawgs "${{ matrix.dawgs }}"
         env:
-          TAGS: ${{ needs.upstreams.outputs.tags }}
           BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
   # The one check the branch ruleset should require, instead of the jobs
   # above. It runs whatever they did (always()) and passes only if every one of
@@ -125,7 +150,7 @@ jobs:
   # its value). Add every new job to needs below.
   ci-ok:
     if: always()
-    needs: [test, upstreams, patch-guard, dawgs]
+    needs: [test, upstreams, patch-guard, dawgs-versions, dawgs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -134,4 +159,6 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          printf '%s\n' "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null
+          # `dawgs` is skipped, which is fine, when there is no extra dawgs version;
+          # it is also skipped when dawgs-versions fails, which is checked here too.
+          printf '%s\n' "$NEEDS" | jq -e 'length > 0 and all(to_entries[]; .value.result == "success" or (.key == "dawgs" and .value.result == "skipped"))' > /dev/null
