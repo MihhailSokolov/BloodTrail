@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/specterops/dawgs/cypher/frontend"
+	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+)
+
+// TestNormalizeNumbersV1 pins the value rule for numbers the interpreter
+// already holds as float64: an integral value inside int64's range becomes
+// int64, recursively through lists and maps; a fractional value, or an
+// integral one beyond int64 (spec 6.3), stays float64.
+func TestNormalizeNumbersV1(t *testing.T) {
+	twoTo63 := math.Ldexp(1, 63)
+	for _, tc := range []struct {
+		in, want any
+	}{
+		{float64(5), int64(5)},
+		{float64(-5), int64(-5)},
+		{float64(0), int64(0)},
+		{math.Copysign(0, -1), int64(0)},
+		{1.5, 1.5},
+		{-0.5, -0.5},
+		{float64(9007199254740992), int64(9007199254740992)},
+		{-twoTo63, int64(math.MinInt64)},
+		{twoTo63, twoTo63},
+		{float64(1e19), float64(1e19)},
+		{"[1]", "[1]"},
+		{true, true},
+		{nil, nil},
+		{[]any{float64(1), 2.5, "x"}, []any{int64(1), 2.5, "x"}},
+		{map[string]any{"a": float64(1), "b": []any{float64(2), map[string]any{"c": 0.25}}},
+			map[string]any{"a": int64(1), "b": []any{int64(2), map[string]any{"c": 0.25}}}},
+		{[]any{}, []any{}},
+		{map[string]any{}, map[string]any{}},
+	} {
+		if got := normalizeNumbersV1(tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("normalizeNumbersV1(%#v) = %#v, want %#v", tc.in, got, tc.want)
+		}
+	}
+
+	// The interpreter's own value is left as it was: a carried value may be
+	// read again for another row.
+	in := []any{float64(1), map[string]any{"a": float64(2)}}
+	_ = normalizeNumbersV1(in)
+	if !reflect.DeepEqual(in, []any{float64(1), map[string]any{"a": float64(2)}}) {
+		t.Fatalf("normalizeNumbersV1 changed its input: %#v", in)
+	}
+}
+
+// TestDecodeJSONV1 pins the token rule dawgs v1.0's codec decodes stored
+// JSON with (internal/jsonutil/numbers.go): an integer token is an int64,
+// exactly, and a token with '.', 'e' or 'E' is a float64 whatever its value.
+// An integer token beyond int64 is an error there; here it is a float64
+// (spec 6.3).
+func TestDecodeJSONV1(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want any
+	}{
+		{`[1, 2.5]`, []any{int64(1), 2.5}},
+		{`[5.0]`, []any{float64(5)}},
+		{`[1e2, 1E2, 2.50]`, []any{float64(100), float64(100), 2.5}},
+		{`[-5, 0, -0]`, []any{int64(-5), int64(0), int64(0)}},
+		{`[9007199254740993]`, []any{int64(9007199254740993)}},
+		{`[9223372036854775807, -9223372036854775808]`, []any{int64(math.MaxInt64), int64(math.MinInt64)}},
+		{`[9223372036854775808]`, []any{math.Ldexp(1, 63)}},
+		{`[10000000000000000000]`, []any{float64(1e19)}},
+		{`{"a": 1, "b": {"c": [0, -0.5]}, "s": "[1]"}`, map[string]any{"a": int64(1), "b": map[string]any{"c": []any{int64(0), -0.5}}, "s": "[1]"}},
+		{`[null, true, "x"]`, []any{nil, true, "x"}},
+		{`[]`, []any{}},
+		{`{}`, map[string]any{}},
+	} {
+		got, err := decodeJSONV1([]byte(tc.raw))
+		if err != nil {
+			t.Errorf("decodeJSONV1(%s): %v", tc.raw, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("decodeJSONV1(%s) = %#v, want %#v", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, raw := range []string{`[1`, `[1] [2]`, `[1` + strings.Repeat("0", 400) + `]`} {
+		if got, err := decodeJSONV1([]byte(raw)); err == nil {
+			t.Errorf("decodeJSONV1(%.20s...) = %#v, want an error", raw, got)
+		}
+	}
+}
+
+// v1ValuesKind is the one node kind the fixtures below carry, and
+// v1ValuesEdge their one edge kind.
+const (
+	v1ValuesKind snapshot.KindID = 1
+	v1ValuesEdge snapshot.KindID = 2
+)
+
+// v1ValuesBase builds a base whose nodes, database ids 1, 2, ..., carry bags
+// as raw JSON, verbatim, and an edge 1001 from node 1 to node 2 when there
+// are two. A spelling is written the way PostgreSQL's jsonb renders it,
+// since that rendering is what the replica stores: `1e19` reaches the
+// replica as 10000000000000000000.
+func v1ValuesBase(t *testing.T, bags ...string) *snapshot.Snapshot {
+	t.Helper()
+
+	b := snapshot.NewBuilder(1)
+	b.SetKinds(map[snapshot.KindID]string{v1ValuesKind: "V", v1ValuesEdge: "R"})
+	for i, bag := range bags {
+		if err := b.AddNode(uint64(i+1), []snapshot.KindID{v1ValuesKind}, []byte(bag)); err != nil {
+			t.Fatalf("AddNode(%d): %v", i+1, err)
+		}
+	}
+	if len(bags) >= 2 {
+		b.AddEdge(1001, 1, 2, v1ValuesEdge)
+	}
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return snap
+}
+
+// v1ValuesOverlay is the same nodes written after boot: a base holding one
+// node (database id 1, no numbers), and bags as nodes 2, 3, ... of one delta
+// segment, with an edge 1001 from node 1 to node 2. Review Focus 1: a delta
+// node must materialise exactly as a base node does.
+func v1ValuesOverlay(t *testing.T, bags ...string) *snapshot.View {
+	t.Helper()
+
+	base := v1ValuesBase(t, `{"name":"base"}`)
+	var sb snapshot.SegmentBuilder
+	for i, bag := range bags {
+		if err := sb.AddNodeState(uint64(i+2), []snapshot.KindID{v1ValuesKind}, []byte(bag)); err != nil {
+			t.Fatalf("AddNodeState(%d): %v", i+2, err)
+		}
+	}
+	sb.AddEdgeState(1001, 1, 2, v1ValuesEdge)
+	view := snapshot.NewView(base).WithSegment(sb.Build())
+	if !view.Overlay() {
+		t.Fatal("view.Overlay() = false, want true")
+	}
+	return view
+}
+
+// v1ValuesEngine is an enabled engine with dialect d over view, logging at
+// Debug into the returned builder. Its pg driver is a bare one: every query
+// below serves from the replica or declines before reaching PostgreSQL.
+func v1ValuesEngine(t *testing.T, view *snapshot.View, d dialect.Dialect) (*Engine, *strings.Builder) {
+	t.Helper()
+
+	logs := &strings.Builder{}
+	e := New(pg.NewDriver(size.Gibibyte, nil), nil, Config{
+		Enabled: true,
+		Dialect: d,
+		Log:     slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	e.snap.Store(view)
+	return e, logs
+}
+
+// servedRows runs text through e.TryCypher, failing t on a decline, and
+// returns every row's values.
+func servedRows(t *testing.T, e *Engine, logs *strings.Builder, text string) [][]any {
+	t.Helper()
+
+	result, ok := e.TryCypher(context.Background(), nil, text, nil)
+	if !ok {
+		t.Fatalf("TryCypher declined %q, want served\nlog:\n%s", text, logs.String())
+	}
+	defer result.Close()
+	var rows [][]any
+	for result.Next() {
+		rows = append(rows, append([]any(nil), result.Values()...))
+	}
+	return rows
+}
+
+// servedNodeProps returns the property map of every node `MATCH (n:V)
+// RETURN n` serves, by database id.
+func servedNodeProps(t *testing.T, e *Engine, logs *strings.Builder) map[graph.ID]map[string]any {
+	t.Helper()
+
+	out := map[graph.ID]map[string]any{}
+	for _, row := range servedRows(t, e, logs, `MATCH (n:V) RETURN n`) {
+		node, ok := row[0].(*graph.Node)
+		if !ok {
+			t.Fatalf("RETURN n served %#v, want a *graph.Node", row[0])
+		}
+		out[node.ID] = node.Properties.Map
+	}
+	return out
+}
+
+// v1BriefNode is the task's value fixture, `1e19` written as PostgreSQL
+// renders it.
+const v1BriefNode = `{"i":5,"neg":-5,"z":0,"f":1.5,"l":[1,2.5],"m":{"a":1},"s":"[1]","big":10000000000000000000}`
+
+// v1SpelledLists holds the spellings a list or object keeps that its float64
+// values do not: the token, not the value, decides the type under V1.
+const v1SpelledLists = `{"l":[5.0, 9007199254740993, 10000000000000000000, -9223372036854775808],"m":{"a":2.50,"b":7}}`
+
+// TestMaterializeNodeV1 checks `RETURN n` for a base node and a delta node:
+// under V1 every number is typed the way dawgs v1.0 decodes it (integers
+// int64, decimals float64, an integer beyond int64 float64, a list or
+// object element by its spelling, a string never decoded again); under
+// Legacy every number is a float64, as before.
+func TestMaterializeNodeV1(t *testing.T) {
+	wantBrief := map[dialect.Dialect]map[string]any{
+		dialect.V1: {
+			"i": int64(5), "neg": int64(-5), "z": int64(0), "f": 1.5,
+			"l": []any{int64(1), 2.5}, "m": map[string]any{"a": int64(1)},
+			"s": "[1]", "big": float64(1e19),
+		},
+		dialect.Legacy: {
+			"i": float64(5), "neg": float64(-5), "z": float64(0), "f": 1.5,
+			"l": []any{float64(1), 2.5}, "m": map[string]any{"a": float64(1)},
+			"s": "[1]", "big": float64(1e19),
+		},
+	}
+	wantSpelled := map[dialect.Dialect]map[string]any{
+		dialect.V1: {
+			"l": []any{float64(5), int64(9007199254740993), float64(1e19), int64(math.MinInt64)},
+			"m": map[string]any{"a": 2.5, "b": int64(7)},
+		},
+		dialect.Legacy: {
+			"l": []any{float64(5), float64(9007199254740992), float64(1e19), float64(math.MinInt64)},
+			"m": map[string]any{"a": 2.5, "b": float64(7)},
+		},
+	}
+
+	for _, d := range []dialect.Dialect{dialect.V1, dialect.Legacy} {
+		for _, layout := range []struct {
+			name    string
+			view    *snapshot.View
+			briefID graph.ID
+		}{
+			{"base", snapshot.NewView(v1ValuesBase(t, v1BriefNode, v1SpelledLists)), 1},
+			{"overlay", v1ValuesOverlay(t, v1BriefNode, v1SpelledLists), 2},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", d, layout.name), func(t *testing.T) {
+				e, logs := v1ValuesEngine(t, layout.view, d)
+				got := servedNodeProps(t, e, logs)
+				if !reflect.DeepEqual(got[layout.briefID], wantBrief[d]) {
+					t.Errorf("node %d = %#v\nwant %#v", layout.briefID, got[layout.briefID], wantBrief[d])
+				}
+				if !reflect.DeepEqual(got[layout.briefID+1], wantSpelled[d]) {
+					t.Errorf("node %d = %#v\nwant %#v", layout.briefID+1, got[layout.briefID+1], wantSpelled[d])
+				}
+			})
+		}
+	}
+}
+
+// TestTryCypherV1DeclinesNodesHoldingNonCanonicalNumbers: a number whose
+// stored spelling is not the rendering of its float64 cannot be given back
+// as dawgs v1.0 returns it -- 9007199254740993 and 9223372036854775807 are
+// exact int64s there, and the replica holds only their float64 -- so under
+// V1 returning a node that holds one declines, base and delta alike. 5.0
+// would be a float64(5) there, but all the replica keeps of its spelling is
+// the mark that it is not canonical, which 9007199254740993 carries too.
+// Under Legacy PostgreSQL returns the float64 as well, and the node is
+// served as before.
+func TestTryCypherV1DeclinesNodesHoldingNonCanonicalNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		bag        string
+		wantLegacy any
+	}{
+		{`{"x":9007199254740993}`, float64(9007199254740992)},
+		{`{"x":9223372036854775807}`, math.Ldexp(1, 63)},
+		{`{"x":5.0}`, float64(5)},
+	} {
+		for _, layout := range []struct {
+			name string
+			view func() *snapshot.View
+			id   graph.ID
+		}{
+			{"base", func() *snapshot.View { return snapshot.NewView(v1ValuesBase(t, tc.bag)) }, 1},
+			{"overlay", func() *snapshot.View { return v1ValuesOverlay(t, tc.bag) }, 2},
+		} {
+			t.Run(tc.bag+"/"+layout.name, func(t *testing.T) {
+				e, logs := v1ValuesEngine(t, layout.view(), dialect.V1)
+				if result, ok := e.TryCypher(context.Background(), nil, `MATCH (n:V) RETURN n`, nil); ok {
+					result.Close()
+					t.Fatalf("V1 served a node holding %s", tc.bag)
+				}
+				matches := declineReasonAttr.FindAllStringSubmatch(logs.String(), -1)
+				if len(matches) != 1 || matches[0][1] != reasonNumberSpelling {
+					t.Fatalf("decline reasons = %v, want exactly one %q\nlog:\n%s", matches, reasonNumberSpelling, logs.String())
+				}
+
+				legacy, legacyLogs := v1ValuesEngine(t, layout.view(), dialect.Legacy)
+				if got := servedNodeProps(t, legacy, legacyLogs)[layout.id]["x"]; !reflect.DeepEqual(got, tc.wantLegacy) {
+					t.Fatalf("Legacy served x = %#v, want %#v", got, tc.wantLegacy)
+				}
+			})
+		}
+	}
+}
+
+// TestMaterializeScalarV1Columns checks scalar columns by PostgreSQL column
+// type. A property read is a jsonb column: under V1 its numbers are typed by
+// dawgs v1.0's codec and a string is never decoded a second time, where
+// Legacy keeps float64 and decodes JSON-looking text. float8 arithmetic is a
+// float8 column under both, so an integral result stays a float64. The
+// integer calls and text columns are as before.
+func TestMaterializeScalarV1Columns(t *testing.T) {
+	view := snapshot.NewView(v1ValuesBase(t,
+		`{"name":"a","i":5,"neg":-5,"z":0,"f":1.5,"l":[1,2.5],"m":{"a":1},"s":"[1]","o":"{\"b\": 2}","big":10000000000000000000}`))
+
+	for _, tc := range []struct {
+		query      string
+		wantV1     []any
+		wantLegacy []any
+	}{
+		{`MATCH (n:V) RETURN n.i`, []any{int64(5)}, []any{float64(5)}},
+		{`MATCH (n:V) RETURN n.neg`, []any{int64(-5)}, []any{float64(-5)}},
+		{`MATCH (n:V) RETURN n.z`, []any{int64(0)}, []any{float64(0)}},
+		{`MATCH (n:V) RETURN n.f`, []any{1.5}, []any{1.5}},
+		{`MATCH (n:V) RETURN n.big`, []any{float64(1e19)}, []any{float64(1e19)}},
+		{`MATCH (n:V) RETURN n.l`, []any{[]any{int64(1), 2.5}}, []any{[]any{float64(1), 2.5}}},
+		{`MATCH (n:V) RETURN n.m`, []any{map[string]any{"a": int64(1)}}, []any{map[string]any{"a": float64(1)}}},
+		{`MATCH (n:V) RETURN n.s`, []any{"[1]"}, []any{[]any{float64(1)}}},
+		{`MATCH (n:V) RETURN n.o`, []any{`{"b": 2}`}, []any{map[string]any{"b": float64(2)}}},
+		{`MATCH (n:V) RETURN n.missing`, []any{nil}, []any{nil}},
+		{`MATCH (n:V) RETURN DISTINCT n.i`, []any{int64(5)}, []any{float64(5)}},
+		{`MATCH (n:V) RETURN n.i, count(n)`, []any{int64(5), int64(1)}, []any{float64(5), int64(1)}},
+		{`MATCH (n:V) RETURN n.f * 2.0 AS x`, []any{float64(3)}, []any{float64(3)}},
+		{`MATCH (n:V) RETURN 2.0 * n.i AS x`, []any{float64(10)}, []any{float64(10)}},
+		{`MATCH (n:V) RETURN (n.i * -2.0) AS x`, []any{float64(-10)}, []any{float64(-10)}},
+		{`MATCH (n:V) RETURN id(n) AS x`, []any{int64(1)}, []any{int64(1)}},
+		{`MATCH (n:V) RETURN toLower(n.s) AS x`, []any{"[1]"}, []any{"[1]"}},
+		{`MATCH (n:V) RETURN n.name, n.i`, []any{"a", int64(5)}, []any{"a", float64(5)}},
+	} {
+		for _, d := range []dialect.Dialect{dialect.V1, dialect.Legacy} {
+			t.Run(fmt.Sprintf("%s/%s", d, tc.query), func(t *testing.T) {
+				want := tc.wantLegacy
+				if d == dialect.V1 {
+					want = tc.wantV1
+				}
+				e, logs := v1ValuesEngine(t, view, d)
+				rows := servedRows(t, e, logs, tc.query)
+				if len(rows) != 1 || !reflect.DeepEqual(rows[0], want) {
+					t.Fatalf("served %#v, want one row %#v", rows, want)
+				}
+			})
+		}
+	}
+}
+
+// TestMaterializePathV1 checks a path's nodes take the same rules as a
+// returned node, and that a path through a node holding a non-canonical
+// number declines under V1 with errNumberSpelling, delta node included.
+func TestMaterializePathV1(t *testing.T) {
+	const text = `MATCH p = (a:V)-[:R]->(b:V) RETURN p`
+	for _, layout := range []struct {
+		name string
+		view func(bags ...string) *snapshot.View
+	}{
+		{"base", func(bags ...string) *snapshot.View { return snapshot.NewView(v1ValuesBase(t, bags...)) }},
+		{"overlay", func(bags ...string) *snapshot.View {
+			// The base's own node 1 is the path's start; bags[1] is its end.
+			return v1ValuesOverlay(t, bags[1:]...)
+		}},
+	} {
+		t.Run(layout.name, func(t *testing.T) {
+			view := layout.view(`{"name":"base"}`, `{"i":5,"l":[5.0]}`)
+			rs, kinds := planAndExecuteAs(t, view, text, dialect.V1)
+			result, err := newCypherRowsResult(view, rs, kinds, nil, dialect.V1)
+			if err != nil {
+				t.Fatalf("newCypherRowsResult: %v", err)
+			}
+			if !result.Next() {
+				t.Fatal("no row")
+			}
+			path, ok := result.Values()[0].(graph.Path)
+			if !ok || len(path.Nodes) != 2 {
+				t.Fatalf("served %#v, want a two-node graph.Path", result.Values()[0])
+			}
+			want := map[string]any{"i": int64(5), "l": []any{float64(5)}}
+			if got := path.Nodes[1].Properties.Map; !reflect.DeepEqual(got, want) {
+				t.Fatalf("path end node = %#v, want %#v", got, want)
+			}
+
+			declined := layout.view(`{"name":"base"}`, `{"x":9007199254740993}`)
+			rs, kinds = planAndExecuteAs(t, declined, text, dialect.V1)
+			if _, err := newCypherRowsResult(declined, rs, kinds, nil, dialect.V1); !errors.Is(err, errNumberSpelling) {
+				t.Fatalf("newCypherRowsResult over a non-canonical number: err = %v, want errNumberSpelling", err)
+			}
+			if got := cypherExecReason(errNumberSpelling); got != reasonNumberSpelling {
+				t.Fatalf("cypherExecReason(errNumberSpelling) = %q, want %q", got, reasonNumberSpelling)
+			}
+			rs, kinds = planAndExecuteAs(t, declined, text, dialect.Legacy)
+			if _, err := newCypherRowsResult(declined, rs, kinds, nil, dialect.Legacy); err != nil {
+				t.Fatalf("Legacy newCypherRowsResult: %v, want served", err)
+			}
+		})
+	}
+}
+
+// TestNewCypherRowsResultRefusesUnknownDialect: materialisation has no rule
+// set for Unknown, so it fails closed.
+func TestNewCypherRowsResultRefusesUnknownDialect(t *testing.T) {
+	if _, err := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil, dialect.Unknown); !errors.Is(err, interpret.ErrUnknownDialect) {
+		t.Fatalf("newCypherRowsResult(Unknown): err = %v, want interpret.ErrUnknownDialect", err)
+	}
+}
+
+// planAndExecuteAs plans and executes text against view under dialect d,
+// failing t on a decline, and returns the rows with their value kinds.
+func planAndExecuteAs(t *testing.T, view *snapshot.View, text string, d dialect.Dialect) (*interpret.ResultSet, []valueKind) {
+	t.Helper()
+
+	rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+	if err != nil {
+		t.Fatalf("ParseCypher(%q): %v", text, err)
+	}
+	q, ok := interpret.Plan(rq, view, d)
+	if !ok {
+		t.Fatalf("Plan(%q): not served", text)
+	}
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: d}, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork})
+	if err != nil {
+		t.Fatalf("Execute(%q): %v", text, err)
+	}
+	return rs, projectionValueKinds(q)
+}
+
+// TestJSONObjectMapperV1 pins how the V1 mapper files a decoded JSON object,
+// following dawgs v1.0's pg mapper: an object whose "id" is an integer, whose
+// "kind_ids" is an empty list (no decoded JSON number is the int16 a kind id
+// must be) and whose "properties" is an object is a node composite, so it
+// maps into a *graph.Node, and a list of them under "nodes" makes a path of
+// those nodes. Under Legacy a decoded JSON number is always a float64, so no
+// such object exists and the Legacy mapper is unchanged.
+func TestJSONObjectMapperV1(t *testing.T) {
+	result, err := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil, dialect.V1)
+	if err != nil {
+		t.Fatalf("newCypherRowsResult: %v", err)
+	}
+	mapper := result.Mapper()
+
+	props := map[string]any{"a": int64(1)}
+	composite := map[string]any{"id": int64(7), "kind_ids": []any{}, "properties": props}
+	wantNode := &graph.Node{ID: 7, Kinds: graph.Kinds{}, Properties: graph.AsProperties(props)}
+
+	var node graph.Node
+	if !mapper.Map(composite, &node) || !reflect.DeepEqual(&node, wantNode) {
+		t.Fatalf("node composite into *graph.Node = %#v, want %#v", &node, wantNode)
+	}
+
+	var path graph.Path
+	if !mapper.Map(map[string]any{"nodes": []any{composite}}, &path) ||
+		!reflect.DeepEqual(path, graph.Path{Nodes: []*graph.Node{wantNode}, Edges: []*graph.Relationship{}}) {
+		t.Fatalf("nodes list into *graph.Path = %#v, want one node", path)
+	}
+
+	for _, value := range []any{
+		map[string]any{"id": int64(7), "kind_ids": []any{int64(1)}, "properties": props},
+		map[string]any{"id": 7.0, "kind_ids": []any{}, "properties": props},
+		map[string]any{"id": int64(7), "kind_ids": []any{}, "properties": nil},
+		map[string]any{"id": int64(7), "properties": props},
+	} {
+		var node graph.Node
+		if mapper.Map(value, &node) {
+			t.Errorf("%#v mapped into *graph.Node, want refused", value)
+		}
+		var path graph.Path
+		if mapper.Map(map[string]any{"nodes": []any{value}}, &path) {
+			t.Errorf("a nodes list holding %#v mapped into *graph.Path, want refused", value)
+		}
+	}
+
+	edge := map[string]any{"id": int64(1), "start_id": int64(1), "end_id": int64(2), "kind_id": int64(1), "properties": map[string]any{}}
+	var rel graph.Relationship
+	if mapper.Map(edge, &rel) {
+		t.Errorf("edge composite mapped into *graph.Relationship; a decoded kind_id is never an int16")
+	}
+	if mapper.Map(map[string]any{"edges": []any{edge}}, &path) {
+		t.Errorf("an edges list mapped into *graph.Path; a decoded kind_id is never an int16")
+	}
+
+	legacy, err := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil, dialect.Legacy)
+	if err != nil {
+		t.Fatalf("newCypherRowsResult(Legacy): %v", err)
+	}
+	if legacy.Mapper().Map(map[string]any{"nodes": []any{composite}}, &graph.Path{}) {
+		t.Errorf("the Legacy mapper filed a nodes list as a path")
+	}
+}

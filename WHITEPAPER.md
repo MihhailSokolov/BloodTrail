@@ -1064,8 +1064,11 @@ rendering, `strconv.FormatFloat(f, 'f', -1, 64)` of its `float64` (`numberSpelli
 an entry kind of its own, `propKindNumberNonCanonical`: `1.0`, `2.50`, or an integer its `float64`
 cannot spell back, such as 9007199254740993 (beyond 2⁵³). Its value is still the nearest `float64`;
 the kind exists to mark the property, and the Cypher planner declines any query that reads a
-property holding such a number ([§11.2](#112-matching-dawgss-semantics)). BloodHound's own ingest
-writes canonical numbers, so such properties are rare.
+property holding such a number ([§11.2](#112-matching-dawgss-semantics)). Under DAWGS v1.0 a query
+that returns a node holding one as a value declines too, since v1.0 returns that number exactly.
+BloodHound's own ingest writes canonical numbers, so such properties are rare. A list or object
+keeps PostgreSQL's own JSON text, spellings included, which is what lets the v1.0 rules decode it
+as v1.0 does (`View.PropNodeMapExact`).
 
 ### 6.3 Read indexes that PostgreSQL does not have
 
@@ -1418,6 +1421,7 @@ A decline is logged at Debug level with a `reason`:
 | `budget` | A row, work or memory budget was exceeded |
 | `collation` | The answer depends on PostgreSQL's text ordering |
 | `panic` | A recovered panic during execution or result building |
+| `number_spelling` | Under DAWGS v1.0, the answer returns a node holding a number stored in a spelling the replica cannot give back ([§11.2](#112-matching-dawgss-semantics)) |
 | `error` | Anything else (for example, a kind name that could not be mapped, or a request whose context was cancelled) |
 
 The query-builder path adds `no_kind_constraint`, `unsupported_order` and `projection_mismatch`, and
@@ -1848,6 +1852,31 @@ literals alone (`1.5 * 2.0` is an exact decimal in PostgreSQL), and
 `datetime().epochseconds`/`.epochmillis`, which PostgreSQL returns as exact decimals with fractional
 seconds. Arithmetic in `RETURN` is served only when it is built from properties and float literals,
 with at least one of each, which PostgreSQL computes in double precision just as BloodTrail does.
+
+**Values under DAWGS v1.0.** v1.0 decodes `jsonb` with its own codec, which types a number by its
+spelling: an integer (no `.`, `e` or `E`) is a 64-bit integer and anything else a float. It also no
+longer decodes a text value a second time when the text looks like JSON. Under the `v1` dialect
+BloodTrail applies the same rules where a value leaves the engine
+([`values_v1.go`](internal/engine/values_v1.go)); the replica and the interpreter keep their floats.
+
+- **A property read in `RETURN`** is a `jsonb` column. A number in it, inside lists and objects
+  too, comes back as a 64-bit integer when its value is integral (`normalizeNumbersV1`). That
+  agrees with v1.0's spelling rule because every number served there is stored in its canonical
+  spelling, which for an integral value has no `.` or exponent ([§6.2](#62-node-properties); the
+  planner declines the rest). A text value stays text, even `"[1]"`.
+- **A node returned whole**, alone or on a path, has its lists and objects decoded from their
+  stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and
+  `[9007199254740993]` that exact integer. A node holding a number stored in a non-canonical
+  spelling as a value declines (`number_spelling`): v1.0 returns 9007199254740993 exactly, and the
+  replica holds only its `float64`.
+- **Arithmetic in `RETURN`** is `float8` in PostgreSQL, so an integral result stays a float.
+- **An object column** follows v1.0's mapper: an object with an integer `id`, an empty `kind_ids`
+  list and a `properties` object is a node (`mapJSONNodeCompositeV1`), and a list of them under
+  `nodes` makes a path of those nodes (`mapJSONPathCompositeV1`).
+- **An integer beyond 64 bits** fails the whole query in v1.0. BloodTrail returns it as a float, as
+  DAWGS v0.x did ([Section 19](#19-limitations)).
+
+Under the `legacy` dialect none of this applies, and every number is a float as before.
 
 **Arithmetic in conditions** follows the type PostgreSQL gives each step (`sqlnum.go`). DAWGS prints
 an integer literal as written, which PostgreSQL types as a 32-bit integer (`int4`) when it fits and
@@ -2438,8 +2467,10 @@ expression evaluation and the value model (`Env.AllShortestPerPair`, `Env.Ctx`,
 [`regexfast.go`](internal/engine/interpret/regexfast.go): `RegexMatcher`, `PgRegexCompatible`,
 `pgBracketsAndBoundsAgree`, `pgFoldSubject`. [`serve_cypher.go`](internal/engine/serve_cypher.go):
 budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`, `projectsTextColumn`,
-`buildCypherRowsResult`, `mapCypherJSONObjectValue`. [`gate.go`](internal/engine/gate.go):
-`translateGate`, `harnessSemantics`, `snapshotKindMapper`.
+`buildCypherRowsResult`, `materializeNodeAs`, `mapCypherJSONObjectValue`.
+[`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`, `decodeJSONV1`,
+`materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
+[`gate.go`](internal/engine/gate.go): `translateGate`, `harnessSemantics`, `snapshotKindMapper`.
 
 ---
 
@@ -3912,14 +3943,20 @@ in the [README](README.md).
   reproduce exactly ([§11.2](#112-matching-dawgss-semantics)), `allShortestPaths` queries whose
   translation does not settle which answer PostgreSQL gives, variable-length patterns over kinds
   that have a self-loop, queries reading a property that holds a number the replica cannot spell
-  back, every query (Cypher, builder or pathfinding) on a database holding several graphs, and a
-  query naming a kind that no row carries yet and the replica has not learned (a failed OpenGraph
-  upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of these rules
-  decline more than strictly necessary, by design.
+  back (and under DAWGS v1.0 queries returning a node that holds one), every query (Cypher,
+  builder or pathfinding) on a database holding several graphs, and a query naming a kind that no
+  row carries yet and the replica has not learned (a failed OpenGraph upload's source kind, say)
+  go to PostgreSQL: correct, but not faster. Several of these rules decline more than strictly
+  necessary, by design.
 - **A plan-dependent PostgreSQL error.** For a `shortestPath` without `s <> t`, whether PostgreSQL
   raises its shared-endpoint error can depend on its query plan, more widely than BloodTrail's
   decline rule covers; where PostgreSQL answers, the answers agree, but on some plans PostgreSQL
   fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)).
+- **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
+  `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
+  a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
+  serves the query it answers instead, with the number as a float, as DAWGS v0.x returned it
+  ([§11.2](#112-matching-dawgss-semantics)).
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a second connection
   from BloodHound's pool while the caller's read transaction holds one
@@ -4021,6 +4058,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
 | [`internal/engine/serve_builder.go`](internal/engine/serve_builder.go) | Query-builder serving |
 | [`internal/engine/serve_cypher.go`](internal/engine/serve_cypher.go) | Cypher budgets, result building, column typing |
+| [`internal/engine/values_v1.go`](internal/engine/values_v1.go) | The DAWGS v1.0 value rules: number types, decoding stored JSON by spelling, the v1.0 object mapper |
 | [`internal/engine/hydrate.go`](internal/engine/hydrate.go) | Fetching node and edge properties for answers |
 | [`internal/engine/result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go) | Result cursors handed back to DAWGS |
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |

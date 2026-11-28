@@ -798,6 +798,15 @@ const (
 	// false serve, unlike every other decline reason here, which merely
 	// falls back to PostgreSQL.
 	reasonPanic = "panic"
+	// reasonNumberSpelling is TryCypher-only, under dialect.V1: the answer
+	// returns a node (alone or on a path) holding a number whose stored
+	// spelling is not the canonical rendering of its float64 -- 9007199254740993,
+	// 9223372036854775807, 1.0 -- so the replica, which keeps only the
+	// float64, cannot give it back as dawgs v1.0 does: an exact int64, or a
+	// float64 because of its spelling (errNumberSpelling, serve_cypher.go).
+	// Under dialect.Legacy PostgreSQL returns the float64 too, so this never
+	// fires there.
+	reasonNumberSpelling = "number_spelling"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -939,9 +948,11 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     inside Next(): a panic during materialization must be caught HERE,
 //     before TryCypher returns true, not later inside some caller's own
 //     Next() loop after TryCypher already committed to serving. Declines
-//     reasonPanic on failure; rows are already capped at maxCypherRows, so
+//     reasonPanic on a panic; rows are already capped at maxCypherRows, so
 //     materializing all of them upfront costs nothing eager evaluation
-//     wouldn't have cost lazily anyway.
+//     wouldn't have cost lazily anyway. Values are materialised under
+//     cfg.Dialect's rules, and under dialect.V1 a node to return that holds
+//     a number the replica cannot spell back declines reasonNumberSpelling.
 //
 // A successful serve logs cypherServedLogMessage at Debug.
 func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text string, params map[string]any) (graph.Result, bool) {
@@ -1029,9 +1040,9 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		}
 	}
 
-	result, ok := buildCypherRowsResult(snap, rs, projectionValueKinds(q), edgeProps)
-	if !ok {
-		e.decline(ctx, reasonPanic, nil)
+	result, err := buildCypherRowsResult(snap, rs, projectionValueKinds(q), edgeProps, e.cfg.Dialect)
+	if err != nil {
+		e.decline(ctx, cypherExecReason(err), err)
 		return nil, false
 	}
 

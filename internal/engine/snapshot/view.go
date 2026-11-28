@@ -1174,6 +1174,34 @@ func (v *View) PropNodeMap(n NodeID) map[string]any {
 	return v.base.Props.NodeMap(n)
 }
 
+// PropNodeMapExact is PropNodeMap for a caller that must reproduce a JSON
+// decoder other than encoding/json's default, one that types a number by
+// how it is spelled (the engine's dawgs v1.0 rules). Two things differ:
+//
+//   - A list or object value is handed to decodeJSON as the JSON text
+//     PostgreSQL rendered, which the store keeps verbatim, and decodeJSON's
+//     result is the value. raw aliases the store's arena: decodeJSON must
+//     neither keep nor modify it.
+//   - The bag is refused, ok false, when it holds a number whose stored
+//     spelling is not canonical (propKindNumberNonCanonical: 1.0, or
+//     9007199254740993, which its float64 cannot spell back). The store
+//     keeps only that number's float64, so no decoder can be shown what
+//     PostgreSQL holds. A decodeJSON error refuses the bag too.
+//
+// Null, booleans, strings and canonical numbers (as float64) are
+// PropNodeMap's. A delta-overridden node reads from its effective
+// NodeSegState exactly as PropNodeMap does, and a tombstoned node's bag is
+// empty.
+func (v *View) PropNodeMapExact(n NodeID, decodeJSON func(raw []byte) (any, error)) (map[string]any, bool) {
+	if st, ok := v.override(n); ok {
+		if st.Tombstoned {
+			return map[string]any{}, true
+		}
+		return st.propMapExact(decodeJSON)
+	}
+	return v.base.Props.nodeMapExact(n, decodeJSON)
+}
+
 // NodeByObjectID returns one node whose objectid property has the exact
 // string value objectID, and whether any match was found -- see
 // PropStore.NodeByObjectID. Delegates to NodesByObjectID's overlay-aware

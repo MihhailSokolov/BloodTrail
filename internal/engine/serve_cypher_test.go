@@ -16,6 +16,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
@@ -510,7 +511,10 @@ func TestServedTextColumnsAreNotDecoded(t *testing.T) {
 				t.Fatalf("Execute: %v", err)
 			}
 
-			result := newCypherRowsResult(view, rs, projectionValueKinds(q), nil)
+			result, err := newCypherRowsResult(view, rs, projectionValueKinds(q), nil, graphtest.TestDialect())
+			if err != nil {
+				t.Fatalf("newCypherRowsResult: %v", err)
+			}
 			var (
 				got     []any
 				gotRows []string
@@ -645,7 +649,10 @@ func TestProjectionValueKindsKeysOrder(t *testing.T) {
 	)
 	q := planAndExec(t, snap, `MATCH (n) RETURN n.name, n.age, n`)
 
-	result := newCypherRowsResult(snapshot.NewView(snap), q.rs, projectionValueKinds(q.query), nil)
+	result, err := newCypherRowsResult(snapshot.NewView(snap), q.rs, projectionValueKinds(q.query), nil, graphtest.TestDialect())
+	if err != nil {
+		t.Fatalf("newCypherRowsResult: %v", err)
+	}
 	if got := result.Keys(); got != nil {
 		t.Fatalf("Keys() before the first Next() = %v, want nil (pg driver populates keys in Next)", got)
 	}
@@ -704,10 +711,13 @@ func TestCypherRowsResultMapperDeclinesForeignTargets(t *testing.T) {
 	view := snapshot.NewView(snap)
 	node := materializeNode(view, 0)
 
-	result := newCypherRowsResult(view, &interpret.ResultSet{
+	result, err := newCypherRowsResult(view, &interpret.ResultSet{
 		Keys: []string{"n"},
 		Rows: [][]interpret.OutVal{{{Kind: interpret.OutNode, Node: 0}}},
-	}, []valueKind{valueDefault}, nil)
+	}, []valueKind{valueDefault}, nil, graphtest.TestDialect())
+	if err != nil {
+		t.Fatalf("newCypherRowsResult: %v", err)
+	}
 
 	if !result.Next() {
 		t.Fatalf("Next() = false, want true")
@@ -746,39 +756,32 @@ func TestCypherRowsResultMapperDeclinesForeignTargets(t *testing.T) {
 // pathComposite.TryMap for a *graph.Path target, and that accepts a map
 // whose "nodes"/"edges" keys (if present) are empty lists -- so
 // ops.FetchByQuery files a plain object column under Paths, not Literals --
-// while a non-list value, or a list of composites (which needs integer ids
-// no decoded JSON number can supply), is left as a literal. Every value is
-// run through both mappers for the three targets FetchByQuery tries.
+// while a non-list value, or a list of composites, is left as a literal.
+// Under Legacy a composite needs integer ids no decoded JSON number can
+// supply. Under V1 a decoded integer is an int64, so a node composite with
+// an empty kind_ids list maps (into *graph.Node, and as a path's node); the
+// int64 corpus runs only there, where the served mapper can meet it. Every
+// value is run through both mappers for the three targets FetchByQuery
+// tries.
 func TestCypherRowsResultMapperMapsJSONObjectsLikeDawgs(t *testing.T) {
-	dawgsMapper := pg.NewValueMapper(context.Background(), nil)
-	servedMapper := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil).Mapper()
+	dawgsMapper := pg.NewValueMapper(context.Background(), emptyKindsMapper{})
+	served, err := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil, graphtest.TestDialect())
+	if err != nil {
+		t.Fatalf("newCypherRowsResult: %v", err)
+	}
+	servedMapper := served.Mapper()
 
-	nodeComposite := map[string]any{"id": float64(1), "kind_ids": []any{}, "properties": map[string]any{}}
-	edgeComposite := map[string]any{"id": float64(1), "start_id": float64(1), "end_id": float64(2), "kind_id": float64(1), "properties": map[string]any{}}
-
-	values := []any{
-		map[string]any{},
-		map[string]any{"a": float64(1)},
-		map[string]any{"nodes": []any{}},
-		map[string]any{"edges": []any{}},
-		map[string]any{"nodes": []any{}, "edges": []any{}},
-		map[string]any{"nodes": []any{}, "edges": []any{}, "extra": "x"},
-		map[string]any{"nodes": "x"},
-		map[string]any{"nodes": nil},
-		map[string]any{"nodes": map[string]any{}},
-		map[string]any{"nodes": []any{}, "edges": "x"},
-		map[string]any{"nodes": []any{float64(1)}},
-		map[string]any{"nodes": []any{nodeComposite}},
-		map[string]any{"edges": []any{edgeComposite}},
-		map[string]any{"nodes": []any{}, "edges": []any{edgeComposite}},
-		nodeComposite,
-		edgeComposite,
-		[]any{},
-		[]any{map[string]any{}},
-		"text",
-		float64(1),
-		true,
-		nil,
+	values := jsonObjectMapperCorpus(float64(1), float64(2))
+	if graphtest.TestDialect() == dialect.V1 {
+		values = append(values, jsonObjectMapperCorpus(int64(1), int64(2))...)
+		values = append(values,
+			map[string]any{"id": int64(3), "kind_ids": []any{}, "properties": map[string]any{"a": int64(1), "l": []any{1.5}}, "extra": "x"},
+			map[string]any{"id": int64(3), "kind_ids": []any{int64(1)}, "properties": map[string]any{}},
+			map[string]any{"id": int64(3), "kind_ids": []any{}, "properties": nil},
+			map[string]any{"id": int64(3), "kind_ids": nil, "properties": map[string]any{}},
+			map[string]any{"nodes": []any{map[string]any{"id": int64(3), "kind_ids": []any{}, "properties": map[string]any{}}, float64(1)}},
+			map[string]any{"nodes": []any{map[string]any{"id": int64(3), "kind_ids": []any{}, "properties": map[string]any{}}}, "edges": nil},
+		)
 	}
 
 	targets := []struct {
@@ -791,8 +794,8 @@ func TestCypherRowsResultMapperMapsJSONObjectsLikeDawgs(t *testing.T) {
 	}
 
 	// mapWith reports the mapper's verdict and the populated target. dawgs'
-	// mapper reaches for its kind mapper (nil here) only when it accepts a
-	// node or edge composite; turn that panic into a reported difference.
+	// mapper reaches for its kind mapper only when it accepts a node or edge
+	// composite; a panic either mapper raises is a reported difference.
 	mapWith := func(mapper graph.ValueMapper, value any, target any) (mapped bool, panicked any) {
 		defer func() { panicked = recover() }()
 		return mapper.Map(value, target), nil
@@ -818,8 +821,77 @@ func TestCypherRowsResultMapperMapsJSONObjectsLikeDawgs(t *testing.T) {
 	}
 }
 
+// jsonObjectMapperCorpus is TestCypherRowsResultMapperMapsJSONObjectsLikeDawgs'
+// values, with one and two standing in for the numbers 1 and 2: float64s, as
+// every dialect decodes a decimal spelling (and Legacy any spelling), or
+// int64s, as V1 decodes an integer spelling.
+func jsonObjectMapperCorpus(one, two any) []any {
+	nodeComposite := map[string]any{"id": one, "kind_ids": []any{}, "properties": map[string]any{}}
+	edgeComposite := map[string]any{"id": one, "start_id": one, "end_id": two, "kind_id": one, "properties": map[string]any{}}
+
+	return []any{
+		map[string]any{},
+		map[string]any{"a": one},
+		map[string]any{"nodes": []any{}},
+		map[string]any{"edges": []any{}},
+		map[string]any{"nodes": []any{}, "edges": []any{}},
+		map[string]any{"nodes": []any{}, "edges": []any{}, "extra": "x"},
+		map[string]any{"nodes": "x"},
+		map[string]any{"nodes": nil},
+		map[string]any{"nodes": map[string]any{}},
+		map[string]any{"nodes": []any{}, "edges": "x"},
+		map[string]any{"nodes": []any{one}},
+		map[string]any{"nodes": []any{nodeComposite}},
+		map[string]any{"edges": []any{edgeComposite}},
+		map[string]any{"nodes": []any{}, "edges": []any{edgeComposite}},
+		nodeComposite,
+		edgeComposite,
+		[]any{},
+		[]any{map[string]any{}},
+		"text",
+		one,
+		true,
+		nil,
+	}
+}
+
+// emptyKindsMapper is a pg.KindMapper that knows no kinds. MapKindIDs answers
+// an empty list as dawgs' own kind mappers do, with an empty graph.Kinds, and
+// fails on any id; an empty list is all a node composite decoded from JSON
+// can ask for, since its kind_ids must be int16s and no decoded JSON number
+// is one.
+type emptyKindsMapper struct{}
+
+var errNoKinds = errors.New("emptyKindsMapper: no kinds")
+
+func (emptyKindsMapper) MapKindID(context.Context, int16) (graph.Kind, error) {
+	return nil, errNoKinds
+}
+
+func (emptyKindsMapper) MapKindIDs(_ context.Context, ids []int16) (graph.Kinds, error) {
+	if len(ids) > 0 {
+		return nil, errNoKinds
+	}
+	return make(graph.Kinds, 0), nil
+}
+
+func (emptyKindsMapper) MapKind(context.Context, graph.Kind) (int16, error) {
+	return 0, errNoKinds
+}
+
+func (emptyKindsMapper) MapKinds(context.Context, graph.Kinds) ([]int16, error) {
+	return nil, errNoKinds
+}
+
+func (emptyKindsMapper) AssertKinds(context.Context, graph.Kinds) ([]int16, error) {
+	return nil, errNoKinds
+}
+
 func TestCypherRowsResultErrorAndClose(t *testing.T) {
-	result := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil)
+	result, err := newCypherRowsResult(nil, &interpret.ResultSet{}, nil, nil, graphtest.TestDialect())
+	if err != nil {
+		t.Fatalf("newCypherRowsResult: %v", err)
+	}
 	if err := result.Error(); err != nil {
 		t.Fatalf("Error() = %v, want nil", err)
 	}
@@ -883,11 +955,16 @@ func TestBuildCypherRowsResultRecoversPanic(t *testing.T) {
 		},
 	}
 
-	result, ok := buildCypherRowsResult(snapshot.NewView(snap), rs, []valueKind{valueDefault}, nil)
-	if ok {
-		t.Fatalf("buildCypherRowsResult: ok = true, want false (poison NodeID should panic and be recovered)")
-	}
-	if result != nil {
-		t.Fatalf("buildCypherRowsResult: result = %v, want nil", result)
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		result, err := buildCypherRowsResult(snapshot.NewView(snap), rs, []valueKind{valueDefault}, nil, d)
+		if !errors.Is(err, errCypherPanic) {
+			t.Fatalf("buildCypherRowsResult(%s): err = %v, want errCypherPanic (poison NodeID should panic and be recovered)", d, err)
+		}
+		if got := cypherExecReason(err); got != reasonPanic {
+			t.Fatalf("cypherExecReason(err) = %q, want %q", got, reasonPanic)
+		}
+		if result != nil {
+			t.Fatalf("buildCypherRowsResult(%s): result = %v, want nil", d, result)
+		}
 	}
 }
