@@ -136,7 +136,7 @@ func TestReadBack(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	e := New(pgDriver, pool, Config{})
+	e := New(pgDriver, pool, Config{Dialect: graphtest.TestDialect()})
 	if err := e.RebuildNow(ctx, "test"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}

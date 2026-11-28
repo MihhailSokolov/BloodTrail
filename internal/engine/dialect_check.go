@@ -4,9 +4,9 @@
 // (package dialect) picks the rule set from the linked dawgs version's name;
 // these probes look at the behaviour itself, through PostgreSQL and dawgs'
 // own translator, and report every place it disagrees with the dialect the
-// table picked. The boot load runs it before its first load (runBootLoad)
-// and turns the engine off for good on any disagreement (rejectDialect), so
-// a wrong table entry costs speed, never a wrong answer.
+// table picked. Every load runs it first, once (confirmDialect), and any
+// disagreement turns the engine off for good (rejectDialect), so a wrong
+// table entry costs speed, never a wrong answer.
 
 package engine
 
@@ -97,25 +97,92 @@ func CheckDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) (
 	return mismatches
 }
 
-// errDialectRejected is rebuildOnce's refusal once the self-check has
-// rejected the dialect.
-var errDialectRejected = errors.New("engine: the dawgs dialect failed the startup self-check")
+// The values of Engine.dialectState.
+const (
+	dialectPending int32 = iota
+	dialectConfirmed
+	dialectRejected
+)
 
-// dialectOff reports whether the startup self-check rejected cfg.Dialect
-// (Engine.dialectRejected).
-func (e *Engine) dialectOff() bool {
-	return e.dialectRejected.Load()
+var (
+	// errDialectRejected is a load's refusal once the self-check has
+	// rejected the dialect.
+	errDialectRejected = errors.New("engine: the dawgs dialect failed the startup self-check")
+	// errDialectUnconfirmed is a load's refusal while the self-check has no
+	// verdict yet: the default graph has not resolved, or the check was
+	// cancelled.
+	errDialectUnconfirmed = errors.New("engine: the dawgs dialect is not confirmed yet")
+)
+
+// confirmDialect reports whether cfg.Dialect is confirmed, running the
+// startup self-check if nothing has decided it yet. The verdict is decided
+// once (Engine.dialectState):
+//   - an Unknown dialect has nothing to confirm and is rejected without
+//     probing or logging: Open has already said so when the engine is on;
+//   - while the default graph is unresolved there is no verdict: dawgs v1.0
+//     cannot run the value probes before its schema exists, and the default
+//     graph resolving is the sign that it does (runBootLoad's doc);
+//   - otherwise CheckDialect runs. No mismatch confirms; a mismatch, a probe
+//     that could not run included, rejects (rejectDialect) -- unless ctx was
+//     cancelled, in which case the check decided nothing and a later load
+//     runs it again.
+func (e *Engine) confirmDialect(ctx context.Context) bool {
+	if state := e.dialectState.Load(); state != dialectPending {
+		return state == dialectConfirmed
+	}
+	e.dialectMu.Lock()
+	defer e.dialectMu.Unlock()
+	if state := e.dialectState.Load(); state != dialectPending {
+		return state == dialectConfirmed
+	}
+
+	if e.cfg.Dialect == dialect.Unknown {
+		e.rejectDialect(ctx, nil)
+		return false
+	}
+	if !e.defaultGraphResolved() {
+		return false
+	}
+	mismatches := CheckDialect(ctx, e.pgDriver, e.cfg.Dialect)
+	switch {
+	case len(mismatches) == 0:
+		e.dialectState.Store(dialectConfirmed)
+		return true
+	case ctx.Err() != nil:
+		return false
+	default:
+		e.rejectDialect(ctx, mismatches)
+		return false
+	}
 }
 
-// rejectDialect turns the engine off for good after the self-check found
-// mismatches: it logs them at Error, sets dialectRejected, exactly once, and
-// releases whatever the boot gap buffer holds, since no load will ever
-// consume it.
+// dialectRefusal is the error a load returns when confirmDialect says no.
+func (e *Engine) dialectRefusal() error {
+	if e.dialectOff() {
+		return errDialectRejected
+	}
+	return errDialectUnconfirmed
+}
+
+// dialectOff reports whether the self-check rejected cfg.Dialect
+// (Engine.dialectState).
+func (e *Engine) dialectOff() bool {
+	return e.dialectState.Load() == dialectRejected
+}
+
+// rejectDialect turns the engine off for good: it moves dialectState from
+// pending to rejected, once, and releases whatever the boot gap buffer
+// holds, since no load will ever consume it. The first rejection carrying
+// mismatches logs them at Error; confirmDialect's rejection of an Unknown
+// dialect carries none and logs nothing.
 func (e *Engine) rejectDialect(ctx context.Context, mismatches []string) {
-	if !e.dialectRejected.CompareAndSwap(false, true) {
+	if !e.dialectState.CompareAndSwap(dialectPending, dialectRejected) {
 		return
 	}
 	e.bootGap.deactivate()
+	if len(mismatches) == 0 {
+		return
+	}
 	version, _ := dialect.LinkedDawgsVersion()
 	e.cfg.Log.ErrorContext(ctx, "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled",
 		slog.String("dawgs", version),

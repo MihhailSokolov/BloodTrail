@@ -173,6 +173,7 @@ func TestRebuildPanicEntersFallback(t *testing.T) {
 	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(logs)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
+	markDialectConfirmed(e)
 	if _, serving := e.serveState(); !serving {
 		t.Fatal("fixture engine is not serving (fixture assumption)")
 	}

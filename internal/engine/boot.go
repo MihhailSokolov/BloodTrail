@@ -32,11 +32,14 @@ import (
 // its own literal by the same "manual" convention.
 const triggerStartup = "startup"
 
-// Start launches the engine's boot-load goroutine, which loads the first
+// Start launches the engine's boot-load goroutine, which confirms the dawgs
+// dialect (confirmDialect, the startup self-check) and then loads the first
 // snapshot from PostgreSQL so the engine can begin serving without waiting
-// on any external signal. A no-op when !cfg.Enabled: a disabled engine never
-// serves, so there is nothing worth loading, and Stop is then also
-// effectively a no-op (nothing was started for it to quiesce).
+// on any external signal. A rejected dialect ends the goroutine before
+// anything is loaded and turns the engine off for good. A no-op when
+// !cfg.Enabled: a disabled engine never serves, so there is nothing worth
+// loading, and Stop is then also effectively a no-op (nothing was started
+// for it to quiesce).
 //
 // This replaces the retired poller, whose job was to keep rebuilding a
 // snapshot that could fall behind PostgreSQL as writes landed. Write-through
@@ -201,9 +204,12 @@ func (e *Engine) CloseWritePool() {
 
 // runBootLoad is the boot-load goroutine body launched by Start, once
 // Start's own claimRebuildLoop call has won the single rebuild-loop gate
-// (fallbackRebuilding): it makes one attempt to load a local snapshot file
-// (tryLoadSnapshotFile) and otherwise keeps calling rebuildOnce, labeled
-// triggerStartup, until one is actually adopted, then hands off to
+// (fallbackRebuilding): once the default graph has resolved it runs the
+// startup self-check (confirmDialect), ending the loop -- claim released,
+// nothing loaded -- on a rejected dialect or a Stop during the check; then
+// it makes one attempt to load a local snapshot file (tryLoadSnapshotFile)
+// and otherwise keeps calling rebuildOnce, labeled triggerStartup, until one
+// is actually adopted, then hands off to
 // finishFallbackRebuild exactly as runFallbackRebuild's own adopted exit
 // does -- both loops share that flag now, so the same race
 // finishFallbackRebuild closes for fallback recovery (a fresh write tripping
@@ -291,7 +297,6 @@ func (e *Engine) CloseWritePool() {
 func (e *Engine) runBootLoad(ctx context.Context) {
 	backoff := fallbackRetryInterval
 	fileTried := false
-	dialectChecked := false
 
 	for {
 		if ctx.Err() != nil || e.bgCtx.Err() != nil {
@@ -324,25 +329,14 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 			continue
 		}
 
-		// The startup self-check runs once, here: after the default graph
-		// has resolved, so the caller has created dawgs' schema (dawgs v1.0's
-		// tx.Raw first loads the kind table, the probes' included), and
-		// before either load. A rejected dialect turns the engine off for
-		// good (rejectDialect) and ends the loop without loading anything; a
-		// probe that cannot run counts as a rejection and is not retried. A
-		// Stop during the check is a shutdown, not a verdict.
-		if !dialectChecked {
-			dialectChecked = true
-			mismatches := CheckDialect(e.bgCtx, e.pgDriver, e.cfg.Dialect)
-			if ctx.Err() != nil || e.bgCtx.Err() != nil {
-				e.fallbackRebuilding.Store(false)
-				return
-			}
-			if len(mismatches) > 0 {
-				e.rejectDialect(e.bgCtx, mismatches)
-				e.fallbackRebuilding.Store(false)
-				return
-			}
+		// The startup self-check, now that the default graph has resolved
+		// and before either load (confirmDialect; both loads would run it
+		// too). false is a rejected dialect, which never loads, or a Stop
+		// during the check, which leaves it pending for whatever loads next:
+		// either way this loop is done.
+		if !e.confirmDialect(e.bgCtx) {
+			e.fallbackRebuilding.Store(false)
+			return
 		}
 
 		if !fileTried {
@@ -582,6 +576,10 @@ func (e *Engine) sweepStaleSnapshotTempFiles() {
 func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 	path, ok := e.snapshotFilePath()
 	if !ok {
+		return false
+	}
+	// No snapshot is published unless the dialect is confirmed (dialectState).
+	if !e.confirmDialect(ctx) {
 		return false
 	}
 

@@ -199,8 +199,8 @@ func buildLogger(settings Settings, base slog.Handler) *slog.Logger {
 // off -- delegate mode, exactly as BLOODTRAIL_ENGINE=off: no replica is
 // loaded and every call goes to PostgreSQL -- and with the engine configured
 // on, Open logs that at Error, naming the version. A known version is
-// confirmed later, by the engine's boot load: it runs the startup self-check
-// (engine.CheckDialect) once dawgs' schema exists, before its first load, and
+// confirmed later by the engine itself, which runs the startup self-check
+// (engine.CheckDialect) once dawgs' schema exists and before its first load;
 // a mismatch turns the engine off for good.
 func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	settings, err := SettingsFromEnv(os.LookupEnv)

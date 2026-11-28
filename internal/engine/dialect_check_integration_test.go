@@ -6,11 +6,15 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
@@ -145,5 +149,156 @@ func TestDialectValueProbesSeeTheCypherDecodePath(t *testing.T) {
 	if !reflect.DeepEqual(cypherInteger, integer) || !reflect.DeepEqual(cypherText, text) {
 		t.Fatalf("cypher read = (%T %v, %T %v), want the probe's (%T %v, %T %v)",
 			cypherInteger, cypherInteger, cypherText, cypherText, integer, integer, text, text)
+	}
+}
+
+// dialectMismatchMessage is the Error rejectDialect logs.
+const dialectMismatchMessage = "bloodtrail: dawgs behaviour does not match the expected rules, engine disabled"
+
+// newDialectCheckEngine builds an engine with dialect d over pgDriver and pool, logging at Debug
+// into the returned buffer.
+func newDialectCheckEngine(pgDriver *pg.Driver, pool *pgxpool.Pool, d dialect.Dialect, dir string) (*Engine, *lockedBuffer) {
+	buf := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return New(pgDriver, pool, Config{Enabled: true, Dialect: d, SnapshotDir: dir, Log: logger}), buf
+}
+
+// TestBootLoadRejectsTheDialectWhenAProbeErrors: once the default graph exists, a probe that
+// cannot run is a verdict, not a reason to wait. The boot load rejects the dialect, logs it once,
+// and stops: no load, no retry, and the rebuild-loop claim is released.
+func TestBootLoadRejectsTheDialectWhenAProbeErrors(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	graphtest.OpenPG(t, dsn)
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	pool, err := pg.NewPool(cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	pgDriver := pg.NewDriver(size.Gibibyte, pool)
+	if err := pgDriver.SetDefaultGraph(ctx, graph.Graph{Name: graphtest.GraphName}); err != nil {
+		t.Fatalf("set default graph: %v", err)
+	}
+	// The driver keeps its resolved default graph; every statement now fails.
+	pool.Close()
+
+	eng, buf := newDialectCheckEngine(pgDriver, pool, graphtest.TestDialect(), "")
+	eng.Start(ctx)
+	defer stopEngineAndCloseWritePool(eng)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !eng.dialectOff() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the dialect was not rejected within 10s\nlog:\n%s", buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Ten of the boot load's shortest retry intervals: a retry would have shown by now.
+	time.Sleep(10 * fallbackRetryInterval)
+
+	logged := buf.String()
+	if n := strings.Count(logged, dialectMismatchMessage); n != 1 || !strings.Contains(logged, "observed an error (") {
+		t.Fatalf("want exactly one rejection naming the probe error, got %d:\n%s", n, logged)
+	}
+	if strings.Contains(logged, "boot load failed") || eng.RebuildCount() != 0 {
+		t.Fatalf("the boot load went on to load (RebuildCount %d):\n%s", eng.RebuildCount(), logged)
+	}
+	if eng.fallbackRebuilding.Load() {
+		t.Fatal("the boot load kept its claim on fallbackRebuilding after the rejection")
+	}
+	if view, _ := eng.Fresh(); view != nil {
+		t.Fatal("a replica was published after the rejection")
+	}
+}
+
+// TestRebuildNowRunsTheDialectCheck: confirmation belongs to the engine, not to the boot load. A
+// never-booted engine runs the self-check on its first RebuildNow, so a wrong dialect loads
+// nothing; the linked dialect, over the same database, loads.
+func TestRebuildNowRunsTheDialectCheck(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	linked := graphtest.TestDialect()
+	control, _ := newDialectCheckEngine(pgDriver, pool, linked, "")
+	defer stopEngineAndCloseWritePool(control)
+	if err := control.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("control RebuildNow under %s: %v", linked, err)
+	}
+	if control.dialectState.Load() != dialectConfirmed || control.RebuildCount() != 1 || control.snap.Load() == nil {
+		t.Fatalf("control: state %d, RebuildCount %d; want confirmed and one adopted load", control.dialectState.Load(), control.RebuildCount())
+	}
+
+	wrong := otherDialect(t, linked)
+	eng, buf := newDialectCheckEngine(pgDriver, pool, wrong, "")
+	defer stopEngineAndCloseWritePool(eng)
+	if err := eng.RebuildNow(ctx, "manual"); !errors.Is(err, errDialectRejected) {
+		t.Fatalf("RebuildNow under %s = %v, want errDialectRejected", wrong, err)
+	}
+	if eng.RebuildCount() != 0 || eng.snap.Load() != nil {
+		t.Fatalf("RebuildCount %d, snapshot %v after a rejected dialect; want 0, nil", eng.RebuildCount(), eng.snap.Load())
+	}
+	if logged := buf.String(); strings.Count(logged, dialectMismatchMessage) != 1 || strings.Count(logged, "observed") < 2 {
+		t.Fatalf("want one rejection with its mismatches:\n%s", logged)
+	}
+	if err := eng.RebuildNow(ctx, "manual"); !errors.Is(err, errDialectRejected) || strings.Count(buf.String(), dialectMismatchMessage) != 1 {
+		t.Fatalf("a second RebuildNow = %v and re-ran the check:\n%s", err, buf.String())
+	}
+}
+
+// TestSnapshotFileLoadRunsTheDialectCheck: the snapshot-file path is a load path too. A
+// never-booted engine with a wrong dialect refuses a good file without publishing it; an engine
+// with the linked dialect then adopts the same file.
+func TestSnapshotFileLoadRunsTheDialectCheck(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	dir := t.TempDir()
+	seedFileBootSnapshot(t, ctx, pgDriver, pool, dir)
+
+	wrong, buf := newDialectCheckEngine(pgDriver, pool, otherDialect(t, graphtest.TestDialect()), dir)
+	defer stopEngineAndCloseWritePool(wrong)
+	wrong.captureStartState(ctx)
+	if wrong.tryLoadSnapshotFile(ctx) || wrong.snap.Load() != nil {
+		t.Fatalf("a wrong dialect loaded the snapshot file:\n%s", buf.String())
+	}
+	if !wrong.dialectOff() || !strings.Contains(buf.String(), dialectMismatchMessage) {
+		t.Fatalf("the file load did not run the self-check:\n%s", buf.String())
+	}
+
+	linked, linkedLog := newDialectCheckEngine(pgDriver, pool, graphtest.TestDialect(), dir)
+	defer stopEngineAndCloseWritePool(linked)
+	linked.captureStartState(ctx)
+	if !linked.tryLoadSnapshotFile(ctx) {
+		t.Fatalf("the linked dialect did not adopt the file, so the refusal above shows nothing:\n%s", linkedLog.String())
+	}
+}
+
+// TestConfirmDialectCancelledLeavesItPending: a check cut short by its context decides nothing,
+// so the next load runs it again.
+func TestConfirmDialectCancelledLeavesItPending(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+
+	eng, buf := newDialectCheckEngine(pgDriver, pool, graphtest.TestDialect(), "")
+	defer stopEngineAndCloseWritePool(eng)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if eng.confirmDialect(cancelled) {
+		t.Fatal("confirmDialect confirmed with a cancelled context")
+	}
+	if state := eng.dialectState.Load(); state != dialectPending || strings.Contains(buf.String(), dialectMismatchMessage) {
+		t.Fatalf("state %d after a cancelled check, want pending with no rejection logged:\n%s", state, buf.String())
+	}
+	if !eng.confirmDialect(context.Background()) || eng.dialectState.Load() != dialectConfirmed {
+		t.Fatalf("the next check did not confirm the linked dialect (state %d):\n%s", eng.dialectState.Load(), buf.String())
 	}
 }

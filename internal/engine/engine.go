@@ -104,14 +104,27 @@ type Engine struct {
 	// actually doing so only by having no snapshot yet.
 	state atomic.Int32
 
-	// dialectRejected is set, once, when the startup self-check (CheckDialect,
-	// which runBootLoad runs before the first load) finds the linked dawgs
-	// behaving unlike cfg.Dialect. From then on the engine is in delegate
-	// mode for good: it never loads, every serving entry point declines with
-	// reasonDialect, and Apply and the rebuild paths do nothing, as when
-	// !cfg.Enabled. cfg.Dialect keeps its configured value; this only adds
-	// "off". Read it through dialectOff.
-	dialectRejected atomic.Bool
+	// dialectState is the startup self-check's verdict on cfg.Dialect:
+	// dialectPending until confirmDialect decides it, then dialectConfirmed
+	// or dialectRejected for the rest of the engine's life.
+	//
+	// Invariant: no snapshot is published unless the dialect is confirmed.
+	// Both load paths, rebuildOnce and tryLoadSnapshotFile, call
+	// confirmDialect before they load, whoever calls them (the boot load, the
+	// fallback recovery, RebuildNow); every other publication (Apply,
+	// compaction) derives from a View one of them published.
+	//
+	// A rejected dialect also puts the engine in delegate mode for good:
+	// every serving entry point declines with reasonDialect, and Apply and
+	// the rebuild paths do nothing, as when !cfg.Enabled. cfg.Dialect keeps
+	// its configured value; the state only adds "off". Read it through
+	// confirmDialect and dialectOff.
+	dialectState atomic.Int32
+
+	// dialectMu runs confirmDialect's check one caller at a time: whoever
+	// finds the state pending probes under it, and a concurrent caller waits
+	// for that verdict instead of probing again.
+	dialectMu sync.Mutex
 
 	// applyMu serializes Apply calls with each other and with a rebuild's
 	// own publish step (adoptRebuiltView), so that two writes can never
@@ -506,9 +519,10 @@ func (e *Engine) RebuildNow(ctx context.Context, trigger string) error {
 // covered where they run instead, and arrive here as this load's error
 // (goRecovered, load.go).
 func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool, err error) {
-	// A rejected dialect never loads (dialectRejected), whoever asks.
-	if e.dialectOff() {
-		return false, errDialectRejected
+	// No snapshot is published unless the dialect is confirmed
+	// (dialectState): this runs the self-check if no load has yet.
+	if !e.confirmDialect(ctx) {
+		return false, e.dialectRefusal()
 	}
 	defer e.recoverRebuildPanic(ctx, trigger, &adopted, &err)
 	// Cleared per attempt, exactly as overBudget is, so both describe only

@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -779,11 +780,21 @@ func (e *Engine) claimRebuildLoop() bool {
 	if !e.cfg.Enabled || e.dialectOff() {
 		return false
 	}
-	won := e.fallbackRebuilding.CompareAndSwap(false, true)
-	if won {
-		e.rebuildLoopStarts.Add(1)
+	if !e.fallbackRebuilding.CompareAndSwap(false, true) {
+		return false
 	}
-	return won
+	// A rejection can land between the check above and the CAS -- a loop
+	// that rejects holds this claim and releases it only after the state is
+	// rejected -- so a win re-checks and gives the claim back rather than
+	// start a loop that could only fail. A rejection after this point is the
+	// started loop's to notice: runFallbackRebuild stops on
+	// errDialectRejected.
+	if e.dialectOff() {
+		e.fallbackRebuilding.Store(false)
+		return false
+	}
+	e.rebuildLoopStarts.Add(1)
+	return true
 }
 
 // runFallbackRebuild rebuilds the snapshot until one is actually adopted,
@@ -836,6 +847,11 @@ func (e *Engine) runFallbackRebuild() {
 
 		adopted, err := e.rebuildOnce(e.bgCtx, triggerFallback)
 		switch {
+		case errors.Is(err, errDialectRejected):
+			// A rejected dialect never loads (dialectState): every retry
+			// would fail the same way.
+			e.fallbackRebuilding.Store(false)
+			return
 		case err != nil:
 			e.cfg.Log.WarnContext(e.bgCtx, "bloodtrail: fallback rebuild failed", slog.Any("error", err))
 		case adopted:

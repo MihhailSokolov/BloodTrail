@@ -60,6 +60,7 @@ func TestADeterministicRebuildPanicLeavesTheFastRetrySchedule(t *testing.T) {
 	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(counter)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
+	markDialectConfirmed(e)
 
 	// The first panic enters fallback and starts the recovery loop, whose
 	// own attempts panic the same way.
@@ -104,6 +105,7 @@ func TestARecoveredLoadPanicAlsoLeavesTheFastRetrySchedule(t *testing.T) {
 	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(counter)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
+	markDialectConfirmed(e)
 
 	e.startFallbackRebuild()
 

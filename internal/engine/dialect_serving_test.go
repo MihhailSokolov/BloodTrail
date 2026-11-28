@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/util/size"
@@ -34,6 +35,13 @@ func newDialectServingEngine(t *testing.T, d dialect.Dialect) (*Engine, *strings
 	e.mapKindNames = fakeResolver(t, relSpecKindNames())
 	e.snap.Store(snapshot.NewView(buildRelSpecSnapshot(t)))
 	return e, logs
+}
+
+// markDialectConfirmed records a confirmed dialect on e, for a test about loading that runs with
+// a stubbed loader and no PostgreSQL for the self-check to probe. Such a test already stores a
+// replica directly, which in production only a confirmed dialect can publish (dialectState).
+func markDialectConfirmed(e *Engine) {
+	e.dialectState.Store(dialectConfirmed)
 }
 
 // requireDialectDecline fails t unless logs' only decline names reasonDialect.
@@ -160,5 +168,47 @@ func TestRejectedDialectTurnsTheEngineOff(t *testing.T) {
 			}
 			requireDialectDecline(t, logs.String())
 		})
+	}
+}
+
+// TestRejectedDialectStopsTheFallbackLoop: a fallback recovery loop that finds the dialect
+// rejected stops and releases its claim, instead of retrying a load that can only be refused.
+func TestRejectedDialectStopsTheFallbackLoop(t *testing.T) {
+	e, logs := rejectedDialectEngine(t)
+	t.Cleanup(e.Stop)
+	e.fallbackRebuilding.Store(true)
+
+	done := make(chan struct{})
+	go func() {
+		e.runFallbackRebuild()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runFallbackRebuild still running 5s after the dialect was rejected")
+	}
+	if e.fallbackRebuilding.Load() {
+		t.Fatal("the stopped loop kept its claim on fallbackRebuilding")
+	}
+	if strings.Contains(logs.String(), "fallback rebuild failed") || e.RebuildCount() != 0 {
+		t.Fatalf("the loop tried to load (RebuildCount %d):\n%s", e.RebuildCount(), logs.String())
+	}
+}
+
+// TestUnknownDialectIsRejectedWithoutProbing: an Unknown dialect has nothing to confirm. The first
+// load decides it rejected, without probing (the bare driver here could not answer) and without
+// logging, and the load is refused.
+func TestUnknownDialectIsRejectedWithoutProbing(t *testing.T) {
+	e, logs := newDialectServingEngine(t, dialect.Unknown)
+	logs.Reset()
+	if err := e.RebuildNow(context.Background(), "manual"); !errors.Is(err, errDialectRejected) {
+		t.Fatalf("RebuildNow() = %v, want errDialectRejected", err)
+	}
+	if !e.dialectOff() || e.RebuildCount() != 0 {
+		t.Fatalf("dialectOff() = %v, RebuildCount() = %d; want true, 0", e.dialectOff(), e.RebuildCount())
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("the rejection of an Unknown dialect logged:\n%s", logs.String())
 	}
 }
