@@ -118,6 +118,11 @@ func init() {
 	dawgs.Register(DriverName, Open)
 }
 
+// linkedDialect is dialect.Linked, called through a variable so a test can
+// stand in a dawgs version the table does not know. Production code never
+// reassigns it.
+var linkedDialect = dialect.Linked
+
 // debugOverrideHandler lets an explicitly-set BLOODTRAIL_LOG_LEVEL force
 // additional log levels through slog.Default()'s existing handler without
 // narrowing it: Enabled reports true whenever either the wrapped handler
@@ -190,9 +195,10 @@ func buildLogger(settings Settings, base slog.Handler) *slog.Logger {
 // dawgs.Config BloodHound builds for the PostgreSQL driver, pool included.
 //
 // The engine answers with the rules of the dawgs version this binary links
-// (dialect.Linked). A version missing from the dialect table leaves the engine
-// declining every query (reason "dialect"), and with the engine on, Open logs
-// that at Error, naming the version.
+// (dialect.Linked). A version missing from the dialect table turns the engine
+// off -- delegate mode, exactly as BLOODTRAIL_ENGINE=off: no replica is
+// loaded and every call goes to PostgreSQL -- and with the engine configured
+// on, Open logs that at Error, naming the version.
 func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	settings, err := SettingsFromEnv(os.LookupEnv)
 	if err != nil {
@@ -216,17 +222,23 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 
 	logger := buildLogger(settings, slog.Default().Handler())
 
-	linked := dialect.Linked()
-	if settings.Engine && linked == dialect.Unknown {
+	rules := linkedDialect()
+	if settings.Engine && rules == dialect.Unknown {
 		version, _ := dialect.LinkedDawgsVersion()
 		logger.ErrorContext(ctx, "bloodtrail: dawgs version not recognised, engine disabled",
 			slog.String("dawgs", version),
 		)
 	}
 
+	// Every way rules can end up Unknown disables the engine here, in one
+	// place: an engine that cannot say whose answers it reproduces has no use
+	// for a replica. The serving paths' own Unknown checks (reason "dialect")
+	// stay behind this as a second line.
+	enabled := settings.Engine && rules != dialect.Unknown
+
 	eng := engine.New(pgDriver, cfg.Pool, engine.Config{
-		Enabled:        settings.Engine,
-		Dialect:        linked,
+		Enabled:        enabled,
+		Dialect:        rules,
 		MemoryLimit:    settings.MemoryLimit,
 		SnapshotDir:    settings.SnapshotDir,
 		CompactEntries: settings.CompactEntries,
@@ -240,7 +252,7 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	eng.Start(context.Background())
 
 	mode := "delegate"
-	if settings.Engine {
+	if enabled {
 		mode = "engine"
 	}
 
@@ -248,7 +260,7 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 		slog.String("version", Version),
 		slog.String("mode", mode),
 		slog.String("backend", pg.DriverName),
-		slog.Bool("engine", settings.Engine),
+		slog.Bool("engine", enabled),
 	)
 
 	return &Driver{Driver: pgDriver, settings: settings, engine: eng}, nil

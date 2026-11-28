@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build integration
+
+package bloodtrail
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/specterops/dawgs"
+	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
+)
+
+// dialectLogBuffer is a bytes.Buffer safe for the engine's goroutines and the test to share.
+type dialectLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *dialectLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *dialectLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestOpenWithUnknownDialectNeverLoadsTheReplica: a dawgs version the dialect table does not know
+// turns the engine off, as BLOODTRAIL_ENGINE=off does. No load ever runs, no replica is built, a
+// write is not applied to one, and a read goes to PostgreSQL. A driver opened with the linked
+// dialect over the same data loads its replica first, which is what makes the zeros mean
+// something.
+func TestOpenWithUnknownDialectNeverLoadsTheReplica(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	logs := &dialectLogBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	open := func(t *testing.T) *Driver {
+		t.Helper()
+		db, err := dawgs.Open(ctx, DriverName, dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool})
+		if err != nil {
+			t.Fatalf("open bloodtrail: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close(ctx) })
+		if err := db.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
+			t.Fatalf("assert schema: %v", err)
+		}
+		return db.(*Driver)
+	}
+
+	// Control: the linked dialect boots a replica.
+	started := time.Now()
+	control := open(t)
+	for {
+		if _, serving := control.engine.Fresh(); serving && control.engine.RebuildCount() > 0 {
+			break
+		}
+		if time.Since(started) > 10*time.Second {
+			t.Fatal("control: the linked dialect did not load a replica within 10s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bootTime := time.Since(started)
+
+	orig := linkedDialect
+	t.Cleanup(func() { linkedDialect = orig })
+	linkedDialect = func() dialect.Dialect { return dialect.Unknown }
+
+	d := open(t)
+	if !strings.Contains(logs.String(), "bloodtrail: dawgs version not recognised, engine disabled") {
+		t.Fatalf("no error log for the unrecognised dawgs version:\n%s", logs.String())
+	}
+
+	kind := graph.StringKind("UnknownDialectNode")
+	if err := d.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		_, err := tx.CreateNode(graph.NewProperties(), kind)
+		return err
+	}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	// An enabled engine would have loaded by now: give it four times what the control needed.
+	time.Sleep(4*bootTime + 100*time.Millisecond)
+	if got := d.engine.RebuildCount(); got != 0 {
+		t.Fatalf("RebuildCount = %d under the Unknown dialect, want 0", got)
+	}
+	if view, serving := d.engine.Fresh(); view != nil || serving {
+		t.Fatalf("Fresh() = (%v, %v) under the Unknown dialect, want (nil, false): a replica was built", view, serving)
+	}
+
+	before := logs.String()
+	var count int64
+	if err := d.ReadTransaction(ctx, func(tx graph.Transaction) error {
+		result := tx.Query(`MATCH (n:UnknownDialectNode) RETURN count(n)`, map[string]any{})
+		defer result.Close()
+		if !result.Next() {
+			return result.Error()
+		}
+		return result.Scan(&count)
+	}); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count = %d, want 1 from PostgreSQL", count)
+	}
+	if added := strings.TrimPrefix(logs.String(), before); !strings.Contains(added, "reason=disabled") {
+		t.Fatalf("the read was not declined as disabled:\n%s", added)
+	}
+}
