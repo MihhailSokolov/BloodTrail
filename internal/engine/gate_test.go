@@ -295,7 +295,8 @@ func harnessStatement(calls ...pgsql.FunctionCall) pgsql.Statement {
 // TestHarnessSemanticsRules pins harnessSemantics' rule per dialect on
 // hand-built calls, so every build checks both dialects, whichever dawgs it
 // links. The same function name can mean different answers: S5, v1.0 changed
-// unidirectional_asp_harness's body and kept its name and arguments.
+// unidirectional_asp_harness's body and kept its name and arguments. Any
+// other dialect gets allShortestUnknown, whatever the calls.
 func TestHarnessSemanticsRules(t *testing.T) {
 	text := func(s string) pgsql.Expression { return pgsql.NewTypeCast(pgsql.NewLiteral(s, pgsql.Text), pgsql.Text) }
 	param := &pgsql.Parameter{Identifier: "pi0"}
@@ -336,6 +337,10 @@ func TestHarnessSemanticsRules(t *testing.T) {
 			}
 			if got := harnessSemantics(tc.stmt, dialect.V1); got != tc.rules {
 				t.Fatalf("harnessSemantics(v1) = %d, want %d", got, tc.rules)
+			}
+			// A dialect without rules of its own inherits none.
+			if got := harnessSemantics(tc.stmt, dialect.Unknown); got != allShortestUnknown {
+				t.Fatalf("harnessSemantics(unknown) = %d, want %d", got, allShortestUnknown)
 			}
 		})
 	}

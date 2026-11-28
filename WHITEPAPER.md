@@ -805,13 +805,14 @@ deliver, which is also when PostgreSQL has already sent them.
 
 **Isolation.** `ReadTransaction` applies its options to a fresh PostgreSQL driver configuration, as
 the driver itself does, and records whether they leave the read with no isolation level
-(autocommit, which is how BloodHound reads) or at `REPEATABLE READ` or `SERIALIZABLE`
-(`readIsolationStable`, `wrappedTransaction.StableOrAutocommit`); an option that fails or replaces
-the configuration counts as neither. Under DAWGS v1.0, an explicit transaction at a lower level is
-`READ ONLY`, and PostgreSQL refuses every shortest-path query in it
-([§2.6](#26-cypher-and-how-dawgs-translates-it)), so the engine declines those queries there
-(`shortest_semantics`) and the caller gets PostgreSQL's error. Under v0.x the isolation level does
-not matter.
+(autocommit, which is how BloodHound reads) or at `REPEATABLE READ` or `SERIALIZABLE` and not
+`READ ONLY` (`readIsolationStable`, `wrappedTransaction.StableOrAutocommit`); an option that fails
+or replaces the configuration counts as neither. Under DAWGS v1.0, an explicit transaction at a
+lower level is `READ ONLY`, as is one at those two levels set by an option that keeps the read's
+`READ ONLY` access mode, and PostgreSQL refuses every shortest-path query in a `READ ONLY`
+transaction ([§2.6](#26-cypher-and-how-dawgs-translates-it)), so the engine declines those queries
+there (`shortest_semantics`) and the caller gets PostgreSQL's error. Under v0.x the isolation
+level does not matter.
 
 **Writes made through a read transaction.** DAWGS's PostgreSQL `ReadTransaction` does not actually
 open a database transaction: it runs each statement on its own, committing immediately. So a write
@@ -1601,7 +1602,8 @@ goroutine finished first.
   end) pair, however long;
 - **all, per pair** (`ModeAllPerPair`): every shortest path of every connected pair, each at its own
   length. The pathfinding page uses it, and so does Cypher `allShortestPaths` when DAWGS's
-  translation resolves pairs one by one, which under DAWGS v1.0 is always;
+  translation resolves pairs one by one, as it does for every `allShortestPaths` the engine
+  serves under DAWGS v1.0;
 - **all, overall shortest** (`ModeAll`): every path whose length equals the shortest length of any
   pair; a pair whose own shortest path is longer contributes nothing. This is Cypher
   `allShortestPaths` in every other case under DAWGS v0.x.

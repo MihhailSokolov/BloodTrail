@@ -1093,17 +1093,18 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 // which knows the options its ReadTransaction was opened with.
 type stableReadReporter interface {
 	// StableOrAutocommit reports whether the read runs with no explicit
-	// transaction or in a REPEATABLE READ or SERIALIZABLE one.
+	// transaction or in a READ WRITE REPEATABLE READ or SERIALIZABLE one.
 	StableOrAutocommit() bool
 }
 
 // shortestPathTxStable reports whether dawgs v1.0's PostgreSQL runs
 // shortest-path queries in the read transaction tx belongs to. A read opened
-// with no isolation option runs autocommit there, and one at REPEATABLE READ
-// or SERIALIZABLE gets a READ WRITE transaction; both run them. An explicit
-// transaction at a lower level is READ ONLY, and every v1.0 shortest-path
-// function creates temporary tables, so PostgreSQL refuses each such query
-// with SQLSTATE 25006 (and, in dawgs v1.0.2, would translate
+// with no isolation option runs autocommit there, and dawgs' own
+// OptionSetTransactionIsolation gives REPEATABLE READ or SERIALIZABLE a READ
+// WRITE transaction; both run them. An explicit transaction at a lower level,
+// or at either of those two with READ ONLY kept, is READ ONLY, and every v1.0
+// shortest-path function creates temporary tables, so PostgreSQL refuses
+// each such query with SQLSTATE 25006 (and, in dawgs v1.0.2, would translate
 // allShortestPaths with its legacy lowering besides). The engine must not
 // answer what PostgreSQL refuses. A transaction that does not report (a bare
 // dawgs transaction a test or tool passes in) counts as stable: production
@@ -1223,6 +1224,9 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 	if !pq.ExcludeSelf {
 		conflict := traverse.SelfEndpointConflict
 		if e.cfg.Dialect != dialect.Legacy {
+			// dawgs v1.0.2's all_shortest_paths_dag_v2 refuses a pair whose
+			// start is its end before it searches, outgoing edge or not
+			// (step 3 above).
 			conflict = traverse.EndpointsIntersect
 		}
 		if conflict(snap, roots, terminals) {

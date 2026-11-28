@@ -292,9 +292,10 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 // panic, which is never recovered here, reaches the caller unchanged.
 //
 // Every wrapper also carries whether options leave the read autocommit or in
-// a REPEATABLE READ or SERIALIZABLE transaction (readIsolationStable): under
-// dawgs v1.0 PostgreSQL refuses shortest-path queries in any other explicit
-// transaction, so the engine declines them there.
+// a READ WRITE REPEATABLE READ or SERIALIZABLE transaction
+// (readIsolationStable): under dawgs v1.0 PostgreSQL refuses shortest-path
+// queries in any other explicit transaction, so the engine declines them
+// there.
 func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	writes := &readWrites{eng: d.engine, ctx: ctx}
 	defer writes.settle()
@@ -305,16 +306,21 @@ func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.Transacti
 }
 
 // readIsolationStable reports whether a ReadTransaction opened with options
-// runs autocommit or in a REPEATABLE READ or SERIALIZABLE transaction. It
-// applies options to a fresh pg.Config the way the pg driver's renderConfig
-// does (read-only access, no isolation level) and reads the isolation level
-// they leave: dawgs v1.0 opens an explicit transaction exactly when that
-// level is set, READ WRITE for REPEATABLE READ and SERIALIZABLE and READ
-// ONLY otherwise, and refuses shortest-path queries in a READ ONLY one
-// (engine.shortestPathTxStable). An option that panics or replaces the
-// driver config leaves the read's isolation unknown, which counts as not
-// stable. dawgs v0.x reads with the same Config, and the engine ignores the
-// verdict under it.
+// runs autocommit or in a READ WRITE REPEATABLE READ or SERIALIZABLE
+// transaction. It applies options to a fresh pg.Config the way the pg
+// driver's renderConfig does (read-only access, no isolation level) and reads
+// what they leave. dawgs v1.0 opens an explicit transaction exactly when an
+// isolation level is set, with the access mode the options leave: its own
+// OptionSetTransactionIsolation switches REPEATABLE READ and SERIALIZABLE to
+// READ WRITE, but a hand-built option can set either level and keep READ
+// ONLY. PostgreSQL refuses shortest-path queries in a READ ONLY transaction
+// (engine.shortestPathTxStable), and v1.0.0 also prepares its shortest-path
+// workspaces inside a READ ONLY one, so only no isolation level (autocommit,
+// where the access mode is never used) or REPEATABLE READ/SERIALIZABLE with
+// any access mode but READ ONLY counts as stable. An option that panics or
+// replaces the driver config leaves the read's isolation unknown, which
+// counts as not stable. dawgs v0.x reads with the same Config, and the engine
+// ignores the verdict under it.
 func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 	defer func() {
 		if recover() != nil {
@@ -333,8 +339,10 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 		return false
 	}
 	switch pgCfg.Options.IsoLevel {
-	case "", pgx.RepeatableRead, pgx.Serializable:
+	case "":
 		return true
+	case pgx.RepeatableRead, pgx.Serializable:
+		return pgCfg.Options.AccessMode != pgx.ReadOnly
 	}
 	return false
 }

@@ -1707,12 +1707,25 @@ func isolationOption(level pgx.TxIsoLevel) graph.TransactionOption {
 	}
 }
 
+// readOnlyIsolationOption sets the isolation level and keeps the read's READ
+// ONLY access mode, as a hand-built option can (dawgs' own
+// compact-search integration test builds one).
+func readOnlyIsolationOption(level pgx.TxIsoLevel) graph.TransactionOption {
+	return func(cfg *graph.TransactionConfig) {
+		if pgCfg, ok := cfg.DriverConfig.(*pg.Config); ok {
+			pgCfg.Options.IsoLevel = level
+			pgCfg.Options.AccessMode = pgx.ReadOnly
+		}
+	}
+}
+
 // TestReadIsolationStable pins which ReadTransaction options leave a read
 // whose shortest-path queries dawgs v1.0's PostgreSQL can run: no explicit
 // transaction (dawgs v1.0 runs a read with no isolation option autocommit),
-// or a REPEATABLE READ or SERIALIZABLE one. An explicit transaction at any
-// other level is READ ONLY there, and v1.0's shortest-path functions, which
-// create temporary tables, fail in it.
+// or a READ WRITE REPEATABLE READ or SERIALIZABLE one. A READ ONLY explicit
+// transaction -- every other level, or either of those two set by an option
+// that keeps READ ONLY -- is one v1.0's shortest-path functions, which create
+// temporary tables, fail in.
 func TestReadIsolationStable(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1726,6 +1739,8 @@ func TestReadIsolationStable(t *testing.T) {
 		{"read committed", []graph.TransactionOption{isolationOption(pgx.ReadCommitted)}, false},
 		{"read uncommitted", []graph.TransactionOption{isolationOption(pgx.ReadUncommitted)}, false},
 		{"read committed, then repeatable read", []graph.TransactionOption{isolationOption(pgx.ReadCommitted), isolationOption(pgx.RepeatableRead)}, true},
+		{"repeatable read, read only", []graph.TransactionOption{readOnlyIsolationOption(pgx.RepeatableRead)}, false},
+		{"serializable, read only", []graph.TransactionOption{readOnlyIsolationOption(pgx.Serializable)}, false},
 		{"a nil option", []graph.TransactionOption{nil}, true},
 		{"an option that panics", []graph.TransactionOption{func(*graph.TransactionConfig) { panic("boom") }}, false},
 		{"an option that replaces the driver config", []graph.TransactionOption{func(cfg *graph.TransactionConfig) { cfg.DriverConfig = "other" }}, false},

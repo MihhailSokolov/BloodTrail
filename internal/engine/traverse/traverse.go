@@ -501,13 +501,9 @@ func SelfEndpointConflict(s *snapshot.View, roots, terminals Endpoint) bool {
 }
 
 // EndpointsIntersect reports whether roots and terminals share a dense id at
-// all -- SelfEndpointConflict without its outgoing-edge requirement. dawgs
-// v1.0.2's FetchAllShortestPaths refuses a pair whose start is its end
-// whether or not the node has an outgoing edge (all_shortest_paths_dag_v2
-// checks each resolved pair before it searches), so under dialect.V1 this is
-// the condition the path pipeline declines on. It iterates whichever side
-// Count(s.NodeCount()) reports as smaller and probes it against the other via
-// Has.
+// all -- SelfEndpointConflict without its outgoing-edge requirement. It
+// iterates whichever side Count(s.NodeCount()) reports as smaller and probes
+// it against the other via Has.
 func EndpointsIntersect(s *snapshot.View, roots, terminals Endpoint) bool {
 	total := s.NodeCount()
 

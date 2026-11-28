@@ -231,6 +231,9 @@ const (
 // coincide); any other is allShortestUnknown, as is every all-shortest-paths
 // name the table does not list, so the query declines.
 //
+// Any other dialect has no rules here and gets allShortestUnknown, so a new
+// dialect never inherits V1's by default.
+//
 // The gate tests (TestTranslateGateAllShortestSemantics,
 // TestHarnessSemanticsRules) pin the names and rules, and the integration
 // suites (TestShortestPathLevelParity, TestV1AllShortestPathsServedAndMatch)
@@ -246,6 +249,11 @@ func harnessSemantics(stmt pgsql.Statement, d dialect.Dialect) allShortestSemant
 		default:
 			semantics = allShortestMixed
 		}
+	}
+
+	if d != dialect.Legacy && d != dialect.V1 {
+		// A dialect without rules of its own here must not inherit another's.
+		return allShortestUnknown
 	}
 
 	for _, call := range functionCalls(stmt) {
@@ -267,7 +275,7 @@ func harnessSemantics(stmt pgsql.Statement, d dialect.Dialect) allShortestSemant
 		case name == "unidirectional_asp_harness", name == "unidirectional_asp_harness_v2", name == "all_shortest_paths_dag_v2":
 			note(allShortestPerPair)
 		case name == "bidirectional_asp_harness":
-			if len(call.Parameters) >= 5 && integerLiteral(call.Parameters[4]) == 1 {
+			if len(call.Parameters) >= 5 && isIntegerLiteral(call.Parameters[4], 1) {
 				note(allShortestPerPair)
 			} else {
 				note(allShortestUnknown)
@@ -344,31 +352,31 @@ func nonEmptyTextArgument(expr pgsql.Expression) bool {
 	return false
 }
 
-// integerLiteral returns the value of expr when it is an integer literal
-// (possibly wrapped in a type cast), and -1 otherwise.
-func integerLiteral(expr pgsql.Expression) int64 {
+// isIntegerLiteral reports whether expr is the integer literal want
+// (possibly wrapped in a type cast).
+func isIntegerLiteral(expr pgsql.Expression, want int64) bool {
 	var value any
 	switch typed := expr.(type) {
 	case pgsql.TypeCast:
-		return integerLiteral(typed.Expression)
+		return isIntegerLiteral(typed.Expression, want)
 	case *pgsql.TypeCast:
-		return integerLiteral(typed.Expression)
+		return isIntegerLiteral(typed.Expression, want)
 	case pgsql.Literal:
 		value = typed.Value
 	case *pgsql.Literal:
 		value = typed.Value
 	default:
-		return -1
+		return false
 	}
 	switch n := value.(type) {
 	case int:
-		return int64(n)
+		return int64(n) == want
 	case int16:
-		return int64(n)
+		return int64(n) == want
 	case int32:
-		return int64(n)
+		return int64(n) == want
 	case int64:
-		return n
+		return n == want
 	}
-	return -1
+	return false
 }

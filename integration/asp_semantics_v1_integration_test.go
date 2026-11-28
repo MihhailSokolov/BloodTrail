@@ -41,6 +41,20 @@ func readCommittedRead() graph.TransactionOption {
 	}
 }
 
+// repeatableReadRead is what dawgs v1.0's
+// pg.OptionSetTransactionIsolation(pgx.RepeatableRead) does to a read
+// transaction: REPEATABLE READ, READ WRITE (the temporary tables its
+// shortest-path functions create need it). Built by hand for the same reason
+// as readCommittedRead.
+func repeatableReadRead() graph.TransactionOption {
+	return func(cfg *graph.TransactionConfig) {
+		if pgCfg, ok := cfg.DriverConfig.(*pg.Config); ok {
+			pgCfg.Options.IsoLevel = pgx.RepeatableRead
+			pgCfg.Options.AccessMode = pgx.ReadWrite
+		}
+	}
+}
+
 // aspV1PathSignatures runs text in one ReadTransaction of db opened with
 // options and renders its paths (renderPathSignatures), sorted. A query
 // error is returned, not fatal: in an explicit READ COMMITTED transaction
@@ -169,6 +183,9 @@ func loadASPV1PropertyFixture(t *testing.T, ctx context.Context, db graph.Databa
 // recognised (gate.go, harnessSemantics), every allShortestPaths query there
 // declined with shortest_semantics.
 //
+// In an explicit REPEATABLE READ read transaction PostgreSQL answers each
+// query as in autocommit, and the engine serves it the same way.
+//
 // The same queries inside an explicit READ COMMITTED read transaction
 // decline with shortest_semantics: dawgs v1.0 opens that transaction READ
 // ONLY, and its shortest-path functions create temporary tables, so
@@ -176,8 +193,9 @@ func loadASPV1PropertyFixture(t *testing.T, ctx context.Context, db graph.Databa
 // not answer what PostgreSQL refuses, so the caller gets PostgreSQL's error.
 // BloodHound's own reads pass no isolation option and run autocommit.
 //
-// The builder half: FetchAllShortestPaths declines the same way in that
-// transaction, and declines a pair whose start is its end
+// The builder half: FetchAllShortestPaths is served in autocommit and in
+// REPEATABLE READ, declines the same way in READ COMMITTED, and declines a
+// pair whose start is its end
 // (self_endpoint) -- v1.0.2 refuses every such pair with SQLSTATE 22023,
 // v1.0.0 only one whose node has an outgoing edge, and declining hands the
 // caller whichever answer the linked dawgs gives.
@@ -258,6 +276,30 @@ func TestV1AllShortestPathsServedAndMatch(t *testing.T) {
 	}
 
 	for _, tc := range cases {
+		t.Run("repeatable read/"+tc.name, func(t *testing.T) {
+			want, err := aspV1PathSignatures(ctx, oracle, tc.text, repeatableReadRead())
+			if err != nil {
+				t.Fatalf("postgresql: %v", err)
+			}
+			if len(want) == 0 {
+				t.Fatalf("postgresql returned no paths: the fixture no longer shows this case")
+			}
+
+			before := markerCount(buf, cypherServedMarker)
+			got, err := aspV1PathSignatures(ctx, d, tc.text, repeatableReadRead())
+			if err != nil {
+				t.Fatalf("bloodtrail: %v", err)
+			}
+			if served := markerCount(buf, cypherServedMarker) - before; served != 1 {
+				t.Fatalf("%q log count changed by %d, want 1", cypherServedMarker, served)
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("paths differ\n bloodtrail: %v\n postgresql: %v", got, want)
+			}
+		})
+	}
+
+	for _, tc := range cases {
 		t.Run("read committed/"+tc.name, func(t *testing.T) {
 			if _, err := aspV1PathSignatures(ctx, oracle, tc.text, readCommittedRead()); err == nil {
 				t.Fatalf("postgresql answered in a READ COMMITTED read transaction: the decline below no longer stands in for its refusal")
@@ -284,6 +326,24 @@ func TestV1AllShortestPathsServedAndMatch(t *testing.T) {
 		}
 		before := markerCount(buf, servedMarker)
 		got, err := aspV1BuilderPaths(ctx, d, ids["d0"], ids["d4"])
+		if err != nil {
+			t.Fatalf("bloodtrail: %v", err)
+		}
+		if served := markerCount(buf, servedMarker) - before; served != 1 {
+			t.Fatalf("%q log count changed by %d, want 1", servedMarker, served)
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("paths differ\n bloodtrail: %v\n postgresql: %v", got, want)
+		}
+	})
+
+	t.Run("builder/one pair, repeatable read", func(t *testing.T) {
+		want, err := aspV1BuilderPaths(ctx, oracle, ids["d0"], ids["d4"], repeatableReadRead())
+		if err != nil || len(want) == 0 {
+			t.Fatalf("postgresql = %v, %v; want paths", want, err)
+		}
+		before := markerCount(buf, servedMarker)
+		got, err := aspV1BuilderPaths(ctx, d, ids["d0"], ids["d4"], repeatableReadRead())
 		if err != nil {
 			t.Fatalf("bloodtrail: %v", err)
 		}

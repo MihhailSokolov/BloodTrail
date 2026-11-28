@@ -78,7 +78,7 @@ type wrappedTransaction struct {
 
 	// stableOrAutocommit is readIsolationStable's verdict on the options
 	// Driver.ReadTransaction was called with: true when the read runs
-	// autocommit (no isolation option) or in a REPEATABLE READ or
+	// autocommit (no isolation option) or in a READ WRITE REPEATABLE READ or
 	// SERIALIZABLE transaction. Under dawgs v1.0 the engine serves a
 	// shortest-path query only when it is true (StableOrAutocommit). The
 	// zero value, false, is the conservative one.
