@@ -114,6 +114,9 @@ func TestPlanDeclinesExpansionSuffixShapes(t *testing.T) {
 		`MATCH (boundary:ExpansionNode) WITH boundary MATCH (root:ExpansionRoot) MATCH (root)-[:Expand*1..3]->(boundary)-[:EnterSuffix]->(head) RETURN head`,
 		`MATCH (root:ExpansionRoot), (boundary:ExpansionNode) WITH root, boundary MATCH (root)-[:Expand*1..3]->(boundary)-[:EnterSuffix]->(head) RETURN head`,
 		`MATCH (a)-[:R]->(b)-[:Expand*1..2]->(a)-[:EnterSuffix]->(h) RETURN h`,
+		// The terminal is the root, which the previous step binds.
+		`MATCH (a)-[:R]->(b)-[:R*1..2]->(b)-[:T]->(h) RETURN h`,
+		`MATCH (p)-[:R]->(s)-[:R*1..2]->(s)-[:T]->(d) WHERE s.v = 2 RETURN d`,
 		`MATCH (s:User) MATCH (s)-[:R*1..2]->(s)-[:T]->(d) RETURN d`,
 	}
 	kept := []string{

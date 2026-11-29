@@ -95,8 +95,13 @@ func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, claus
 		}
 		leftSym, relSym, rightSym := patternSymbol(left.Variable), patternSymbol(rel.Variable), patternSymbol(right.Variable)
 		if rel.Range != nil {
+			// The root is bound by an earlier pattern, clause or WITH, or by
+			// the pattern's previous step; the terminal by any of those, or by
+			// being the root itself (`(a)-->(b)-[*]->(b)`, whose b the
+			// previous step binds and `before` does not hold yet).
 			rootBound := i > 0 || (leftSym != "" && before[leftSym])
-			if !optional && rootBound && rightSym != "" && before[rightSym] && boundSuffixFails(part, i, refs, d) {
+			terminalBound := rightSym != "" && (before[rightSym] || rightSym == leftSym)
+			if !optional && rootBound && terminalBound && boundSuffixFails(part, i, refs, d) {
 				return true
 			}
 			if d == dialect.Legacy && (next.Range == nil || exactRange(next.Range) || next.Direction == graph.DirectionBoth) {
@@ -127,8 +132,8 @@ func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, claus
 
 // boundSuffixFails reports whether dawgs' expansion-suffix lowering fails on
 // the variable-length step at element i, whose root and terminal are both
-// already bound (by an earlier pattern, clause or WITH, or the root by the
-// pattern's previous step). The lowering joins the bound terminal to the
+// already bound (by an earlier pattern, clause or WITH, the root by the
+// pattern's previous step, and the terminal also by being that root). The lowering joins the bound terminal to the
 // earlier frame from inside the recursive CTE, which cannot see it:
 // "missing FROM-clause entry" (42P01), raised while PostgreSQL analyses the
 // statement, whatever the data. It applies where dawgs counts a fixed suffix

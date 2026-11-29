@@ -211,6 +211,12 @@ func TestTryCypherEndpointSuffixFollowsTheDialect(t *testing.T) {
 		`MATCH (s {objectid: 'source'}), (g {v: 2}) MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) RETURN count(*) AS c`,
 		`MATCH (s {objectid: 'source'}) MATCH (g {v: 2}) MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d)-[:EndpointU]->(e) RETURN e`,
 		`MATCH (p {v: 5})-[:EndpointR]->(s) MATCH (g {v: 2}) MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) RETURN d`,
+		// The terminal is the root, which the previous step binds. No row
+		// reaches the expansion here (no User has an EndpointR edge, no node
+		// holds v = 123), so a served answer would be empty or 0.
+		`MATCH (a:User)-[:EndpointR]->(b)-[:EndpointR*1..2]->(b)-[:EndpointT]->(h) RETURN h`,
+		`MATCH (a:User)-[:EndpointR]->(b)-[:EndpointR*1..2]->(b)-[:EndpointT]->(h) RETURN count(h) AS c`,
+		`MATCH (p)-[:EndpointR]->(s)-[:EndpointR*1..2]->(s)-[:EndpointT]->(d) WHERE s.v = 123 RETURN d`,
 	} {
 		t.Run(query, func(t *testing.T) {
 			g.assertAlwaysDeclines(t, query)
@@ -328,7 +334,8 @@ func sqlstateClass(err error) string {
 // PostgreSQL answers. Where PostgreSQL fails, it may serve only an execution
 // error (SQLSTATE class 22) and never a statement PostgreSQL rejects at
 // compile time (class 42), which is dawgs' translation, not the data. Under
-// V1 every one must be served.
+// V1 every one must be served, and under Legacy the five the engine answers
+// without reading the failing row.
 func TestTryCypherWherePostgresFailsIsPinned(t *testing.T) {
 	nodes, edges := pgErrorFixture()
 	g := seedEndpointSuffixGraph(t, nodes, edges)
@@ -339,29 +346,35 @@ func TestTryCypherWherePostgresFailsIsPinned(t *testing.T) {
 		kerberoastable2 = "MATCH (u:User)\nWHERE u.hasspn=true\nAND u.enabled = true\nAND NOT u.objectid ENDS WITH '-502'\nAND NOT COALESCE(u.gmsa, false) = true\nAND NOT COALESCE(u.msa, false) = true\n"
 		boundSuffix     = "MATCH (root:ExpansionRoot) WHERE root.root_key = 'bound-suffix-root' MATCH (boundary:ExpansionNode) WHERE boundary.name = '%s' MATCH path = (root)-[:Expand*0..16]->(boundary)-[:EnterSuffix]->(head:SuffixHead)-[:ContinueSuffix]->(middle:SuffixMiddle)-[:CompleteSuffix]->(terminal:SuffixTerminal)  RETURN path"
 	)
+	// legacy marks the queries the engine serves under Legacy on this
+	// fixture: it reaches users through their edges and never examines uB,
+	// whose cast fails PostgreSQL's query. (The other Kerberoastable filters
+	// scan every User, meet uB's "-502" and decline; the bound suffixes are
+	// 42P01 at compile time and decline.)
 	for _, tc := range []struct {
 		query  string
 		golden []string
+		legacy bool
 	}{
-		{kerberoastable + "RETURN u, adminCount", []string{"node:uA | int64:2", "node:uE | int64:1"}},
-		{kerberoastable + "RETURN u\nORDER BY adminCount DESC\nLIMIT 100", []string{"node:uA", "node:uE"}},
-		{kerberoastable + "RETURN u\nORDER BY adminCount DESC\nLIMIT 2", []string{"node:uA", "node:uE"}},
-		{kerberoastable2 + "AND COALESCE(u.system_tags, '') CONTAINS 'admin_tier_0'\nRETURN u\nLIMIT 100", []string{"node:uA"}},
-		{kerberoastable2 + "RETURN u\nLIMIT 100", []string{"node:uA", "node:uE"}},
-		{"MATCH (u:User)\nWHERE (u:Tag_Tier_Zero) AND u.hasspn=true\nAND u.enabled = true\nAND NOT u.objectid ENDS WITH '-502'\nAND NOT COALESCE(u.gmsa, false) = true\nAND NOT COALESCE(u.msa, false) = true \nRETURN u\nLIMIT 100", []string{"node:uE"}},
-		{"MATCH (u:User) WHERE u.hasspn = true AND u.enabled = true AND NOT u.objectid ENDS WITH '-502' AND NOT COALESCE(u.gmsa, false) = true AND NOT COALESCE(u.msa, false) = true MATCH (u)-[:MemberOf|AdminTo*1..]->(c:Computer) WITH DISTINCT u, COUNT(c) AS adminCount RETURN u ORDER BY adminCount DESC LIMIT 100", []string{"node:uA", "node:uE"}},
-		{"match (u:NodeKind1) where u.hasspn = true and u.enabled = true and not '-502' ends with u.objectid and not coalesce(u.gmsa, false) = true and not coalesce(u.msa, false) = true return u limit 10", []string{"node:kA", "node:kC", "node:kE"}},
-		{"match (n:NodeKind1) where n.hasspn = true and n.enabled = true and not n.objectid ends with '-502' and not coalesce(n.gmsa, false) = true and not coalesce(n.msa, false) = true match (n)-[:EdgeKind1|EdgeKind2*1..]->(c:NodeKind2) with distinct n, count(c) as adminCount return n order by adminCount desc limit 100", []string{"node:kA", "node:kE"}},
-		{fmt.Sprintf(boundSuffix, "bound"), []string{"path:root-Expand->x-Expand->bound-EnterSuffix->head-ContinueSuffix->middle-CompleteSuffix->terminal"}},
-		{fmt.Sprintf(boundSuffix, "unreachable"), nil},
+		{kerberoastable + "RETURN u, adminCount", []string{"node:uA | int64:2", "node:uE | int64:1"}, true},
+		{kerberoastable + "RETURN u\nORDER BY adminCount DESC\nLIMIT 100", []string{"node:uA", "node:uE"}, true},
+		{kerberoastable + "RETURN u\nORDER BY adminCount DESC\nLIMIT 2", []string{"node:uA", "node:uE"}, true},
+		{kerberoastable2 + "AND COALESCE(u.system_tags, '') CONTAINS 'admin_tier_0'\nRETURN u\nLIMIT 100", []string{"node:uA"}, false},
+		{kerberoastable2 + "RETURN u\nLIMIT 100", []string{"node:uA", "node:uE"}, false},
+		{"MATCH (u:User)\nWHERE (u:Tag_Tier_Zero) AND u.hasspn=true\nAND u.enabled = true\nAND NOT u.objectid ENDS WITH '-502'\nAND NOT COALESCE(u.gmsa, false) = true\nAND NOT COALESCE(u.msa, false) = true \nRETURN u\nLIMIT 100", []string{"node:uE"}, false},
+		{"MATCH (u:User) WHERE u.hasspn = true AND u.enabled = true AND NOT u.objectid ENDS WITH '-502' AND NOT COALESCE(u.gmsa, false) = true AND NOT COALESCE(u.msa, false) = true MATCH (u)-[:MemberOf|AdminTo*1..]->(c:Computer) WITH DISTINCT u, COUNT(c) AS adminCount RETURN u ORDER BY adminCount DESC LIMIT 100", []string{"node:uA", "node:uE"}, true},
+		{"match (u:NodeKind1) where u.hasspn = true and u.enabled = true and not '-502' ends with u.objectid and not coalesce(u.gmsa, false) = true and not coalesce(u.msa, false) = true return u limit 10", []string{"node:kA", "node:kC", "node:kE"}, false},
+		{"match (n:NodeKind1) where n.hasspn = true and n.enabled = true and not n.objectid ends with '-502' and not coalesce(n.gmsa, false) = true and not coalesce(n.msa, false) = true match (n)-[:EdgeKind1|EdgeKind2*1..]->(c:NodeKind2) with distinct n, count(c) as adminCount return n order by adminCount desc limit 100", []string{"node:kA", "node:kE"}, true},
+		{fmt.Sprintf(boundSuffix, "bound"), []string{"path:root-Expand->x-Expand->bound-EnterSuffix->head-ContinueSuffix->middle-CompleteSuffix->terminal"}, false},
+		{fmt.Sprintf(boundSuffix, "unreachable"), nil, false},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			served, got := g.engineRows(t, tc.query)
 			want, pgErr := g.oracleRows(t, tc.query)
 			t.Logf("served=%v %v; PostgreSQL %v, error %v", served, got, want, pgErr)
 			if !served {
-				if v1 {
-					t.Fatalf("engine declined under V1 (PostgreSQL: %v, error %v)", want, pgErr)
+				if v1 || tc.legacy {
+					t.Fatalf("engine declined (PostgreSQL: %v, error %v)", want, pgErr)
 				}
 				return
 			}
@@ -375,6 +388,72 @@ func TestTryCypherWherePostgresFailsIsPinned(t *testing.T) {
 				}
 			case class != "22":
 				t.Errorf("engine served %v where PostgreSQL rejects the statement (%v): not an execution error", got, pgErr)
+			}
+		})
+	}
+}
+
+// TestTryCypherBoundRootSuffixIsDeclined: a variable-length step whose
+// terminal is its own root, bound by the pattern's previous step, with a
+// fixed step after it (`(a)-[:R]->(b)-[:R*1..2]->(b)-[:S]->(h)`), is a bound
+// suffix too: dawgs joins the terminal to the earlier frame from inside the
+// recursive CTE, 42P01 under v0.x and v1.0 alike, whatever the data. The
+// executor declines the closing expansion whenever a row reaches it, but
+// over an edge kind the kind table registers and no edge carries (BloodHound
+// registers every kind it knows) the engine answers without walking, and
+// served an empty answer, or 0, where PostgreSQL rejects the statement. The
+// plan now declines under both dialects.
+func TestTryCypherBoundRootSuffixIsDeclined(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	ids := map[string]graph.ID{}
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for _, n := range []struct {
+			name string
+			v    any
+		}{{"a", 1}, {"b", 2}, {"h", 3}} {
+			created, err := tx.CreateNode(graph.NewProperties().Set("name", n.name).Set("v", n.v))
+			if err != nil {
+				return err
+			}
+			ids[n.name] = created.ID
+		}
+		for _, e := range []pathParityEdge{{"a", "b", "BrsR"}, {"b", "a", "BrsR"}, {"b", "h", "BrsT"}} {
+			if _, err := tx.CreateRelationshipByIDs(ids[e.from], ids[e.to], graph.StringKind(e.kind), graph.NewProperties()); err != nil {
+				return err
+			}
+		}
+		// Register BrsQuiet in the kind table; its one edge is deleted below.
+		_, err := tx.CreateRelationshipByIDs(ids["a"], ids["h"], graph.StringKind("BrsQuiet"), graph.NewProperties())
+		return err
+	}); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	if err := pgDriver.DeleteRelationshipsByKinds(ctx, graph.Kinds{graph.StringKind("BrsQuiet")}); err != nil {
+		t.Fatalf("delete BrsQuiet edges: %v", err)
+	}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+	names := map[graph.ID]string{}
+	for name, id := range ids {
+		names[id] = name
+	}
+	g := &pathParityGraph{pg: pgDriver, eng: eng, ids: ids, names: names}
+
+	for _, query := range []string{
+		`MATCH (a)-[:BrsQuiet]->(b)-[:BrsR*1..2]->(b)-[:BrsT]->(h) RETURN h`,
+		`MATCH (a)-[:BrsQuiet]->(b)-[:BrsR*1..2]->(b)-[:BrsT]->(h) RETURN count(h) AS c`,
+		`MATCH (p)-[:BrsR]->(s)-[:BrsR*1..2]->(s)-[:BrsQuiet]->(d) WHERE s.v = 2 RETURN d`,
+	} {
+		t.Run(query, func(t *testing.T) {
+			g.assertAlwaysDeclines(t, query)
+			if _, err := g.oracleRows(t, query); sqlstateClass(err) != "42" {
+				t.Errorf("PostgreSQL returned error %v, want a class 42 SQLSTATE", err)
 			}
 		})
 	}

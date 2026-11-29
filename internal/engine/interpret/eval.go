@@ -629,39 +629,52 @@ func evalExclusiveDisjunction(env *Env, row *Row, exprs []cypher.Expression) (Tr
 	return result, nil
 }
 
-// evalNegation implements NOT. Under dialect.Legacy its one special case is a
-// direct STARTS WITH/ENDS WITH/CONTAINS comparison on a plain property
-// (optionally wrapped in Parentheticals; see the comment in the body for the
-// shapes dawgs v0.x leaves out): per value.go's StringPredicate doc, `NOT x
-// STARTS WITH y` is not `Tri.Not(x STARTS WITH y)` there -- negating a NULL
-// result would still be NULL, but dawgs v0.x makes a missing/NULL value
-// satisfy the negation. So that shape is evaluated with StringPredicate's own
-// negated=true branch directly, rather than negating the positive Tri. Under
-// dialect.V1 there is no special case (stringPredicateV1). Every other
-// predicate shape negates the ordinary way: evaluate positively, then
-// Tri.Not().
+// evalNegation implements NOT. Its one special case is
+// evalLegacyNegatedStringPredicate's; every other predicate shape negates the
+// ordinary way: evaluate positively, then Tri.Not().
 func evalNegation(env *Env, row *Row, expr cypher.Expression) (Tri, error) {
-	// dawgs v0.x rewrites a negated STARTS WITH/ENDS WITH/CONTAINS through
-	// coalesce(..., '') only for a PLAIN property operand
-	// (rewriteNegatedStringPredicateExpression coalesces bare property
-	// lookups and nothing else), and never a regex: `NOT n.v =~ 'a'`,
-	// `NOT toLower(n.v) STARTS WITH 'a'` and `NOT (n.v) STARTS WITH 'a'` stay
-	// plain NOT, NULL over a missing or null value. dawgs v1.0 rewrites
-	// none of them (stringPredicateV1).
-	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil && len(cmp.Partials) == 1 && env.Dialect != dialect.V1 {
-		if partial := cmp.Partials[0]; partial != nil && isPlainPropertyLookup(cmp.Left) {
-			switch partial.Operator {
-			case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
-				return evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
-			}
-		}
+	if t, handled, err := evalLegacyNegatedStringPredicate(env, row, expr); handled {
+		return t, err
 	}
-
 	t, err := EvalPredicate(env, row, expr)
 	if err != nil {
 		return TriNull, err
 	}
 	return t.Not(), nil
+}
+
+// evalLegacyNegatedStringPredicate is NOT's special case, shared by
+// evalNegation and pipeline.go's evalNegationWithMembership so the two cannot
+// drift apart. Under dialect.Legacy, dawgs v0.x rewrites a negated STARTS
+// WITH/ENDS WITH/CONTAINS by coalescing the operand with the empty string, and
+// only for a PLAIN property operand (rewriteNegatedStringPredicateExpression
+// coalesces bare property lookups and nothing else), and never a regex: `NOT
+// n.v =~ 'a'`, `NOT toLower(n.v) STARTS WITH 'a'` and `NOT (n.v) STARTS WITH
+// 'a'` stay plain NOT, NULL over a missing or null value. For the rewritten
+// shape `NOT x STARTS WITH y` is not `Tri.Not(x STARTS WITH y)` -- negating a
+// NULL result would still be NULL, but the coalesce makes a missing/NULL value
+// satisfy the negation (value.go's StringPredicate doc) -- so it is evaluated
+// with StringPredicate's own negated=true branch. dawgs v1.0 rewrites none of
+// them (stringPredicateV1). handled is false for every other expression, which
+// the caller negates the ordinary way.
+func evalLegacyNegatedStringPredicate(env *Env, row *Row, expr cypher.Expression) (t Tri, handled bool, err error) {
+	if env.Dialect == dialect.V1 {
+		return TriNull, false, nil
+	}
+	cmp, isCmp := unwrapParens(expr).(*cypher.Comparison)
+	if !isCmp || cmp == nil || len(cmp.Partials) != 1 {
+		return TriNull, false, nil
+	}
+	partial := cmp.Partials[0]
+	if partial == nil || !isPlainPropertyLookup(cmp.Left) {
+		return TriNull, false, nil
+	}
+	switch partial.Operator {
+	case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
+		t, err := evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
+		return t, true, err
+	}
+	return TriNull, false, nil
 }
 
 // unwrapParens peels away every layer of *cypher.Parenthetical wrapping
@@ -717,7 +730,7 @@ func evalPartialComparison(env *Env, row *Row, leftExpr cypher.Expression, op cy
 		return evalStringPredicate(env, row, leftExpr, op, rightExpr, false)
 
 	case cypher.OperatorRegexMatch:
-		return evalRegexComparison(env, row, leftExpr, rightExpr, false)
+		return evalRegexComparison(env, row, leftExpr, rightExpr)
 
 	case cypher.OperatorIn:
 		return evalIn(env, row, leftExpr, rightExpr)
@@ -1336,7 +1349,7 @@ func likeNeedle(d dialect.Dialect, subject, needle cypher.Expression) bool {
 // evalRegexComparison implements `=~`. See evalRegexPredicate for why this
 // does not route through value.go's StringPredicate the way the other three
 // string predicates do.
-func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expression, negated bool) (Tri, error) {
+func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expression) (Tri, error) {
 	val, ok, err := EvalValue(env, row, leftExpr)
 	if err != nil {
 		return TriNull, err
@@ -1353,13 +1366,9 @@ func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expressi
 		if compileErr != nil {
 			m = nil
 		}
-		t := stringPredicateV1(val, ok, m.MatchString)
-		if negated {
-			t = t.Not()
-		}
-		return t, nil
+		return stringPredicateV1(val, ok, m.MatchString), nil
 	}
-	return evalRegexPredicate(env, val, ok, pattern, negated)
+	return evalRegexPredicate(env, val, ok, pattern)
 }
 
 // evalRegexPredicate is StringPredicate's regex case, called against a
@@ -1395,12 +1404,12 @@ func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expressi
 // value.go's matchString does for an uncompilable OpRegex needle -- Cypher
 // regex literals are expected to be validated before a query reaches
 // interpretation.
-func evalRegexPredicate(env *Env, val any, ok bool, pattern string, negated bool) (Tri, error) {
+func evalRegexPredicate(env *Env, val any, ok bool, pattern string) (Tri, error) {
 	re, compileErr := env.compiledRegex(pattern)
 	if compileErr != nil {
 		re = nil
 	}
-	return RegexMatcherPredicate(re, val, ok, negated)
+	return RegexMatcherPredicate(re, val, ok, false)
 }
 
 // literalStringValue evaluates expr and requires the result to be a present
