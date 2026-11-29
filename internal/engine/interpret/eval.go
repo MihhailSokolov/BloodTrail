@@ -1103,6 +1103,11 @@ func evalLiteralComparison(env *Env, row *Row, otherExpr cypher.Expression, op c
 // (castPropertyForOrder), or it compares two jsonb values by type rank.
 // Neither reaches here for a served shape (relationalComparisonSafe), so
 // answering NULL for one would be a guess.
+//
+// That is dialect.Legacy, and dialect.V1 for two statically numeric
+// operands, which dawgs v1.0 still compares natively (`n0.id < 5`). Under
+// dialect.V1 a comparison with a property operand is cypher_compare instead
+// (cypher_compare.go): no cast, the stored JSON value compared as it is.
 func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operator, rightExpr cypher.Expression) (Tri, error) {
 	aVal, aOk, err := EvalValue(env, row, leftExpr)
 	if err != nil {
@@ -1111,6 +1116,9 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 	bVal, bOk, err := EvalValue(env, row, rightExpr)
 	if err != nil {
 		return TriNull, err
+	}
+	if env.Dialect == dialect.V1 && (typedOrderingOperand(leftExpr) || typedOrderingOperand(rightExpr)) {
+		return evalTypedOrder(aVal, aOk, op, bVal, bOk)
 	}
 	if !aOk || !bOk {
 		return TriNull, nil
@@ -1141,7 +1149,12 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 	if err != nil {
 		return TriNull, err
 	}
+	return orderResult(op, c)
+}
 
+// orderResult is `a op b` for a and b whose order is c (negative, zero or
+// positive).
+func orderResult(op cypher.Operator, c int) (Tri, error) {
 	switch op {
 	case cypher.OperatorLessThan:
 		return boolToTri(c < 0), nil

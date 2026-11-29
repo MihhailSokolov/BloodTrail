@@ -995,6 +995,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 	if !pb.finalizeShortestPaths(whereConjuncts) {
 		return Part{}, nil, false
 	}
+	pb.orderPushedPredicates()
 
 	part := Part{
 		Chains: pb.chains,
@@ -1019,6 +1020,22 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 	}
 	part.Optional, part.OptionalShared = &optPart, shared
 	return part, optKnown, true
+}
+
+// orderPushedPredicates puts each node's pushed predicates in the order
+// PostgreSQL evaluates them, where that differs from the written order:
+// under dialect.V1 a predicate calling cypher_compare runs last
+// (typedOrderingLast). Called once a Part's predicates are all pushed, the
+// mandatory side's merged into an OPTIONAL MATCH included.
+func (pb *partBuilder) orderPushedPredicates() {
+	if pb.dialect != dialect.V1 {
+		return
+	}
+	for _, nc := range pb.nodes {
+		if nc != nil {
+			typedOrderingLast(nc.Predicates)
+		}
+	}
 }
 
 // splitOptionalMatch separates a stage's reading clauses into the mandatory
@@ -1159,6 +1176,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	if !pb.finalizeShortestPaths(whereConjuncts) {
 		return Part{}, nil, false
 	}
+	pb.orderPushedPredicates()
 
 	return Part{
 		Chains: pb.chains,
@@ -3505,9 +3523,17 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 // s0.i0`, both `text < integer` -- errors PostgreSQL raises before reading
 // a row. Arithmetic over the alias does carry a type, so `n.x < days * 1`
 // casts.
+//
+// All of the above is dialect.Legacy. dawgs v1.0 casts nothing here: a
+// comparison with a property operand is cypher_compare over the stored JSON
+// values, which never raises an error, and two statically numeric operands
+// compare natively as before (typedOrderingServed).
 func (pb *partBuilder) relationalComparisonSafe(left, right cypher.Expression) bool {
 	leftNumeric := isStaticallyNumericScalar(left, pb.numericScalars)
 	rightNumeric := isStaticallyNumericScalar(right, pb.numericScalars)
+	if pb.dialect == dialect.V1 {
+		return typedOrderingServed(left, right, leftNumeric, rightNumeric)
+	}
 	switch {
 	case leftNumeric && rightNumeric:
 		return true
@@ -5212,7 +5238,7 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 	}
 
 	pb := &partBuilder{snap: snap, known: known, regexes: map[string]*regexp.Regexp{},
-		numericScalars: numericScalars, textScalars: textScalars}
+		numericScalars: numericScalars, textScalars: textScalars, dialect: d}
 
 	var items []ProjectionOutput
 	projectedAliases := map[string]bool{}

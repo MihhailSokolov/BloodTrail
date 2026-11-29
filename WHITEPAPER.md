@@ -426,10 +426,22 @@ follows.
   satisfies `n.p > 5`. BloodTrail reproduces exactly this behaviour, not the textbook Cypher one, or
   declines the query ([§11.2](#112-matching-dawgss-semantics)).
 
+  **DAWGS v1.0** no longer casts text for `<`, `<=`, `>` and `>=`. When either side is a property
+  (in parentheses or not) or another `jsonb` value, it calls `cypher_compare(left, right)`, a
+  PL/pgSQL function stored in PostgreSQL, on the stored JSON values: numbers compare by value (3
+  equals 3.0), text compares byte by byte under the `"C"` collation, `false` sorts before `true`,
+  and lists compare element by element, then by length. Values of different types, a JSON `null`,
+  an object or an absent property give unknown, never an error. So the text `"7"` no longer
+  satisfies `n.p > 5`, `n.p < 'b'` and `n.p < n.q` get an answer, and none of these comparisons
+  fails the query. A comparison between two plain numbers (`id(n) < 5`) is unchanged, and so are
+  `=`, `IN` and `ORDER BY`.
+
 **Collation.** Databases sort text according to rules called a **collation**: whether uppercase
 sorts before lowercase, where accented letters go, and so on. The rules depend on the database's
 locale configuration, and another program cannot reliably reproduce them. Any answer that depends on
-text *ordering* must therefore come from PostgreSQL.
+text *ordering* must therefore come from PostgreSQL. DAWGS v1.0's ordered comparisons are the one
+exception: they name the `"C"` collation, which orders text by its bytes, the same in every
+database.
 
 ### 2.7 Why path questions are slow in the database
 
@@ -1957,14 +1969,14 @@ a 64-bit one (`int8`) otherwise, and folds a minus sign into the constant (`-214
 `int4`). It prints a float literal without a trailing `.0`, so `2.0` is the integer `2`, and a
 literal with a fraction (`0.1`) is an exact decimal (`numeric`). `size()` is an `int4`, `id()` an
 `int8`, `datetime()`'s epoch accessors an exact decimal, and a property is typed by the cast DAWGS
-gives it from its partner (`n.p < 5` below). A step over two types takes the wider: `float8` over
-`numeric` over `int8` over `int4`. Integer steps are computed exactly, and a result outside
-`int4` for two `int4` operands is PostgreSQL's "integer out of range", so the query declines; so
-does any integer beyond 2⁵³, which a `float64` cannot hold exactly, in a literal, a result or a
-cast. A cast of a stored *number* declines from 2⁵³ itself: the decode has already rounded it, so
-that `float64` could equally have been 2⁵³+1, two values PostgreSQL's cast separates. A cast of
-stored *text* is never rounded, so it serves 2⁵³ exactly and declines only past it.
-Double-precision steps decline where PostgreSQL raises an overflow, underflow or
+gives it from its partner (`n.p + 1`, and under DAWGS v0.x `n.p < 5`, below). A step over two types
+takes the wider: `float8` over `numeric` over `int8` over `int4`. Integer steps are computed
+exactly, and a result outside `int4` for two `int4` operands is PostgreSQL's "integer out of range",
+so the query declines; so does any integer beyond 2⁵³, which a `float64` cannot hold exactly, in a
+literal, a result or a cast. A cast of a stored *number* declines from 2⁵³ itself: the decode has
+already rounded it, so that `float64` could equally have been 2⁵³+1, two values PostgreSQL's cast
+separates. A cast of stored *text* is never rounded, so it serves 2⁵³ exactly and declines only past
+it. Double-precision steps decline where PostgreSQL raises an overflow, underflow or
 division-by-zero error. What the evaluator does not reproduce declines at plan time: `/` anywhere
 but in double precision (integer division truncates, exact-decimal division is exact), `%` in every
 form, and exact-decimal arithmetic over a fractional literal (`0.1 + 0.2 = 0.3` is true in
@@ -1989,8 +2001,9 @@ The decline is deliberately broad (even `RETURN n.p` declines), and such propert
 | `n.p = []` | `jsonb` equality with the empty list, except that a stored JSON `null` gives unknown | Same |
 | `n.p = 'CN=' + n.q` (text concatenation) | Plain text comparison with the property's text, without the text-type check | Same: the number 5 equals the text `'5'` |
 | `n.p = -5`, `n.p = (5)`, `n.p = 5+0` | A text-then-cast route with different null and error behaviour | Declined at plan time |
-| `n.p < 5`, `n.p > 5.0` | The property's text is cast to the type DAWGS infers for the other side: `int8` next to an integer literal or `id()`, `float8` next to a float literal, `int4` next to `size()`, `numeric` next to `datetime()`'s accessors | Same cast: the text `"7"` satisfies `n.p > 5`. A value the cast would reject (`"abc"`, `7.5` against an integer literal, a value outside `int4` next to `size()`) makes PostgreSQL fail the query, so BloodTrail declines |
-| `n.p < n.q`, `n.p < 'b'` | Raw `jsonb` ordering, or text collation | Declined at plan time |
+| `n.p < 5`, `n.p > 5.0` (DAWGS v0.x) | The property's text is cast to the type DAWGS infers for the other side: `int8` next to an integer literal or `id()`, `float8` next to a float literal, `int4` next to `size()`, `numeric` next to `datetime()`'s accessors | Same cast: the text `"7"` satisfies `n.p > 5`. A value the cast would reject (`"abc"`, `7.5` against an integer literal, a value outside `int4` next to `size()`) makes PostgreSQL fail the query, so BloodTrail declines |
+| `n.p < n.q`, `n.p < 'b'` (DAWGS v0.x) | Raw `jsonb` ordering, or text collation | Declined at plan time |
+| `n.p < 5`, `n.p < n.q`, `n.p < 'b'`, `(n.p) < 5`, `n.p < days` (DAWGS v1.0) | `cypher_compare` on the stored JSON values ([§2.6](#26-cypher-and-how-dawgs-translates-it)): numbers by value, text byte by byte, `false` before `true`, lists element by element; unknown across types, for a JSON `null`, an object or an absent value | The function, transcribed (`cypherCompare`): the text `"7"` does not satisfy `n.p > 5`, and no stored value makes the query decline. Served when every side is a node property, a text, boolean or `null` literal, or a number expression (`5`, `id(n)`, `size(n.l)`, a numeric `WITH` alias, arithmetic over those); `coalesce()`, arithmetic over a property, a list literal or a property carried through `WITH` declines |
 | `n.p STARTS WITH 'x'`, `ENDS WITH`, `CONTAINS` (a plain property) | `LIKE` over the property's text, with `_`, `%` and `\` in the literal escaped, so the literal matches only itself; under `NOT`, DAWGS rewrites `n.p` as `coalesce(n.p, '')` | Text values are matched literally; absent → unknown; under `NOT`, an absent value is treated as empty text; **any non-text value declines** (BloodTrail does not imitate PostgreSQL's text rendering for these operators) |
 | The same operators on any other text value, with a literal: `toLower(n.name) STARTS WITH 'a_b'`, `coalesce(n.tags, '') CONTAINS 'admin_tier_0'` | `LIKE` with the literal unescaped: `_` matches any one character, `%` any run of characters, `\` escapes the next character; no rewrite under `NOT` | The same `LIKE` matching (the pattern is compiled once per query into an equivalent regular expression); a pattern PostgreSQL rejects (one ending in a lone backslash) declines; under `NOT`, an absent value stays unknown; non-text values decline |
 | `=~` | A regular expression over the property's text; no rewrite under `NOT` | Text values are matched; absent → unknown, under `NOT` too; non-text values decline |
@@ -2058,8 +2071,10 @@ first 63 bytes of a longer name. Under the `v1` dialect the planner names column
 count shortcut turns `MATCH (n:User) RETURN count(n)` into a bare `count(*)`, which PostgreSQL
 names `count`. If the names cannot be read, the query declines (`column_names`).
 
-**Collation.** Text is never ordered locally; any comparison or `ORDER BY` whose result depends on
-text order is declined ([§2.6](#26-cypher-and-how-dawgs-translates-it)).
+**Collation.** Text is never ordered by the database's collation locally; any comparison or
+`ORDER BY` whose result depends on it is declined ([§2.6](#26-cypher-and-how-dawgs-translates-it)).
+DAWGS v1.0's `<`, `<=`, `>` and `>=` compare text under the `"C"` collation, byte by byte, which
+Go's own string order reproduces, so under the `v1` dialect they are served.
 
 Some shapes are refused at plan time only because DAWGS's translation behaves in a way that cannot
 be reproduced exactly:
@@ -2076,8 +2091,8 @@ be reproduced exactly:
 | A signed property, `-n.p` | DAWGS converts the property to a boolean, which PostgreSQL cannot negate |
 | Integer arithmetic, a numeric literal, arithmetic over float literals alone, or `datetime().epochseconds`/`.epochmillis` in `RETURN` | PostgreSQL returns integer or exact-decimal (`numeric`) columns |
 | `5 = n.p`, `true = n.p` (a number or boolean literal left of a property) | DAWGS parses the property's text as JSON |
-| A property in parentheses in `=`/`<>`, in `<`/`>` against a number, or in arithmetic: `(n.p) = 1`, `(n.p) < 5`, `(n.p) + 1` | The parentheses keep it text: against a number that is an error, and `=`/`<>` would compare text instead of JSON values |
-| A property compared with a bare `WITH` alias: `n.p = x`, `n.p < days`; a property in arithmetic with one: `n.p * x`, `n.p + x` | DAWGS compares the property's text with the alias's column, and leaves the property text in arithmetic (`text * integer`, which PostgreSQL rejects). Arithmetic over the alias alone has a type and is served, as in the pre-built `n.lastlogontimestamp < (datetime().epochseconds - (inactive_days * 86400))`, and so is `n.p * (x * 1)` |
+| A property in parentheses in `=`/`<>`, in `<`/`>` against a number, or in arithmetic: `(n.p) = 1`, `(n.p) < 5`, `(n.p) + 1` | The parentheses keep it text: against a number that is an error, and `=`/`<>` would compare text instead of JSON values. Under DAWGS v1.0, `(n.p) < 5` is `cypher_compare` like `n.p < 5` and is served |
+| A property compared with a bare `WITH` alias: `n.p = x`, `n.p < days`; a property in arithmetic with one: `n.p * x`, `n.p + x` | DAWGS compares the property's text with the alias's column, and leaves the property text in arithmetic (`text * integer`, which PostgreSQL rejects). Arithmetic over the alias alone has a type and is served, as in the pre-built `n.lastlogontimestamp < (datetime().epochseconds - (inactive_days * 86400))`, and so is `n.p * (x * 1)`. Under DAWGS v1.0, `n.p < days` with a numeric alias is `cypher_compare` and is served |
 | `=`/`<>` between a property and a function or arithmetic result (`n.p = id(n)`), or between two values of different SQL types (`id(n) = 'a'`, `toLower(n.name) = 1`) | PostgreSQL converts one side or rejects the comparison |
 | A node or relationship variable compared with a scalar or a list: `n <> 5`, `n = 'a'`, `n IN [1, 2]`, `n <> size(n.p)` | PostgreSQL has no operator between a composite and a number (42883), cannot read the text as a composite (0A000), or cannot cast the composite (42846) |
 | `labels(n)` or `split(...)` compared with `=`/`<>` | DAWGS compares the call's array with the other side: against a single value, PostgreSQL fails the query ("malformed array literal"); against a list, it compares two arrays in order, which the evaluator does not reproduce |
@@ -2226,6 +2241,15 @@ chosen, its candidates come from the first applicable source:
 Every candidate is re-checked against the variable's full constraint and its pushed-down conditions,
 and the complete `WHERE` clause is evaluated again on every result. Candidate sources are therefore
 pure optimizations: they may propose too many nodes, never too few.
+
+A candidate is dropped at the first pushed-down condition that does not hold, as PostgreSQL stops at
+the first condition of a scan that does not hold. The order matters when a later condition would
+fail the query: PostgreSQL fails it only if it gets that far. Under the `v1` dialect the conditions
+that call `cypher_compare` are checked last (`typedOrderingLast`), because PostgreSQL sorts a scan's
+conditions by estimated cost and that PL/pgSQL function runs after every cheaper one. In
+`u.pwdlastset < X AND NOT u.pwdlastset IN [-1.0, 0.0]` PostgreSQL casts the property for the `IN`
+first, so a list value fails the query; checked first, the comparison, which is only unknown for a
+list, dropped the row before the cast ran, and the engine answered a query PostgreSQL refuses.
 
 ### 11.5 Turning conditions into index lookups
 
@@ -2590,7 +2614,10 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `optionalJoinKeysEveryMandatoryNode`, `drawEdgeScope`), `desugarReturnAggregates`.
 [`sqlnum.go`](internal/engine/interpret/sqlnum.go): the PostgreSQL types of numbers (`sqlNum`,
 `dawgsHint`, `printedFloatSQLNum`, `negatedLiteralSQLNum`, `numericStepServed`,
-`integerArithmetic`, `float8Arithmetic`). [`exec.go`](internal/engine/interpret/exec.go):
+`integerArithmetic`, `float8Arithmetic`).
+[`cypher_compare.go`](internal/engine/interpret/cypher_compare.go): DAWGS v1.0's ordered
+comparisons (`cypherCompare`, `typedOrderingServed`, `typedOrderingLast`).
+[`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
 `chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`, `chargeFixedStepTrailScan`,
 `holdMergedTrail`.
