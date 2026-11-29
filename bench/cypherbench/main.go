@@ -27,7 +27,7 @@
 //  4. shortest_path_prebuilt: BloodHound's own "Shortest paths to Domain
 //     Admins" pre-built query, copied verbatim from
 //     testdata/prebuilt/agt.json -- a shortestPath alternated over its full
-//     ~64-member Active Directory pathfinding edge-kind list (see
+//     67-member Active Directory pathfinding edge-kind list (see
 //     shape4Text and extractRelKinds).
 //  5. collect_antijoin_prebuilt: BloodHound's own "Domain Admins logons to
 //     non-Domain Controllers" pre-built query, copied verbatim from the same
@@ -53,7 +53,7 @@
 // cypherbench never imports bench/adgen (a generator, not a library) and
 // never writes to the database at all: it finds every adgen kind name
 // purely by duplicating bench/adgen/generate.go's constants, the same
-// convention pathbench and builderbench follow. shape4Text's own ~64-member
+// convention pathbench and builderbench follow. shape4Text's own 67-member
 // edge-kind list is a separate matter -- see extractRelKinds' doc for why
 // every kind a query alternates over must be asserted into the schema
 // before the query can run at all, on *either* driver.
@@ -325,11 +325,11 @@ func thresholdFor(name string) shapeThreshold {
 // Admins" query, copied verbatim (byte-for-byte, including its exact
 // newlines) from testdata/prebuilt/agt.json -- see
 // TestShape4And5TextsAreVerbatim for the regression test proving it stays
-// that way. It alternates over graphSchema.ts's full ~64-member Active
+// that way. It alternates over graphSchema.ts's full 67-member Active
 // Directory pathfinding edge-kind list; extractRelKinds pulls that list
 // back out of this same constant (see its own doc) rather than having it
 // hand-transcribed a second time.
-const shape4Text = `MATCH p=shortestPath((t:Group)<-[:Owns|GenericAll|GenericWrite|WriteOwner|WriteDacl|MemberOf|ForceChangePassword|AllExtendedRights|AddMember|HasSession|GPLink|AllowedToDelegate|CoerceToTGT|AllowedToAct|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|HasSIDHistory|AddSelf|DCSync|ReadLAPSPassword|ReadGMSAPassword|DumpSMSAPassword|SQLAdmin|AddAllowedToAct|WriteSPN|AddKeyCredentialLink|SyncLAPSPassword|WriteAccountRestrictions|WriteGPLink|GoldenCert|ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13|SyncedToADUser|CoerceAndRelayNTLMToSMB|CoerceAndRelayNTLMToADCS|WriteOwnerLimitedRights|OwnsLimitedRights|ClaimSpecialIdentity|CoerceAndRelayNTLMToLDAP|CoerceAndRelayNTLMToLDAPS|ContainsIdentity|PropagatesACEsTo|GPOAppliesTo|CanApplyGPO|HasTrustKeys|WriteAltSecurityIdentities|WritePublicInformation|ManageCA|ManageCertificates|Contains|DCFor|SameForestTrust|SpoofSIDHistory|AbuseTGTDelegation*1..]-(s:Base))
+const shape4Text = `MATCH p=shortestPath((t:Group)<-[:Owns|GenericAll|GenericWrite|WriteOwner|WriteDacl|MemberOf|ForceChangePassword|AllExtendedRights|AddMember|HasSession|GPLink|AllowedToDelegate|CoerceToTGT|AllowedToAct|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|HasSIDHistory|AddSelf|DCSync|ReadLAPSPassword|ReadGMSAPassword|DumpSMSAPassword|SQLAdmin|AddAllowedToAct|WriteSPN|AddKeyCredentialLink|SyncLAPSPassword|WriteAccountRestrictions|WriteGPLink|GoldenCert|ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13|ADCSESC16|SyncedToADUser|CoerceAndRelayNTLMToSMB|CoerceAndRelayNTLMToADCS|CoerceAndRelayNTLMToADCSRPC|WriteOwnerLimitedRights|OwnsLimitedRights|ClaimSpecialIdentity|CoerceAndRelayNTLMToLDAP|CoerceAndRelayNTLMToLDAPS|ContainsIdentity|PropagatesACEsTo|GPOAppliesTo|CanApplyGPO|HasTrustKeys|WriteAltSecurityIdentities|WritePublicInformation|ManageCA|ManageCertificates|ServerIs|Contains|DCFor|SameForestTrust|SpoofSIDHistory|AbuseTGTDelegation*1..]-(s:Base))
 WHERE t.objectid ENDS WITH '-512' AND s<>t
 RETURN p
 LIMIT 1000`
@@ -364,7 +364,7 @@ var relKindsPattern = regexp.MustCompile(`\[:([A-Za-z0-9|]+)\*`)
 // instant even one alternative was never declared, degrading only to
 // "no rows" for a declared-but-unused kind, never for an undeclared one --
 // see internal/graphtest/corpusfixture.go's identical rationale for its own
-// corpusEdgeKindNames, which this same ~64-member list is drawn from.
+// corpusEdgeKindNames, which this same 67-member list is drawn from.
 // Deriving the list from shape4Text itself, rather than transcribing it a
 // second time by hand, means the embedded query text and the kinds
 // execute asserts into the schema can never silently drift apart.
@@ -628,7 +628,7 @@ func execute(ctx context.Context, cfg config) (*benchResult, error) {
 	// asserted into the (global, not per-graph) kind table before either
 	// driver runs a single query -- see extractRelKinds' doc. allKinds is
 	// the union of adgen's own node/edge kinds (already used by shapes 1-3
-	// and shape5) and shape4Text's ~64-member edge-kind alternation (shape4);
+	// and shape5) and shape4Text's 67-member edge-kind alternation (shape4);
 	// AssertKinds is idempotent for names already present.
 	allKinds := append(stringKinds(nodeKindNames), stringKinds(edgeKindNames)...)
 	allKinds = append(allKinds, stringKinds(extractRelKinds(shape4Text))...)

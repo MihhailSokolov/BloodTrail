@@ -144,11 +144,11 @@ func assertFailsToParse(t *testing.T, label, query string) {
 // from upstream BloodHound CE has the exact shape scripts/extract-prebuilt-
 // queries.go's own doc comment documents --
 //
-//   - agt.json: 92 entries total -- the 91-entry CommonSearches export (one
+//   - agt.json: 95 entries total -- the 94-entry CommonSearches export (one
 //     disabled, the many-to-many "Shortest paths from Owned objects to Tier
 //     Zero" query) plus the single UncommonSearches probe entry folded in
 //     alongside them;
-//   - agi.json: 91 entries, one disabled (the same many-to-many query);
+//   - agi.json: 94 entries, one disabled (the same many-to-many query);
 //   - selectors.json: 42 seeded cypher tier-zero selectors --
 //
 // no query anywhere in the corpus references a Cypher bind parameter, and
@@ -160,7 +160,7 @@ func TestPrebuiltCorpusCounts(t *testing.T) {
 	selectors := loadSelectors(t, "../testdata/prebuilt/selectors.json")
 
 	t.Run("agt", func(t *testing.T) {
-		const wantTotal = 92 // 91 CommonSearches (1 disabled) + 1 probe
+		const wantTotal = 95 // 94 CommonSearches (1 disabled) + 1 probe
 		if len(agt) != wantTotal {
 			t.Fatalf("got %d entries, want %d", len(agt), wantTotal)
 		}
@@ -203,7 +203,7 @@ func TestPrebuiltCorpusCounts(t *testing.T) {
 	})
 
 	t.Run("agi", func(t *testing.T) {
-		const wantTotal = 91
+		const wantTotal = 94
 		if len(agi) != wantTotal {
 			t.Fatalf("got %d entries, want %d", len(agi), wantTotal)
 		}
@@ -256,7 +256,7 @@ func TestPrebuiltCorpusCounts(t *testing.T) {
 // --- The pre-built corpus differential suite ---
 //
 // This is the corpus-wide differential: every active (non-disabled,
-// non-probe) query across agt.json, agi.json, and selectors.json -- 222
+// non-probe) query across agt.json, agi.json, and selectors.json -- 228
 // entries -- runs against both the bloodtrail driver (served, if at all,
 // from a snapshot forced fresh over the corpus fixture) and a raw pg
 // driver oracle on the same database, comparing results and asserting the
@@ -1043,7 +1043,7 @@ func assertOrderedCorpusResult(t *testing.T, ctx context.Context, oracleDB graph
 // running anything, it guards both allowlists (assertAllowlistKeysUnambiguous
 // on expectedDelegations and knownAmbiguousQueries) and the ORDER BY
 // inventory (orderedCorpusQueryName's own doc). Then, per non-disabled,
-// non-probe query across agt.json, agi.json, and selectors.json (222
+// non-probe query across agt.json, agi.json, and selectors.json (228
 // entries), this:
 //
 //  1. runs the query through the bloodtrail driver (served, if at all, from
@@ -1059,7 +1059,7 @@ func assertOrderedCorpusResult(t *testing.T, ctx context.Context, oracleDB graph
 //
 // then runs the probe entry ("Query Parse Error") separately, asserting
 // both drivers fail with the identical error string, and finally asserts
-// two suite-level anti-vacuity tallies: at least 60% of the 222 queries
+// two suite-level anti-vacuity tallies: at least 60% of the 228 queries
 // returned at least one row against the fixture, and every non-allowlisted
 // query was served.
 func TestPrebuiltCorpusDifferential(t *testing.T) {
@@ -1141,7 +1141,7 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 
 	queries, probe := activeCorpusQueries(t)
 
-	const wantActive = 222
+	const wantActive = 228
 	if len(queries) != wantActive {
 		t.Fatalf("active corpus query count = %d, want %d (see TestPrebuiltCorpusCounts for the corpus' full shape)", len(queries), wantActive)
 	}
@@ -1214,7 +1214,7 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 		}
 	})
 
-	// --- Write-through rerun: the identical 222-query comparison, now
+	// --- Write-through rerun: the identical 228-query comparison, now
 	// against write-through-derived (not rebuild-derived) replica state --
 	// see this file's own "write-through rerun" section doc, below
 	// TestPrebuiltCorpusDifferential, for the full design and why it is
@@ -1329,7 +1329,7 @@ func runOneCorpusQueryComparison(t *testing.T, ctx context.Context, buf *lockedB
 // --- Write-through rerun (re-basing this suite on write-through) ----------
 //
 // The comparison above (TestPrebuiltCorpusDifferential's main body) proves
-// the corpus's 222 active queries agree between bt and oracleDB against
+// the corpus's 228 active queries agree between bt and oracleDB against
 // REBUILD-derived replica state: bloodtrail.TestingEngine(d).RebuildNow, called once, right
 // after graphtest.LoadCorpusFixture, loads the whole fixture from
 // PostgreSQL in one shot. That never exercises the write-through path at
@@ -1342,7 +1342,7 @@ func runOneCorpusQueryComparison(t *testing.T, ctx context.Context, buf *lockedB
 // standard mutation batch through bt (runCorpusWriteThroughPreamble, four
 // of writethrough_differential_integration_test.go's own already-proven
 // mutation classes -- 1, 2, 5, and 7) with RebuildCount pinned around it,
-// then reruns the IDENTICAL 222-query comparison (runOneCorpusQueryComparison,
+// then reruns the IDENTICAL 228-query comparison (runOneCorpusQueryComparison,
 // shared with the original pass) against whatever state the write-through
 // path alone produced. Because the mutation touches real corpus data (a
 // real :User node's own objectid; a real :CrossForestTrust edge) rather
@@ -1388,7 +1388,7 @@ func runOneCorpusQueryComparison(t *testing.T, ctx context.Context, buf *lockedB
 // builder_differential_matrix_integration_test.go's own "fixtures_writethrough"
 // subtest): unset (the default) runs it, since it is cheap -- a handful of
 // extra writes against an already-open connection, plus one more pass over
-// an already-loaded 222-query set (roughly doubling this one test's own
+// an already-loaded 228-query set (roughly doubling this one test's own
 // ~2s runtime, not the whole suite's). Set writeThroughPreambleSkipEnv to
 // any non-empty value to skip it, mirroring this package's only other
 // test-file env knob, graphtest.PGAvailable's own BLOODTRAIL_TEST_PG (which
@@ -1422,7 +1422,7 @@ func writeThroughPreambleEnabled() bool {
 // firstEdgeAnchor/firstNodeKindOf precedent for deriving anchors from real
 // data rather than fixture-internal literals), and a real :CrossForestTrust
 // edge (class 7's target) -- rather than an inert namespace of its own, so
-// the mutations are visible to, not invisible to, the 222-query rerun that
+// the mutations are visible to, not invisible to, the 228-query rerun that
 // follows. Because both bt and oracleDB read the identical post-mutation
 // PostgreSQL state, the rerun's pass/fail verdict never depends on knowing
 // the "right" answer in advance -- only on whether the two sides still

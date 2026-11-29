@@ -30,7 +30,7 @@
 //
 //   - packages/javascript/bh-shared-ui/src/commonSearchesAGT.ts -- the
 //     "Common Searches" list the Explore UI shows for an AGT-model graph.
-//     Its CommonSearches export (91 entries, one of which -- "Shortest
+//     Its CommonSearches export (94 entries, one of which -- "Shortest
 //     paths from Owned objects to Tier Zero" -- is fully commented out
 //     because many-to-many shortestPath queries are too expensive to run
 //     by default) becomes testdata/prebuilt/agt.json. Its UncommonSearches
@@ -41,7 +41,7 @@
 //     differential suite needs a known-bad query to assert parse failure
 //     against.
 //   - packages/javascript/bh-shared-ui/src/commonSearchesAGI.ts -- the
-//     AGI-model equivalent (91 entries, same single disabled many-to-many
+//     AGI-model equivalent (94 entries, same single disabled many-to-many
 //     query), written to testdata/prebuilt/agi.json. It has no
 //     UncommonSearches export.
 //   - cmd/api/src/database/migration/migrations/00000000000001_init.sql --
@@ -57,12 +57,12 @@
 // Both TypeScript files build several of their query strings via `${...}`
 // template interpolation, resolved at import time from two functions in
 // graphSchema.ts (ActiveDirectoryPathfindingEdges, AzurePathfindingEdges,
-// 64 and 42 relationship kinds respectively) and a handful of plain string
+// 67 and 42 relationship kinds respectively) and a handful of plain string
 // constants (two from constants.ts, one file-local regex). This tool
 // doesn't parse graphSchema.ts/constants.ts as TypeScript; it ports every
 // value those interpolations resolve to verbatim as Go data (see
 // activeDirectoryPathfindingEdges, azurePathfindingEdges and
-// interpolations below), pinned to upstream v9.6.0, and fails loudly if a
+// interpolations below), pinned to upstream v9.10.1, and fails loudly if a
 // query references an interpolation this tool doesn't know about --
 // insurance against upstream adding a new one silently changing the
 // extracted text out from under us.
@@ -73,7 +73,7 @@
 //
 // Example:
 //
-//	go run ./scripts/extract-prebuilt-queries.go .build/upstream-v9.6.0
+//	go run ./scripts/extract-prebuilt-queries.go .build/upstream-v9.10.1
 package main
 
 import (
@@ -90,7 +90,9 @@ import (
 const backtick = "`"
 
 // activeDirectoryPathfindingEdges is graphSchema.ts'
-// ActiveDirectoryPathfindingEdges(), ported verbatim as the relationship
+// ActiveDirectoryPathfindingEdges() (identical, in content and order, to
+// packages/go/graphschema/ad/ad.go's PathfindingRelationships() at v9.10.1),
+// ported verbatim as the relationship
 // kinds' *string values* (ActiveDirectoryRelationshipKind's TS enum keys
 // mostly match their string values, but not always -- WriteDACL's value is
 // 'WriteDacl', the one case in this list where they differ).
@@ -103,13 +105,14 @@ var activeDirectoryPathfindingEdges = []string{
 	"AddAllowedToAct", "WriteSPN", "AddKeyCredentialLink", "SyncLAPSPassword",
 	"WriteAccountRestrictions", "WriteGPLink", "GoldenCert", "ADCSESC1",
 	"ADCSESC3", "ADCSESC4", "ADCSESC6a", "ADCSESC6b", "ADCSESC9a", "ADCSESC9b",
-	"ADCSESC10a", "ADCSESC10b", "ADCSESC13", "SyncedToADUser",
-	"CoerceAndRelayNTLMToSMB", "CoerceAndRelayNTLMToADCS",
+	"ADCSESC10a", "ADCSESC10b", "ADCSESC13", "ADCSESC16",
+	"SyncedToADUser", "CoerceAndRelayNTLMToSMB", "CoerceAndRelayNTLMToADCS",
+	"CoerceAndRelayNTLMToADCSRPC",
 	"WriteOwnerLimitedRights", "OwnsLimitedRights", "ClaimSpecialIdentity",
 	"CoerceAndRelayNTLMToLDAP", "CoerceAndRelayNTLMToLDAPS", "ContainsIdentity",
 	"PropagatesACEsTo", "GPOAppliesTo", "CanApplyGPO", "HasTrustKeys",
 	"WriteAltSecurityIdentities", "WritePublicInformation", "ManageCA",
-	"ManageCertificates", "Contains", "DCFor", "SameForestTrust",
+	"ManageCertificates", "ServerIs", "Contains", "DCFor", "SameForestTrust",
 	"SpoofSIDHistory", "AbuseTGTDelegation",
 }
 
@@ -155,8 +158,8 @@ func init() {
 	// Self-check the ported kind lists against graphSchema.ts' own documented
 	// counts, so a transcription slip fails immediately rather than silently
 	// shipping a wrong edge list.
-	if got := len(activeDirectoryPathfindingEdges); got != 64 {
-		panic(fmt.Sprintf("activeDirectoryPathfindingEdges: got %d kinds, want 64", got))
+	if got := len(activeDirectoryPathfindingEdges); got != 67 {
+		panic(fmt.Sprintf("activeDirectoryPathfindingEdges: got %d kinds, want 67", got))
 	}
 	if got := len(azurePathfindingEdges); got != 42 {
 		panic(fmt.Sprintf("azurePathfindingEdges: got %d kinds, want 42", got))
@@ -262,12 +265,12 @@ func fatalf(format string, args ...any) {
 // checkCounts asserts the corpus' documented shape, mirroring (and running
 // ahead of) the integration test's own count assertions --
 // catching an extraction mistake here, at generation time, rather than only
-// at `go test`. agt.json holds 92 entries total: the 91-entry CommonSearches
+// at `go test`. agt.json holds 95 entries total: the 94-entry CommonSearches
 // export (one disabled) plus the 1-entry UncommonSearches probe, folded in
 // alongside it (see extractCommonSearches' doc).
 func checkCounts(agt, agi []commonSearchEntry, selectors []selectorEntry) error {
-	if len(agt) != 92 {
-		return fmt.Errorf("agt.json: got %d entries, want 92 (91 CommonSearches + 1 probe)", len(agt))
+	if len(agt) != 95 {
+		return fmt.Errorf("agt.json: got %d entries, want 95 (94 CommonSearches + 1 probe)", len(agt))
 	}
 	if n := countDisabled(agt); n != 1 {
 		return fmt.Errorf("agt.json: got %d disabled entries, want 1", n)
@@ -276,8 +279,8 @@ func checkCounts(agt, agi []commonSearchEntry, selectors []selectorEntry) error 
 		return fmt.Errorf("agt.json: got %d probe entries, want 1", n)
 	}
 
-	if len(agi) != 91 {
-		return fmt.Errorf("agi.json: got %d entries, want 91", len(agi))
+	if len(agi) != 94 {
+		return fmt.Errorf("agi.json: got %d entries, want 94", len(agi))
 	}
 	if n := countDisabled(agi); n != 1 {
 		return fmt.Errorf("agi.json: got %d disabled entries, want 1", n)

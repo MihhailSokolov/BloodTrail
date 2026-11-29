@@ -165,8 +165,8 @@ to the next.
      OpenGraph data, over the edge kinds an extension marks traversable);
    - **pre-built queries**: ready-made questions in the UI ("Shortest paths to Domain Admins",
      "Kerberoastable users with most admin privileges", ...) plus "selector" queries that locate
-     well-known objects; BloodHound v9.6.0 ships the pre-built list in two variants, one per Tier
-     Zero tagging scheme, so together with the selectors there are 222 active entries and 150
+     well-known objects; BloodHound v9.10.1 ships the pre-built list in two variants, one per Tier
+     Zero tagging scheme, so together with the selectors there are 228 active entries and 153
      distinct queries;
    - **entity panels**: click a node to see its members, controllers, sessions and so on;
    - **custom Cypher** typed by the user.
@@ -2376,7 +2376,7 @@ planner tries to turn it into a candidate set:
   literal is escaped for every left side, so the lookup uses the literal itself
   (`likeNeedle`).
 - **`COALESCE`.** BloodHound often writes `COALESCE(n.system_tags, '') CONTAINS 'admin_tier_0'` (26
-  of the 183 pre-built entries in BloodHound v9.6.0 use `COALESCE`, 19 of them in this
+  of the 189 pre-built entries in BloodHound v9.10.1 use `COALESCE`, 19 of them in this
   `COALESCE(x, '') CONTAINS` form), meaning "treat a missing property as empty text". Such a
   condition uses the text index only when the default value provably cannot satisfy it, and only if
   the property holds text values only. DAWGS passes the literal into `LIKE` unescaped here
@@ -2600,7 +2600,7 @@ an explicit deep range keeps its proportional room — a flat ceiling tight enou
 pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
 2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach.
 
-None of the pre-built queries in BloodHound v9.6.0 uses `allShortestPaths` (the shortest-path
+None of the pre-built queries in BloodHound v9.10.1 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two
 `allShortestPaths` answers matter for the queries users write. The difference was found by an
 end-to-end run on OpenGraph data: for `allShortestPaths` from every user to one repository, an
@@ -3727,7 +3727,7 @@ corpus runs on.
 | Suite | What it covers |
 |---|---|
 | DAWGS corpus | DAWGS v0.8.0's own conformance cases (about 375), against their expected results; a minimum number must be served |
-| Pre-built corpus | All 222 active entries (150 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The whole set is then repeated after a round of writes applied through write-through, with no reload allowed |
+| Pre-built corpus | All 228 active entries (153 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The whole set is then repeated after a round of writes applied through write-through, with no reload allowed |
 | Random Cypher | 200 randomly generated queries over a small graph full of awkward values: missing vs `null`, special characters, JSON-looking text, negative numbers, lists. Answers must match, or both sides must fail with the same error; every fifth query is followed by a random write |
 | Aggregates and text semantics | Added with v0.1.2: `RETURN` aggregates compared row for row **including Go value types**; and 20 text predicates over mixed-type values (numbers and lists where text is expected), each of which must either decline or match PostgreSQL exactly, with "PostgreSQL fails but BloodTrail answered" counted as a failure. Column names are compared by a separate keys-parity suite |
 | Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; and the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies). Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |

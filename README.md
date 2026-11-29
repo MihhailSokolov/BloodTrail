@@ -398,7 +398,7 @@ Served from memory whenever the engine is up to date:
   property conditions, variable-length patterns, `shortestPath`/`allShortestPaths` (as the
   only pattern before any `WITH`), `OPTIONAL MATCH`, `WITH`, `COUNT`/`COLLECT`,
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
-  Every pre-built and selector query BloodHound v9.6.0 ships is served.
+  Every pre-built and selector query BloodHound v9.10.1 ships is served.
 
 Always answered by PostgreSQL (correct, just not faster):
 

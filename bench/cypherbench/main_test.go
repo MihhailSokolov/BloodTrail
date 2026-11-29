@@ -511,12 +511,12 @@ func TestRunCypherOnceCapped_ParentCancellationIsNotMistakenForACap(t *testing.T
 // TestExtractRelKinds confirms shape 4's edge-kind list is parsed correctly
 // out of shape4Text's own "[:A|B|C*1..]" alternation -- deriving the list
 // from the query text itself (rather than hand-transcribing it a second
-// time) means the two can never silently drift apart. Locks in the 64-kind
+// time) means the two can never silently drift apart. Locks in the 67-kind
 // interpolation shape 4 depends on.
 func TestExtractRelKinds(t *testing.T) {
 	kinds := extractRelKinds(shape4Text)
 
-	const wantCount = 64
+	const wantCount = 67
 	if len(kinds) != wantCount {
 		t.Fatalf("len(kinds) = %d, want %d", len(kinds), wantCount)
 	}

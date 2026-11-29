@@ -95,7 +95,7 @@ var corpusNodeKindNames = []string{
 
 var corpusEdgeKindNames = []string{
 	"ADCSESC1", "ADCSESC10a", "ADCSESC10b", "ADCSESC13",
-	"ADCSESC3", "ADCSESC4", "ADCSESC6a", "ADCSESC6b",
+	"ADCSESC16", "ADCSESC3", "ADCSESC4", "ADCSESC6a", "ADCSESC6b",
 	"ADCSESC9a", "ADCSESC9b", "AZAKSContributor", "AZAddMembers",
 	"AZAddOwner", "AZAddSecret", "AZAppAdmin", "AZAuthenticatesTo",
 	"AZAutomationContributor", "AZAvereContributor", "AZCloudAppAdmin", "AZContains",
@@ -112,7 +112,7 @@ var corpusEdgeKindNames = []string{
 	"AddKeyCredentialLink", "AddMember", "AddSelf", "AdminTo",
 	"AllExtendedRights", "AllowedToAct", "AllowedToDelegate", "CanApplyGPO",
 	"CanPSRemote", "CanRDP", "ClaimSpecialIdentity", "CoerceAndRelayNTLMToADCS",
-	"CoerceAndRelayNTLMToLDAP", "CoerceAndRelayNTLMToLDAPS", "CoerceAndRelayNTLMToSMB", "CoerceToTGT",
+	"CoerceAndRelayNTLMToADCSRPC", "CoerceAndRelayNTLMToLDAP", "CoerceAndRelayNTLMToLDAPS", "CoerceAndRelayNTLMToSMB", "CoerceToTGT",
 	"Contains", "ContainsIdentity", "CrossForestTrust", "DCFor",
 	"DCSync", "DumpSMSAPassword", "Enroll", "EnterpriseCAFor",
 	"ExecuteDCOM", "ExtendedByPolicy", "ForceChangePassword", "GPLink",
@@ -122,7 +122,7 @@ var corpusEdgeKindNames = []string{
 	"NTAuthStoreFor", "OIDGroupLink", "Owns", "OwnsLimitedRights",
 	"PropagatesACEsTo", "ProtectAdminGroups", "PublishedTo", "ReadGMSAPassword",
 	"ReadLAPSPassword", "RootCAFor", "SQLAdmin", "SameForestTrust",
-	"SpoofSIDHistory", "SyncLAPSPassword", "SyncedToADUser", "SyncedToEntraUser",
+	"ServerIs", "SpoofSIDHistory", "SyncLAPSPassword", "SyncedToADUser", "SyncedToEntraUser",
 	"TrustedForNTAuth", "WriteAccountRestrictions", "WriteAltSecurityIdentities", "WriteDacl",
 	"WriteGPLink", "WriteOwner", "WriteOwnerLimitedRights", "WritePublicInformation",
 	"WriteSPN",
