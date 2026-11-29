@@ -39,20 +39,6 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
-// MaxExpansionDepth mirrors dawgs' own translateDefaultMaxTraversalDepth: the
-// hop cap (edges, not nodes) applied to a variable-length relationship
-// pattern that has no explicit upper bound (`*1..`, `*..`, bare `*`). An
-// explicit upper bound in the query text (`*1..5`) always overrides this,
-// even if it is larger than 15 -- see buildStep.
-//
-// This constant's natural home would be the engine package, alongside
-// maxCypherRows/maxCypherWork/edgePropsBatchSize (engine/serve_cypher.go),
-// but this package sits below the engine in the import graph (the engine
-// imports interpret, never the reverse), so the authoritative copy must
-// live here, exported and self-contained -- the budget-constants doc in
-// engine/serve_cypher.go explains the same constraint from its side.
-const MaxExpansionDepth = 15
-
 // --- Query IR ---------------------------------------------------------------
 
 // ShortestMode selects how a pattern part's relationship should be expanded:
@@ -68,9 +54,10 @@ const (
 
 // Range is a variable-length relationship pattern's inclusive [Min, Max] hop
 // bound, counting edges (not nodes) -- e.g. `*1..3` is {Min:1,Max:3}, bare
-// `*` or `*..` is {Min:1,Max:MaxExpansionDepth}, `*0..` is {Min:0,Max:
-// MaxExpansionDepth}. A fixed-length (non-variable) relationship step has a
-// nil *Range on its Step, not a Range{1,1}.
+// `*` or `*..` is {Min:1,Max:cap}, `*0..` is {Min:0,Max:cap}, where cap is
+// the plan's dialect.Dialect.ExpansionDepthCap (see buildStep). A
+// fixed-length (non-variable) relationship step has a nil *Range on its
+// Step, not a Range{1,1}.
 type Range struct {
 	Min, Max int
 }
@@ -558,7 +545,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap())
 		if !ok {
 			return nil, false
 		}
@@ -858,6 +845,11 @@ type partBuilder struct {
 	// every partBuilder of one Plan call shares it.
 	patternSeq *int
 
+	// depthCap is the hop bound a variable-length pattern with no upper
+	// bound resolves to: the plan's dialect.Dialect.ExpansionDepthCap. See
+	// buildStep.
+	depthCap int
+
 	// shortestSteps indexes pb.chains entries produced by a shortestPath/
 	// allShortestPaths pattern, for the post-WHERE endpoint-constraint and
 	// HasExplicitEndpointInequality finalize pass.
@@ -899,7 +891,7 @@ type partBuilder struct {
 // WITH boundary). It returns the built Part and this Part's own final
 // symbol table (carried forward as-is unless the caller applies a WITH on
 // top of it).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause) (Part, map[string]symKind, bool) {
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -908,6 +900,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     patternSeq,
+		depthCap:       depthCap,
 	}
 
 	var whereConjuncts []cypher.Expression
@@ -1038,6 +1031,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     outer.patternSeq,
+		depthCap:       outer.depthCap,
 		multiClause:    true,
 		// Anonymous nodes go on numbering from the mandatory side's: a
 		// counter restarted here named the optional `(:G)` like the
@@ -1726,9 +1720,17 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		if rel.Range.StartIndex != nil {
 			min = int(*rel.Range.StartIndex)
 		}
-		max := MaxExpansionDepth
+		// With no upper bound written, the dialect's own cap applies: 15
+		// hops for dawgs v0.x (translateDefaultMaxTraversalDepth), none for
+		// v1.0, whose traversal budget bounds the search instead. A written
+		// upper bound always wins, even past 15, because dawgs honours it
+		// too. A cap of zero (dialect.Unknown, which Plan already declines)
+		// declines here as well rather than reading as "no bound".
+		max := pb.depthCap
 		if rel.Range.EndIndex != nil {
 			max = int(*rel.Range.EndIndex)
+		} else if max <= 0 {
+			return Step{}, false
 		}
 		if min < 0 || max < 0 {
 			return Step{}, false

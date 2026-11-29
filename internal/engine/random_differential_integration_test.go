@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
@@ -60,6 +61,21 @@ const randomDifferentialQueriesPerSeed = 10
 // empty). Under dawgs v1.0 a same-node query always declines: v1.0.2
 // refuses every same-node pair, outgoing edge or not.
 //
+// Under dawgs v1.0 an unreachable pair is answered without the shortest-path
+// oracle. v1.0 has no hop cap, and v1.0.0 compiles this query to a harness
+// that keeps no visited set (unidirectional_asp_harness_v2 with no depth
+// bound): it extends every trail until the terminal is reached or no trail can
+// grow, so for a pair with no path it enumerates every trail out of the start
+// node.
+// That is bounded by dawgs' traversal budget in production (an error), and
+// with the budget lifted (graphtest.OpenPG) it does not finish in any useful
+// time over these graphs. Whether a path exists at all is a question
+// PostgreSQL answers directly (oracleReachable), and for a pair with none
+// the shortest-path answer is no path, so that is what the engine must serve.
+// Every reachable pair still goes to the harness, which stops once its
+// terminal is resolved; dawgs v0.x's 15-hop harness keeps answering every
+// pair.
+//
 // Every query runs in its own "seed=N/query=M" subtest so a failure
 // reproduces by rerunning just that subtest (-run
 // 'TestRandomDifferential/seed=7/query=3'); each subtest also logs its full
@@ -104,7 +120,10 @@ func TestRandomDifferential(t *testing.T) {
 
 				startIDs := oracleEndpointIDs(t, ctx, pgDriver, pq.Start)
 				endIDs := oracleEndpointIDs(t, ctx, pgDriver, pq.End)
-				oracleByPair := oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, pq.EdgeKinds, false)
+				oracleByPair := map[[2]graph.ID]graph.PathSet{}
+				if graphtest.TestDialect() == dialect.Legacy || oracleReachable(t, ctx, pool, pq.Start.IDs[0], pq.End.IDs[0], pq.EdgeKinds) {
+					oracleByPair = oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, pq.EdgeKinds, false)
+				}
 
 				var (
 					engineOut graph.PathSet
@@ -133,6 +152,32 @@ func TestRandomDifferential(t *testing.T) {
 			})
 		}
 	}
+}
+
+// oracleReachable asks PostgreSQL whether end can be reached from start over
+// edges of kinds, following edge direction, within start's graph. The
+// recursive query collects nodes as a set (UNION), so it ends after visiting
+// each reachable node once whatever cycles the graph holds.
+func oracleReachable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, start, end graph.ID, kinds graph.Kinds) bool {
+	t.Helper()
+
+	const reachable = `
+		with recursive reach(id) as (
+			select $1::int8
+			union
+			select e.end_id
+			from reach
+			join edge e on e.start_id = reach.id
+			where e.graph_id = (select n.graph_id from node n where n.id = $1::int8)
+				and e.kind_id = any (select k.id from kind k where k.name = any ($3::text[]))
+		)
+		select exists (select 1 from reach where id = $2::int8)`
+
+	var found bool
+	if err := pool.QueryRow(ctx, reachable, int64(start), int64(end), kinds.Strings()).Scan(&found); err != nil {
+		t.Fatalf("oracleReachable(%d, %d, %v): %v", start, end, kinds, err)
+	}
+	return found
 }
 
 // randomPathQuery builds one random explicit-id PathQuery drawn from ids:

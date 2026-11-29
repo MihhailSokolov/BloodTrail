@@ -201,6 +201,11 @@ type workMeter struct {
 	limitTargetSet bool
 	finalRows      int
 	peakRows       int
+
+	// trailRows is the live rows' worth of deep trail state a trail walk
+	// holds (holdTrail): frames on its stack, and rows it copied a long
+	// trail into. Zero for every trail shorter than deepTrailHops.
+	trailRows int64
 }
 
 // observeRows reports the current size of a materialized intermediate row
@@ -219,6 +224,25 @@ func (m *workMeter) observeRows(n int) error {
 		return ErrBudget
 	}
 	return nil
+}
+
+// holdTrail accounts units more live rows of deep trail state (see expand.go's
+// trailWalk) and fails with ErrBudget once that state alone exceeds
+// MaxLiveRows. observeRows bounds how MANY rows a set holds; it cannot see
+// that a row or frame of a long trail is many times the size the budget was
+// sized for, nor the frames of a trail walk's stack at all, which under
+// dawgs v1.0 -- no cap on an unbounded pattern -- grow with the depth.
+// releaseTrail returns units when a frame is popped.
+func (m *workMeter) holdTrail(units int64) error {
+	m.trailRows += units
+	if m.budget.MaxLiveRows > 0 && m.trailRows > int64(m.budget.MaxLiveRows) {
+		return ErrBudget
+	}
+	return nil
+}
+
+func (m *workMeter) releaseTrail(units int64) {
+	m.trailRows -= units
 }
 
 // spend adds units to the work counter, checking it against
@@ -688,8 +712,14 @@ func cloneRow(r *Row) *Row {
 	if len(r.usedEdges) > 0 {
 		nr.usedEdges = append(make([]patternEdge, 0, len(r.usedEdges)), r.usedEdges...)
 	}
+	// trailEdges is as long as the trails the row walked, which under dawgs
+	// v1.0 -- no cap on an unbounded pattern -- is not short, and a fixed
+	// step clones the row once per edge it fans out to. The clone shares the
+	// entries instead of copying them: they are only ever appended to
+	// (markTrailEdge, mergeRowInto), and capping the shared slice's capacity
+	// at its length makes the clone's first append copy before it writes.
 	if len(r.trailEdges) > 0 {
-		nr.trailEdges = append(make([]patternEdge, 0, len(r.trailEdges)), r.trailEdges...)
+		nr.trailEdges = r.trailEdges[:len(r.trailEdges):len(r.trailEdges)]
 	}
 	return nr
 }

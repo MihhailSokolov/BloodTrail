@@ -181,7 +181,8 @@ Four properties of BloodHound's workload drive BloodTrail's design.
    sixty AD edge kinds at once, so almost every edge is traversable.
 3. **Unbounded depth.** With one exception (an Azure role query written `*1..2`), every
    variable-length pattern the UI ships is written `*1..`, `*0..` or `*..`, meaning "any number of
-   steps". In practice the only limits are `LIMIT 1000` and the backend's own depth cap.
+   steps". In practice the only limits are `LIMIT 1000` and the backend's own bound: a 15-step
+   depth cap in DAWGS v0.x, and in v1.0, which has no cap, a traversal budget.
 4. **Read-mostly.** Data arrives in bursts (ingest followed by analysis). The rest of the time the
    graph is only read, interactively and by analysis itself.
 
@@ -341,8 +342,10 @@ follows.
 - **Variable-length patterns** become a **recursive query** (`WITH RECURSIVE`): a query that
   repeatedly extends the rows it has by one more edge until no new rows appear. Each row carries the
   list of edge ids used so far, and an edge already in the list may not be used again, which is what
-  gives trail semantics. Every extension copies that list, and the check scans it. A pattern with no
-  upper bound is capped at **15** steps. A simplified sketch:
+  gives trail semantics. Every extension copies that list, and the check scans it. In DAWGS v0.x a
+  pattern with no upper bound is capped at **15** steps. v1.0 removes the cap: such a walk goes on
+  until no row can be extended, and only a traversal budget stops it, with an error. A simplified
+  sketch of the v0.x query:
 
   ```sql
   with recursive s(root_id, next_id, depth, path) as (
@@ -357,12 +360,12 @@ follows.
   cannot stop early once the target is found. DAWGS instead calls small programs stored inside
   PostgreSQL (PL/pgSQL functions) that run the search one ring at a time, writing each frontier into
   **temporary tables** that are discarded afterwards. A bidirectional variant expands the smaller
-  side. The depth cap is again 15. If the query does not say `s <> t` and a node is both a start and
-  an end of the search, with an admissible first step out of it, these functions raise an error
-  (SQLSTATE `22023`, "shortest path endpoints must not resolve to the same node"). The check sits in
-  the SQL of the first step, beside the starts' own conditions, and PostgreSQL may evaluate it
-  before those conditions have narrowed the starts, so whether it fires can depend on the query
-  plan PostgreSQL picks.
+  side. The depth cap is again 15 in v0.x and absent in v1.0. If the query does not say `s <> t`
+  and a node is both a start and an end of the search, with an admissible first step out of it,
+  these functions raise an error (SQLSTATE `22023`, "shortest path endpoints must not resolve to
+  the same node"). The check sits in the SQL of the first step, beside the starts' own conditions,
+  and PostgreSQL may evaluate it before those conditions have narrowed the starts, so whether it
+  fires can depend on the query plan PostgreSQL picks.
 
   These functions also decide what "shortest" means when a query has several start/end pairs at
   different distances. The `shortestPath` function keeps a separate search for each start, until
@@ -1530,10 +1533,10 @@ relationship. A kind filter that names no kinds is declined: DAWGS renders it as
 `e0.kind_id = any (array []::int2[])`, an empty kind array, which matches no edge, while the engine
 reads an empty kind list as "every kind". (BloodHound's pathfinding endpoint rejects an empty kind
 list itself, so this guards other callers.) On PostgreSQL, DAWGS renders it as an `allShortestPaths`
-pattern with an unbounded range, capped at 15 steps. Because this is always a single start/end pair,
-PostgreSQL's two `allShortestPaths` answers ([§2.6](#26-cypher-and-how-dawgs-translates-it))
-coincide, and BloodTrail searches in the per-pair mode. A builder question with several starts or
-ends is not recognized and goes to PostgreSQL.
+pattern with an unbounded range, capped at 15 steps by DAWGS v0.x and not at all by v1.0. Because
+this is always a single start/end pair, PostgreSQL's two `allShortestPaths` answers
+([§2.6](#26-cypher-and-how-dawgs-translates-it)) coincide, and BloodTrail searches in the per-pair
+mode. A builder question with several starts or ends is not recognized and goes to PostgreSQL.
 
 ### 9.2 The serving steps
 
@@ -1651,13 +1654,19 @@ reported as a path to itself, matching BloodHound's own filter.
 
 ### 9.4 Limits and engineering details
 
-- **Depth.** Without an explicit limit, searches stop at 15 steps, the same as DAWGS
-  (`traverse.MaxDepth`). Distances are stored in one signed byte per node, which keeps each search
-  buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy A uses three). So the engine
-  *refuses* any depth above 127 (`MaxRepresentableDepth`) rather than risk a wrapped distance. When
-  that happened in the past, one strategy pruned at the first step and the other emitted paths
-  starting at unrelated nodes. Only a Cypher `shortestPath` with an explicit upper bound above 127
-  can reach this, and it is passed to PostgreSQL.
+- **Depth.** A search stops at the query's hop bound (`Query.MaxDepth`), which every engine caller
+  sets from the DAWGS dialect (`Dialect.ExpansionDepthCap`): without an explicit limit, 15 steps
+  under DAWGS v0.x, as DAWGS stops there, and no limit under v1.0, which has none.
+  (`traverse.MaxDepth`, 15, is only the default for a caller that leaves the bound unset, which the
+  engine never does.) Distances are stored in one signed byte per node, which keeps each search
+  buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy A uses three), so no search
+  goes deeper than 127 steps (`MaxRepresentableDepth`). A larger bound — every search under v1.0, or
+  a Cypher `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the
+  query is *refused* (`too_large`, passed to PostgreSQL) only if the search was still going at
+  step 127: nodes were left there to expand and, for a single pair, no path had been found. A
+  search that runs out of nodes first was never limited by the byte, so its answer is exact. A
+  wrapped distance is never risked: when that happened in the past, one strategy pruned at the
+  first step and the other emitted paths starting at unrelated nodes.
 - **Reusable buffers.** Each search needs a few buffers as large as the node count. They come from a
   `sync.Pool` instead of being allocated fresh, because the allocation and zeroing of multi-megabyte
   buffers had landed inside exactly the hub-heavy queries. A buffer is "cleared" in constant time by
@@ -2112,7 +2121,8 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   between two different variables (`(a)--(b)`). Anywhere else, DAWGS does not exclude the node the
   pattern arrived from, so `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)`
   matches every edge touching `a`. Relationship properties (`{…}` on an edge, `r.x`) decline, since
-  the replica has no edge properties. A missing upper bound means 15 steps; an explicit upper bound
+  the replica has no edge properties. A missing upper bound means the DAWGS dialect's cap
+  (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit upper bound
   is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's first
   expansion step emits the one-step rows without consulting the bound, and a shortest-path search
   with it returns nothing.
@@ -2295,14 +2305,28 @@ floating point, so a huge product cannot overflow into an affordable-looking num
 **Variable-length steps** reproduce DAWGS's recursive query:
 
 - **trails**: an edge may not repeat within one path, but a node may;
-- the depth counts edges, the maximum is the written upper bound (15 when there is none; a written
-  zero declines, [§11.3](#113-what-the-planner-accepts)), and the minimum is applied when paths are
-  emitted;
+- the depth counts edges, the maximum is the written upper bound (when there is none, 15 under
+  DAWGS v0.x and none under v1.0; a written zero declines,
+  [§11.3](#113-what-the-planner-accepts)), and the minimum is applied when paths are emitted;
 - every distinct trail is a separate result, and a zero-length row of a `*0..` step, bound to a
   path variable, is the one-node path of its start node, as DAWGS builds it;
 - conditions on the far endpoint are applied to emitted paths, not used to prune the walk, except
   for one safe shortcut: a neighbour that can neither continue (checked with a binary search in the
   edge-kind index) nor be a valid end is not explored, because it could only produce nothing.
+
+**Long trails.** With no cap under DAWGS v1.0, a walk over a dense, cyclic part of the graph can go
+thousands of edges deep, so what one frame of the walk costs must not grow with its depth. The walk
+keeps the trail it is on once, shared by every frame of its depth-first stack (`trailWalk`; a frame
+is a node, the edge that reached it and its depth), where each frame used to carry its own copy of
+the trail. A row a later fixed step clones from a deep one shares its trail edges instead of copying
+them. From the 16th step on, the walk also pays for the length: checking a candidate edge against a
+trail of *d* steps costs *d*/16 more work units (the check scans the trail), a row emitted at that
+depth costs as many more work units and holds as many more live rows (it copies the trail), and each
+frame that deep holds one live row while it is on the stack. A trail DAWGS v0.x's cap allows costs
+exactly what it always did. Over a 2,000-node clique, `*1..` from one node is refused at the
+live-row budget ([§11.9](#119-budgets)) after about 73 million work units, with the heap about 200
+MiB above where it started; with per-frame copies and no such charge, the same walk had passed 1 GiB
+a third of a second in, after half a million work units, and was still growing.
 
 **No edge twice within one pattern.** DAWGS adds these constraints only between the steps of one
 pattern, meaning one comma-separated part of one `MATCH` clause; steps in different comma-separated
@@ -2406,11 +2430,14 @@ memory — about 85 of them the path itself ([§9.4](#94-limits-and-engineering-
 the row — so a query could have reached tens of gigabytes resident in a process that already
 holds the whole graph in memory. Capping both
 limits at the live-row budget moves the same refusal in front of that work: about 2 million paths
-and 458 MiB at the default maximum depth, a reduction of about 134 times. Nothing that served
-before stops serving, because the cap is exactly the largest set the conversion would have
-accepted. The byte cap still scales with the query's own resolved depth, so a query carrying an
-explicit deep range keeps its proportional room — a flat ceiling tight enough to matter at depth
-15 would have refused one that works today.
+and 458 MiB at DAWGS v0.x's default maximum depth of 15, a reduction of about 134 times. Nothing
+that served before stops serving, because the cap is exactly the largest set the conversion would
+have accepted. The byte cap still scales with the query's own resolved depth, so a query carrying
+an explicit deep range keeps its proportional room — a flat ceiling tight enough to matter at depth
+15 would have refused one that works today. The depth is reckoned at no more than 127 steps
+(`MaxRepresentableDepth`), the longest path the search returns. That is also what an unbounded
+pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
+2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach.
 
 None of the pre-built queries in BloodHound v9.6.0 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two
@@ -2483,6 +2510,10 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 | Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced; checked every 1,024 units, a check that also stops a request whose context was cancelled |
 | Live rows (`maxCypherLiveRows`) | 2,000,000 | The largest intermediate row set held at once; this is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
 
+A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
+([§11.7](#117-executing-the-pattern)), so these two also bound the depth DAWGS v1.0 leaves
+uncapped.
+
 Exceeding any budget declines the query; the interpreter never returns a partial answer. Where
 possible the check happens before the work: the size of a cartesian product is charged before it is
 built, a named "V-shaped" path's fan-out is estimated from the anchor's degree, and a large
@@ -2534,9 +2565,9 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
 `chainWalkReversed`, `boundNode`. [`expand.go`](internal/engine/interpret/expand.go):
 `varLengthReverseEligible`, `kindOnlyPredicate`, `expandVarLengthTrailsForSeed`,
-`expandVarLengthTrailsToSeed`, `expandShortestPathComponent`, `ErrSelfEndpoint`,
-`kindLevelSelfEndpoint`, `pairFilterEndpoint`, `resolveEndpoint`, `kindBitmapEnforces`,
-`reverseTrailRowCap`, `shortestPathLimit`, `noResidualWhere`.
+`expandVarLengthTrailsToSeed`, `trailWalk`, `deepTrailHops`, `expandShortestPathComponent`,
+`ErrSelfEndpoint`, `kindLevelSelfEndpoint`, `pairFilterEndpoint`, `resolveEndpoint`,
+`kindBitmapEnforces`, `reverseTrailRowCap`, `shortestPathLimit`, `noResidualWhere`.
 [`pipeline.go`](internal/engine/interpret/pipeline.go): `runQuery`, `componentAnchorSym`,
 `componentPrefersReverseSeeding`, `limitChunk`, `crossJoinCarried`, `runKindCount`,
 `runDistinctStreaming`, `countAggregate`, `leftJoinOptional`.

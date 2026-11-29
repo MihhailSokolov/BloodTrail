@@ -36,17 +36,12 @@ import (
 // Budget/batch constants for the Cypher interpreter pipeline, whose
 // designated home is this file.
 //
-// maxExpansionDepth's own mirror lives in interpret.MaxExpansionDepth
-// (interpret/plan.go): that constant caps the *hop count* of an unbounded
-// variable-length relationship pattern at plan time, before a snapshot row
-// is ever produced, whereas the three constants below cap what happens to
-// rows and edge lookups *after* planning -- a different axis of the same
-// "don't let one query eat unbounded resources" concern. It cannot simply
-// be redefined here and referenced from interpret: interpret sits below
-// this package in the import graph (this package imports interpret, never
-// the reverse), so interpret.MaxExpansionDepth necessarily stays its own,
-// self-contained copy -- see that constant's own doc comment, which
-// anticipates exactly this file's existence.
+// The constants below cap what happens to rows and edge lookups after
+// planning. The hop count of an unbounded variable-length relationship
+// pattern is not one of them: it is the dawgs dialect's
+// (dialect.Dialect.ExpansionDepthCap, resolved at plan time by
+// interpret.Plan) -- 15 under dawgs v0.x, and none under v1.0, where these
+// budgets are what bound a walk.
 const (
 	// maxCypherRows caps the number of rows a served Cypher query may
 	// produce, mirroring interpret.Budgets.MaxRows -- the executor already

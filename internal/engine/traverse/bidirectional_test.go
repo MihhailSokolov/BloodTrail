@@ -52,7 +52,7 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
 		if got != 2 {
 			t.Fatalf("pairShortest(0,6,{1,2}) = %d, want 2", got)
 		}
@@ -63,7 +63,7 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2, 3)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
 		if got != 1 {
 			t.Fatalf("pairShortest(0,6,{1,2,3}) = %d, want 1", got)
 		}
@@ -75,7 +75,7 @@ func TestPairShortest(t *testing.T) {
 		kinds.SetAll()
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 9, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 9, kinds, MaxDepth, scF, scT, scTmp)
 		if got != -1 {
 			t.Fatalf("pairShortest(0,9,any) = %d, want -1 (disconnected)", got)
 		}
@@ -86,7 +86,7 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 3, 0, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 3, 0, kinds, MaxDepth, scF, scT, scTmp)
 		if got != -1 {
 			t.Fatalf("pairShortest(3,0,{1,2}) = %d, want -1 (edges run 0->3, not 3->0)", got)
 		}
@@ -98,7 +98,7 @@ func TestPairShortest(t *testing.T) {
 		kinds.SetAll()
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 7, 7, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 7, 7, kinds, MaxDepth, scF, scT, scTmp)
 		if got != -1 {
 			t.Fatalf("pairShortest(7,7,any) = %d, want -1 (even though 7 sits on a cycle)", got)
 		}

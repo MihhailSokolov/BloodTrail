@@ -1304,6 +1304,10 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		Kinds:       edgeKinds,
 		Mode:        convertMode(pq.Mode),
 		ExcludeSelf: pq.ExcludeSelf,
+		// The dialect's hop bound: 15 for dawgs v0.x's pathfinding, none for
+		// v1.0's, which only its traversal budget stops. Step 1 declined
+		// Unknown, whose bound of zero traverse would read as 15.
+		MaxDepth:    e.cfg.Dialect.ExpansionDepthCap(),
 		Limit:       pq.Limit,
 		MemoryLimit: uint64(tx.GraphQueryMemoryLimit()),
 		Ctx:         ctx,

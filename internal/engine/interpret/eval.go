@@ -146,12 +146,12 @@ type Row struct {
 	// same pattern may resolve to the identical relationship) for exactly
 	// the one shape that rule can silently violate here -- a "closing" Step
 	// completing a cycle back to an already-bound node (see
-	// verifyClosingStep's own doc). A plain slice, not a map: a matched
-	// row's own hop count is always small (this executor's variable-length
-	// depth cap, MaxExpansionDepth, is 15), so a linear scan in edgeUsed
-	// costs less than a map's hashing overhead would, and a plain append in
-	// markEdgeUsed needs no lazy-allocate-on-first-use dance the way the
-	// map-valued fields above do.
+	// verifyClosingStep's own doc). A plain slice, not a map: only fixed
+	// Steps record here, one edge each, so the slice is as short as the
+	// pattern, and a linear scan in edgeUsed costs less than a map's hashing
+	// overhead would, and a plain append in markEdgeUsed needs no
+	// lazy-allocate-on-first-use dance the way the map-valued fields above
+	// do.
 	usedEdges []patternEdge
 
 	// trailEdges records the same overlay-aware edge identities as usedEdges
@@ -332,9 +332,11 @@ func (r *Row) markTrailEdge(pattern int, identity uint64) {
 }
 
 // trailEdgeUsed reports whether identity was recorded via markTrailEdge on
-// this row or on whichever row it was cloned/merged from. Same linear-scan
-// reasoning as edgeUsed: a row's trail hop count is bounded by the
-// variable-length depth cap, so the slice stays small.
+// this row or on whichever row it was cloned/merged from. A linear scan, as
+// in edgeUsed. Under dawgs v0.x a trail is at most 15 hops unless the query
+// writes a longer bound; under v1.0 it can be longer, and the walk that built
+// it charged for its length (expand.go's trailWalk), which bounds how many
+// such rows there are.
 func (r *Row) trailEdgeUsed(pattern int, identity uint64) bool {
 	for _, used := range r.trailEdges {
 		if used.pattern == pattern && used.identity == identity {

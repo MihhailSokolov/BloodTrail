@@ -21,10 +21,12 @@
 //   - Depth counts EDGES, not nodes: the recursive member's join condition
 //     is `path.depth < $max_depth` (checked BEFORE taking the next edge),
 //     so the deepest row a recursive CTE like this ever emits carries
-//     exactly max_depth edges. max_depth is Step.Range.Max when the
-//     relationship pattern carried an explicit upper bound (buildStep
-//     already resolved this, even past 15 -- see plan.go's MaxExpansionDepth
-//     doc), else MaxExpansionDepth itself (a bare `*`/`*1..`/`*..`).
+//     exactly max_depth edges. max_depth is Step.Range.Max: the explicit
+//     upper bound when the relationship pattern carried one (even past 15),
+//     else the dialect's cap, which buildStep resolved (a bare
+//     `*`/`*1..`/`*..`) -- 15 under dawgs v0.x, none under v1.0, where the
+//     walk is bounded by the work and live-row budgets instead (see
+//     trailWalk's doc).
 //   - Min-depth is a POST-FILTER: the recursive CTE has no way to "start
 //     emitting only once N edges have been walked" (every recursion level
 //     is a candidate row by construction); pg's translation instead adds a
@@ -188,19 +190,102 @@ var ErrSelfEndpoint = errors.New("interpret: self endpoint")
 
 // --- var-length trail expansion --------------------------------------------
 
-// trailFrame is one partial (or complete) trail on expandVarLengthComponent's
-// explicit DFS stack: nodes[len(nodes)-1] is the walk's current frontier
-// node, edges[i] is the EdgeRef taken from nodes[i] to nodes[i+1].
-// Fresh slices are allocated per pushed frame (mirroring
-// traverse/bfs.go's enumerate/pairEnumerate, the existing precedent for this
-// exact iterative-stack-instead-of-recursion shape in this codebase); trails
-// are capped at Range.Max (documented as small -- MaxExpansionDepth is 15
-// unless a query explicitly asks for deeper), so the repeated copying this
-// implies is a deliberate "small slices, linear containment" tradeoff,
-// not a hidden hot loop.
+// trailFrame is one entry on a trail walk's explicit DFS stack (both
+// expandVarLengthTrailsForSeed's and expandVarLengthTrailsToSeed's): the node
+// a hop reached, the edge it took, and how many hops into the trail it sits
+// -- 0 for the walk's own start, which has no edge. A frame does not hold the
+// trail that leads to it; the walk's one trailWalk does (see enter), the same
+// shape traverse/bfs.go's enumerate uses.
 type trailFrame struct {
+	node  snapshot.NodeID
+	edge  EdgeRef
+	depth int
+}
+
+// trailWalk is the trail a walk is currently on: nodes[i] reached by
+// edges[i-1], in the order the walk discovered them. Each frame used to carry
+// its own copy of its trail, which made a frame cost O(depth) and pushing all
+// of a node's neighbours cost O(depth * degree). That was harmless while dawgs
+// capped an unbounded pattern at 15 hops; under dawgs v1.0 there is no cap,
+// and over a dense graph the copies alone exhausted memory long before the
+// work budget refused the walk.
+//
+// What the budgets were sized for is a trail of at most deepTrailHops-1 hops,
+// so past that the walk pays for the length (trailDepthUnits): every
+// candidate edge examined at depth d costs d/deepTrailHops more work units,
+// since checking it against the trail scans d edges; a row emitted at depth d
+// costs as much more work and holds as many live rows (workMeter.holdTrail),
+// since it copies its trail; and each frame on the stack past that depth
+// holds one live row until it is popped. A trail dawgs v0.x's cap allows
+// costs exactly what it always did.
+type trailWalk struct {
 	nodes []snapshot.NodeID
 	edges []EdgeRef
+}
+
+// enter makes f the end of the walk. The stack is LIFO, so when f is popped
+// the first f.depth entries of nodes are still its ancestors: every frame
+// popped since f was pushed sits at least as deep as f, so it overwrote only
+// the positions from f.depth on.
+func (w *trailWalk) enter(f trailFrame) {
+	w.nodes = append(w.nodes[:f.depth], f.node)
+	if f.depth == 0 {
+		w.edges = w.edges[:0]
+	} else {
+		w.edges = append(w.edges[:f.depth-1], f.edge)
+	}
+}
+
+// deepTrailHops is the trail length from which a walk pays for the length
+// itself (see trailWalk's doc). It is one more than dawgs v0.x's 15-hop cap,
+// so a pattern with no written upper bound costs nothing extra under Legacy.
+const deepTrailHops = 16
+
+// trailDepthUnits is what one candidate edge or emitted row at depth hops
+// costs beyond its ordinary charge: one unit per deepTrailHops hops.
+func trailDepthUnits(depth int) int64 {
+	return int64(depth / deepTrailHops)
+}
+
+// holdTrailFrame accounts a frame pushed at depth hops: one live row once the
+// trail is deepTrailHops long (see trailWalk's doc). releaseTrailFrame undoes
+// it when the frame is popped.
+func holdTrailFrame(meter *workMeter, depth int) error {
+	if depth < deepTrailHops {
+		return nil
+	}
+	return meter.holdTrail(1)
+}
+
+func releaseTrailFrame(meter *workMeter, depth int) {
+	if depth >= deepTrailHops {
+		meter.releaseTrail(1)
+	}
+}
+
+// chargeTrailRow is the cost of emitting a row at depth hops: the one work
+// unit every row costs, and for a deep trail the units of its copied trail,
+// in work and in live rows.
+func chargeTrailRow(meter *workMeter, depth int) error {
+	units := trailDepthUnits(depth)
+	if err := meter.spend(1 + units); err != nil {
+		return err
+	}
+	if units == 0 {
+		return nil
+	}
+	return meter.holdTrail(units)
+}
+
+// chargeTrailCandidates is the cost of checking n candidate edges at depth
+// hops against the trail (containsFwd scans it): nothing extra for a trail
+// shorter than deepTrailHops.
+func chargeTrailCandidates(meter *workMeter, depth, n int) error {
+	units := trailDepthUnits(depth)
+	if units == 0 {
+		return nil
+	}
+	return meter.spend(units * int64(n))
 }
 
 // containsFwd reports whether any edge in edges already carries c's own
@@ -414,13 +499,16 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		return out, nil
 	}
 
-	stack := []trailFrame{{nodes: []snapshot.NodeID{root}}}
+	var walk trailWalk
+	stack := []trailFrame{{node: root}}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		releaseTrailFrame(meter, cur.depth)
+		walk.enter(cur)
 
-		depth := len(cur.edges)
-		curNode := cur.nodes[depth]
+		depth := cur.depth
+		curNode := cur.node
 
 		if depth >= 1 && depth >= minDepth && nodeSatisfiesConstraint(env, toNC, curNode) {
 			nr := cloneRow(seed)
@@ -430,13 +518,13 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			// (path)` for the expansion preceding a fixed step); a later
 			// var-length step's own trail deliberately does NOT consult this
 			// set -- see Row.trailEdges' doc for the full pinned contract.
-			for _, e := range cur.edges {
+			for _, e := range walk.edges {
 				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
-					Nodes: append([]snapshot.NodeID(nil), cur.nodes...),
-					Edges: append([]EdgeRef(nil), cur.edges...),
+					Nodes: append([]snapshot.NodeID(nil), walk.nodes...),
+					Edges: append([]EdgeRef(nil), walk.edges...),
 				}
 				if step.Reversed {
 					// This trail was walked FromSym (traversal source) to
@@ -451,7 +539,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := meter.spend(1); err != nil {
+			if err := chargeTrailRow(meter, depth); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
@@ -468,11 +556,14 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		if err != nil {
 			return nil, err
 		}
+		if err := chargeTrailCandidates(meter, depth, len(cands)); err != nil {
+			return nil, err
+		}
 		for _, c := range cands {
 			if !edgeKindOK(step.EdgeKinds, c.kind) {
 				continue
 			}
-			if containsFwd(env, cur.edges, c) {
+			if containsFwd(env, walk.edges, c) {
 				continue
 			}
 			// An edge a FIXED step of the same pattern already consumed is
@@ -495,18 +586,10 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 				}
 			}
 
-			nextNodes := make([]snapshot.NodeID, depth+2)
-			copy(nextNodes, cur.nodes)
-			nextNodes[depth+1] = c.other
-
-			nextEdges := make([]EdgeRef, depth+1)
-			copy(nextEdges, cur.edges)
-			nextEdges[depth] = edgeRefFor(env.Snap, c)
-
-			stack = append(stack, trailFrame{
-				nodes: nextNodes,
-				edges: nextEdges,
-			})
+			if err := holdTrailFrame(meter, depth+1); err != nil {
+				return nil, err
+			}
+			stack = append(stack, trailFrame{node: c.other, edge: edgeRefFor(env.Snap, c), depth: depth + 1})
 		}
 	}
 
@@ -923,18 +1006,6 @@ func trailContinuationSet(env *Env, step *Step, outgoing bool) []snapshot.NodeID
 	return ids
 }
 
-// reverseTrailFrame is one partial (or complete) trail on
-// expandVarLengthTrailsToSeed's explicit DFS stack, the mirror image of
-// trailFrame: nodes[0] is the walk's own seed (the pattern's FAR endpoint),
-// nodes[len(nodes)-1] is the frontier node currently under consideration as
-// the pattern's NEAR endpoint, and edges[i] is the EdgeRef traversed from
-// nodes[i+1] to nodes[i] -- i.e. both slices run in BACKWARD-DISCOVERY order,
-// the exact reverse of the pattern's own FromSym-to-ToSym order.
-type reverseTrailFrame struct {
-	nodes []snapshot.NodeID
-	edges []EdgeRef
-}
-
 // expandVarLengthTrailsToSeed grows exactly one FAR-endpoint seed row backward
 // across step, producing one output row per emitted trail -- the mirror image
 // of expandVarLengthTrailsForSeed, and required to emit precisely the same set
@@ -1056,16 +1127,24 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		return out, nil
 	}
 
-	stack := []reverseTrailFrame{{nodes: []snapshot.NodeID{terminal}}}
+	// The walk's trailWalk runs in BACKWARD-DISCOVERY order here: nodes[0] is
+	// the walk's own seed (the pattern's FAR endpoint), the last node is the
+	// one under consideration as the pattern's NEAR endpoint, and edges[i] is
+	// the edge traversed from nodes[i+1] to nodes[i] -- the exact reverse of
+	// the pattern's own FromSym-to-ToSym order.
+	var walk trailWalk
+	stack := []trailFrame{{node: terminal}}
 	for len(stack) > 0 {
 		if rowCap > 0 && len(out) >= rowCap {
 			break
 		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		releaseTrailFrame(meter, cur.depth)
+		walk.enter(cur)
 
-		depth := len(cur.edges)
-		curNode := cur.nodes[depth]
+		depth := cur.depth
+		curNode := cur.node
 
 		emit := false
 		if depth >= 1 && depth >= minDepth {
@@ -1082,16 +1161,16 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			// Row.trailEdges' doc. Unreachable in a mixed chain today (only
 			// standalone single-step components take this route), recorded
 			// anyway so both walkers keep identical bookkeeping.
-			for _, e := range cur.edges {
+			for _, e := range walk.edges {
 				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
-					Nodes: append([]snapshot.NodeID(nil), cur.nodes...),
-					Edges: append([]EdgeRef(nil), cur.edges...),
+					Nodes: append([]snapshot.NodeID(nil), walk.nodes...),
+					Edges: append([]EdgeRef(nil), walk.edges...),
 				}
 				if !step.Reversed {
-					// cur.nodes/cur.edges run in backward-discovery order (the
+					// The walk runs in backward-discovery order (the
 					// far endpoint first), so pattern order -- which runs
 					// FromSym to ToSym -- is their exact reverse. A step whose
 					// original Cypher pattern used a backward arrow then needs
@@ -1103,7 +1182,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := meter.spend(1); err != nil {
+			if err := chargeTrailRow(meter, depth); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
@@ -1120,11 +1199,14 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		if err != nil {
 			return nil, err
 		}
+		if err := chargeTrailCandidates(meter, depth, len(cands)); err != nil {
+			return nil, err
+		}
 		for _, c := range cands {
 			if !edgeKindOK(step.EdgeKinds, c.kind) {
 				continue
 			}
-			if containsFwd(env, cur.edges, c) {
+			if containsFwd(env, walk.edges, c) {
 				continue
 			}
 			// Mirror of the forward walker's fixed-edge exclusion -- see
@@ -1149,19 +1231,15 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 				}
 			}
 
-			nextNodes := make([]snapshot.NodeID, depth+2)
-			copy(nextNodes, cur.nodes)
-			nextNodes[depth+1] = c.other
-
-			nextEdges := make([]EdgeRef, depth+1)
-			copy(nextEdges, cur.edges)
-			nextEdges[depth] = edgeRefFor(env.Snap, c)
-
-			stack = append(stack, reverseTrailFrame{
-				nodes: nextNodes,
-				edges: nextEdges,
-			})
+			if err := holdTrailFrame(meter, depth+1); err != nil {
+				return nil, err
+			}
+			stack = append(stack, trailFrame{node: c.other, edge: edgeRefFor(env.Snap, c), depth: depth + 1})
 		}
+	}
+	// A walk the row cap stopped leaves frames behind; they hold nothing now.
+	for _, f := range stack {
+		releaseTrailFrame(meter, f.depth)
 	}
 
 	return out, nil
@@ -1275,9 +1353,16 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		return nil, ErrSelfEndpoint
 	}
 
-	maxDepth := 0
+	// The hop bound is the pattern's own: buildStep resolved a missing upper
+	// bound to the dialect's cap (15 under dawgs v0.x, none under v1.0).
+	// traverse reads a zero MaxDepth as 15, so it is always set here, and a
+	// bound that is not positive declines rather than meaning "no bound".
+	maxDepth := env.Dialect.ExpansionDepthCap()
 	if step.Range != nil {
 		maxDepth = step.Range.Max
+	}
+	if maxDepth <= 0 {
+		return nil, errUnsupportedStep
 	}
 
 	sideBudget, pairBudget := strategyBudgetOverrides(meter, env.Snap)
@@ -1501,9 +1586,13 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		rowCap = live
 	}
 
+	// No path traverse returns is longer than MaxRepresentableDepth hops,
+	// whatever the bound (it declines a search that would need more), so
+	// that is the longest a path is reckoned at. The bound of an unbounded
+	// pattern under V1, math.MaxInt32, is no path length at all.
 	depth := maxDepth
-	if depth <= 0 {
-		depth = traverse.MaxDepth
+	if depth <= 0 || depth > traverse.MaxRepresentableDepth {
+		depth = traverse.MaxRepresentableDepth
 	}
 	bytesPerPath := uint64(depth+1)*12 + 48
 

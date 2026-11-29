@@ -4,11 +4,12 @@ package traverse
 import "github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 
 // bfsFrom runs a full kind-filtered BFS from seed over the chosen direction
-// (forward = Out-CSR, !forward = In-CSR), capped at maxDepth, writing
-// distances into sc. It resets sc first, so sc holds exactly this run's
-// distances on return: dist[seed] == 0, and every reached node's distance
-// is its hop count from seed. Returns the deepest level reached (0 if
-// nothing beyond seed was reached).
+// (forward = Out-CSR, !forward = In-CSR), capped at maxDepth and never past
+// MaxRepresentableDepth, writing distances into sc. It resets sc first, so sc
+// holds exactly this run's distances on return: dist[seed] == 0, and every
+// reached node's distance is its hop count from seed. Returns the deepest
+// level reached (0 if nothing beyond seed was reached): when that equals the
+// depth the search stopped at, nodes were still left to expand.
 //
 // kinds nil means every kind is allowed (Query.Kinds' own doc) -- every
 // kinds.Has(k) consumption site in this file (there are five, across
@@ -23,6 +24,9 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 
 	frontier := []snapshot.NodeID{seed}
 	deepest := 0
+	if maxDepth > MaxRepresentableDepth {
+		maxDepth = MaxRepresentableDepth
+	}
 
 	for d := 0; d < maxDepth && len(frontier) > 0; d++ {
 		var next []snapshot.NodeID
@@ -166,6 +170,11 @@ func reverseKinds(ks []snapshot.KindID) {
 // enumerate, this package never produces zero-length paths, even when r
 // sits on a cycle back to itself.
 //
+// The search never goes past MaxRepresentableDepth. cut reports that it
+// stopped there with no path found, both frontiers still holding nodes and
+// maxDepth past it: the answer is then unknown rather than -1, and the
+// caller must decline (ErrTooLarge).
+//
 // Phase 1 is a bidirectional meet-in-the-middle search that alternately
 // expands whichever frontier is currently smaller — forward from r over
 // Out-CSR, backward from t over In-CSR — one level at a time. It keeps its
@@ -189,9 +198,13 @@ func reverseKinds(ks []snapshot.KindID) {
 // distance data on both sides, "lies on a shortest path" reduces to a
 // local two-buffer check at each hop, rather than having to reconstruct
 // which of phase 1's partially-explored nodes actually mattered.
-func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth int, scF, scT, scTmp *scratch) int {
+func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth int, scF, scT, scTmp *scratch) (D int, cut bool) {
 	if r == t {
-		return -1
+		return -1, false
+	}
+	bound := maxDepth
+	if maxDepth > MaxRepresentableDepth {
+		maxDepth = MaxRepresentableDepth
 	}
 
 	scF.reset()
@@ -202,7 +215,7 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 	frontF := []snapshot.NodeID{r}
 	frontB := []snapshot.NodeID{t}
 	levelsF, levelsB := 0, 0
-	D := -1
+	D = -1
 
 	for len(frontF) > 0 && len(frontB) > 0 {
 		limit := maxDepth
@@ -275,13 +288,16 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 	}
 
 	if D < 0 {
-		return -1
+		// With no path found, the loop ended either because a frontier ran
+		// out (no path at all) or because the levels reached maxDepth; only
+		// the latter, with the bound past the clamp, leaves the answer open.
+		return -1, bound > maxDepth && len(frontF) > 0 && len(frontB) > 0
 	}
 
 	bfsFrom(s, r, true, kinds, D, scF)
 	bfsFrom(s, t, false, kinds, D, scT)
 
-	return D
+	return D, false
 }
 
 // pairPaths adds r->t shortest paths to sink, stopping once the sink's
@@ -291,9 +307,13 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 // ModeOne's "one path per pair"). It runs pairShortest to find D and
 // populate scF/scT, then hands off to pairEnumerate; if no path exists
 // within maxDepth, the sink is left unchanged and no error is produced
-// (absence of a path is not a failure).
+// (absence of a path is not a failure); a search pairShortest cut short at
+// MaxRepresentableDepth is ErrTooLarge.
 func pairPaths(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth, cap int, budget *memBudget, scF, scT, scTmp *scratch, sink *pathSink) error {
-	D := pairShortest(s, r, t, kinds, maxDepth, scF, scT, scTmp)
+	D, cut := pairShortest(s, r, t, kinds, maxDepth, scF, scT, scTmp)
+	if cut {
+		return ErrTooLarge
+	}
 	if D < 0 {
 		return nil
 	}

@@ -2,9 +2,10 @@
 
 // Package traverse implements kind-filtered BFS and shortest-path
 // enumeration over an in-memory snapshot.Snapshot. Its semantics mirror
-// BloodHound's PostgreSQL path-finding driver: traversals never exceed
-// MaxDepth hops, zero-length paths are never produced, and parallel edges
-// admitted under different allowed kinds yield distinct co-minimal paths.
+// BloodHound's PostgreSQL path-finding driver: traversals never exceed the
+// query's hop bound (Query.MaxDepth), zero-length paths are never produced,
+// and parallel edges admitted under different allowed kinds yield distinct
+// co-minimal paths.
 package traverse
 
 import (
@@ -19,20 +20,25 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
-// MaxDepth is the hop cap applied to every traversal, mirroring the pg
-// driver's translateDefaultMaxTraversalDepth.
+// MaxDepth is the hop bound of a Query that leaves MaxDepth zero: dawgs
+// v0.x's translateDefaultMaxTraversalDepth. The engine never relies on it --
+// its callers set Query.MaxDepth from the dawgs dialect, which under dawgs
+// v1.0 is no cap at all -- so only benchmarks and this package's own tests
+// do.
 const MaxDepth = 15
 
-// MaxRepresentableDepth is the deepest traversal this package can answer at
-// all. scratch.dist holds one int8 per node, and bfsFrom writes d+1 into it,
-// so 127 is the largest hop count that survives the store; past it the value
+// MaxRepresentableDepth is the deepest traversal this package can search.
+// scratch.dist holds one int8 per node, and bfsFrom writes d+1 into it, so
+// 127 is the largest hop count that survives the store; past it the value
 // wraps negative and BFS distances stop meaning anything.
 //
-// Only a bound written into the query text can reach that far -- MaxDepth is
-// 15, and interpret's planner deliberately passes a larger explicit `*1..N`
-// through unclamped because the pg driver honors it as well -- so
-// AllShortestPaths declines such a query (ErrTooLarge) rather than answering
-// it from a buffer that cannot hold the answer.
+// A bound beyond it -- one written into the query text (interpret's planner
+// passes an explicit `*1..N` through unclamped, because the pg driver honors
+// it as well), or the uncapped bound of dawgs v1.0 -- is searched to this
+// depth, and AllShortestPaths declines the query (ErrTooLarge) only when
+// that search is cut short here: it ends with nodes still on the frontier
+// and no answer yet. A search that runs out of nodes first was never
+// bounded by the store, and its answer is exact.
 const MaxRepresentableDepth = 127
 
 // Path is one enumerated path. Nodes always has at least two entries (zero-
@@ -529,7 +535,7 @@ type Query struct {
 	Kinds            *snapshot.KindMask // nil => every kind allowed
 	Mode             Mode
 	ExcludeSelf      bool // s<>t: skip pairs with r==t (zero-length paths are never produced regardless)
-	MaxDepth         int  // 0 => MaxDepth constant
+	MaxDepth         int  // hop bound; 0 => the MaxDepth constant (the engine always sets it)
 	Limit            int  // 0 => unbounded
 	MemoryLimit      uint64
 
@@ -611,16 +617,16 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 	if maxDepth <= 0 {
 		maxDepth = MaxDepth
 	}
-	// Past what an int8 distance can hold, every answer this package could
-	// give is wrong rather than merely incomplete: the wrapped distances
-	// make strategy A prune at the first hop (a 128-hop chain yielded zero
-	// paths where one exists) and make strategy B read a wrapped 0 as the
-	// seed's own distance, emitting paths that start at some unrelated node
-	// instead of the query's root. Declining hands the query to PostgreSQL,
-	// which honors the explicit bound.
-	if maxDepth > MaxRepresentableDepth {
-		return nil, ErrTooLarge
-	}
+	// A bound past what an int8 distance can hold is searched only to
+	// MaxRepresentableDepth: every search below clamps itself there (bfsFrom,
+	// pairShortest), and the query declines (ErrTooLarge) when that clamp,
+	// rather than the graph, ended the search. Searching on would make every
+	// answer wrong rather than merely incomplete: the wrapped distances made
+	// strategy A prune at the first hop (a 128-hop chain yielded zero paths
+	// where one exists) and strategy B read a wrapped 0 as the seed's own
+	// distance, emitting paths that start at some unrelated node instead of
+	// the query's root. Declining hands the query to PostgreSQL, which
+	// honors the bound.
 
 	// q.Kinds nil means "every kind allowed" (the field's own doc); bfs.go's
 	// five kinds.Has(k) consumption sites treat a nil kinds exactly that way,
@@ -733,7 +739,12 @@ func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth
 				if level.best > 0 && level.best < depth {
 					depth = level.best
 				}
-				D := pairShortest(s, r, t, kinds, depth, scF, scT, scTmp)
+				D, cut := pairShortest(s, r, t, kinds, depth, scF, scT, scTmp)
+				if cut {
+					callErr = ErrTooLarge
+					stopOuter = true
+					return false
+				}
 				if !level.admit(D, sink, budget) {
 					return true
 				}
@@ -827,15 +838,21 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 					return err
 				}
 				sc := getScratch(n)
-				bfsFrom(s, elems[i], forward, kinds, maxDepth, sc)
+				deepest := bfsFrom(s, elems[i], forward, kinds, maxDepth, sc)
 				results[i] = smallSideDist{elem: elems[i], dists: sc}
+				// Nodes still at MaxRepresentableDepth with the bound past
+				// it: the search stopped at what scratch.dist can hold, not
+				// at the bound, so the distances it left are incomplete.
+				if deepest == MaxRepresentableDepth && maxDepth > MaxRepresentableDepth {
+					return ErrTooLarge
+				}
 			}
 			return nil
 		})
 	}
 
-	// bfsFrom itself cannot fail; the only error a worker returns is the
-	// request context's own.
+	// bfsFrom itself cannot fail; a worker returns the request context's own
+	// error, or ErrTooLarge for a search cut short at MaxRepresentableDepth.
 	return results, g.Wait()
 }
 
