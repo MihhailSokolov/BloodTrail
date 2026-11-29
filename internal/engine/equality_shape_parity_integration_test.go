@@ -214,10 +214,13 @@ func TestTryCypherListAndTextEqualityMatchOracle(t *testing.T) {
 
 // TestTryCypherPatternShapesMatchOracle compares pattern shapes whose SQL
 // matches differently from Cypher's reading with PostgreSQL: relationship
-// uniqueness holds within one pattern only, so two comma-separated
-// patterns or two MATCH clauses may reuse an edge; an undirected step past
-// a pattern's first returns the near node as a far one too, and
-// `(a)--(a)` every edge touching a; and allShortestPaths over several
+// uniqueness holds within one pattern only under dawgs v0.x, so two
+// comma-separated patterns may reuse an edge there (not under v1.0, where it
+// spans the MATCH clause), and two MATCH clauses may under both; the
+// undirected step matches g1's self-loop once under v1.0 and never under
+// v0.x; under v0.x an undirected step past a pattern's first returns the
+// near node as a far one too, and `(a)--(a)` every edge touching a (both
+// declined under both versions); and allShortestPaths over several
 // pairs, unless both endpoints carry a property or id condition (dawgs'
 // pair filter), keeps only the paths of the overall shortest length any
 // root reaches any terminal at -- the engine's traverse.ModeAll, chosen

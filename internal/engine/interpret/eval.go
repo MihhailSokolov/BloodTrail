@@ -141,12 +141,12 @@ type Row struct {
 	// named it (SetEdge above is keyed by symbol, purely for RETURN/WHERE
 	// value lookup, and is never populated for an anonymous relationship
 	// pattern at all) -- markEdgeUsed/edgeUsed below serve a different,
-	// narrower purpose: exec.go's verifyClosingStep consults this to
-	// enforce Cypher's relationship-uniqueness rule (no two Steps of the
-	// same pattern may resolve to the identical relationship) for exactly
-	// the one shape that rule can silently violate here -- a "closing" Step
-	// completing a cycle back to an already-bound node (see
-	// verifyClosingStep's own doc). A plain slice, not a map: only fixed
+	// narrower purpose: exec.go's expandStep and verifyClosingStep consult
+	// this to enforce dawgs' relationship-uniqueness rule (no two Steps of
+	// one Step.EdgeScope may resolve to the identical relationship), which a
+	// later Step reaching an edge an earlier one already took would
+	// otherwise silently violate (see verifyClosingStep's own doc for the
+	// closing-Step case). A plain slice, not a map: only fixed
 	// Steps record here, one edge each, so the slice is as short as the
 	// pattern, and a linear scan in edgeUsed costs less than a map's hashing
 	// overhead would, and a plain append in markEdgeUsed needs no
@@ -168,16 +168,19 @@ type Row struct {
 	// orders) -- but two variable-length steps' trails MAY share an edge (the
 	// constraint builders skip a preceding expansion entirely). So fixed-step
 	// expansion checks BOTH sets, while the trail DFS checks only usedEdges
-	// and records into trailEdges.
+	// and records into trailEdges. That is dialect.Legacy. dawgs v1.0 also
+	// keeps two trails apart (`not s3.path && s0.ep0`), so under dialect.V1
+	// the trail DFS checks trailEdges too (expandVarLengthTrailsForSeed);
+	// the sets stay separate for Legacy's sake.
 	trailEdges []patternEdge
 }
 
-// patternEdge is one edge a row's Step consumed, tagged with the pattern
-// (Step.Pattern) that Step belongs to: relationship uniqueness holds only
-// among the Steps of one pattern, so an edge counts as used only for that
-// pattern's later Steps.
+// patternEdge is one edge a row's Step consumed, tagged with that Step's
+// Step.EdgeScope: relationship uniqueness holds only among the Steps of one
+// scope (one pattern part under dialect.Legacy, one MATCH clause under
+// dialect.V1), so an edge counts as used only for that scope's later Steps.
 type patternEdge struct {
-	pattern  int
+	scope    int
 	identity uint64
 }
 
@@ -303,20 +306,21 @@ func getAnyBinding(bs []anyBinding, sym string) (any, bool) {
 // while constructing this row -- see usedEdges' own doc for why this exists
 // separately from SetEdge. Marking the same fwd more than once is harmless
 // (edgeUsed only ever needs a yes/no answer, never a count).
-func (r *Row) markEdgeUsed(pattern int, fwd uint64) {
-	r.usedEdges = append(r.usedEdges, patternEdge{pattern, fwd})
+func (r *Row) markEdgeUsed(scope int, fwd uint64) {
+	r.usedEdges = append(r.usedEdges, patternEdge{scope, fwd})
 }
 
 // edgeUsed reports whether fwd was already recorded via markEdgeUsed, by a
-// Step of the same pattern, on this row or on whichever row it was
+// Step of the same Step.EdgeScope, on this row or on whichever row it was
 // cloned/merged from (cloneRow/mergeRowInto carry usedEdges forward like
-// every other Row field). An edge another pattern consumed does not count:
-// dawgs emits `e1.id != e0.id` only between the Steps of one pattern, so
-// `MATCH (a)-[:E]->(g), (b)-[:E]->(g)` -- two patterns -- pairs every edge
-// with itself too.
-func (r *Row) edgeUsed(pattern int, fwd uint64) bool {
+// every other Row field). An edge another scope consumed does not count:
+// under dialect.Legacy dawgs emits `e1.id != e0.id` only between the Steps
+// of one pattern, so `MATCH (a)-[:E]->(g), (b)-[:E]->(g)` -- two patterns,
+// two scopes -- pairs every edge with itself too; under dialect.V1 the two
+// patterns share their MATCH clause's scope and it does not.
+func (r *Row) edgeUsed(scope int, fwd uint64) bool {
 	for _, used := range r.usedEdges {
-		if used.pattern == pattern && used.identity == fwd {
+		if used.scope == scope && used.identity == fwd {
 			return true
 		}
 	}
@@ -327,8 +331,8 @@ func (r *Row) edgeUsed(pattern int, fwd uint64) bool {
 // candidateIdentity produces) as consumed by a variable-length step's trail
 // on this row -- see trailEdges' own doc for why this is a separate set from
 // usedEdges. Like markEdgeUsed, re-marking the same identity is harmless.
-func (r *Row) markTrailEdge(pattern int, identity uint64) {
-	r.trailEdges = append(r.trailEdges, patternEdge{pattern, identity})
+func (r *Row) markTrailEdge(scope int, identity uint64) {
+	r.trailEdges = append(r.trailEdges, patternEdge{scope, identity})
 }
 
 // trailEdgeUsed reports whether identity was recorded via markTrailEdge on
@@ -337,9 +341,9 @@ func (r *Row) markTrailEdge(pattern int, identity uint64) {
 // writes a longer bound; under v1.0 it can be longer, and the walk that built
 // it charged for its length (expand.go's trailWalk), which bounds how many
 // such rows there are.
-func (r *Row) trailEdgeUsed(pattern int, identity uint64) bool {
+func (r *Row) trailEdgeUsed(scope int, identity uint64) bool {
 	for _, used := range r.trailEdges {
-		if used.pattern == pattern && used.identity == identity {
+		if used.scope == scope && used.identity == identity {
 			return true
 		}
 	}
@@ -1811,13 +1815,16 @@ func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID
 // nodeKinds admitting any node). It stops at the first hit, so the common
 // answer on a dense graph costs one edge.
 //
-// Undirected with labels, `(a)-[:R]-(:Z)`, the neighbour must be another
-// node: dawgs joins the labelled end to either endpoint of the edge and
-// requires `(s0.n0).id <> n1.id`, so src's own self-loop is no witness. An
+// Undirected with labels, `(a)-[:R]-(:Z)`, under dialect.Legacy the neighbour
+// must be another node: dawgs v0.x joins the labelled end to either endpoint
+// of the edge and requires `(s0.n0).id <> n1.id`, so src's own self-loop is
+// no witness. dawgs v1.0 requires the edge to join src and the labelled end
+// in either direction (`(s0.n0).id = e0.start_id and n1.id = e0.end_id` or
+// the reverse), which src's self-loop does, so under dialect.V1 it counts. An
 // unlabelled end is a plain EXISTS over the edges there, and a directed one
-// joins the far endpoint only; both count the self-loop.
+// joins the far endpoint only; both count the self-loop under both.
 func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) bool {
-	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0
+	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0 && env.Dialect != dialect.V1
 	match := func(n snapshot.NodeID, k snapshot.KindID) bool {
 		if otherNodeOnly && n == src {
 			return false

@@ -73,7 +73,7 @@
 //     row, so this file enumerates all of them rather than collapsing by
 //     (root, terminal) pair.
 //   - CROSS-STEP uniqueness in a mixed fixed/var-length chain is asymmetric
-//     (pinned from translate/traversal.go's
+//     under dawgs v0.x (pinned from translate/traversal.go's
 //     previousRelationshipUniquenessConstraint /
 //     expansionPreviousRelationshipUniquenessConstraint and verified against
 //     generated SQL): a fixed step's edge is excluded from every
@@ -81,7 +81,10 @@
 //     (`e_fixed != all (path)` is emitted whichever of the two comes first),
 //     while two variable-length steps' trails may legally share an edge (the
 //     constraint builders skip preceding expansions entirely). Implemented
-//     via Row's two separate edge sets -- see Row.trailEdges' doc.
+//     via Row's two separate edge sets -- see Row.trailEdges' doc. dawgs
+//     v1.0 keeps two trails apart too (`not s3.path && s0.ep0`), across the
+//     whole MATCH clause (Step.EdgeScope), so under dialect.V1 a trail also
+//     avoids the edges of earlier trails.
 //   - Undirected var-length cannot occur: plan.go's buildStep already
 //     rejects it at plan time, so Step.Direction is always
 //     graph.DirectionOutbound whenever Step.Range != nil, and FromSym is
@@ -146,6 +149,7 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
@@ -474,6 +478,19 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 	}
 	minDepth, maxHops := step.Range.Min, step.Range.Max
 
+	// Under dialect.V1 this trail may not share an edge with an earlier
+	// variable-length step's trail of the same scope either: dawgs v1.0
+	// enumerates the second trail on its own and keeps only the pairs that do
+	// not overlap (`not s3.path && s0.ep0`), which drops exactly the trails
+	// that pass through a used edge -- the ones this walk never extends. Each
+	// candidate is then also checked against the seed's trail edges, so the
+	// walk charges for scanning them as it does for its own trail.
+	trailsApart := env.Dialect == dialect.V1
+	seedTrailScan := 0
+	if trailsApart {
+		seedTrailScan = len(seed.trailEdges)
+	}
+
 	var out []*Row
 
 	if minDepth == 0 && nodeSatisfiesConstraint(env, toNC, root) {
@@ -517,10 +534,11 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			// Record the trail's own edges so a later FIXED step of the same
 			// chain cannot resolve to one of them (dawgs emits `e.id != all
 			// (path)` for the expansion preceding a fixed step); a later
-			// var-length step's own trail deliberately does NOT consult this
-			// set -- see Row.trailEdges' doc for the full pinned contract.
+			// var-length step's own trail consults this set only under
+			// dialect.V1 -- see Row.trailEdges' doc for the full pinned
+			// contract.
 			for _, e := range walk.edges {
-				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
+				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
@@ -557,7 +575,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		if err != nil {
 			return nil, err
 		}
-		if err := chargeTrailCandidates(meter, depth, len(cands)); err != nil {
+		if err := chargeTrailCandidates(meter, depth+seedTrailScan, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {
@@ -567,13 +585,16 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			if containsFwd(env, walk.edges, c) {
 				continue
 			}
-			// An edge a FIXED step of the same pattern already consumed is
+			// An edge a FIXED step of the same scope already consumed is
 			// off-limits to this trail (dawgs emits `e_fixed != all (path)`
 			// regardless of which side of the expansion the fixed step sits
 			// on); seed carries exactly those edges in usedEdges. Edges used
-			// by ANOTHER var-length step's trail are deliberately not
-			// excluded -- see Row.trailEdges' doc.
-			if seed.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			// by ANOTHER var-length step's trail are excluded only under
+			// dialect.V1 (trailsApart) -- see Row.trailEdges' doc.
+			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
+				continue
+			}
+			if trailsApart && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 
@@ -1163,7 +1184,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			// standalone single-step components take this route), recorded
 			// anyway so both walkers keep identical bookkeeping.
 			for _, e := range walk.edges {
-				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
+				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
@@ -1210,11 +1231,15 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			if containsFwd(env, walk.edges, c) {
 				continue
 			}
-			// Mirror of the forward walker's fixed-edge exclusion -- see
-			// Row.trailEdges' doc. A reverse seed is always a fresh row today
-			// (standalone components only), so this is a no-op until a caller
-			// ever hands this walker a row carrying fixed-step edges.
-			if seed.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			// Mirror of the forward walker's fixed-edge exclusion, and under
+			// dialect.V1 its trail-edge one -- see Row.trailEdges' doc. A
+			// reverse seed is always a fresh row today (standalone components
+			// only), so both are no-ops until a caller ever hands this walker
+			// a row carrying earlier steps' edges.
+			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
+				continue
+			}
+			if env.Dialect == dialect.V1 && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 

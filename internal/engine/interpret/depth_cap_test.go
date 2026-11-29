@@ -222,7 +222,7 @@ func TestNonPositiveDepthCapDeclines(t *testing.T) {
 			}
 			seq := 0
 			reading := rq.SingleQuery.SinglePartQuery.ReadingClauses
-			if _, _, ok := planPart(snap, map[string]*regexp.Regexp{}, &seq, nil, nil, nil, reading, tc.depthCap); ok != tc.served {
+			if _, _, ok := planPart(snap, map[string]*regexp.Regexp{}, &seq, nil, nil, nil, reading, tc.depthCap, dialect.Legacy); ok != tc.served {
 				t.Errorf("planPart(%q, depthCap %d) ok = %v, want %v", tc.query, tc.depthCap, ok, tc.served)
 			}
 		}

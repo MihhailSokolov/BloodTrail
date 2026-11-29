@@ -2088,7 +2088,7 @@ be reproduced exactly:
 | A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
 | A `null` or boolean `WITH` constant | PostgreSQL types the column by the literal; nulls and boolean comparisons would differ |
 | A `WITH` that carries only constants after a `MATCH` (`MATCH (n) WITH 60 AS d RETURN d`) | DAWGS computes it once, not once per matched row |
-| An undirected relationship after the first step of a pattern, or between a node and itself (`(a)-->(b)--(c)`, `(a)--(a)`) | DAWGS does not exclude the node the pattern arrived from |
+| An undirected relationship after the first step of a pattern, or between a node and itself (`(a)-->(b)--(c)`, `(a)--(a)`) | DAWGS v0.x does not exclude the node the pattern arrived from; v1.0 matches both with its first-step rule, but BloodTrail declines them under both versions |
 | `ORDER BY` a text value | Collation |
 | `RETURN DISTINCT … ORDER BY` a key that is not returned | PostgreSQL rejects it ("for SELECT DISTINCT, ORDER BY expressions must appear in select list") |
 | `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries |
@@ -2120,14 +2120,17 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   (`p = …`). An inbound arrow is normalized to an outbound step with a "reversed" flag, so returned
   paths are flipped back to the written order. Undirected *variable-length* patterns decline (DAWGS
   rejects them). An undirected *fixed* step is served only as the first step of a pattern and
-  between two different variables (`(a)--(b)`). Anywhere else, DAWGS does not exclude the node the
-  pattern arrived from, so `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)`
-  matches every edge touching `a`. Relationship properties (`{…}` on an edge, `r.x`) decline, since
-  the replica has no edge properties. A missing upper bound means the DAWGS dialect's cap
-  (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit upper bound
-  is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's first
-  expansion step emits the one-step rows without consulting the bound, and a shortest-path search
-  with it returns nothing.
+  between two different variables (`(a)--(b)`). DAWGS v0.x requires its two ends to differ, so a
+  self-loop never matches it; v1.0 requires only that the edge join them in either direction, so a
+  self-loop on `x` matches once, as (`x`, `x`), and BloodTrail follows the dialect (`adjacency`).
+  Anywhere else, DAWGS v0.x does not exclude the node the pattern arrived from, so
+  `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)` matches every edge
+  touching `a`; both stay declined under v1.0 too. Relationship properties (`{…}` on an edge,
+  `r.x`) decline, since the replica has no edge properties. A missing upper bound means the DAWGS
+  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit
+  upper bound is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's
+  first expansion step emits the one-step rows without consulting the bound, and a shortest-path
+  search with it returns nothing.
 - **Shortest paths.** At most one `shortestPath`/`allShortestPaths` per query, as the only pattern
   of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH`
   clause, no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its
@@ -2176,8 +2179,9 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `OPTIONAL MATCH`, DAWGS places every pattern predicate inside the named subquery
   (`s2 as (select …)`) that the stage's last clause is still defining, and refers to that subquery
   by name from inside it, which PostgreSQL rejects (`42P01`). Undirected with a labelled anonymous
-  end, `(a)-[:K]-(:L)`, the far node must be another node, as in DAWGS's SQL: a self-loop on `a`
-  does not satisfy it.
+  end, `(a)-[:K]-(:L)`, the far node must be another node under DAWGS v0.x, as in its SQL: a
+  self-loop on `a` does not satisfy it. v1.0 asks only that the edge join `a` and the labelled end
+  in either direction, so a self-loop on an `a` that carries the label does (`hasKindedNeighbor`).
 - **`RETURN`.** Variables, property lookups, supported function calls, text and boolean literals,
   and arithmetic built from properties and float literals, with at least one of each
   ([§11.2](#112-matching-dawgss-semantics)). `COUNT` aggregates may appear directly in `RETURN`; the
@@ -2331,24 +2335,36 @@ live-row budget ([§11.9](#119-budgets)) after about 73 million work units, with
 MiB above where it started; with per-frame copies and no such charge, the same walk had passed 1 GiB
 a third of a second in, after half a million work units, and was still growing.
 
-**No edge twice within one pattern.** DAWGS adds these constraints only between the steps of one
-pattern, meaning one comma-separated part of one `MATCH` clause; steps in different comma-separated
-patterns, or in different `MATCH` clauses, may use the same edge. So
+**No edge twice within one pattern, or one clause.** Which steps may not share an edge depends on
+the DAWGS version. DAWGS v0.x adds these constraints only between the steps of one pattern, meaning
+one comma-separated part of one `MATCH` clause; steps in different comma-separated patterns, or in
+different `MATCH` clauses, may use the same edge. So under v0.x
 `MATCH (x:User)-[:MemberOf]->(g), (y:User)-[:MemberOf]->(g)` also pairs each user with itself
 through its one membership edge, while `MATCH (x:User)-[:MemberOf]->(g)<-[:MemberOf]-(y:User)` does
-not. Within one pattern, DAWGS forbids two fixed steps from using the same edge, and a fixed step
+not. Within one pattern, v0.x forbids two fixed steps from using the same edge, and a fixed step
 from using an edge a variable-length step used, but it never constrains two variable-length steps
 against each other. BloodTrail reproduces this with **two** sets of used edges, in which every entry
-is tagged with the pattern it was used in; a check counts only entries of its own pattern:
+is tagged with the scope it was used in (`Step.EdgeScope`, under v0.x the pattern); a check counts
+only entries of its own scope:
 
 | | edge used by a fixed step | edge used by a variable-length step |
 |---|---|---|
 | a later **fixed** step may reuse it? | no | no |
-| a later **variable-length** step may reuse it? | no | **yes** |
+| a later **variable-length** step may reuse it? | no | **yes** under v0.x, no under v1.0 |
 
-Fixed steps check both sets; variable-length walks check only the first. One merged set would
-wrongly stop two variable-length steps from sharing an edge; no second set would wrongly let a fixed
-step reuse a trail's edge.
+Fixed steps check both sets; under v0.x, variable-length walks check only the first. One merged set
+would wrongly stop two variable-length steps from sharing an edge; no second set would wrongly let a
+fixed step reuse a trail's edge.
+
+DAWGS v1.0 widens the rule to every relationship of one `MATCH` clause: its comma-separated
+patterns, whether or not they share a variable, and two variable-length steps too (v1.0 drops a
+pair of trails that overlap). Separate `MATCH` clauses, an `OPTIONAL MATCH`, the clauses after a
+`WITH` and a pattern predicate still do not constrain each other. Under the `v1` dialect every step
+of a clause carries the clause's scope (`edgeScopeForPattern`), a variable-length walk checks both
+sets, and joining two components of one clause drops each pair of rows that used the same edge
+(`sharesScopedEdge`). So under v1.0 the first query above no longer pairs a user with itself through
+one membership edge, and over edges a→b, b→c and c→b,
+`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
 
 **Self-loops.** PostgreSQL's recursive query applies a cycle rule to whichever edge of the pattern
 DAWGS's planner chose to start the recursion from, and that choice depends on internal heuristics
@@ -2562,12 +2578,13 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `checkPropertyLookup`, `checkPatternPredicate`, `relationalComparisonSafe`, `likeNeedleServed`,
 `projectionTypingOK`, `isFloat8Arithmetic`, `orderByNameMisresolved`), the shape rules
 (`addPatternPart`, `addShortestPathPart`, `finalizeShortestPaths`, `buildStep`, `planOptionalPart`,
-`optionalJoinKeysEveryMandatoryNode`), `desugarReturnAggregates`.
+`optionalJoinKeysEveryMandatoryNode`, `edgeScopeForPattern`), `desugarReturnAggregates`.
 [`sqlnum.go`](internal/engine/interpret/sqlnum.go): the PostgreSQL types of numbers (`sqlNum`,
 `dawgsHint`, `printedFloatSQLNum`, `negatedLiteralSQLNum`, `numericStepServed`,
 `integerArithmetic`, `float8Arithmetic`). [`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
-`chainWalkReversed`, `boundNode`. [`expand.go`](internal/engine/interpret/expand.go):
+`chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`.
+[`expand.go`](internal/engine/interpret/expand.go):
 `varLengthReverseEligible`, `kindOnlyPredicate`, `expandVarLengthTrailsForSeed`,
 `expandVarLengthTrailsToSeed`, `trailWalk`, `deepTrailHops`, `expandShortestPathComponent`,
 `ErrSelfEndpoint`, `kindLevelSelfEndpoint`, `pairFilterEndpoint`, `resolveEndpoint`,

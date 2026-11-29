@@ -72,8 +72,10 @@ type Range struct {
 // (variable-length): an undirected variable-length pattern is rejected by
 // the planner (mirrors dawgs' own translate-time rejection, "unsupported
 // expansion direction"). A fixed-length step (Range == nil) may additionally
-// carry DirectionBoth, meaning "walk both CSR directions and require the two
-// endpoints differ" -- the executor's job, not this package's.
+// carry DirectionBoth, meaning "walk both CSR directions", with the two
+// endpoints required to differ under dialect.Legacy and a self-loop matched
+// once under dialect.V1 -- the executor's job (exec.go's adjacency), not this
+// package's.
 type Step struct {
 	FromSym, EdgeSym, ToSym string
 	Direction               graph.Direction
@@ -128,12 +130,40 @@ type Step struct {
 
 	// Pattern numbers the path pattern -- one comma-separated pattern part
 	// of one MATCH clause -- this Step was written in, unique across the
-	// whole Query. Relationship uniqueness holds among the Steps of one
-	// pattern only: dawgs emits `e1.id != e0.id` (and `!= all (path)` for a
-	// variable-length step) between a pattern's own Steps and nothing
-	// across patterns or MATCH clauses, so the executor keys its used-edge
-	// bookkeeping (Row.usedEdges) by it.
+	// whole Query and drawn in written order (finalizeShortestPaths reads
+	// that order).
 	Pattern int
+
+	// EdgeScope numbers the set of Steps whose relationships must all be
+	// different edges, unique across the whole Query. The executor keys its
+	// used-edge bookkeeping (Row.usedEdges, Row.trailEdges) by it. Which
+	// Steps share one is the dialect's relationship-uniqueness rule, which
+	// addPatternPart applies (edgeScopeForPattern):
+	//
+	//   - dialect.Legacy: one pattern part, so EdgeScope equals Pattern.
+	//     dawgs v0.x emits `e1.id != e0.id` (and `!= all (path)` for a
+	//     variable-length step) between a pattern's own Steps and nothing
+	//     across patterns or MATCH clauses, nor between two variable-length
+	//     steps.
+	//   - dialect.V1: one MATCH clause, every comma-separated pattern of it,
+	//     connected or not. dawgs v1.0 emits the same constraints against
+	//     every earlier relationship of the clause, and between two
+	//     variable-length steps too (`not s3.path && s0.ep0`).
+	//
+	// The V1 scope was probed against PostgreSQL under dawgs v1.0.0 and
+	// v1.0.2, with v0.9.3 as the control. One edge x->b, x labelled A and C:
+	// `(a:A)-[:E]->(b), (c:C)-[:E]->(b)` and `(a:A)-[:E]->(b), (c:C)-[:E]->(d)`
+	// match it under v0.9.3 only, also with either step variable-length; two
+	// MATCH clauses, `MATCH ... OPTIONAL MATCH`, a MATCH after a WITH and a
+	// pattern predicate over the matched edge reuse it under both. Over
+	// a->b, b->c, c->b, `(a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` counts 4
+	// under v0.9.3 and 3 under v1.0, also written `..., (y)-[:E*1..2]->(z)`,
+	// and 4 under both as two MATCH clauses. A shortestPath pattern shares
+	// its clause's scope too (a comma pattern reusing its edge returns
+	// nothing under v1.0), but no other pattern can share a clause with one
+	// here: it must be the only pattern of its query part
+	// (addShortestPathPart, finalizeShortestPaths).
+	EdgeScope int
 }
 
 // NodeConstraint accumulates everything Plan determined about one pattern
@@ -545,7 +575,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap())
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
@@ -850,6 +880,13 @@ type partBuilder struct {
 	// buildStep.
 	depthCap int
 
+	// dialect is the plan's dialect, which decides how Steps share an
+	// EdgeScope (edgeScopeForPattern). clauseScope is the EdgeScope of the
+	// MATCH clause being walked under dialect.V1, or 0 before the clause's
+	// first pattern part has drawn one; planPart resets it at every clause.
+	dialect     dialect.Dialect
+	clauseScope int
+
 	// shortestSteps indexes pb.chains entries produced by a shortestPath/
 	// allShortestPaths pattern, for the post-WHERE endpoint-constraint and
 	// HasExplicitEndpointInequality finalize pass.
@@ -890,8 +927,9 @@ type partBuilder struct {
 // partBuilder.numericScalars' own doc -- likewise non-empty only after a
 // WITH boundary). It returns the built Part and this Part's own final
 // symbol table (carried forward as-is unless the caller applies a WITH on
-// top of it).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int) (Part, map[string]symKind, bool) {
+// top of it). d is the plan's dialect, for the relationship-uniqueness scope
+// (Step.EdgeScope).
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -901,6 +939,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		textScalars:    textScalars,
 		patternSeq:     patternSeq,
 		depthCap:       depthCap,
+		dialect:        d,
 	}
 
 	var whereConjuncts []cypher.Expression
@@ -923,6 +962,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		if len(m.Pattern) == 0 {
 			return Part{}, nil, false
 		}
+		pb.clauseScope = 0
 		for _, pp := range m.Pattern {
 			if !pb.addPatternPart(pp) {
 				return Part{}, nil, false
@@ -1032,7 +1072,10 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		textScalars:    textScalars,
 		patternSeq:     outer.patternSeq,
 		depthCap:       outer.depthCap,
-		multiClause:    true,
+		// clauseScope starts at 0: the OPTIONAL MATCH is a clause of its own,
+		// whose edges the mandatory clause's do not constrain.
+		dialect:     outer.dialect,
+		multiClause: true,
 		// Anonymous nodes go on numbering from the mandatory side's: a
 		// counter restarted here named the optional `(:G)` like the
 		// mandatory `()`, and the two were joined as one node.
@@ -1459,6 +1502,10 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 
 	stepsBefore := len(pb.chains)
 	pattern := pb.nextPattern()
+	scope, ok := pb.edgeScopeForPattern(pattern)
+	if !ok {
+		return false
+	}
 
 	for i := 1; i+1 < len(part.PatternElements); i += 2 {
 		rel, isRel := part.PatternElements[i].AsRelationshipPattern()
@@ -1474,12 +1521,14 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 			return false
 		}
 		// An undirected relationship is served only as a pattern's first
-		// step between two different variables, the one shape dawgs lowers
-		// to "either direction, endpoints differ" -- the Step's own
-		// DirectionBoth contract. Past the first step it joins both of the
+		// step between two different variables, the one shape dawgs v0.x
+		// lowers to "either direction, endpoints differ" -- the Step's own
+		// DirectionBoth contract. Past the first step v0.x joins both of the
 		// next edge's endpoints to the far node without excluding the near
 		// one, so `(a)-->(b)--(c)` also returns every c = b; and over one
-		// variable, `(a)--(a)`, it matches every edge touching a.
+		// variable, `(a)--(a)`, it matches every edge touching a. dawgs v1.0
+		// lowers both to its first-step rule (either direction, a self-loop
+		// once), but they stay declined under both dialects.
 		if rel.Direction == graph.DirectionBoth && (i > 1 || fromSym == toSym) {
 			return false
 		}
@@ -1488,6 +1537,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 			return false
 		}
 		step.Pattern = pattern
+		step.EdgeScope = scope
 		pb.chains = append(pb.chains, step)
 		fromSym = toSym
 	}
@@ -1510,6 +1560,25 @@ func (pb *partBuilder) nextPattern() int {
 	}
 	*pb.patternSeq++
 	return *pb.patternSeq
+}
+
+// edgeScopeForPattern returns the Step.EdgeScope of the pattern part nextPattern
+// just numbered pattern, under pb's dialect: the part's own number under
+// dialect.Legacy, and under dialect.V1 the number of its MATCH clause's first
+// pattern part, as unique across the Query as any pattern number. Any other
+// dialect declines, rather than inherit either rule.
+func (pb *partBuilder) edgeScopeForPattern(pattern int) (int, bool) {
+	switch pb.dialect {
+	case dialect.Legacy:
+		return pattern, true
+	case dialect.V1:
+		if pb.clauseScope == 0 {
+			pb.clauseScope = pattern
+		}
+		return pb.clauseScope, true
+	default:
+		return 0, false
+	}
 }
 
 // addShortestPathPart processes a shortestPath()/allShortestPaths()
@@ -1580,6 +1649,9 @@ func (pb *partBuilder) addShortestPathPart(part *cypher.PatternPart) bool {
 		return false
 	}
 	step.Pattern = pb.nextPattern()
+	if step.EdgeScope, ok = pb.edgeScopeForPattern(step.Pattern); !ok {
+		return false
+	}
 	pb.chains = append(pb.chains, step)
 	pb.shortestSteps = append(pb.shortestSteps, len(pb.chains)-1)
 	return true

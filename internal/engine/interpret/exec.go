@@ -406,6 +406,12 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 	var merged []*Row
 	var mergedSyms []string
 	first := true
+	// Two components can belong to one EdgeScope only under dialect.V1, where
+	// the scope is a whole MATCH clause (`MATCH (a)-[:E]->(b), (c)-[:E]->(d)`
+	// is two components of one clause): their rows must not share an edge
+	// there. Under Legacy a scope is one pattern part, which is connected,
+	// so it never spans two components.
+	distinctEdges := env.Dialect == dialect.V1
 	for _, comp := range comps {
 		rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
 		if err != nil {
@@ -423,9 +429,9 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		// can afford and which spendProduct correctly refuses. Hashing one
 		// side on the join value answers the same query in one pass.
 		if left, right, ok := equiJoinKeys(part.Where, mergedSyms, comp.syms); ok {
-			merged, err = hashJoin(env, meter, merged, rows, left, right)
+			merged, err = hashJoin(env, meter, merged, rows, left, right, distinctEdges)
 		} else {
-			merged, err = cartesianJoin(meter, merged, rows)
+			merged, err = cartesianJoin(meter, merged, rows, distinctEdges)
 		}
 		if err != nil {
 			return nil, err
@@ -515,7 +521,10 @@ func propertyLookupSymbol(expr cypher.Expression) (string, bool) {
 // encodes present null as its own key, so this needs no special case -- but
 // it does need the skip to test presence, NOT nil-ness: skipping nil would
 // drop rows the WHERE that follows would have kept.
-func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExpr cypher.Expression) ([]*Row, error) {
+//
+// distinctEdges drops a pair whose rows used one edge within one EdgeScope,
+// as cartesianJoin does.
+func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExpr cypher.Expression, distinctEdges bool) ([]*Row, error) {
 	buckets := make(map[string][]*Row, len(right))
 	for _, r := range right {
 		v, present, err := EvalValue(env, r, rightExpr)
@@ -545,6 +554,13 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 			continue
 		}
 		for _, r := range buckets[string(appendScalarKey(nil, v))] {
+			if distinctEdges {
+				if shared, err := sharesScopedEdge(meter, l, r); err != nil {
+					return nil, err
+				} else if shared {
+					continue
+				}
+			}
 			nr := cloneRow(l)
 			mergeRowInto(nr, r)
 			if err := meter.spend(1); err != nil {
@@ -678,13 +694,26 @@ func groupComponents(part *Part) []component {
 // which Go panics on a slice length, so it arrives as `fatal error:
 // runtime: out of memory`, which no recover() can catch: the API process
 // dies where declining would have handed the query to PostgreSQL.
-func cartesianJoin(meter *workMeter, left, right []*Row) ([]*Row, error) {
+//
+// distinctEdges (matchPart sets it under dialect.V1) drops a pair whose rows
+// used one edge within one EdgeScope (sharesScopedEdge): dawgs v1.0 keeps
+// every relationship of a MATCH clause distinct, its disjoint comma-separated
+// patterns included, so `MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d)` never pairs
+// an edge with itself.
+func cartesianJoin(meter *workMeter, left, right []*Row, distinctEdges bool) ([]*Row, error) {
 	if err := meter.spendProduct(len(left), len(right)); err != nil {
 		return nil, err
 	}
 	var out []*Row
 	for _, l := range left {
 		for _, r := range right {
+			if distinctEdges {
+				if shared, err := sharesScopedEdge(meter, l, r); err != nil {
+					return nil, err
+				} else if shared {
+					continue
+				}
+			}
 			nr := cloneRow(l)
 			mergeRowInto(nr, r)
 			if err := meter.spend(1); err != nil {
@@ -740,9 +769,10 @@ func cloneRow(r *Row) *Row {
 // mergeRowInto copies every binding from src into dst, usedEdges (see Row's
 // own doc) included: two cartesian-joined or WITH-carried rows' used-edge
 // sets union together, so a closing Step evaluated after the merge still
-// sees every edge its own pattern already consumed. Each entry keeps its
-// Step.Pattern, so the union never makes one pattern's edge off-limits to
-// another's.
+// sees every edge its own scope already consumed. Each entry keeps its
+// Step.EdgeScope, so the union never makes one scope's edge off-limits to
+// another's: scopes are unique across the Query, and a WITH, an OPTIONAL
+// MATCH and every MATCH clause under dialect.V1 start a new one.
 func mergeRowInto(dst, src *Row) {
 	for _, b := range src.nodes {
 		dst.SetNode(b.sym, b.id)
@@ -758,6 +788,29 @@ func mergeRowInto(dst, src *Row) {
 	}
 	dst.usedEdges = append(dst.usedEdges, src.usedEdges...)
 	dst.trailEdges = append(dst.trailEdges, src.trailEdges...)
+}
+
+// sharesScopedEdge reports whether some edge b consumed, by a fixed step or a
+// trail, a consumed too within the same EdgeScope -- the pair cartesianJoin
+// and hashJoin drop under dialect.V1. Each of b's entries is checked against
+// all of a's, charged the way a trail walk charges its own scan
+// (trailDepthUnits): nothing extra while a holds fewer than deepTrailHops
+// entries, so only rows carrying deep trails pay for the comparison.
+func sharesScopedEdge(meter *workMeter, a, b *Row) (bool, error) {
+	if len(a.usedEdges)+len(a.trailEdges) == 0 || len(b.usedEdges)+len(b.trailEdges) == 0 {
+		return false, nil
+	}
+	if err := chargeTrailCandidates(meter, len(a.usedEdges)+len(a.trailEdges), len(b.usedEdges)+len(b.trailEdges)); err != nil {
+		return false, err
+	}
+	for _, sets := range [2][]patternEdge{b.usedEdges, b.trailEdges} {
+		for _, e := range sets {
+			if a.edgeUsed(e.scope, e.identity) || a.trailEdgeUsed(e.scope, e.identity) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // --- one component: anchor scan + BFS expansion + closing-edge checks ----
@@ -1151,11 +1204,12 @@ func pathStepArcKey(stepIdx int) string {
 // out of expandVarLengthComponent so both dispatch paths share the identical
 // trail-DFS semantics). Trail-edge uniqueness within one trail stays scoped
 // to each variable-length step's own call (a fresh DFS per step, per row) --
-// distinct variable-length steps of the same chain may legally reuse the
-// same physical edge in their own trails, mirroring dawgs' own per-expansion
-// recursive CTE -- while a FIXED step's edge and a trail's edges mutually
-// exclude each other across the whole chain, in both orders (see expand.go's
-// package doc's CROSS-STEP bullet and Row.trailEdges' doc).
+// under dialect.Legacy distinct variable-length steps of the same chain may
+// legally reuse the same physical edge in their own trails, mirroring dawgs
+// v0.x's per-expansion recursive CTE, and under dialect.V1 they may not --
+// while a FIXED step's edge and a trail's edges mutually exclude each other
+// across the whole chain, in both orders (see expand.go's package doc's
+// CROSS-STEP bullet and Row.trailEdges' doc).
 func expandChainComponent(env *Env, meter *workMeter, part *Part, stepIdxs []int, pathSym string) ([]*Row, error) {
 	startSym := chainAnchorSym(env, part, stepIdxs)
 	rows, err := scanAnchorHinted(env, meter, startSym, part.Nodes[startSym],
@@ -2105,6 +2159,15 @@ func edgeRefIdentity(snap *snapshot.View, ref EdgeRef) uint64 {
 //     unrelated self-loop elsewhere in the pattern) must still be excluded
 //     here exactly as they would be in pg's generated SQL -- see
 //     TestExecUndirectedDifferentSymbolClosingStepExcludesRuntimeSelfLoop.
+//     That is dialect.Legacy. dawgs v1.0 drops the inequality and requires
+//     `(n0.id = e0.start_id and n1.id = e0.end_id) or (n1.id = e0.start_id
+//     and n0.id = e0.end_id)`, which a self-loop on bound satisfies with
+//     the far node bound too, once per edge (one edge row joined to one
+//     node on each side). So under dialect.V1 Out(bound) keeps the
+//     self-loop and In(bound), where the same edge appears a second time,
+//     drops it: x->x and x->y give (x,x) once and (x,y), and a closing step
+//     whose two symbols are bound to one node matches its self-loops once
+//     each.
 //   - Direction == Both, step.FromSym == step.ToSym (a literal same-symbol
 //     pattern, e.g. `(n)-[:E]-(n)`): the inequality guard above does not
 //     apply -- excluding other == bound here would make every such pattern
@@ -2132,6 +2195,12 @@ func edgeRefIdentity(snap *snapshot.View, ref EdgeRef) uint64 {
 // this is exhaustive over what a Step can actually carry.
 func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, boundIsFrom bool) ([]adjCandidate, error) {
 	sameSymbol := step.FromSym == step.ToSym
+	// Which walk drops a self-loop of an undirected step between two symbols:
+	// both under dialect.Legacy, only the In walk under dialect.V1 (see the
+	// doc comment above).
+	undirectedPair := step.Direction == graph.DirectionBoth && !sameSymbol
+	dropLoopOut := undirectedPair && env.Dialect != dialect.V1
+	dropLoopIn := undirectedPair
 
 	// Sized up front from the node's own degree rather than grown from nil.
 	// This is called once per bound node of an expansion, and on an overlay
@@ -2157,7 +2226,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 				if err := meter.spend(1); err != nil {
 					return err
 				}
-				if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+				if dropLoopOut && other == bound {
 					continue
 				}
 				out = append(out, adjCandidate{other: other, kind: kinds[i], fwd: lo + uint64(i)})
@@ -2181,7 +2250,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 					return err
 				}
 				other := base.OutTargets[i]
-				if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+				if dropLoopOut && other == bound {
 					continue
 				}
 				out = append(out, adjCandidate{other: other, kind: base.OutKinds[i], edgeID: base.OutEdgeIDs[i]})
@@ -2194,7 +2263,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 				spendErr = err
 				return false
 			}
-			if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+			if dropLoopOut && other == bound {
 				return true
 			}
 			out = append(out, adjCandidate{other: other, kind: kind, edgeID: edgeID})
@@ -2210,7 +2279,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 				if err := meter.spend(1); err != nil {
 					return err
 				}
-				if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+				if dropLoopIn && other == bound {
 					continue
 				}
 				out = append(out, adjCandidate{other: other, kind: kinds[i], fwd: uint64(env.Snap.Base().InEdgeIdx[lo+uint64(i)])})
@@ -2226,7 +2295,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 					return err
 				}
 				other := base.InTargets[i]
-				if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+				if dropLoopIn && other == bound {
 					continue
 				}
 				out = append(out, adjCandidate{
@@ -2243,7 +2312,7 @@ func adjacency(env *Env, meter *workMeter, step *Step, bound snapshot.NodeID, bo
 				spendErr = err
 				return false
 			}
-			if step.Direction == graph.DirectionBoth && !sameSymbol && other == bound {
+			if dropLoopIn && other == bound {
 				return true
 			}
 			out = append(out, adjCandidate{other: other, kind: kind, edgeID: edgeID})
@@ -2341,9 +2410,10 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 				continue
 			}
 			// Cypher's relationship-uniqueness rule, the same one
-			// verifyClosingStep applies: no two Steps of one pattern may
-			// resolve to the identical relationship. This step marks its
-			// edge used just below, but used to consume one already taken
+			// verifyClosingStep applies: no two Steps of one EdgeScope (one
+			// pattern under Legacy, one MATCH clause under V1) may resolve
+			// to the identical relationship. This step marks its edge used
+			// just below, but used to consume one already taken
 			// by an earlier step of the same pattern without objecting --
 			// so a two-step chain over a single edge matched it twice.
 			// dawgs emits `e1.id != e0.id` for every step past the first,
@@ -2352,7 +2422,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 			// co-membership shape
 			// `(u1:User)-[:MemberOf]->(g)<-[:MemberOf]-(u2:User)` paired
 			// every user with themselves through a single membership edge.
-			if r.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			if r.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 			// The other half of the same rule for a mixed fixed/var-length
@@ -2362,7 +2432,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 			// fixed step (see Row.trailEdges' doc for the full asymmetric
 			// contract, incl. why the trail DFS itself does NOT check this
 			// set).
-			if r.trailEdgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			if r.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 			nr := cloneRow(r)
@@ -2390,7 +2460,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 			// a real, specific edge, and verifyClosingStep needs to know
 			// that just as much as it would for a named one. See Row's
 			// usedEdges doc.
-			nr.markEdgeUsed(step.Pattern, candidateIdentity(env.Snap, c))
+			nr.markEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c))
 			if err := meter.spend(1); err != nil {
 				return nil, err
 			}
@@ -2412,7 +2482,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 //
 // A candidate edge already recorded in the row's own usedEdges (r.edgeUsed)
 // is skipped -- Cypher's relationship-uniqueness rule: no two Steps of the
-// same pattern may resolve to the identical relationship. Without this
+// same Step.EdgeScope may resolve to the identical relationship. Without this
 // check, a self-loop node (its one outgoing edge simultaneously satisfying
 // both "the tree Step that reached it" and "the closing Step verifying the
 // cycle") would silently double-count that single edge as two distinct
@@ -2454,7 +2524,7 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 			if !edgeKindOK(step.EdgeKinds, c.kind) {
 				continue
 			}
-			if r.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			if r.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 			// Same trail-edge exclusion expandStep applies (see Row.trailEdges'
@@ -2462,14 +2532,14 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 			// variable-length Step is always a strict linear chain, which
 			// never produces a closing Step -- but checked anyway so the two
 			// fixed-step expanders enforce one rule, not two.
-			if r.trailEdgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			if r.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 			nr := cloneRow(r)
 			if step.EdgeSym != "" {
 				nr.SetEdge(step.EdgeSym, edgeRefFor(env.Snap, c))
 			}
-			nr.markEdgeUsed(step.Pattern, candidateIdentity(env.Snap, c))
+			nr.markEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c))
 			if err := meter.spend(1); err != nil {
 				return nil, err
 			}

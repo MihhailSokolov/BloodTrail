@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package interpret
+
+import (
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/specterops/dawgs/cypher/frontend"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+)
+
+// The relationship-uniqueness scope and the undirected self-loop rule of each
+// dialect (Step.EdgeScope, exec.go's adjacency), run under both dialects on
+// every build. The expected rows were read from PostgreSQL under dawgs v0.9.3
+// (Legacy) and v1.0.0 and v1.0.2 (V1) on the same fixtures.
+
+const (
+	euUser     snapshot.KindID = 1
+	euMemberOf snapshot.KindID = 2
+	euAdminTo  snapshot.KindID = 3
+	euA        snapshot.KindID = 4
+	euC        snapshot.KindID = 5
+	euE        snapshot.KindID = 6
+	euSlNode   snapshot.KindID = 7
+	euSlRel    snapshot.KindID = 8
+	euSlAux    snapshot.KindID = 9
+	euSlOther  snapshot.KindID = 10
+	euFiller   snapshot.KindID = 11
+)
+
+var euKinds = map[snapshot.KindID]string{
+	euUser: "User", euMemberOf: "MemberOf", euAdminTo: "AdminTo", euA: "A", euC: "C", euE: "E",
+	euSlNode: "SlNode", euSlRel: "SlRel", euSlAux: "SlAux", euSlOther: "SlOther", euFiller: "Filler",
+}
+
+func euNode(id uint64, name string, kinds ...snapshot.KindID) execNodeSpec {
+	return execNodeSpec{id, kinds, map[string]any{"name": name}}
+}
+
+// edgeUniquenessViews returns the fixture three ways: as a base snapshot; as
+// an overlay whose delta touches only two filler nodes, so the fixture's
+// adjacency is read from clean base slots; and as an overlay holding every
+// fixture edge in its delta, read through the overlay's edge callbacks.
+func edgeUniquenessViews(t *testing.T, nodes []execNodeSpec, edges []execEdgeSpec) map[string]*snapshot.View {
+	t.Helper()
+	nodes = append(append([]execNodeSpec(nil), nodes...),
+		euNode(900, "filler0", euFiller), euNode(901, "filler1", euFiller))
+	filler := execEdgeSpec{9000, 900, 901, euFiller}
+
+	segment := func(edges []execEdgeSpec) *snapshot.Segment {
+		var sb snapshot.SegmentBuilder
+		for id, name := range euKinds {
+			sb.AddKind(id, name)
+		}
+		for _, e := range edges {
+			sb.AddEdgeState(e.id, e.start, e.end, e.kind)
+		}
+		return sb.Build()
+	}
+
+	views := map[string]*snapshot.View{
+		"base":          buildExecSnapshot(t, euKinds, nodes, append(append([]execEdgeSpec(nil), edges...), filler)),
+		"overlay/clean": buildExecSnapshot(t, euKinds, nodes, append(append([]execEdgeSpec(nil), edges...), filler)).WithSegment(segment([]execEdgeSpec{{9001, 901, 900, euFiller}})),
+		"overlay/delta": buildExecSnapshot(t, euKinds, nodes, []execEdgeSpec{filler}).WithSegment(segment(edges)),
+	}
+	for name, v := range views {
+		if v.Overlay() != strings.HasPrefix(name, "overlay") {
+			t.Fatalf("%s: Overlay() = %v", name, v.Overlay())
+		}
+	}
+	return views
+}
+
+// edgeUniquenessCase is one query and its rows, sorted, under each dialect:
+// each row its columns' values joined by "|".
+type edgeUniquenessCase struct {
+	query      string
+	legacy, v1 []string
+}
+
+func runEdgeUniquenessCases(t *testing.T, nodes []execNodeSpec, edges []execEdgeSpec, cases []edgeUniquenessCase) {
+	t.Helper()
+	views := edgeUniquenessViews(t, nodes, edges)
+	for _, tc := range cases {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			want := tc.legacy
+			if d == dialect.V1 {
+				want = tc.v1
+			}
+			for viewName, view := range views {
+				t.Run(fmt.Sprintf("%v/%s/%s", d, viewName, tc.query), func(t *testing.T) {
+					rs, err := Execute(&Env{Dialect: d, Snap: view}, planUnder(t, view, d, tc.query), engineBudgets)
+					if err != nil {
+						t.Fatalf("Execute: %v", err)
+					}
+					got := []string{}
+					for _, row := range rs.Rows {
+						cols := make([]string, len(row))
+						for i, v := range row {
+							if v.Kind != OutScalar {
+								t.Fatalf("column %d is not a scalar: %+v", i, v)
+							}
+							cols[i] = fmt.Sprint(v.Scalar)
+						}
+						got = append(got, strings.Join(cols, "|"))
+					}
+					sort.Strings(got)
+					if want == nil {
+						want = []string{}
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("rows = %v, want %v", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestUndirectedSelfLoopFollowsTheDialectInTheExecutor: an undirected step
+// between two variables matches a self-loop x->x once, as (x, x), under V1 and
+// never under Legacy -- from either end, in a closing step whose two variables
+// are bound to one node, and next to parallel edges of both directions.
+func TestUndirectedSelfLoopFollowsTheDialectInTheExecutor(t *testing.T) {
+	x, y := euNode(1, "x", euUser), euNode(2, "y", euUser)
+
+	t.Run("loop and one edge", func(t *testing.T) {
+		runEdgeUniquenessCases(t, []execNodeSpec{x, y}, []execEdgeSpec{{500, 1, 1, euMemberOf}, {501, 1, 2, euMemberOf}}, []edgeUniquenessCase{
+			{`MATCH (n:User)-[:MemberOf]-(g:User) RETURN n.name AS n, g.name AS g`, []string{"x|y", "y|x"}, []string{"x|x", "x|y", "y|x"}},
+			{`MATCH (n)-[:MemberOf]-(g:User) WHERE n.name = 'x' RETURN g.name AS g`, []string{"y"}, []string{"x", "y"}},
+			{`MATCH (n)-[:MemberOf]-(g:User {name:'x'}) RETURN n.name AS n`, []string{"y"}, []string{"x", "y"}},
+			{`MATCH (a:User)-[:MemberOf]->(b:User) MATCH (a)-[:MemberOf]-(b) RETURN a.name AS a, b.name AS b`, []string{"x|y"}, []string{"x|x", "x|y"}},
+			{`MATCH (a:User)-[:MemberOf]->(b:User), (a)-[:MemberOf]-(b) RETURN a.name AS a, b.name AS b`, []string{"x|y"}, nil},
+		})
+	})
+
+	t.Run("loops of two kinds and parallel edges", func(t *testing.T) {
+		edges := []execEdgeSpec{{500, 1, 1, euMemberOf}, {502, 1, 1, euAdminTo}, {501, 1, 2, euMemberOf}, {503, 2, 1, euMemberOf}}
+		runEdgeUniquenessCases(t, []execNodeSpec{x, y}, edges, []edgeUniquenessCase{
+			{`MATCH (n:User)-[:MemberOf]-(g:User) RETURN n.name AS n, g.name AS g`,
+				[]string{"x|y", "x|y", "y|x", "y|x"},
+				[]string{"x|x", "x|y", "x|y", "y|x", "y|x"}},
+			{`MATCH (n:User)-[:MemberOf|AdminTo]-(g:User) RETURN n.name AS n, g.name AS g`,
+				[]string{"x|y", "x|y", "y|x", "y|x"},
+				[]string{"x|x", "x|x", "x|y", "x|y", "y|x", "y|x"}},
+			{`MATCH (a:User)-[:AdminTo]->(b:User) MATCH (a)-[:MemberOf]-(b) RETURN a.name AS a, b.name AS b`, nil, []string{"x|x"}},
+			{`MATCH (a:User)-[:AdminTo]->(b:User), (a)-[:MemberOf]-(b) RETURN a.name AS a, b.name AS b`, nil, []string{"x|x"}},
+			{`MATCH (n:User)-[:MemberOf]-(g:User)-[:AdminTo]->(h) RETURN n.name AS n, g.name AS g, h.name AS h`,
+				[]string{"y|x|x", "y|x|x"},
+				[]string{"x|x|x", "y|x|x", "y|x|x"}},
+			{`MATCH (n:User {name:'x'})-[:MemberOf]->(m), (n)-[:MemberOf]-(g) RETURN n.name AS n, m.name AS m, g.name AS g`,
+				[]string{"x|x|y", "x|x|y", "x|y|y", "x|y|y"},
+				[]string{"x|x|y", "x|x|y", "x|y|x", "x|y|y"}},
+		})
+	})
+}
+
+// TestUndirectedPatternPredicateSelfLoopFollowsTheDialect: `(a)-[:R]-(:Z)`
+// counts a's own self-loop under V1, where the edge must join a and the
+// labelled end either way round, and not under Legacy, where the labelled end
+// must be another node.
+func TestUndirectedPatternPredicateSelfLoopFollowsTheDialect(t *testing.T) {
+	nodes := []execNodeSpec{
+		euNode(1, "loop", euSlNode), euNode(2, "src", euSlNode), euNode(3, "dst", euSlNode),
+		euNode(4, "alone", euSlNode), euNode(5, "other", euSlOther),
+	}
+	edges := []execEdgeSpec{{500, 1, 1, euSlRel}, {501, 2, 3, euSlRel}, {502, 2, 5, euSlAux}, {503, 5, 5, euSlAux}}
+	runEdgeUniquenessCases(t, nodes, edges, []edgeUniquenessCase{
+		{`MATCH (a:SlNode) WHERE (a)-[:SlRel]-(:SlNode) RETURN a.name AS a`, []string{"dst", "src"}, []string{"dst", "loop", "src"}},
+		{`MATCH (a:SlNode) WHERE NOT (a)-[:SlRel]-(:SlNode) RETURN a.name AS a`, []string{"alone", "loop"}, []string{"alone"}},
+		{`MATCH (a:SlNode) WHERE (:SlNode)-[:SlRel]-(a) RETURN a.name AS a`, []string{"dst", "src"}, []string{"dst", "loop", "src"}},
+		{`MATCH (a:SlNode) WHERE (a)-[]-(:SlNode) RETURN a.name AS a`, []string{"dst", "src"}, []string{"dst", "loop", "src"}},
+		{`MATCH (a) WHERE (a)-[:SlAux]-(:SlOther) RETURN a.name AS a`, []string{"src"}, []string{"other", "src"}},
+		{`MATCH (a:SlNode) WHERE (a)-[:SlRel]-() RETURN a.name AS a`, []string{"dst", "loop", "src"}, []string{"dst", "loop", "src"}},
+	})
+}
+
+// TestEdgeUniquenessAcrossPatternsFollowsTheDialectInTheExecutor: x, labelled
+// A and C, has one edge to b. Under Legacy two comma-separated patterns may
+// both use it, connected or not; under V1 they may not, a variable-length
+// pair included. Separate MATCH clauses may under both. With a second such
+// node x2, the disjoint patterns pair the two edges with each other only,
+// through the cartesian join and through the hash join alike.
+func TestEdgeUniquenessAcrossPatternsFollowsTheDialectInTheExecutor(t *testing.T) {
+	x, b := euNode(10, "x", euA, euC), euNode(11, "b")
+
+	t.Run("one edge", func(t *testing.T) {
+		runEdgeUniquenessCases(t, []execNodeSpec{x, b}, []execEdgeSpec{{600, 10, 11, euE}}, []edgeUniquenessCase{
+			{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(b) RETURN a.name AS a, b.name AS b, c.name AS c`, []string{"x|b|x"}, nil},
+			{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d) RETURN a.name AS a, b.name AS b, c.name AS c, d.name AS d`, []string{"x|b|x|b"}, nil},
+			{`MATCH (a:A)-[:E*1..2]->(b), (c:C)-[:E*1..2]->(d) RETURN count(*) AS c`, []string{"1"}, []string{"0"}},
+			{`MATCH (a:A)-[:E]->(b) MATCH (c:C)-[:E]->(b) RETURN a.name AS a, b.name AS b, c.name AS c`, []string{"x|b|x"}, []string{"x|b|x"}},
+			{`MATCH (a:A)-[:E]->(b) MATCH (c:C)-[:E]->(d) RETURN a.name AS a, c.name AS c, d.name AS d`, []string{"x|x|b"}, []string{"x|x|b"}},
+		})
+	})
+
+	t.Run("two edges", func(t *testing.T) {
+		nodes := []execNodeSpec{x, b, euNode(12, "x2", euA, euC)}
+		edges := []execEdgeSpec{{600, 10, 11, euE}, {601, 12, 11, euE}}
+		runEdgeUniquenessCases(t, nodes, edges, []edgeUniquenessCase{
+			{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d) RETURN a.name AS a, c.name AS c`,
+				[]string{"x2|x", "x2|x2", "x|x", "x|x2"}, []string{"x2|x", "x|x2"}},
+			{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d) WHERE b.name = d.name RETURN a.name AS a, c.name AS c`,
+				[]string{"x2|x", "x2|x2", "x|x", "x|x2"}, []string{"x2|x", "x|x2"}},
+		})
+	})
+}
+
+// TestEdgeUniquenessBetweenVariableLengthStepsFollowsTheDialectInTheExecutor:
+// over a->b, b->c and c->b, two variable-length steps of one MATCH clause may
+// share an edge under Legacy and may not under V1, in a chain, across a fixed
+// step, after a zero-length step and as two comma-separated patterns; two
+// MATCH clauses never constrain each other.
+func TestEdgeUniquenessBetweenVariableLengthStepsFollowsTheDialectInTheExecutor(t *testing.T) {
+	nodes := []execNodeSpec{euNode(20, "a", euUser), euNode(21, "b"), euNode(22, "c")}
+	edges := []execEdgeSpec{{700, 20, 21, euE}, {701, 21, 22, euE}, {702, 22, 21, euE}}
+	runEdgeUniquenessCases(t, nodes, edges, []edgeUniquenessCase{
+		{`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"4"}, []string{"3"}},
+		{`MATCH (a)-[:E*1..2]->(y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"12"}, []string{"5"}},
+		{`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z) RETURN y.name AS y, z.name AS z`,
+			[]string{"b|b", "b|c", "c|b", "c|c"}, []string{"b|b", "b|c", "c|b"}},
+		{`MATCH (a:User)-[:E*1..]->(y)-[:E*1..]->(z) RETURN count(*) AS c`, []string{"6"}, []string{"3"}},
+		{`MATCH (a:User)-[:E*0..2]->(y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"6"}, []string{"5"}},
+		{`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)-[:E*1..2]->(w) RETURN count(*) AS c`, []string{"8"}, []string{"1"}},
+		{`MATCH (a:User)-[:E*1..2]->(y)-[:E]->(w)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"2"}, []string{"1"}},
+		{`MATCH (a:User)-[:E]->(y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"2"}, []string{"2"}},
+		{`MATCH (a:User)-[:E*1..2]->(y)-[:E]->(z) RETURN count(*) AS c`, []string{"2"}, []string{"2"}},
+		{`MATCH (a:User)-[:E*1..2]->(y), (y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"4"}, []string{"3"}},
+		{`MATCH (a:User)-[:E*1..2]->(y) MATCH (y)-[:E*1..2]->(z) RETURN count(*) AS c`, []string{"4"}, []string{"4"}},
+	})
+}
+
+// TestEdgeScopeFollowsTheDialect pins which Steps the planner puts in one
+// EdgeScope: one pattern part under Legacy, one MATCH clause under V1, with
+// an OPTIONAL MATCH and the clauses after a WITH their own under both.
+// Step.Pattern numbers pattern parts under both. Each signature names the
+// Steps' scopes (or patterns) in Step order, a letter per distinct number.
+func TestEdgeScopeFollowsTheDialect(t *testing.T) {
+	view := buildExecSnapshot(t, euKinds, []execNodeSpec{euNode(10, "x", euA, euC), euNode(11, "b")}, []execEdgeSpec{{600, 10, 11, euE}})
+
+	signature := func(q *Query, field func(*Step) int) string {
+		letters := map[int]byte{}
+		var sig []byte
+		add := func(steps []Step) {
+			for i := range steps {
+				n := field(&steps[i])
+				if _, ok := letters[n]; !ok {
+					letters[n] = byte('a' + len(letters))
+				}
+				sig = append(sig, letters[n])
+			}
+		}
+		for i := range q.Parts {
+			add(q.Parts[i].Chains)
+			if q.Parts[i].Optional != nil {
+				add(q.Parts[i].Optional.Chains)
+			}
+		}
+		return string(sig)
+	}
+
+	for _, tc := range []struct {
+		query        string
+		patterns     string
+		legacyScopes string
+		v1Scopes     string
+	}{
+		{`MATCH (a:A)-[:E]->(b)-[:E]->(c) RETURN a`, "aa", "aa", "aa"},
+		{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(b) RETURN a`, "ab", "ab", "aa"},
+		{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d), (e)-[:E*1..2]->(f) RETURN a`, "abc", "abc", "aaa"},
+		{`MATCH (a:A)-[:E]->(b) MATCH (c:C)-[:E]->(b) RETURN a`, "ab", "ab", "ab"},
+		{`MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(b) MATCH (d)-[:E]->(b), (e)-[:E]->(b) RETURN a`, "abcd", "abcd", "aabb"},
+		{`MATCH (a:A)-[:E]->(b) OPTIONAL MATCH (b)<-[:E]-(c:C) RETURN a, b, c`, "ab", "ab", "ab"},
+		{`MATCH (a:A)-[:E]->(b) WITH a MATCH (c:C)-[:E]->(d), (e)-[:E]->(d) RETURN a, c, d`, "abc", "abc", "abb"},
+	} {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			t.Run(fmt.Sprintf("%v/%s", d, tc.query), func(t *testing.T) {
+				q := planUnder(t, view, d, tc.query)
+				if got := signature(q, func(s *Step) int { return s.Pattern }); got != tc.patterns {
+					t.Errorf("patterns %q, want %q", got, tc.patterns)
+				}
+				want := tc.legacyScopes
+				if d == dialect.V1 {
+					want = tc.v1Scopes
+				}
+				if got := signature(q, func(s *Step) int { return s.EdgeScope }); got != want {
+					t.Errorf("edge scopes %q, want %q", got, want)
+				}
+			})
+		}
+	}
+
+	t.Run("a dialect with neither rule declines", func(t *testing.T) {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), `MATCH (a:A)-[:E]->(b) RETURN a`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := Plan(rq, view, dialect.V1+1); ok {
+			t.Fatal("planned under an unrecognised dialect")
+		}
+	})
+}
