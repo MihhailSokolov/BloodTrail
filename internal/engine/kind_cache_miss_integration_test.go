@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
@@ -53,9 +54,10 @@ type kindCacheMissFixture struct {
 // in tag, so every subtest gets kinds no driver it opens has cached.
 //
 // A driver loads the whole kind table when it opens, and WipeGraph leaves
-// that table alone, so a previous run's kinds would already be in the
-// engine's driver's cache. They are deleted before that driver opens, and
-// again (after the rows using them) when the test ends.
+// that table alone, so a previous run's kinds would already be in both
+// drivers' caches (and the other driver's AssertKinds would hand back their
+// deleted ids from it). They are deleted before either driver opens
+// (deleteKinds), and again, after the rows using them, when the test ends.
 func openKindCacheMissFixture(t *testing.T, ctx context.Context, tag string) kindCacheMissFixture {
 	t.Helper()
 
@@ -69,18 +71,13 @@ func openKindCacheMissFixture(t *testing.T, ctx context.Context, tag string) kin
 	kinds := graph.Kinds{f.nodeKind, f.tagKind, f.edgeKind}
 	names := kinds.Strings()
 
-	other, otherPool := graphtest.OpenPG(t, dsn)
+	deleteKinds(t, ctx, dsn, names)
+	other, _ := graphtest.OpenPG(t, dsn)
 	f.other = other
-	dropKinds := func() {
-		if _, err := otherPool.Exec(ctx, "DELETE FROM kind WHERE name = ANY($1::text[])", names); err != nil {
-			t.Errorf("drop kinds %v: %v", names, err)
-		}
-	}
 	graphtest.WipeGraph(t, other)
-	dropKinds()
 	t.Cleanup(func() {
 		graphtest.WipeGraph(t, other)
-		dropKinds()
+		deleteKinds(t, ctx, dsn, names)
 	})
 
 	own, ownPool := graphtest.OpenPG(t, dsn)
@@ -140,6 +137,30 @@ func openKindCacheMissFixture(t *testing.T, ctx context.Context, tag string) kin
 	}
 
 	return f
+}
+
+// deleteKinds deletes the kind rows named names, on a pool of its own, so it
+// can run before any pg driver has opened (and loaded the kind table). On a
+// database no driver has set up yet there is no kind table to delete from.
+func deleteKinds(t *testing.T, ctx context.Context, dsn string, names []string) {
+	t.Helper()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("delete kinds %v: open pool: %v", names, err)
+	}
+	defer pool.Close()
+
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('kind') IS NOT NULL").Scan(&exists); err != nil {
+		t.Fatalf("delete kinds %v: look for the kind table: %v", names, err)
+	}
+	if !exists {
+		return
+	}
+	if _, err := pool.Exec(ctx, "DELETE FROM kind WHERE name = ANY($1::text[])", names); err != nil {
+		t.Fatalf("delete kinds %v: %v", names, err)
+	}
 }
 
 // served runs serve and reports how many times marker was logged meanwhile.
@@ -282,17 +303,12 @@ func TestKindNamesByIDResolvesKindsTheViewLacks(t *testing.T) {
 	seedKind := graph.StringKind("KindNamesByIDSeed")
 	laterKind := graph.StringKind("KindNamesByIDLater")
 
-	// Deleted before the engine's driver opens, as in
-	// openKindCacheMissFixture, so that driver does not load it.
-	other, otherPool := graphtest.OpenPG(t, dsn)
-	dropLater := func() {
-		if _, err := otherPool.Exec(ctx, "DELETE FROM kind WHERE name = $1", laterKind.String()); err != nil {
-			t.Errorf("drop kind %s: %v", laterKind, err)
-		}
-	}
+	// Deleted before either driver opens, as in openKindCacheMissFixture, so
+	// neither loads it.
+	deleteKinds(t, ctx, dsn, []string{laterKind.String()})
+	t.Cleanup(func() { deleteKinds(t, ctx, dsn, []string{laterKind.String()}) })
+	other, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, other)
-	dropLater()
-	t.Cleanup(dropLater)
 
 	own, ownPool := graphtest.OpenPG(t, dsn)
 	seedIDs, err := own.AssertKinds(ctx, graph.Kinds{seedKind})
@@ -377,37 +393,30 @@ func renderPathsWithKinds(paths graph.PathSet) []string {
 	return out
 }
 
-// drainRelationshipKinds renders every row of cursor as "id start->end kind",
-// sorted.
+// drainRelationshipKinds renders every row of cursor (drained by
+// drainRelKinds, serve_builder_test.go) as "id start->end kind", sorted.
 func drainRelationshipKinds(t *testing.T, cursor graph.Cursor[graph.RelationshipKindsResult]) []string {
 	t.Helper()
-	defer cursor.Close()
 
 	var out []string
-	for row := range cursor.Chan() {
+	for _, row := range drainRelKinds(t, cursor) {
 		out = append(out, fmt.Sprintf("%d %d->%d %s", row.ID, row.StartID, row.EndID, row.Kind))
-	}
-	if err := cursor.Error(); err != nil {
-		t.Fatalf("relationship kinds cursor: %v", err)
 	}
 	sort.Strings(out)
 	return out
 }
 
-// drainNodeKinds renders every row of cursor as "id kinds", the kinds
-// sorted, and the rows sorted.
+// drainNodeKinds renders every row of cursor (drained by drainKinds,
+// serve_builder_test.go) as "id kinds", the kinds sorted, and the rows
+// sorted.
 func drainNodeKinds(t *testing.T, cursor graph.Cursor[graph.KindsResult]) []string {
 	t.Helper()
-	defer cursor.Close()
 
 	var out []string
-	for row := range cursor.Chan() {
+	for _, row := range drainKinds(t, cursor) {
 		kinds := row.Kinds.Strings()
 		sort.Strings(kinds)
 		out = append(out, fmt.Sprintf("%d %v", row.ID, kinds))
-	}
-	if err := cursor.Error(); err != nil {
-		t.Fatalf("node kinds cursor: %v", err)
 	}
 	sort.Strings(out)
 	return out

@@ -372,9 +372,9 @@ func (h ogtHarness) requireCounts(t *testing.T, nodeKinds, edgeKinds graph.Kinds
 // through both drivers.
 func (h ogtHarness) requireWholeGraph(t *testing.T) {
 	t.Helper()
-	h.refreshOracleKinds(t)
-	requireServedNodeSignaturesEqual(t, h.ctx, h.buf, h.bt, h.oracle, `MATCH (n) RETURN n`, "every node")
+	// requireRead refreshes the oracle's kinds, so it goes first.
 	h.requireRead(t, `MATCH p = ()-[]->() RETURN p`)
+	requireServedNodeSignaturesEqual(t, h.ctx, h.buf, h.bt, h.oracle, `MATCH (n) RETURN n`, "every node")
 }
 
 // ogtReads is what a user of the uploaded data runs from the Cypher box

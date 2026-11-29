@@ -1478,15 +1478,17 @@ name goes to DAWGS's kind mapper, and if that fails the engine reloads the mappe
 (`RefreshKinds`) and asks once more. The view comes first because DAWGS's kind cache belongs to one
 driver instance: it misses a kind another instance created, or one this process only met in a row
 it read back. DAWGS v0.x rereads the kind table on a miss, but v1.0 fails the lookup, so under v1.0
-an answer named through that cache declined, and the same driver's PostgreSQL answer could not name
-those kinds either.
+an answer named only through that cache would decline, and the same driver's PostgreSQL answer
+cannot name those kinds either.
 
 If any requested row has disappeared in the meantime (deleted since the view was captured), the
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
 so a cancelled request cancels them too. They draw their connection from BloodHound's pool while
 the caller's read transaction may already hold one, so on a pool exhausted by such transactions a
 served read that needs them waits for a connection, where the plain PostgreSQL driver would use the
-one it holds.
+one it holds. The kind-cache reload above is one more such trip, and a hydration names its kinds
+once, after its node and edge queries have returned their connections, so the reload never waits
+for a connection while hydration still holds one.
 
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,

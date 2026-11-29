@@ -342,9 +342,10 @@ type Engine struct {
 	// without standing up a real KindMapper (which needs a live PostgreSQL
 	// connection), adapted to a field since these methods are themselves the
 	// entry points under test, with no wrapper to hand a fake resolver into
-	// at the call site. New defaults this to the real KindMapper call;
-	// servePathQuery's own kind-mapping calls are deliberately left
-	// untouched, still going through e.pgDriver.KindMapper() directly.
+	// at the call site. New defaults this to the real KindMapper call.
+	// servePathQuery's name-to-id lookups (resolveKindsEndpoint,
+	// buildKindMask) still call e.pgDriver.KindMapper() directly; its
+	// id-to-name lookups for hydration go through mapKindNames below.
 	mapKind func(ctx context.Context, kind graph.Kind) (int16, error)
 
 	// mapKindNames resolves KindIDs back to their graph.Kind names, as
@@ -421,7 +422,7 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 	resolved, err := e.pgDriver.KindMapper().MapKindIDs(ctx, missing)
 	if err != nil {
 		if refreshErr := e.pgDriver.RefreshKinds(ctx); refreshErr != nil {
-			return nil, fmt.Errorf("engine: kindNamesByID: %w (refreshing the kind cache: %v)", err, refreshErr)
+			return nil, fmt.Errorf("engine: kindNamesByID: %w (refreshing the kind cache: %w)", err, refreshErr)
 		}
 		if resolved, err = e.pgDriver.KindMapper().MapKindIDs(ctx, missing); err != nil {
 			return nil, fmt.Errorf("engine: kindNamesByID: %w", err)
