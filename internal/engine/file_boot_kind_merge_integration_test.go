@@ -16,7 +16,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/query"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -39,6 +41,8 @@ type fileKindMergeFixture struct {
 	pg   *pg.Driver
 	pool *pgxpool.Pool
 	dir  string
+	// ids holds the seeded nodes' ids by name: user, group1, group2.
+	ids map[string]graph.ID
 	// probeID is fileKindMergeProbe's id in the saved file.
 	probeID snapshot.KindID
 }
@@ -63,6 +67,7 @@ func saveFileKindMergeFixture(t *testing.T, ctx context.Context) fileKindMergeFi
 
 	base, group, user := graph.StringKind("Base"), graph.StringKind("Group"), graph.StringKind("User")
 	memberOf := graph.StringKind("MemberOf")
+	ids := map[string]graph.ID{}
 	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
 		u, err := tx.CreateNode(graph.NewProperties().
 			Set("name", "user").Set("objectid", "S-1-5-21-1-1001").Set("logons", 5).Set("ratio", 1.5), base, user)
@@ -79,6 +84,7 @@ func saveFileKindMergeFixture(t *testing.T, ctx context.Context) fileKindMergeFi
 		if err != nil {
 			return err
 		}
+		ids["user"], ids["group1"], ids["group2"] = u.ID, g1.ID, g2.ID
 		if _, err := tx.CreateRelationshipByIDs(u.ID, g1.ID, memberOf, graph.NewProperties().Set("isacl", false).Set("weight", 3)); err != nil {
 			return err
 		}
@@ -117,7 +123,119 @@ func saveFileKindMergeFixture(t *testing.T, ctx context.Context) fileKindMergeFi
 		}
 	}
 
-	return fileKindMergeFixture{dsn: dsn, pg: pgDriver, pool: pool, dir: dir, probeID: probeID}
+	return fileKindMergeFixture{dsn: dsn, pg: pgDriver, pool: pool, dir: dir, ids: ids, probeID: probeID}
+}
+
+// insertKindsAddedSinceSave inserts kindsAddedSinceSave the way BloodHound's
+// startup SQL does -- plain inserts, no graph write -- and returns their ids.
+func insertKindsAddedSinceSave(t *testing.T, ctx context.Context, f fileKindMergeFixture) map[string]snapshot.KindID {
+	t.Helper()
+
+	if _, err := f.pool.Exec(ctx, "INSERT INTO kind (name) VALUES ($1), ($2) ON CONFLICT (name) DO NOTHING",
+		kindsAddedSinceSave[0], kindsAddedSinceSave[1]); err != nil {
+		t.Fatalf("insert kinds: %v", err)
+	}
+	return kindIDsByName(t, ctx, f.pool, kindsAddedSinceSave)
+}
+
+// requireKindsUncached fails the test if driver's kind cache holds any of
+// ids. The engines here run over the fixture's driver, opened before the
+// added kinds existed: while its cache still lacks them, every name the
+// engine gave them came from its View, since kindNamesByID's fallback --
+// MapKindIDs, and under dawgs v1.0 RefreshKinds -- loads what it finds into
+// that cache.
+func requireKindsUncached(t *testing.T, driver *pg.Driver, ids map[string]snapshot.KindID, when string) {
+	t.Helper()
+
+	cached := driver.GetKindIDsByKind()
+	for name, id := range ids {
+		if _, hit := cached[int16(id)]; hit {
+			t.Fatalf("%s, the engine's driver caches %s (id %d): the View did not name it on its own", when, name, id)
+		}
+	}
+}
+
+// kindMergeEdge is one edge writeKindMergeEdges creates.
+type kindMergeEdge struct {
+	start, end graph.ID
+	kind       string
+}
+
+// writeKindMergeEdges commits edges in one write through writer and hands
+// the write to eng the way the BloodTrail driver does (bump, write, Apply;
+// seedFileBootSnapshot's doc explains why this package rebuilds that wiring
+// from engine primitives). Against a serving View, Apply reads the edges
+// back into a delta segment; before one is adopted, the armed boot gap
+// buffer records the write for the file boot to replay. writer is a driver
+// other than the engine's own, so the write leaves the engine driver's kind
+// cache as it was.
+func writeKindMergeEdges(t *testing.T, ctx context.Context, eng *Engine, writer *pg.Driver, edges []kindMergeEdge) []graph.ID {
+	t.Helper()
+
+	counter, err := eng.BumpWatermark(ctx)
+	if err != nil {
+		t.Fatalf("BumpWatermark: %v", err)
+	}
+	var ids []graph.ID
+	if err := writer.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for i, e := range edges {
+			edge, err := tx.CreateRelationshipByIDs(e.start, e.end, graph.StringKind(e.kind), graph.NewProperties().Set("isacl", true).Set("weight", 7+i))
+			if err != nil {
+				return err
+			}
+			ids = append(ids, edge.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("write edges: %v", err)
+	}
+
+	scope := NewWriteScope()
+	scope.SetWatermark(counter)
+	for _, id := range ids {
+		scope.Changes().RecordEdgeID(id)
+	}
+	eng.Apply(ctx, scope)
+	return ids
+}
+
+// requireServedRelKinds asks eng for the kinds of every relationship leaving
+// start -- a builder fetch that names no kind, so every kind name in its
+// answer comes from kindNamesByID -- and requires it served exactly once,
+// equal to PostgreSQL's answer, and naming wantKind.
+func requireServedRelKinds(t *testing.T, ctx context.Context, eng *Engine, logs *lockedBuffer, oracle *pg.Driver, start graph.ID, wantKind string) {
+	t.Helper()
+
+	const marker = "bloodtrail: builder engine served"
+	before := strings.Count(logs.String(), marker)
+	var got []string
+	cursor, ok := eng.TryRelFetchKinds(ctx, recognize.RelSpec{StartIDs: []graph.ID{start}})
+	if ok {
+		got = drainRelationshipKinds(t, cursor)
+	}
+	if delta := strings.Count(logs.String(), marker) - before; !ok || delta != 1 {
+		t.Fatalf("TryRelFetchKinds served %v (marker delta %d), want served once\n%s", ok, delta, logs.String())
+	}
+
+	var want []string
+	if err := oracle.ReadTransaction(ctx, func(tx graph.Transaction) error {
+		return tx.Relationships().Filter(query.Equals(query.StartID(), start)).FetchKinds(func(cursor graph.Cursor[graph.RelationshipKindsResult]) error {
+			want = drainRelationshipKinds(t, cursor)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("oracle FetchKinds: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("relationship kinds differ\n engine: %v\n oracle: %v", got, want)
+	}
+	named := false
+	for _, row := range got {
+		named = named || strings.HasSuffix(row, " "+wantKind)
+	}
+	if !named {
+		t.Fatalf("no relationship leaving %d is named %s: %v", start, wantKind, got)
+	}
 }
 
 // kindIDsByName reads names' ids from PostgreSQL's kind table, failing the
@@ -172,9 +290,6 @@ func kindMergeRows(t *testing.T, ctx context.Context, oracle *pg.Driver, query s
 		served = true
 		defer result.Close()
 		for result.Next() {
-			if keys == nil {
-				keys = append([]string{}, result.Keys()...)
-			}
 			var cols []string
 			for _, v := range result.Values() {
 				cols = append(cols, renderKindMergeValue(result.Mapper(), v))
@@ -182,6 +297,9 @@ func kindMergeRows(t *testing.T, ctx context.Context, oracle *pg.Driver, query s
 			rows = append(rows, strings.Join(cols, " | "))
 		}
 		readErr = result.Error()
+		// From the result, not from a row, so a zero-row answer's keys are
+		// compared too.
+		keys = append([]string{}, result.Keys()...)
 		return nil
 	}); err != nil {
 		t.Fatalf("ReadTransaction: %v\nquery: %s", err, query)
@@ -230,28 +348,75 @@ func renderKindMergeProps(props *graph.Properties) string {
 	return "{" + strings.Join(parts, " ") + "}"
 }
 
+// compareKindMergeQueries requires eng to serve every query in queries, with
+// the answer PostgreSQL gives (through oracle, opened after the added kinds
+// existed) and the answer a freshly rebuilt engine gives: keys, and rows
+// with every value's Go type. A query marked true must have rows.
+func compareKindMergeQueries(t *testing.T, ctx context.Context, eng *Engine, logs *lockedBuffer, oracle *pg.Driver, oraclePool *pgxpool.Pool, queries map[string]bool) {
+	t.Helper()
+
+	fresh := New(oracle, oraclePool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	defer stopEngineAndCloseWritePool(fresh)
+	if err := fresh.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("fresh RebuildNow: %v", err)
+	}
+
+	for query, nonEmpty := range queries {
+		adoptedServed, adoptedKeys, adopted := kindMergeRows(t, ctx, oracle, query, func(tx graph.Transaction) (graph.Result, bool) {
+			return eng.TryCypher(ctx, tx, query, nil)
+		})
+		if !adoptedServed {
+			t.Fatalf("the adopted engine declined %s\n%s", query, logs.String())
+		}
+		rebuiltServed, rebuiltKeys, rebuilt := kindMergeRows(t, ctx, oracle, query, func(tx graph.Transaction) (graph.Result, bool) {
+			return fresh.TryCypher(ctx, tx, query, nil)
+		})
+		if !rebuiltServed {
+			t.Fatalf("the freshly rebuilt engine declined %s", query)
+		}
+		_, wantKeys, want := kindMergeRows(t, ctx, oracle, query, func(tx graph.Transaction) (graph.Result, bool) {
+			return tx.Query(query, map[string]any{}), true
+		})
+
+		if nonEmpty && len(want) == 0 {
+			t.Fatalf("PostgreSQL answered %s with no rows; the comparison would be vacuous", query)
+		}
+		if !reflect.DeepEqual(adopted, want) || !reflect.DeepEqual(adoptedKeys, wantKeys) {
+			t.Fatalf("the adopted engine's answer differs from PostgreSQL's for %s\nadopted keys %v rows:\n%s\nPostgreSQL keys %v rows:\n%s",
+				query, adoptedKeys, strings.Join(adopted, "\n"), wantKeys, strings.Join(want, "\n"))
+		}
+		if !reflect.DeepEqual(adopted, rebuilt) || !reflect.DeepEqual(adoptedKeys, rebuiltKeys) {
+			t.Fatalf("the adopted engine's answer differs from a fresh rebuild's for %s\nadopted keys %v rows:\n%s\nrebuilt keys %v rows:\n%s",
+				query, adoptedKeys, strings.Join(adopted, "\n"), rebuiltKeys, strings.Join(rebuilt, "\n"))
+		}
+	}
+}
+
+// The queries the adopted engine must serve. The first is the shape the
+// added kinds exist for; the second filters on the other added kind alone.
+const (
+	kindMergePathQuery  = `MATCH p=(:Base)-[:ADCSESC16|MemberOf*1..]->(:Group) RETURN p`
+	kindMergeRelayQuery = `MATCH p=(:Base)-[:CoerceAndRelayNTLMToADCSRPC]->(:Group) RETURN p`
+)
+
 // TestFileAdoptionMergesKindsAddedSinceSave is an in-place upgrade with a
 // snapshot file: a file saved before kinds were inserted straight into
 // PostgreSQL's kind table is still adopted, and its View names those kinds
 // with PostgreSQL's ids, so a query that filters on one is served -- with
 // the values the running build's dialect gives, equal to PostgreSQL's and to
-// a fresh rebuild's -- rather than declined. A file whose kind ids disagree
-// with PostgreSQL's kind table describes other rows, and is refused.
+// a fresh rebuild's -- rather than declined, and a row of one of those kinds,
+// written after the boot or replayed by it, is named from the View. A file
+// whose kind ids disagree with PostgreSQL's kind table describes other rows,
+// and is refused.
 func TestFileAdoptionMergesKindsAddedSinceSave(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("adopts and serves the added kinds", func(t *testing.T) {
 		f := saveFileKindMergeFixture(t, ctx)
-
-		// BloodHound's startup SQL: plain inserts, no graph write.
-		if _, err := f.pool.Exec(ctx, "INSERT INTO kind (name) VALUES ($1), ($2) ON CONFLICT (name) DO NOTHING",
-			kindsAddedSinceSave[0], kindsAddedSinceSave[1]); err != nil {
-			t.Fatalf("insert kinds: %v", err)
-		}
-		wantIDs := kindIDsByName(t, ctx, f.pool, kindsAddedSinceSave)
+		wantIDs := insertKindsAddedSinceSave(t, ctx, f)
 
 		// Over the driver opened before the insert, whose kind cache lacks
-		// the new kinds: the View has to name them on its own.
+		// the new kinds (requireKindsUncached says what that proves).
 		engB, buf := newLogCapturingEngine(f.pg, f.pool, f.dir)
 		engB.Start(ctx)
 		defer stopEngineAndCloseWritePool(engB)
@@ -264,53 +429,34 @@ func TestFileAdoptionMergesKindsAddedSinceSave(t *testing.T) {
 		if logged := buf.String(); strings.Contains(logged, "bloodtrail: snapshot file rejected") {
 			t.Fatalf("the file was rejected:\n%s", logged)
 		}
+		requireKindsUncached(t, f.pg, wantIDs, "before any query")
 
-		// The oracle and the fresh rebuild both open after the insert.
+		// The oracle, the fresh rebuilds and the writer all open after the
+		// insert.
 		oracle, oraclePool := graphtest.OpenPG(t, f.dsn)
-		engC := New(oracle, oraclePool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
-		defer stopEngineAndCloseWritePool(engC)
-		if err := engC.RebuildNow(ctx, "manual"); err != nil {
-			t.Fatalf("fresh RebuildNow: %v", err)
+
+		// No row carries an added kind yet.
+		compareKindMergeQueries(t, ctx, engB, buf, oracle, oraclePool, map[string]bool{
+			kindMergePathQuery:  true,
+			kindMergeRelayQuery: false,
+		})
+
+		// A write after the boot adds an edge of each added kind.
+		writeKindMergeEdges(t, ctx, engB, oracle, []kindMergeEdge{
+			{f.ids["user"], f.ids["group2"], kindsAddedSinceSave[0]},
+			{f.ids["group1"], f.ids["group2"], kindsAddedSinceSave[1]},
+		})
+		if view, _ := engB.Fresh(); view == nil || !view.Overlay() {
+			t.Fatalf("the write after the boot did not land as a delta\n%s", buf.String())
 		}
+		requireServedRelKinds(t, ctx, engB, buf, oracle, f.ids["user"], kindsAddedSinceSave[0])
+		requireServedRelKinds(t, ctx, engB, buf, oracle, f.ids["group1"], kindsAddedSinceSave[1])
+		compareKindMergeQueries(t, ctx, engB, buf, oracle, oraclePool, map[string]bool{
+			kindMergePathQuery:  true,
+			kindMergeRelayQuery: true,
+		})
+		requireKindsUncached(t, f.pg, wantIDs, "after serving rows of the added kinds")
 
-		for _, tc := range []struct {
-			query    string
-			nonEmpty bool
-		}{
-			{`MATCH p=(:Base)-[:ADCSESC16|MemberOf*1..]->(:Group) RETURN p`, true},
-			{`MATCH p=(:Base)-[:CoerceAndRelayNTLMToADCSRPC]->(:Group) RETURN p`, false},
-		} {
-			adoptedServed, adoptedKeys, adopted := kindMergeRows(t, ctx, oracle, tc.query, func(tx graph.Transaction) (graph.Result, bool) {
-				return engB.TryCypher(ctx, tx, tc.query, nil)
-			})
-			if !adoptedServed {
-				t.Fatalf("the adopted engine declined %s\n%s", tc.query, buf.String())
-			}
-			rebuiltServed, rebuiltKeys, rebuilt := kindMergeRows(t, ctx, oracle, tc.query, func(tx graph.Transaction) (graph.Result, bool) {
-				return engC.TryCypher(ctx, tx, tc.query, nil)
-			})
-			if !rebuiltServed {
-				t.Fatalf("the freshly rebuilt engine declined %s", tc.query)
-			}
-			_, wantKeys, want := kindMergeRows(t, ctx, oracle, tc.query, func(tx graph.Transaction) (graph.Result, bool) {
-				return tx.Query(tc.query, map[string]any{}), true
-			})
-
-			if tc.nonEmpty && len(want) == 0 {
-				t.Fatalf("PostgreSQL answered %s with no rows; the comparison would be vacuous", tc.query)
-			}
-			if !reflect.DeepEqual(adopted, want) || !reflect.DeepEqual(adoptedKeys, wantKeys) {
-				t.Fatalf("the adopted engine's answer differs from PostgreSQL's for %s\nadopted keys %v rows:\n%s\nPostgreSQL keys %v rows:\n%s",
-					tc.query, adoptedKeys, strings.Join(adopted, "\n"), wantKeys, strings.Join(want, "\n"))
-			}
-			if !reflect.DeepEqual(adopted, rebuilt) || !reflect.DeepEqual(adoptedKeys, rebuiltKeys) {
-				t.Fatalf("the adopted engine's answer differs from a fresh rebuild's for %s\nadopted keys %v rows:\n%s\nrebuilt keys %v rows:\n%s",
-					tc.query, adoptedKeys, strings.Join(adopted, "\n"), rebuiltKeys, strings.Join(rebuilt, "\n"))
-			}
-		}
-
-		// The View names the added kinds with PostgreSQL's ids, so the
-		// engine's kind naming never has to ask the driver's cache.
 		view, serving := engB.Fresh()
 		if !serving {
 			t.Fatalf("engine B is not serving after adopting the file")
@@ -346,6 +492,42 @@ func TestFileAdoptionMergesKindsAddedSinceSave(t *testing.T) {
 		}
 	})
 
+	t.Run("replays a boot write of an added kind", func(t *testing.T) {
+		f := saveFileKindMergeFixture(t, ctx)
+		wantIDs := insertKindsAddedSinceSave(t, ctx, f)
+		oracle, oraclePool := graphtest.OpenPG(t, f.dsn)
+
+		// The file attempt runs synchronously, as in bootgap_integration_test.go,
+		// so the write lands after the save and before the attempt, and the
+		// attempt has to replay it.
+		engB, buf := newLogCapturingEngine(f.pg, f.pool, f.dir)
+		defer stopEngineAndCloseWritePool(engB)
+		engB.captureStartState(ctx)
+		engB.bootGap.activate()
+		writeKindMergeEdges(t, ctx, engB, oracle, []kindMergeEdge{{f.ids["user"], f.ids["group2"], kindsAddedSinceSave[0]}})
+
+		if !engB.tryLoadSnapshotFile(ctx) {
+			t.Fatalf("tryLoadSnapshotFile did not adopt the file:\n%s", buf.String())
+		}
+		logged := buf.String()
+		if got := engB.RebuildCount(); got != 0 {
+			t.Fatalf("RebuildCount = %d, want 0\n%s", got, logged)
+		}
+		if !strings.Contains(logged, "bloodtrail: snapshot file loaded") || !strings.Contains(logged, "replayed_writes=1") {
+			t.Fatalf("the boot did not adopt the file with one replayed write:\n%s", logged)
+		}
+		if strings.Contains(logged, "bloodtrail: snapshot file rejected") {
+			t.Fatalf("the file was rejected:\n%s", logged)
+		}
+
+		requireServedRelKinds(t, ctx, engB, buf, oracle, f.ids["user"], kindsAddedSinceSave[0])
+		compareKindMergeQueries(t, ctx, engB, buf, oracle, oraclePool, map[string]bool{
+			kindMergePathQuery:  true,
+			kindMergeRelayQuery: false,
+		})
+		requireKindsUncached(t, f.pg, wantIDs, "after serving the replayed edge")
+	})
+
 	// Each case changes the probe kind in PostgreSQL after the save, then
 	// boots from the file. The file's kind ids no longer describe
 	// PostgreSQL's rows, so the boot must refuse it, rebuild, and serve
@@ -359,13 +541,18 @@ func TestFileAdoptionMergesKindsAddedSinceSave(t *testing.T) {
 		change string
 		// wantReason is the rejection's reason.
 		wantReason string
+		// wantLogged is more the rejection must say.
+		wantLogged []string
 		// wantName is what the rebuilt View names the probe's old id; ""
 		// for no name at all.
 		wantName string
 	}{
-		{"id clash refuses the file", "UPDATE kind SET name = '" + fileKindMergeProbe + "Renamed' WHERE name = '" + fileKindMergeProbe + "'", clash, fileKindMergeProbe + "Renamed"},
-		{"name clash refuses the file", "UPDATE kind SET id = nextval(pg_get_serial_sequence('kind', 'id')) WHERE name = '" + fileKindMergeProbe + "'", clash, ""},
-		{"deleted kind refuses the file", "DELETE FROM kind WHERE name = '" + fileKindMergeProbe + "'", missing, ""},
+		{"id clash refuses the file", "UPDATE kind SET name = '" + fileKindMergeProbe + "Renamed' WHERE name = '" + fileKindMergeProbe + "'", clash,
+			[]string{fileKindMergeProbe + `\"`, fileKindMergeProbe + `Renamed\"`}, fileKindMergeProbe + "Renamed"},
+		{"name clash refuses the file", "UPDATE kind SET id = nextval(pg_get_serial_sequence('kind', 'id')) WHERE name = '" + fileKindMergeProbe + "'", clash,
+			[]string{fileKindMergeProbe}, ""},
+		{"deleted kind refuses the file", "DELETE FROM kind WHERE name = '" + fileKindMergeProbe + "'", missing,
+			[]string{"missing_kinds=[" + fileKindMergeProbe + "]", "missing_count=1"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := saveFileKindMergeFixture(t, ctx)
@@ -383,6 +570,11 @@ func TestFileAdoptionMergesKindsAddedSinceSave(t *testing.T) {
 			logged := buf.String()
 			if !strings.Contains(logged, "bloodtrail: snapshot file rejected") || !strings.Contains(logged, tc.wantReason) {
 				t.Fatalf("the boot did not reject the file with reason %q:\n%s", tc.wantReason, logged)
+			}
+			for _, want := range tc.wantLogged {
+				if !strings.Contains(logged, want) {
+					t.Fatalf("the rejection does not say %q:\n%s", want, logged)
+				}
 			}
 			if strings.Contains(logged, "bloodtrail: snapshot file loaded") {
 				t.Fatalf("the boot adopted a file whose kind table disagrees with PostgreSQL's:\n%s", logged)

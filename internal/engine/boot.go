@@ -850,9 +850,11 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 // CoerceAndRelayNTLMToADCSRPC directly. The watermark does not move, so the
 // file still adopts, and without this its View could not name those kinds.
 // A label or relationship type naming one would decline, since the planner
-// and the translate gate resolve names through View.Kinds; and naming such
-// an id would fall to the driver's kind cache (kindNamesByID), whose miss
-// dawgs v1.0 no longer refetches. A rebuild reads the whole table
+// and the translate gate resolve names through View.Kinds. Naming such an id
+// would miss the View and go to the driver's kind cache (kindNamesByID),
+// which costs that call a round trip to PostgreSQL: dawgs v0.x refetches the
+// table on a miss, and under v1.0 kindNamesByID reloads the cache
+// (RefreshKinds) and asks again. A rebuild reads the whole table
 // (loadKinds); this gives an adopted file the same table.
 //
 // The read is one autocommit statement on the main pool, the same pool and
@@ -875,7 +877,8 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 //     tests rename one and reassign one's id behind a running driver, so
 //     both can happen out of band.
 //   - A kind the file names that PostgreSQL no longer holds. Its label would
-//     resolve here and not in PostgreSQL.
+//     resolve here and not in PostgreSQL. The rejection names the first few
+//     (missingKindsLogged) and counts them all.
 //
 // So the table that survives is exactly PostgreSQL's as read: the file's
 // kinds, which are all there, plus the ones added since. That is also what
@@ -892,13 +895,25 @@ func (e *Engine) mergeFileKinds(ctx context.Context, snap *snapshot.Snapshot) (r
 	if err != nil {
 		return "kind table disagrees with PostgreSQL's", []any{slog.Any("error", err)}
 	}
-	if merged.Len() != len(pgKinds) {
-		return "the file names kinds PostgreSQL's kind table no longer holds",
-			[]any{slog.Int("file_kinds", snap.Kinds.Len()), slog.Int("pg_kinds", len(pgKinds))}
+	if missing := snap.Kinds.NamesMissingFrom(pgKinds); len(missing) > 0 {
+		named := missing
+		if len(named) > missingKindsLogged {
+			named = named[:missingKindsLogged]
+		}
+		return "the file names kinds PostgreSQL's kind table no longer holds", []any{
+			slog.Any("missing_kinds", named),
+			slog.Int("missing_count", len(missing)),
+			slog.Int("file_kinds", snap.Kinds.Len()),
+			slog.Int("pg_kinds", len(pgKinds)),
+		}
 	}
 	snap.Kinds = merged
 	return "", nil
 }
+
+// missingKindsLogged caps how many missing kinds mergeFileKinds' rejection
+// names; missing_count still counts them all.
+const missingKindsLogged = 5
 
 // adoptSnapshotFileAttempt is one locked attempt of the settle-wait loop
 // above: prechecks, coverage against the frozen target, and -- only when

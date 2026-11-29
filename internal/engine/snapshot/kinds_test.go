@@ -166,3 +166,22 @@ func TestKindTableMergeNames(t *testing.T) {
 		}
 	})
 }
+
+func TestKindTableNamesMissingFrom(t *testing.T) {
+	file := NewKindTable(map[KindID]string{1: "User", 2: "Group", 4: "MemberOf", 5: "Old"})
+
+	if got := file.NamesMissingFrom(map[KindID]string{1: "User", 2: "Group", 3: "ADCSESC16", 4: "MemberOf", 5: "Old"}); len(got) != 0 {
+		t.Fatalf("NamesMissingFrom a superset = %v, want none", got)
+	}
+
+	// A lost id, and an id holding another name, are both missing; the
+	// result is sorted.
+	got := file.NamesMissingFrom(map[KindID]string{1: "User", 2: "GroupRenamed", 3: "ADCSESC16"})
+	if want := []string{"Group", "MemberOf", "Old"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("NamesMissingFrom = %v, want %v", got, want)
+	}
+
+	if got, want := file.NamesMissingFrom(nil), []string{"Group", "MemberOf", "Old", "User"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("NamesMissingFrom(nil) = %v, want %v", got, want)
+	}
+}

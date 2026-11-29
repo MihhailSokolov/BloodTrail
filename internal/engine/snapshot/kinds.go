@@ -108,6 +108,20 @@ func (t *KindTable) MergeNames(byID map[KindID]string) (*KindTable, error) {
 	return NewKindTable(pairs), nil
 }
 
+// NamesMissingFrom returns, sorted, the names of t's kinds that byID does not
+// hold under the same id -- the kinds a table byID describes has lost, or
+// never had. Empty when byID holds every kind t does.
+func (t *KindTable) NamesMissingFrom(byID map[KindID]string) []string {
+	var missing []string
+	for name, id := range t.ids {
+		if have, ok := byID[id]; !ok || have != name {
+			missing = append(missing, name)
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
 // Approximate per-entry/header byte overheads used by ApproxBytes. These are
 // rough, fixed estimates rather than runtime-measured sizes, mirroring the
 // approach Snapshot.ApproxBytes takes for its own unexported maps.
