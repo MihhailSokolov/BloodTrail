@@ -167,9 +167,26 @@ var loadSnapshotFn = loadSnapshot
 // the resulting Snapshot's Kinds table is populated regardless of which
 // kinds this particular graph's nodes and edges use.
 func loadKinds(ctx context.Context, tx pgx.Tx, builder *snapshot.Builder) error {
-	rows, err := tx.Query(ctx, "SELECT id, name FROM kind")
+	pairs, err := queryKindTable(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("engine: LoadSnapshot: query kinds: %w", err)
+		return fmt.Errorf("engine: LoadSnapshot: %w", err)
+	}
+
+	builder.SetKinds(pairs)
+	return nil
+}
+
+// kindTableQuerier is what queryKindTable reads through: a rebuild's own
+// transaction (loadKinds) or the main pool (mergeFileKinds, boot.go).
+type kindTableQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// queryKindTable scans the entire `kind` table into id->name pairs.
+func queryKindTable(ctx context.Context, q kindTableQuerier) (map[snapshot.KindID]string, error) {
+	rows, err := q.Query(ctx, "SELECT id, name FROM kind")
+	if err != nil {
+		return nil, fmt.Errorf("query kinds: %w", err)
 	}
 	defer rows.Close()
 
@@ -180,16 +197,14 @@ func loadKinds(ctx context.Context, tx pgx.Tx, builder *snapshot.Builder) error 
 			name string
 		)
 		if err := rows.Scan(&id, &name); err != nil {
-			return fmt.Errorf("engine: LoadSnapshot: scan kind: %w", err)
+			return nil, fmt.Errorf("scan kind: %w", err)
 		}
 		pairs[id] = name
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("engine: LoadSnapshot: kind rows: %w", err)
+		return nil, fmt.Errorf("kind rows: %w", err)
 	}
-
-	builder.SetKinds(pairs)
-	return nil
+	return pairs, nil
 }
 
 // pendingNode is one row loadNodes has scanned off the wire but not yet

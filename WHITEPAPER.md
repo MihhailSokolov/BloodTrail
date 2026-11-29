@@ -1510,7 +1510,9 @@ needs one more trip to PostgreSQL ([`hydrate.go`](internal/engine/hydrate.go)):
 
 The kind ids those rows carry, and every kind a builder answer lists ([§10.2](#102-execution)), are
 named from the current view's kind table (`kindNamesByID`). PostgreSQL's `kind` table only ever
-gains rows, so an id the view names has that name in PostgreSQL too. Only an id the view does not
+gains rows, so an id the view names has that name in PostgreSQL too. A view started from a
+snapshot file names every kind PostgreSQL held at boot, not only those the file held: the boot
+merges PostgreSQL's table into the file's ([§14.3](#143-boot)). Only an id the view does not
 name goes to DAWGS's kind mapper, and if that fails the engine reloads the mapper's cache
 (`RefreshKinds`) and asks once more. The view comes first because DAWGS's kind cache belongs to one
 driver instance: it misses a kind another instance created, or one this process only met in a row
@@ -3498,6 +3500,19 @@ equals its stamp" would almost never succeed. Instead:
   recorded when this process started, or one with rows inserted behind the counter, is refused at
   once (`fileRefusal`): no write this boot could observe would make it right, so there is nothing to
   wait for.
+- **The kind table.** Next, the attempt reads PostgreSQL's whole `kind` table and merges it into
+  the file's (`mergeFileKinds`, `KindTable.MergeNames`). PostgreSQL's kind table can gain rows with
+  no graph write: BloodHound v9.10's startup SQL inserts `ADCSESC16` and
+  `CoerceAndRelayNTLMToADCSRPC` directly, so the counter does not move and a file saved by v9.9
+  still matches it. Without the merge the view could not resolve those names, and a query naming
+  one would decline. The merge only adds rows. The file is refused instead if a kind id it holds
+  names another kind in PostgreSQL, if a name it holds sits under another id there, or if it names
+  a kind PostgreSQL no longer holds: its rows' kind ids would no longer mean what they meant (DAWGS
+  never changes a kind row, but DAWGS v1.0's own tests rename one and move one to a new id behind
+  a running driver). What survives is exactly PostgreSQL's table as read, and the next save writes
+  it, in the same format. The read is one statement on the same pool as the counter read, made
+  before `applyMu` is taken; it holds no other lock while it waits, so it cannot deadlock with
+  DAWGS's schema statements, and it holds its connection for that statement only.
 - **Coverage.** With the file stamped **N**, the buffered numbers up to P, sorted, must be exactly
   N+1, N+2, …, P, each once. A gap means a write this process never saw: another server, or a
   previous process that crashed mid-write. Numbers above P are ignored; those writes reach the
@@ -3534,10 +3549,13 @@ stamped ahead of the counter recorded at start
 file whose id sequences moved while the counter did not
 (`rows were inserted since the file was written by a writer that did not advance the watermark`),
 buffered numbers that contradict the file (`boot write buffer contradicts the file: …`, naming which
-contradiction), a replica adopted by another path meanwhile, the memory limit, a failed counter
-read, a gap still open after 5 s (`boot gap not covered by buffered writes`), an unusable buffer,
-the engine entering FALLBACK or a watermark failure settling during the load, a replay error, or a
-replay whose read-back could not express a write as a delta
+contradiction), a kind table that disagrees with PostgreSQL's
+(`kind table disagrees with PostgreSQL's`, with the clash as `error`, or
+`the file names kinds PostgreSQL's kind table no longer holds`) or could not be read
+(`read pg kind table failed`), a replica adopted by another path meanwhile, the memory limit, a
+failed counter read, a gap still open after 5 s (`boot gap not covered by buffered writes`), an
+unusable buffer, the engine entering FALLBACK or a watermark failure settling during the load, a
+replay error, or a replay whose read-back could not express a write as a delta
 (`boot write replay cannot be expressed as a delta: …`, naming the reason).
 Rejecting is always safe, just slower. Because `bloodtrail install` ends the lineage right before it
 starts BloodTrail, the first boot after every install rebuilds from PostgreSQL.
@@ -3565,7 +3583,9 @@ settle-wait was added, the same scenario had rejected the file three times out o
 `validateSnapshotStructure`, `validatePropStore`.
 [`snapshot.go`](internal/engine/snapshot/snapshot.go): `Lineage`, `WatermarkLineage`.
 [`boot.go`](internal/engine/boot.go): `Start`, `Stop`, `runBootLoad`, `loadRetryDelayAfter`,
-`tryLoadSnapshotFile`, `adoptSnapshotFileView`, `adoptSnapshotFileAttempt`.
+`tryLoadSnapshotFile`, `adoptSnapshotFileView`, `mergeFileKinds`, `adoptSnapshotFileAttempt`.
+[`kinds.go`](internal/engine/snapshot/kinds.go): `KindTable.MergeNames`.
+[`load.go`](internal/engine/load.go): `queryKindTable`.
 [`bootgap.go`](internal/engine/bootgap.go): `bootGapBuffer`, `bootGapCoveredAt`, `bootGapVerdict`.
 
 ---
@@ -3663,7 +3683,7 @@ corpus runs on.
 | Write-through | 15 classes of write (upserts, cascading deletes, deletes by kind, partially failed batches, concurrent writers, a "delete sourceless data" whose exclusions name a kind PostgreSQL registered but no row carries, …). After each recognized write, the very next read must be answered by BloodTrail and match PostgreSQL (for five classes, whole rows including full property bags; for the rest, the values and counts the write changed), and no reload may have happened; one class deliberately forces a fallback and checks the recovery, and one stresses concurrent writers |
 | OpenGraph | BloodHound v9.6.0's OpenGraph calls, unchanged through v9.7.1, replayed through the real driver: uploads with and without a source kind, with kind registration and `RefreshKinds` inside the open batch; objectid-keyed upserts of text, number, boolean and text-list values, multi-kind and stub nodes, and an edge from an AD user, which gains the source kind; endpoints resolved by name and by property, one to nothing; a failed upload that registers its source kind and writes no row; Cypher reads, builder counts and pathfinding over an extension's traversable kinds; deletes by edge kind, of sourceless data and of a source kind. After every step, answers must equal the plain PostgreSQL driver's and be served from memory, with no fallback and no rebuild. Two kinds of read go to PostgreSQL by design and are only compared: the endpoint lookups by name or property, and one Cypher query that names a kind no row carries |
 | Write path under load | Kind-scoped deletes racing writers that create rows of the same kind (in an open transaction, and four writers at once), an objectid re-keyed under a write keyed by the old one (for an endpoint the replica holds; for one it has never seen, where the edge is found by its other endpoint and staged without a reload, inside a cleanly committed write and inside a batch that committed it and then failed alike; and for one where BOTH endpoints are re-keyed, which has no endpoint to query on and falls back instead of dropping the edge -- and does not fall back when the write itself failed), both sides of the fan-out cap that bounds that lookup, and the two failed-batch shapes that say why no narrowing available to read-back is worth its cost ([§12.3](#123-reading-back)); writers on a saturated connection pool (with and without the engine, and a read-back that has to resolve a kind no cache has seen), failed and panicking batches and transactions, updating clauses in a query's final criteria, `AND`ed kind matchers in a relationship delete, builder and path serving on a database with two populated graphs, kind id 32,767, and a compaction that captures an edge before its endpoint |
-| Watermark and startup | The counter moves once per write scope, checked for single calls and for a batch nested in a transaction (once each); the snapshot file loads under BloodHound's real startup order; shutdown saves despite an already-cancelled context, with the write path's pool still open -- also with an `Apply` parked mid-read-back by a table lock when the shutdown begins, whose remaining queries then run on that pool, so its write is replayed instead of costing a fallback, what the engine serves still matches PostgreSQL, and the save still writes its file; and the pool outlives no test that created one, which is what keeps an engine nobody closes from leaking it; a save racing a failed bump removes its own file; a file whose boot panics is deleted and the boot rebuilds. The lineage: a file saved before the stock image wrote the graph (the rollback-and-reinstall cycle), before `--replace-postgres-graph` replaced it, or from another lineage with a matching counter is refused on its lineage, also while boot writes are buffered, and on its header alone; a file names the lineage its replica was loaded in; once the column exists, a start does not wait on a reader of the table, and the one start that must add it, finding the table held, gives up after the lock timeout and leaves the column to a later start. The id-sequence check: rows inserted through the plain PostgreSQL driver after the save cost the file its adoption, BloodTrail's own boot-time inserts do not. The installer's lineage statement runs against every shape the table can have, and the `--replace-postgres-graph` truncate ends the lineage. Convergence: a save is refused while an earlier bump's response is still in flight (held back by a proxy after PostgreSQL committed it), and while a second engine's counter is unaccounted for, until a rebuild has loaded its write; a file stamped ahead of the counter at start is refused, and buffered boot writes that contradict the file reject it at once |
+| Watermark and startup | The counter moves once per write scope, checked for single calls and for a batch nested in a transaction (once each); the snapshot file loads under BloodHound's real startup order; shutdown saves despite an already-cancelled context, with the write path's pool still open -- also with an `Apply` parked mid-read-back by a table lock when the shutdown begins, whose remaining queries then run on that pool, so its write is replayed instead of costing a fallback, what the engine serves still matches PostgreSQL, and the save still writes its file; and the pool outlives no test that created one, which is what keeps an engine nobody closes from leaking it; a save racing a failed bump removes its own file; a file whose boot panics is deleted and the boot rebuilds. A file saved before kinds were inserted straight into the kind table, as BloodHound v9.10's startup does, is still adopted, names them, and serves a query filtering on one with the answer PostgreSQL and a fresh rebuild give; one whose kind ids disagree with PostgreSQL's (a renamed kind, a kind moved to another id, a deleted kind) is refused. The lineage: a file saved before the stock image wrote the graph (the rollback-and-reinstall cycle), before `--replace-postgres-graph` replaced it, or from another lineage with a matching counter is refused on its lineage, also while boot writes are buffered, and on its header alone; a file names the lineage its replica was loaded in; once the column exists, a start does not wait on a reader of the table, and the one start that must add it, finding the table held, gives up after the lock timeout and leaves the column to a later start. The id-sequence check: rows inserted through the plain PostgreSQL driver after the save cost the file its adoption, BloodTrail's own boot-time inserts do not. The installer's lineage statement runs against every shape the table can have, and the `--replace-postgres-graph` truncate ends the lineage. Convergence: a save is refused while an earlier bump's response is still in flight (held back by a proxy after PostgreSQL committed it), and while a second engine's counter is unaccounted for, until a rebuild has loaded its write; a file stamped ahead of the counter at start is refused, and buffered boot writes that contradict the file reject it at once |
 
 Every comparison is paired with **served-answer evidence**: the tests count BloodTrail's "served"
 log lines per call, to tell "BloodTrail answered, correctly" apart from "BloodTrail declined, and
@@ -4272,6 +4292,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file rejected`, reason `where PostgreSQL stood when this process started could not be read` | Info | The start-state read failed, so the two checks it feeds cannot be made; no file is adopted this start (with `file_watermark`) |
 | `snapshot file rejected`, reason `boot write buffer contradicts the file: …` | Info | A buffered boot write's counter contradicts the file (counted twice, at or below the stamp, or the counter below the stamp); rejected without waiting |
 | `snapshot file rejected`, reason `boot write replay cannot be expressed as a delta: …` | Info | A buffered boot write's read-back met the one key it cannot resolve ([§12.3](#123-reading-back)); the view would otherwise be published missing a row |
+| `snapshot file rejected`, reason `kind table disagrees with PostgreSQL's` / `the file names kinds PostgreSQL's kind table no longer holds` | Info | A kind id the file holds names another kind in PostgreSQL, or a name it holds sits under another id (the clash as `error`) / a kind the file names is gone from PostgreSQL (with `file_kinds`, `pg_kinds`). Kinds PostgreSQL only added are merged in, not refused ([§14.3](#143-boot)) |
 | `snapshot file not written` | Debug / Warn | A save was skipped; Warn when the counter holds values this process never resolved (reason `the watermark counter holds values this process never resolved: another BloodTrail server may be writing this database, or a bump's outcome was lost`, with `pg_watermark`, `resolved_through`, `resolved_exactly`), when the id-sequence positions could not be read, when a watermark bump failed while the file was being written (the file just written is deleted), when a write was applied during the probe, when a post-compaction save's delta holds only edges whose endpoints cannot be resolved (reason `the delta holds only edges whose endpoints PostgreSQL has not delivered and no applied write will: no later compaction can empty it, so a rebuild was requested`, with `segments`), or when folding the delta would drop a pending edge (reason `folding the delta would drop a delta edge whose endpoint PostgreSQL has not delivered, and the file cannot record that it is short`, with `pending_edges` and `segments`) |
 | `snapshot file skipped` | Debug | A post-compaction save found writes layered on since the adoption; the next compaction's save covers them ([§14.2](#142-the-snapshot-file)) |
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |

@@ -381,7 +381,8 @@ func New(pgDriver *pg.Driver, pool *pgxpool.Pool, cfg Config) *Engine {
 // The serving View's kind table answers first. PostgreSQL's kind table only
 // ever adds rows, so an id the View names is named the same in PostgreSQL,
 // and the View names every kind its nodes and edges carry: the load reads
-// the whole table and the applier registers each kind a write introduces.
+// the whole table, a snapshot-file boot merges it into the file's
+// (mergeFileKinds), and the applier registers each kind a write introduces.
 // The View read is the current one, not the one a query captured: hydration
 // names the kinds of rows it has just read from PostgreSQL, and the current
 // View is at least as new as any captured one.

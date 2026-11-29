@@ -803,6 +803,11 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 		return 0, false
 	}
 
+	if reason, attrs := e.mergeFileKinds(ctx, snap); reason != "" {
+		reject(reason, attrs...)
+		return 0, false
+	}
+
 	fileWatermark := stamp.Watermark
 
 	start := time.Now()
@@ -833,6 +838,66 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 		case <-time.After(bootGapSettleRetryInterval):
 		}
 	}
+}
+
+// mergeFileKinds brings the file-loaded snapshot's kind table up to
+// PostgreSQL's before any View is built on it, and reports why the file must
+// be refused instead ("" when it need not be).
+//
+// A file's kind table is the one its View had when it was saved, and
+// PostgreSQL's kind table can gain rows with no graph write at all:
+// BloodHound v9.10's startup SQL inserts ADCSESC16 and
+// CoerceAndRelayNTLMToADCSRPC directly. The watermark does not move, so the
+// file still adopts, and without this its View could not name those kinds.
+// A label or relationship type naming one would decline, since the planner
+// and the translate gate resolve names through View.Kinds; and naming such
+// an id would fall to the driver's kind cache (kindNamesByID), whose miss
+// dawgs v1.0 no longer refetches. A rebuild reads the whole table
+// (loadKinds); this gives an adopted file the same table.
+//
+// The read is one autocommit statement on the main pool, the same pool and
+// shape as the watermark read just before it (readWatermarkAndLineage), and
+// it runs before applyMu is taken. While it waits it holds no other lock, so
+// it cannot join a lock-order cycle with dawgs' schema DDL (see
+// loadSnapshot's note on probeMultiGraph); it holds its one connection for
+// that statement only. It follows the frozen watermark target, so the table
+// it sees is at least as new as that target. A kind that a replayed write
+// introduces later is read back with that write (readBack), as on any View,
+// and one inserted after this read with no write is as unknown to the View
+// as it would be after a rebuild that read the table at the same moment.
+//
+// The merge is append-only (KindTable.MergeNames). Anything else refuses the
+// file, and the rebuild that follows loads PostgreSQL's table instead:
+//
+//   - An id the file names differently, or a name under a different id. The
+//     file's rows then carry kind ids that no longer mean what they meant.
+//     Nothing in dawgs changes a kind row, but dawgs v1.0's own kind-cache
+//     tests rename one and reassign one's id behind a running driver, so
+//     both can happen out of band.
+//   - A kind the file names that PostgreSQL no longer holds. Its label would
+//     resolve here and not in PostgreSQL.
+//
+// So the table that survives is exactly PostgreSQL's as read: the file's
+// kinds, which are all there, plus the ones added since. That is also what
+// the next save writes, in the format every file already uses.
+//
+// snap is the file's own and in no View yet, so its Kinds field is replaced
+// in place; the table itself is new (MergeNames never changes its receiver).
+func (e *Engine) mergeFileKinds(ctx context.Context, snap *snapshot.Snapshot) (reason string, attrs []any) {
+	pgKinds, err := queryKindTable(ctx, e.pool)
+	if err != nil {
+		return "read pg kind table failed", []any{slog.Any("error", err)}
+	}
+	merged, err := snap.Kinds.MergeNames(pgKinds)
+	if err != nil {
+		return "kind table disagrees with PostgreSQL's", []any{slog.Any("error", err)}
+	}
+	if merged.Len() != len(pgKinds) {
+		return "the file names kinds PostgreSQL's kind table no longer holds",
+			[]any{slog.Int("file_kinds", snap.Kinds.Len()), slog.Int("pg_kinds", len(pgKinds))}
+	}
+	snap.Kinds = merged
+	return "", nil
 }
 
 // adoptSnapshotFileAttempt is one locked attempt of the settle-wait loop

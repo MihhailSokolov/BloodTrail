@@ -37,7 +37,10 @@ type Snapshot struct {
 	// Kinds is the snapshot-owned id<->name table for every kind registered
 	// in the database's global `kind` table (see LoadSnapshot), independent
 	// of which kinds this particular graph's nodes and edges actually carry.
-	// Set once via Builder.SetKinds before Build; never nil after Build.
+	// Set via Builder.SetKinds before Build, or read from a snapshot file;
+	// never nil after either. A file boot replaces a file's table with its
+	// merge with PostgreSQL's (KindTable.MergeNames) before any View is
+	// built on the snapshot, and never afterwards.
 	Kinds *KindTable
 
 	// Props holds every node's property bag (see props.go), plus the
