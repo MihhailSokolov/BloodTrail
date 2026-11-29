@@ -629,15 +629,17 @@ func evalExclusiveDisjunction(env *Env, row *Row, exprs []cypher.Expression) (Tr
 	return result, nil
 }
 
-// evalNegation implements NOT. Its one special case is a direct STARTS
-// WITH/ENDS WITH/CONTAINS/=~ comparison (optionally wrapped in
-// Parentheticals): per value.go's StringPredicate doc, `NOT x STARTS WITH y`
-// is not `Tri.Not(x STARTS WITH y)` -- negating a NULL result would still be
-// NULL, but Cypher wants a missing/NULL value to satisfy the negation. So
-// that shape is evaluated with StringPredicate/evalRegexPredicate's own
-// negated=true branch directly, rather than negating the positive Tri.
-// Every other predicate shape negates the ordinary way: evaluate positively,
-// then Tri.Not().
+// evalNegation implements NOT. Under dialect.Legacy its one special case is a
+// direct STARTS WITH/ENDS WITH/CONTAINS comparison on a plain property
+// (optionally wrapped in Parentheticals; see the comment in the body for the
+// shapes dawgs v0.x leaves out): per value.go's StringPredicate doc, `NOT x
+// STARTS WITH y` is not `Tri.Not(x STARTS WITH y)` there -- negating a NULL
+// result would still be NULL, but dawgs v0.x makes a missing/NULL value
+// satisfy the negation. So that shape is evaluated with StringPredicate's own
+// negated=true branch directly, rather than negating the positive Tri. Under
+// dialect.V1 there is no special case (stringPredicateV1). Every other
+// predicate shape negates the ordinary way: evaluate positively, then
+// Tri.Not().
 func evalNegation(env *Env, row *Row, expr cypher.Expression) (Tri, error) {
 	// dawgs v0.x rewrites a negated STARTS WITH/ENDS WITH/CONTAINS through
 	// coalesce(..., '') only for a PLAIN property operand

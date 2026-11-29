@@ -112,8 +112,11 @@ func TestTryCypherPropertyInequalityOverJSONNullFollowsTheDialect(t *testing.T) 
 // empty array). The engine serves the answer the fixture pins -- every row for
 // the negation, none for the membership -- where PostgreSQL fails at
 // execution (the policy for execution errors other than traversal budgets).
-// The allowance covers the node shapes the engine served before dawgs v1.0
-// and nothing more: the relationship shapes decline under both dialects.
+// Every served form is pinned here, the bare conditions and the composite ones
+// the planner serves the same way (under OR, on a pattern's endpoint, under
+// count()). The allowance covers the node shapes the engine served before
+// dawgs v1.0 and nothing more: the relationship shapes decline under both
+// dialects.
 func TestTryCypherEmptyListMembershipIsPinned(t *testing.T) {
 	pgDriver, _, eng, _ := seedPlannerShapeGraph(t, []plannerShapeNode{
 		{kinds: []string{"TxtS14"}, props: map[string]any{"name": "k1", "k": 1}},
@@ -130,6 +133,9 @@ func TestTryCypherEmptyListMembershipIsPinned(t *testing.T) {
 	}{
 		{`MATCH (n) WHERE NOT n IN [] RETURN n`, all},
 		{`MATCH (n) WHERE n IN [] RETURN n`, nil},
+		{`MATCH (n) WHERE NOT n IN [] OR n.k = 1 RETURN n`, all},
+		{`MATCH (n)-[e:TxtS14Rel]->(m) WHERE NOT n IN [] RETURN n`, []string{"node:k1|"}},
+		{`MATCH (n) WHERE n IN [] RETURN count(n)`, []string{"int64:0|"}},
 	}
 	v1 := graphtest.TestDialect() == dialect.V1
 	for _, c := range entity {

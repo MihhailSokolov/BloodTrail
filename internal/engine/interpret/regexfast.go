@@ -469,11 +469,12 @@ func goRegexFor(pattern string) string {
 // regexp as it does to PostgreSQL after dawgs translates `x =~ pattern`.
 // Declining everything else is what keeps a served regex answer pg's:
 //
-//   - No backslash at all. dawgs escapes a property-side regex literal for
-//     LIKE before handing it to `~` (rewriteStringWildCardLiteral doubles
+//   - No backslash at all. dawgs v0.x escapes a property-side regex literal
+//     for LIKE before handing it to `~` (rewriteStringWildCardLiteral doubles
 //     every backslash), so `\.` reaches pg as "a literal backslash, then any
-//     character"; and where it is not doubled, pg's escapes differ from
-//     Go's anyway (`\b` is a backspace in pg, a word boundary in Go).
+//     character"; and where it is not doubled -- every pattern under dawgs
+//     v1.0, which passes it as written -- pg's escapes differ from Go's
+//     anyway (`\b` is a backspace in pg, a word boundary in Go).
 //   - No embedded flag group other than one leading `(?i)`. pg accepts
 //     options only at the very start, and gives some letters different
 //     meanings (`m` is newline-sensitivity there, multi-line here); Go also

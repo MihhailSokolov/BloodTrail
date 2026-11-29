@@ -14,8 +14,8 @@ import (
 // for arithmetic over a coalesce(), for equality between two properties and
 // for size(). Each function transcribes the SQL dawgs v1.0.0 and v1.0.2 write
 // (identical for these shapes), or names the part it does not reproduce;
-// eval.go and plan.go call them under dialect.V1 only, and dialect.Legacy
-// keeps its own paths.
+// eval.go, exec.go (hashJoin) and plan.go call them under dialect.V1 only,
+// and dialect.Legacy keeps its own paths.
 
 // stringPredicateV1 is STARTS WITH, ENDS WITH, CONTAINS or =~ as dawgs v1.0
 // lowers it (translate/predicate_types.go, typedStringPredicate): an operand

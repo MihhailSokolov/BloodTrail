@@ -442,8 +442,10 @@ follows.
   value only behind a check that it is text (`jsonb_typeof(...) = 'string'`): a number, a boolean,
   a list, an object, a JSON `null` or an absent value gives unknown, never a match on its text, and
   `NOT` negates that plainly, so an absent `objectid` no longer satisfies
-  `NOT n.objectid ENDS WITH '-512'`. Every literal on the right has `_`, `%` and `\` escaped,
-  whatever the left side, so `toLower(n.name) STARTS WITH 'a_b'` matches only the text `a_b`.
+  `NOT n.objectid ENDS WITH '-512'`. Every literal on the right of `STARTS WITH`, `ENDS WITH` or
+  `CONTAINS` has `_`, `%` and `\` escaped, whatever the left side, so
+  `toLower(n.name) STARTS WITH 'a_b'` matches only the text `a_b`; a regular expression is passed
+  as written.
   `coalesce()` works on the stored `jsonb` values, with no cast: `coalesce(n.x, 0) = 0` no longer
   matches the text `"0"`, and `coalesce(n.s, '') CONTAINS 'admin_tier_0'` no longer matches
   `admin-tier-0`. Two properties compared by `=` or `<>` each become `nullif(..., 'null')`, so a
@@ -1153,11 +1155,13 @@ look at the numeric node, and could return a shorter answer than PostgreSQL. So 
 text-based index, the planner asks the view `StringValuesOnly(name)` (or `StringListValuesOnly` for
 list properties): "does every node that carries this property carry it as text?". If not, the index
 is not used, and the per-row evaluation sees every candidate (and declines if it meets a value it
-cannot evaluate the way PostgreSQL would). Under DAWGS v1.0 these operators match text values only,
-so there the guard declines lookups it need not; it is kept, since skipping an index costs time,
-never correctness. The first such question for a property after each new base scans all nodes once;
-the answer is then memoized. On an overlay, each view also keeps the same
-two flags for the values written since its base was built, and `StringValuesOnly` and
+cannot evaluate the way PostgreSQL would). Under DAWGS v1.0, `STARTS WITH`, `ENDS WITH` and
+`CONTAINS` match text values only, so for them the guard declines lookups it need not; it is kept,
+since skipping an index costs time, never correctness. `IN [...]` still compares the `->>` text
+under v1.0 (`(properties ->> 'p') = any(array[...]::text[])`), so for its lookups
+(`extractStringInAnchor`) the guard stays required. The first such question for a property after
+each new base scans all nodes once; the answer is then memoized. On an overlay, each view also keeps
+the same two flags for the values written since its base was built, and `StringValuesOnly` and
 `StringListValuesOnly` consult both. The regular-expression anchor
 ([§11.5](#115-turning-conditions-into-index-lookups)), which gathers its candidates through
 `NodesMatchingString`, once consulted the delta's lists of values instead of its flag. A
@@ -2029,7 +2033,7 @@ The decline is deliberately broad (even `RETURN n.p` declines), and such propert
 | `n.p STARTS WITH 'x'`, `ENDS WITH`, `CONTAINS` (a plain property, DAWGS v0.x) | `LIKE` over the property's text, with `_`, `%` and `\` in the literal escaped, so the literal matches only itself; under `NOT`, DAWGS rewrites `n.p` as `coalesce(n.p, '')` | Text values are matched literally; absent → unknown; under `NOT`, an absent value is treated as empty text; **any non-text value declines** (BloodTrail does not imitate PostgreSQL's text rendering for these operators) |
 | The same operators on any other text value, with a literal (DAWGS v0.x): `toLower(n.name) STARTS WITH 'a_b'`, `coalesce(n.tags, '') CONTAINS 'admin_tier_0'` | `LIKE` with the literal unescaped: `_` matches any one character, `%` any run of characters, `\` escapes the next character; no rewrite under `NOT` | The same `LIKE` matching (the pattern is compiled once per query into an equivalent regular expression); a pattern PostgreSQL rejects (one ending in a lone backslash) declines; under `NOT`, an absent value stays unknown; non-text values decline |
 | `=~` (DAWGS v0.x) | A regular expression over the property's text; no rewrite under `NOT` | Text values are matched; absent → unknown, under `NOT` too; non-text values decline |
-| `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (DAWGS v1.0) | Every literal is escaped, whatever the left side; a property, a `coalesce()` or another `jsonb` value is read only behind a text check, so a non-text value, a JSON `null` or an absent value gives unknown; `NOT` negates the result plainly | The same (`stringPredicateV1`): text values are matched literally, everything else is unknown, and no value declines for its type; a pattern ending in a lone backslash is served (it is escaped) |
+| `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (DAWGS v1.0) | The literal of `STARTS WITH`, `ENDS WITH` and `CONTAINS` is escaped, whatever the left side, and a regular expression is passed as written; a property, a `coalesce()` or another `jsonb` value is read only behind a text check, so a non-text value, a JSON `null` or an absent value gives unknown; `NOT` negates the result plainly | The same (`stringPredicateV1`): text values are matched literally, and over a property or a `coalesce()` everything else is unknown, so no stored type declines there; a text-typed left side such as `toLower(n.p)` still declines over a non-text value (BloodTrail does not imitate `lower()` of a number's text). A `STARTS WITH`/`ENDS WITH`/`CONTAINS` literal ending in a lone backslash is served (it is escaped); a regular expression with any backslash still declines (`PgRegexCompatible`, below) |
 | `n.p IN ['a', 'b']` | The property's text is compared | Same for text, number and boolean values: the number `12345` matches `'12345'`. A stored list or object equals no element (PostgreSQL's text for it starts with `[` or `{`); if an element itself starts with `[` or `{`, the query declines |
 | `n.p IN [1, 2]` | The property's text is cast to the list's number type, a 64-bit integer for an integer list: the text `'1'` matches 1, while `'1.0'`, `1.5`, `true` or a list is an error | The same cast: the text `'1'` matches 1, and every value the cast rejects declines. A number stored as `1.0` declines as well (above) |
 | `'x' IN n.list` | Every list element is converted to text and cast to the literal's type first (`jsonb_to_text_array`) | Same, element by element; one element that cannot be cast declines, and the left side must be a text or number literal |
@@ -2662,8 +2666,9 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `integerArithmetic`, `float8Arithmetic`).
 [`cypher_compare.go`](internal/engine/interpret/cypher_compare.go): DAWGS v1.0's ordered
 comparisons (`cypherCompare`, `typedOrderingServed`).
-[`text_v1.go`](internal/engine/interpret/text_v1.go): DAWGS v1.0's text operators, equality between
-two properties and `size()` (`stringPredicateV1`, `nullifPropertyV1`, `cypherSizeV1`).
+[`text_v1.go`](internal/engine/interpret/text_v1.go): DAWGS v1.0's text operators, arithmetic over
+`coalesce()`, equality between two properties and `size()` (`stringPredicateV1`,
+`coalesceArithmeticV1`, `nullifPropertyV1`, `cypherSizeV1`).
 [`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
 `predicatesAdmit`, `chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`,
