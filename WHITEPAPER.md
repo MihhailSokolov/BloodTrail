@@ -432,9 +432,10 @@ follows.
   equals 3.0), text compares byte by byte under the `"C"` collation, `false` sorts before `true`,
   and lists compare element by element, then by length. Values of different types, a JSON `null`,
   an object or an absent property give unknown, never an error. So the text `"7"` no longer
-  satisfies `n.p > 5`, `n.p < 'b'` and `n.p < n.q` get an answer, and none of these comparisons
-  fails the query. A comparison between two plain numbers (`id(n) < 5`) is unchanged, and so are
-  `=`, `IN` and `ORDER BY`.
+  satisfies `n.p > 5`, and `n.p < 'b'` and `n.p < n.q` get an answer. The comparison itself never
+  fails the query, whatever the stored values; an operand still can (`cypher_size` raises an error
+  for a number, so `n.p < size(n.q)` fails on one). A comparison between two plain numbers
+  (`id(n) < 5`) is unchanged, and so are `=`, `IN` and `ORDER BY`.
 
 **Collation.** Databases sort text according to rules called a **collation**: whether uppercase
 sorts before lowercase, where accented letters go, and so on. The rules depend on the database's
@@ -2003,7 +2004,7 @@ The decline is deliberately broad (even `RETURN n.p` declines), and such propert
 | `n.p = -5`, `n.p = (5)`, `n.p = 5+0` | A text-then-cast route with different null and error behaviour | Declined at plan time |
 | `n.p < 5`, `n.p > 5.0` (DAWGS v0.x) | The property's text is cast to the type DAWGS infers for the other side: `int8` next to an integer literal or `id()`, `float8` next to a float literal, `int4` next to `size()`, `numeric` next to `datetime()`'s accessors | Same cast: the text `"7"` satisfies `n.p > 5`. A value the cast would reject (`"abc"`, `7.5` against an integer literal, a value outside `int4` next to `size()`) makes PostgreSQL fail the query, so BloodTrail declines |
 | `n.p < n.q`, `n.p < 'b'` (DAWGS v0.x) | Raw `jsonb` ordering, or text collation | Declined at plan time |
-| `n.p < 5`, `n.p < n.q`, `n.p < 'b'`, `(n.p) < 5`, `n.p < days` (DAWGS v1.0) | `cypher_compare` on the stored JSON values ([§2.6](#26-cypher-and-how-dawgs-translates-it)): numbers by value, text byte by byte, `false` before `true`, lists element by element; unknown across types, for a JSON `null`, an object or an absent value | The function, transcribed (`cypherCompare`): the text `"7"` does not satisfy `n.p > 5`, and no stored value makes the query decline. Served when every side is a node property, a text, boolean or `null` literal, or a number expression (`5`, `id(n)`, `size(n.l)`, a numeric `WITH` alias, arithmetic over those); `coalesce()`, arithmetic over a property, a list literal or a property carried through `WITH` declines |
+| `n.p < 5`, `n.p < n.q`, `n.p < 'b'`, `(n.p) < 5`, `n.p < days` (DAWGS v1.0) | `cypher_compare` on the stored JSON values ([§2.6](#26-cypher-and-how-dawgs-translates-it)): numbers by value, text byte by byte, `false` before `true`, lists element by element; unknown across types, for a JSON `null`, an object or an absent value | The function, transcribed (`cypherCompare`): the text `"7"` does not satisfy `n.p > 5`, and no stored type makes the comparison decline; a number stored in a spelling the replica cannot spell back still declines, as in any read (above). Served when every side is a node's property, a text, boolean or `null` literal, or a number expression (`5`, `id(n)`, `size(n.l)`, a numeric `WITH` alias, arithmetic over those); a relationship's property, `coalesce()`, arithmetic over a property, a list literal or a property carried through `WITH` declines |
 | `n.p STARTS WITH 'x'`, `ENDS WITH`, `CONTAINS` (a plain property) | `LIKE` over the property's text, with `_`, `%` and `\` in the literal escaped, so the literal matches only itself; under `NOT`, DAWGS rewrites `n.p` as `coalesce(n.p, '')` | Text values are matched literally; absent → unknown; under `NOT`, an absent value is treated as empty text; **any non-text value declines** (BloodTrail does not imitate PostgreSQL's text rendering for these operators) |
 | The same operators on any other text value, with a literal: `toLower(n.name) STARTS WITH 'a_b'`, `coalesce(n.tags, '') CONTAINS 'admin_tier_0'` | `LIKE` with the literal unescaped: `_` matches any one character, `%` any run of characters, `\` escapes the next character; no rewrite under `NOT` | The same `LIKE` matching (the pattern is compiled once per query into an equivalent regular expression); a pattern PostgreSQL rejects (one ending in a lone backslash) declines; under `NOT`, an absent value stays unknown; non-text values decline |
 | `=~` | A regular expression over the property's text; no rewrite under `NOT` | Text values are matched; absent → unknown, under `NOT` too; non-text values decline |
@@ -2242,14 +2243,22 @@ Every candidate is re-checked against the variable's full constraint and its pus
 and the complete `WHERE` clause is evaluated again on every result. Candidate sources are therefore
 pure optimizations: they may propose too many nodes, never too few.
 
-A candidate is dropped at the first pushed-down condition that does not hold, as PostgreSQL stops at
-the first condition of a scan that does not hold. The order matters when a later condition would
-fail the query: PostgreSQL fails it only if it gets that far. Under the `v1` dialect the conditions
-that call `cypher_compare` are checked last (`typedOrderingLast`), because PostgreSQL sorts a scan's
-conditions by estimated cost and that PL/pgSQL function runs after every cheaper one. In
-`u.pwdlastset < X AND NOT u.pwdlastset IN [-1.0, 0.0]` PostgreSQL casts the property for the `IN`
-first, so a list value fails the query; checked first, the comparison, which is only unknown for a
-list, dropped the row before the cast ran, and the engine answered a query PostgreSQL refuses.
+PostgreSQL stops at the first condition of a scan that does not hold, and so it fails a query on a
+row only if it reaches the condition that fails there. Which conditions it reaches depends on their
+order, and it sorts them by estimated cost (`order_qual_clauses`). Under the `legacy` dialect the
+pushed-down conditions are about equally cheap casts and comparisons, which PostgreSQL keeps in
+written order, so a candidate is dropped at the first one that does not hold, in written order
+(`predicatesAdmit`). DAWGS v1.0's conditions differ in cost: `cypher_compare`, `cypher_size` and
+its other PL/pgSQL helpers cost 100 each, a cast next to nothing, and among several helpers the
+cheapest runs first. In `u.pwdlastset < X AND NOT u.pwdlastset IN [-1.0, 0.0]` PostgreSQL casts
+the property for the `IN` first, so a list value fails the query, while the comparison is only
+unknown for it. Under the `v1` dialect a candidate is therefore rejected by its first condition that
+does not hold, but its other pushed-down conditions are still evaluated, and an error in any of
+them declines the query. That raises every error PostgreSQL can raise on the candidates BloodTrail
+examines, and more, which only adds declines. A row that no candidate source proposes (a node of
+another kind, or one an index rules out) is never examined; whether PostgreSQL evaluates a failing
+condition on such a row depends on its plan, the plan-dependent errors of
+[Section 19](#19-limitations).
 
 ### 11.5 Turning conditions into index lookups
 
@@ -2616,11 +2625,11 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `dawgsHint`, `printedFloatSQLNum`, `negatedLiteralSQLNum`, `numericStepServed`,
 `integerArithmetic`, `float8Arithmetic`).
 [`cypher_compare.go`](internal/engine/interpret/cypher_compare.go): DAWGS v1.0's ordered
-comparisons (`cypherCompare`, `typedOrderingServed`, `typedOrderingLast`).
+comparisons (`cypherCompare`, `typedOrderingServed`).
 [`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
-`chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`, `chargeFixedStepTrailScan`,
-`holdMergedTrail`.
+`predicatesAdmit`, `chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`,
+`chargeFixedStepTrailScan`, `holdMergedTrail`.
 [`expand.go`](internal/engine/interpret/expand.go):
 `varLengthReverseEligible`, `kindOnlyPredicate`, `expandVarLengthTrailsForSeed`,
 `expandVarLengthTrailsToSeed`, `trailWalk`, `deepTrailHops`, `expandShortestPathComponent`,
@@ -4122,7 +4131,10 @@ in the [README](README.md).
 - **A plan-dependent PostgreSQL error.** For a `shortestPath` without `s <> t`, whether PostgreSQL
   raises its shared-endpoint error can depend on its query plan, more widely than BloodTrail's
   decline rule covers; where PostgreSQL answers, the answers agree, but on some plans PostgreSQL
-  fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)).
+  fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)). The same holds for a
+  condition that fails on a row BloodTrail never examines, because no candidate source proposes it
+  (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
+  depending on its plan ([§11.4](#114-components-and-anchors)).
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
   `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail

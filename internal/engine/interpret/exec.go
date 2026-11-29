@@ -2087,20 +2087,44 @@ func scanAnchor(env *Env, meter *workMeter, sym string, nc *NodeConstraint) ([]*
 // and run again over the survivors. An evaluation error is returned as-is
 // (the caller declines the query, exactly as filterRows would have); an
 // unknown (TriNull) result drops the candidate, Cypher's WHERE semantics.
+//
+// Under dialect.Legacy the first predicate that is not TRUE ends the row's
+// evaluation, in written order, the order PostgreSQL keeps for dawgs v0.x's
+// equally cheap quals. Under dialect.V1 a row is rejected by such a
+// predicate but its remaining predicates are still evaluated, so an error
+// in any of them declines the query: PostgreSQL sorts a scan's quals by
+// estimated cost (order_qual_clauses) and stops at the first that is not
+// true, and dawgs v1.0's quals differ in cost -- cypher_compare,
+// cypher_size and the other plpgsql helpers cost 100 each, a cast next to
+// nothing -- so a row the engine rejects early may meet, in PostgreSQL, a
+// cheaper qual that fails the query on it first: in `n.x < 5 AND NOT n.x IN
+// [-1.0, 0.0]` the comparison is only NULL for a list, while the IN's cast
+// raises an error. Evaluating everything raises a superset of PostgreSQL's
+// errors, which only ever adds declines, and needs no model of its cost
+// order. The extra evaluations are paid for like the first ones: every
+// caller charges a candidate before its predicates run (the anchor scan in
+// scanAnchorVisitReusing, adjacency for an expansion's far endpoint, the
+// trail walk for a reverse walk's near endpoint), and a candidate has only
+// as many predicates as the query wrote.
 func predicatesAdmit(env *Env, r *Row, nc *NodeConstraint) (bool, error) {
 	if nc == nil {
 		return true, nil
 	}
+	admit := true
 	for _, pred := range nc.Predicates {
 		t, err := EvalPredicate(env, r, pred)
 		if err != nil {
 			return false, err
 		}
-		if t != TriTrue {
+		if t == TriTrue {
+			continue
+		}
+		if env.Dialect != dialect.V1 {
 			return false, nil
 		}
+		admit = false
 	}
-	return true, nil
+	return admit, nil
 }
 
 // nodeSatisfiesConstraint reports whether id carries every one of nc's kind

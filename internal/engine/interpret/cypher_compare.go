@@ -3,7 +3,6 @@
 package interpret
 
 import (
-	"sort"
 	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -59,13 +58,18 @@ import (
 // planner serves the route only where every operand is one this package
 // reproduces exactly (relationalComparisonSafe): a node property, a string,
 // boolean or null literal, or a statically numeric expression.
+//
+// The function is never an error, only NULL, and PostgreSQL runs it after
+// cheaper quals (plpgsql, cost 100), so a row it rejects may still meet a
+// qual that fails the query in PostgreSQL. predicatesAdmit therefore
+// evaluates every pushed predicate of a row under dialect.V1 (its doc).
 
 // jsonbType is a value's jsonb_typeof in this package's value model.
 type jsonbType int8
 
 const (
 	// jsonbOutside is a Go value the value model does not produce. No
-	// served value is one; evalTypedOrder declines it rather than guess.
+	// served value is one; cypherCompare declines it rather than guess.
 	jsonbOutside jsonbType = iota
 	jsonbNull
 	jsonbString
@@ -118,11 +122,18 @@ func jsonbTypeOf(v any) jsonbType {
 //   - Lists compare element by element; the first pair that is NULL or
 //     unequal decides, and a list that runs out first is the smaller.
 //
-// A Go value outside the value model compares as NULL here; evalTypedOrder
-// declines one before it gets here.
-func cypherCompare(a, b any, aPresent, bPresent bool) (cmp int, ok bool) {
+// err is ErrUnsupported when the comparison meets a Go value outside the
+// value model (jsonbOutside), at the top or inside a list: no jsonb value
+// corresponds to it, so the query declines rather than read it as NULL. A
+// present operand is checked even when the other is missing. A list element
+// the comparison never reaches (an earlier pair decided) is not checked: the
+// answer is the same whatever jsonb value it stood for.
+func cypherCompare(a, b any, aPresent, bPresent bool) (cmp int, ok bool, err error) {
+	if (aPresent && jsonbTypeOf(a) == jsonbOutside) || (bPresent && jsonbTypeOf(b) == jsonbOutside) {
+		return 0, false, ErrUnsupported
+	}
 	if !aPresent || !bPresent {
-		return 0, false
+		return 0, false, nil
 	}
 	return cypherCompareJSON(a, b)
 }
@@ -131,44 +142,49 @@ func cypherCompare(a, b any, aPresent, bPresent bool) (cmp int, ok bool) {
 // body itself. The recursion for list elements calls it directly: an element
 // is never SQL NULL (`left_value -> idx` of an index in range is a jsonb
 // value, a JSON null element included).
-func cypherCompareJSON(a, b any) (int, bool) {
-	t := jsonbTypeOf(a)
-	if t != jsonbTypeOf(b) {
-		return 0, false
+func cypherCompareJSON(a, b any) (int, bool, error) {
+	t, tb := jsonbTypeOf(a), jsonbTypeOf(b)
+	if t == jsonbOutside || tb == jsonbOutside {
+		return 0, false, ErrUnsupported
+	}
+	if t != tb {
+		return 0, false, nil
 	}
 	switch t {
 	case jsonbArray:
 		la, lb := a.([]any), b.([]any)
 		for i := 0; i < len(la) && i < len(lb); i++ {
-			if c, ok := cypherCompareJSON(la[i], lb[i]); !ok || c != 0 {
-				return c, ok
+			if c, ok, err := cypherCompareJSON(la[i], lb[i]); err != nil || !ok || c != 0 {
+				return c, ok, err
 			}
 		}
-		return compareInt(len(la), len(lb)), true
+		return compareInt(len(la), len(lb)), true, nil
 	case jsonbString:
-		return strings.Compare(a.(string), b.(string)), true
+		return strings.Compare(a.(string), b.(string)), true, nil
 	case jsonbNumber:
-		return compareFloat(a.(float64), b.(float64)), true
+		return compareFloat(a.(float64), b.(float64)), true, nil
 	case jsonbBoolean:
 		av, bv := a.(bool), b.(bool)
 		switch {
 		case av == bv:
-			return 0, true
+			return 0, true, nil
 		case bv:
-			return -1, true
+			return -1, true, nil
 		default:
-			return 1, true
+			return 1, true, nil
 		}
 	default:
-		// null, object, or a value outside the model.
-		return 0, false
+		// Two JSON nulls or two objects.
+		return 0, false, nil
 	}
 }
 
 // typedOrderingOperand reports whether expr makes dawgs v1.0 lower an ordered
 // comparison it is an operand of to cypher_compare, among the operands the
-// planner serves: a node property, parentheses aside -- `n.x` and `(n.x)`
-// alike, which dawgs v0.x told apart (parenthesisedPropertyLookup).
+// planner serves: a variable's property, parentheses aside -- `n.x` and
+// `(n.x)` alike, which dawgs v0.x told apart (parenthesisedPropertyLookup).
+// The planner has checked every operand first (checkPropertyLookup), which
+// refuses any property but a node's: a relationship's stays in PostgreSQL.
 func typedOrderingOperand(expr cypher.Expression) bool {
 	return isPlainPropertyLookup(unwrapParens(expr))
 }
@@ -196,10 +212,10 @@ func typedOrderingLiteral(expr cypher.Expression) bool {
 // the comparison to cypher_compare (evalOrder): NULL wherever the function
 // is, otherwise its sign against zero.
 func evalTypedOrder(a any, aOk bool, op cypher.Operator, b any, bOk bool) (Tri, error) {
-	if (aOk && jsonbTypeOf(a) == jsonbOutside) || (bOk && jsonbTypeOf(b) == jsonbOutside) {
-		return TriNull, ErrUnsupported
+	c, ok, err := cypherCompare(a, b, aOk, bOk)
+	if err != nil {
+		return TriNull, err
 	}
-	c, ok := cypherCompare(a, b, aOk, bOk)
 	if !ok {
 		return TriNull, nil
 	}
@@ -230,78 +246,4 @@ func typedOrderingServed(left, right cypher.Expression, leftNumeric, rightNumeri
 	}
 	return (leftTyped || leftNumeric || typedOrderingLiteral(left)) &&
 		(rightTyped || rightNumeric || typedOrderingLiteral(right))
-}
-
-// holdsTypedOrdering reports whether expr holds an ordered comparison that
-// dialect.V1 lowers to cypher_compare (typedOrderingOperand on either side).
-func holdsTypedOrdering(expr cypher.Expression) bool {
-	switch e := expr.(type) {
-	case *cypher.Parenthetical:
-		return e != nil && holdsTypedOrdering(e.Expression)
-	case *cypher.Negation:
-		return e != nil && holdsTypedOrdering(e.Expression)
-	case *cypher.Conjunction:
-		return e != nil && anyHoldsTypedOrdering(e.GetAll())
-	case *cypher.Disjunction:
-		return e != nil && anyHoldsTypedOrdering(e.GetAll())
-	case *cypher.ExclusiveDisjunction:
-		return e != nil && anyHoldsTypedOrdering(e.GetAll())
-	case *cypher.FunctionInvocation:
-		return e != nil && anyHoldsTypedOrdering(e.Arguments)
-	case *cypher.Comparison:
-		if e == nil {
-			return false
-		}
-		left := e.Left
-		if holdsTypedOrdering(left) {
-			return true
-		}
-		for _, p := range e.Partials {
-			if p == nil {
-				continue
-			}
-			switch p.Operator {
-			case cypher.OperatorLessThan, cypher.OperatorLessThanOrEqualTo,
-				cypher.OperatorGreaterThan, cypher.OperatorGreaterThanOrEqualTo:
-				if typedOrderingOperand(left) || typedOrderingOperand(p.Right) {
-					return true
-				}
-			}
-			if holdsTypedOrdering(p.Right) {
-				return true
-			}
-			left = p.Right
-		}
-	}
-	return false
-}
-
-func anyHoldsTypedOrdering(exprs []cypher.Expression) bool {
-	for _, e := range exprs {
-		if holdsTypedOrdering(e) {
-			return true
-		}
-	}
-	return false
-}
-
-// typedOrderingLast reorders a node's pushed predicates, in place and
-// stably, so that every one holding a cypher_compare comparison
-// (holdsTypedOrdering) comes after the others -- the order PostgreSQL runs
-// them in under dialect.V1. predicatesAdmit stops at a row's first predicate
-// that is not TRUE, as PostgreSQL's qual evaluation does, and PostgreSQL
-// sorts a scan's quals by cost (order_qual_clauses): cypher_compare is a
-// plpgsql function of cost 100, so a qual calling it runs after every
-// cheaper one, whatever the written order. That matters because a cheaper
-// qual can raise an error a cypher_compare qual cannot: in `n.x < 5 AND NOT
-// n.x IN [-1.0, 0.0]` the IN casts `(p ->> 'x')::float8` and a list ["1"]
-// fails the whole query, while the comparison is merely NULL for it.
-// Evaluated first, the comparison dropped the row before the cast ever ran,
-// and the engine answered a query PostgreSQL refuses. Under dialect.Legacy
-// the comparison is itself a cheap cast, which PostgreSQL keeps in written
-// order, so the written order stands there.
-func typedOrderingLast(preds []cypher.Expression) {
-	sort.SliceStable(preds, func(i, j int) bool {
-		return !holdsTypedOrdering(preds[i]) && holdsTypedOrdering(preds[j])
-	})
 }

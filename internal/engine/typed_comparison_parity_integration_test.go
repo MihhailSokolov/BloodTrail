@@ -424,6 +424,13 @@ func TestTryCypherTypedOrderingMatchesOracle(t *testing.T) {
 
 		{"TordMask", map[string]any{"name": "m3", "x": 3}},
 		{"TordMask", map[string]any{"name": "mlist", "x": []any{"86400"}}},
+
+		{"TordRepA", map[string]any{"name": "ra1", "a": []any{1, 2, 3}, "b": []any{1}, "y": 1, "z": 1}},
+		{"TordRepA", map[string]any{"name": "ra2", "a": []any{1}, "b": []any{1, 2}, "y": "c", "z": []any{"q"}}},
+		{"TordRepB", map[string]any{"name": "rb1", "x": 3, "l": []any{1, 2}, "y": 1, "z": 1}},
+		{"TordRepB", map[string]any{"name": "rb2", "x": "a", "l": []any{1}, "y": "c", "z": []any{"q"}}},
+
+		{"TordBig", map[string]any{"name": "big2p53", "x": float64(9007199254740992)}},
 	})
 
 	v1 := graphtest.TestDialect() == dialect.V1
@@ -483,10 +490,35 @@ func TestTryCypherTypedOrderingMatchesOracle(t *testing.T) {
 
 		// PostgreSQL runs the cypher_compare qual after the cheaper IN cast,
 		// which fails on the list: an error, never an answer
-		// (typedOrderingLast).
+		// (predicatesAdmit evaluates every pushed predicate under V1).
 		{`MATCH (n:TordMask) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`, false},
 		{`MATCH (n:TordMask) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`, false},
 		{`MATCH (n:TordMask) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`, false},
+		// PostgreSQL runs the cheapest cypher_compare qual first, not the
+		// first written: whatever order the engine picked, one of each pair
+		// hid the IN cast's error. Evaluating every pushed predicate of a
+		// row under V1 declines all of them.
+		{`MATCH (n:TordRepA) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`, false},
+		{`MATCH (n:TordRepA) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
+		{`MATCH (n:TordRepB) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
+		{`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND n.x < size(n.l) RETURN n`, false},
+		{`MATCH (n:TordRepB) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
+		{`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND (n.x < 5 OR n.x > 7) RETURN n`, false},
+	})
+
+	// The literal 9007199254740993 and the stored 9007199254740992 are one
+	// float64; PostgreSQL's numeric tells them apart, so the engine must
+	// decline rather than compare the rounded literal.
+	for _, query := range []string{
+		`MATCH (n:TordBig) WHERE n.x >= 9007199254740993 RETURN n`,
+		`MATCH (n:TordBig) WHERE 9007199254740993 <= n.x RETURN n`,
+	} {
+		if rows, served := servedTypedRows(t, pgDriver, eng, query); served {
+			t.Errorf("%s: served %v, want a decline", query, rows)
+		}
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:TordBig) WHERE n.x >= 9007199254740992 RETURN n`, v1},
 	})
 }
 

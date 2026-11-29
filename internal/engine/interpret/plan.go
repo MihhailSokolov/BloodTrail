@@ -995,7 +995,6 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 	if !pb.finalizeShortestPaths(whereConjuncts) {
 		return Part{}, nil, false
 	}
-	pb.orderPushedPredicates()
 
 	part := Part{
 		Chains: pb.chains,
@@ -1020,22 +1019,6 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 	}
 	part.Optional, part.OptionalShared = &optPart, shared
 	return part, optKnown, true
-}
-
-// orderPushedPredicates puts each node's pushed predicates in the order
-// PostgreSQL evaluates them, where that differs from the written order:
-// under dialect.V1 a predicate calling cypher_compare runs last
-// (typedOrderingLast). Called once a Part's predicates are all pushed, the
-// mandatory side's merged into an OPTIONAL MATCH included.
-func (pb *partBuilder) orderPushedPredicates() {
-	if pb.dialect != dialect.V1 {
-		return
-	}
-	for _, nc := range pb.nodes {
-		if nc != nil {
-			typedOrderingLast(nc.Predicates)
-		}
-	}
 }
 
 // splitOptionalMatch separates a stage's reading clauses into the mandatory
@@ -1176,7 +1159,6 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	if !pb.finalizeShortestPaths(whereConjuncts) {
 		return Part{}, nil, false
 	}
-	pb.orderPushedPredicates()
 
 	return Part{
 		Chains: pb.chains,

@@ -217,6 +217,36 @@ func TestCypherCompareTable(t *testing.T) {
 	}
 }
 
+// TestCypherCompareDeclinesOutsideTheValueModel: a Go value no jsonb value
+// corresponds to (an int64 here; the value model's numbers are float64)
+// declines wherever the comparison meets it, inside a list as at the top,
+// rather than reading as NULL. An element the comparison never reaches does
+// not matter: an earlier pair decides whatever it stood for.
+func TestCypherCompareDeclinesOutsideTheValueModel(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		a, b               any
+		aPresent, bPresent bool
+		wantErr            bool
+		wantCmp            int
+		wantOK             bool
+	}{
+		{"top level", int64(3), float64(3), true, true, true, 0, false},
+		{"top level, other missing", int64(3), nil, true, false, true, 0, false},
+		{"nested", []any{int64(1)}, []any{float64(1)}, true, true, true, 0, false},
+		{"nested, both sides", []any{float64(1), []any{int64(2)}}, []any{float64(1), []any{int64(2)}}, true, true, true, 0, false},
+		{"nested, never reached", []any{float64(1), int64(2)}, []any{float64(2), float64(2)}, true, true, false, -1, true},
+	} {
+		cmp, ok, err := cypherCompare(tc.a, tc.b, tc.aPresent, tc.bPresent)
+		if (err != nil) != tc.wantErr || (!tc.wantErr && (cmp != tc.wantCmp || ok != tc.wantOK)) {
+			t.Errorf("%s: (%d, %v, %v), want err=%v cmp=%d ok=%v", tc.name, cmp, ok, err, tc.wantErr, tc.wantCmp, tc.wantOK)
+		}
+		if tc.wantErr && !errors.Is(err, ErrUnsupported) {
+			t.Errorf("%s: %v, want ErrUnsupported", tc.name, err)
+		}
+	}
+}
+
 type pgCompareRow struct {
 	left, right string
 	cmp, lt     string
@@ -239,7 +269,11 @@ func parsePGCompareRows(t *testing.T, text string) []pgCompareRow {
 // the comparison and the `<` built on it.
 func assertCypherCompare(t *testing.T, r pgCompareRow, a, b any, aPresent, bPresent bool) {
 	t.Helper()
-	cmp, ok := cypherCompare(a, b, aPresent, bPresent)
+	cmp, ok, err := cypherCompare(a, b, aPresent, bPresent)
+	if err != nil {
+		t.Errorf("cypher_compare(%s, %s): %v", r.left, r.right, err)
+		return
+	}
 	got, gotLT := "NULL", "NULL"
 	if ok {
 		got, gotLT = fmt.Sprint(cmp), fmt.Sprint(cmp < 0)
@@ -249,35 +283,67 @@ func assertCypherCompare(t *testing.T, r pgCompareRow, a, b any, aPresent, bPres
 	}
 }
 
-// TestTypedOrderingDoesNotMaskACastError: PostgreSQL runs a cypher_compare
-// qual after every cheaper one -- order_qual_clauses sorts a scan's quals by
-// cost, and cypher_compare is a plpgsql function (cost 100) -- so in
+// TestTypedOrderingDoesNotMaskACastError: a pushed predicate under
+// dialect.V1 that is not TRUE for a row must not hide an error a later one
+// raises on the same row. PostgreSQL sorts a scan's quals by estimated cost
+// (order_qual_clauses) and cypher_compare is a plpgsql function of cost 100,
+// so in
 //
 //	WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0]
 //
 // the IN's `(p ->> 'x')::float8` cast runs first, on every row, and the list
 // ["86400"] makes the query an error (EXPLAIN shows the filter reordered;
-// the statement fails with 22P02). Under dialect.V1 the comparison is NULL
-// for that row, not an error, so evaluating it first and dropping the row
-// served an answer for a query PostgreSQL refuses. Under dialect.Legacy the
-// comparison is the cheap cast itself, which PostgreSQL keeps in written
-// order, and which fails on the list first.
+// the statement fails with 22P02). Among several cypher_compare quals the
+// cheapest runs first, so no written order is safe: predicatesAdmit
+// evaluates every pushed predicate of a row under dialect.V1, and an error
+// in any declines (the reviewer's repros A and B are the last three
+// queries). Under dialect.Legacy the comparison is itself the cheap cast,
+// which fails on the list first.
 func TestTypedOrderingDoesNotMaskACastError(t *testing.T) {
 	const k snapshot.KindID = 1
 	snap := buildExecSnapshot(t, map[snapshot.KindID]string{k: "K"}, []execNodeSpec{
-		{1, []snapshot.KindID{k}, map[string]any{"x": 3}},
-		{2, []snapshot.KindID{k}, map[string]any{"x": []any{"86400"}}},
+		{1, []snapshot.KindID{k}, map[string]any{"x": 3, "l": []any{1, 2}, "y": 1, "z": 1, "a": []any{1, 2, 3}, "b": []any{1}}},
+		{2, []snapshot.KindID{k}, map[string]any{"x": []any{"86400"}, "l": []any{1}, "y": "c", "z": []any{"q"}, "a": []any{1}, "b": []any{1, 2}}},
 	}, nil)
 	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
 		for _, query := range []string{
 			`MATCH (n:K) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`,
 			`MATCH (n:K) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`,
 			`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`,
+			`MATCH (n:K) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`,
+			`MATCH (n:K) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+			`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
 		} {
 			q := planUnder(t, snap, d, query)
 			if _, err := Execute(&Env{Dialect: d, Snap: snap}, q, generousBudget); !errors.Is(err, ErrRuntimeCast) {
 				t.Errorf("%v %s: got %v, want ErrRuntimeCast (PostgreSQL's cast error)", d, query, err)
 			}
+		}
+	}
+}
+
+// TestTypedOrderingKeepsThePrecisionFence: a stored 9007199254740992 and the
+// literal 9007199254740993 are one float64, so serving `n.x >= 9007199254740993`
+// would match a row PostgreSQL's exact numeric comparison rejects. The
+// literal declines (evalLiteralValue) under both dialects, the cypher_compare
+// path included.
+func TestTypedOrderingKeepsThePrecisionFence(t *testing.T) {
+	const k snapshot.KindID = 1
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{k: "K"}, []execNodeSpec{
+		{1, []snapshot.KindID{k}, map[string]any{"x": float64(9007199254740992)}},
+	}, nil)
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		for _, query := range []string{
+			`MATCH (n:K) WHERE n.x >= 9007199254740993 RETURN n`,
+			`MATCH (n:K) WHERE 9007199254740993 <= n.x RETURN n`,
+			`MATCH (n:K) WHERE n.x < -9007199254740993 RETURN n`,
+		} {
+			if got, served := servedIDsUnder(t, snap, d, query); served {
+				t.Errorf("%v %s: served %v, want a decline", d, query, got)
+			}
+		}
+		if got, served := servedIDsUnder(t, snap, d, `MATCH (n:K) WHERE n.x >= 9007199254740992 RETURN n`); d == dialect.V1 && (!served || fmt.Sprint(got) != "[1]") {
+			t.Errorf("%v control: served=%v %v, want [1]", d, served, got)
 		}
 	}
 }
@@ -339,12 +405,15 @@ func TestTypedOrderingFollowsTheDialect(t *testing.T) {
 // statically numeric expression, so a property against another, a string, a
 // boolean, a bare numeric WITH alias, or in parentheses is served there and
 // declined under dialect.Legacy, whose casts cannot run them. A coalesce(),
-// arithmetic over a property, a list literal and a WITH-carried property
-// decline under both. Every V1 answer here is PostgreSQL's, read from
+// arithmetic over a property, a list literal, a WITH-carried property and a
+// relationship's property decline under both. Every V1 answer here is PostgreSQL's, read from
 // dawgs v1.0.2 over this fixture.
 func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
-	const k snapshot.KindID = 1
-	snap := buildExecSnapshot(t, map[snapshot.KindID]string{k: "K"}, []execNodeSpec{
+	const (
+		k snapshot.KindID = 1
+		r snapshot.KindID = 2
+	)
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{k: "K", r: "R"}, []execNodeSpec{
 		{1, []snapshot.KindID{k}, map[string]any{"x": 3, "y": 4}},
 		{2, []snapshot.KindID{k}, map[string]any{"x": "a", "y": "b"}},
 		{3, []snapshot.KindID{k}, map[string]any{"x": "B", "y": 1}},
@@ -352,7 +421,7 @@ func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
 		{5, []snapshot.KindID{k}, map[string]any{"x": []any{1}, "y": []any{1, 2}}},
 		{6, []snapshot.KindID{k}, map[string]any{"x": nil, "y": 1}},
 		{7, []snapshot.KindID{k}, map[string]any{"y": 1}},
-	}, nil)
+	}, []execEdgeSpec{{100, 1, 2, r}})
 	for _, tc := range []struct {
 		query string
 		v1    []uint64 // nil: declined under dialect.V1 too
@@ -368,6 +437,8 @@ func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
 		{`MATCH (n:K) WHERE n.x + 1 < 5 RETURN n`, nil},
 		{`MATCH (n:K) WHERE n.x < [2] RETURN n`, nil},
 		{`MATCH (n:K) WITH n.x AS x WHERE x < 5 RETURN x`, nil},
+		{`MATCH (n:K)-[r:R]->(m:K) WHERE r.x < 5 RETURN n`, nil},
+		{`MATCH (n:K)-[r:R]->(m:K) WHERE r.x < m.y RETURN n`, nil},
 	} {
 		if _, served := servedIDsUnder(t, snap, dialect.Legacy, tc.query); served {
 			t.Errorf("legacy %s: served; dawgs v0.x cannot run it as written", tc.query)
