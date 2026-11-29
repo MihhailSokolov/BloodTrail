@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -29,28 +28,33 @@ type edgeKey struct {
 	kind       snapshot.KindID
 }
 
+// kindNameResolver names kind ids, in order: the engine's mapKindNames
+// (e.kindNamesByID in production), which answers from the View's kind table
+// before it asks the pg driver's kind cache.
+type kindNameResolver func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)
+
 // hydratePaths maps dense paths to graph.Path values with full nodes and
-// relationships fetched from PostgreSQL. Node and edge kinds are resolved
-// through kindMapper and jsonb property columns are carried through as
+// relationships fetched from PostgreSQL. Node and edge kinds are named
+// through kindNames and jsonb property columns are carried through as
 // map[string]any, matching what the pg driver itself returns for the same
 // entities.
 //
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
 // as an error rather than silently dropped or substituted.
-func hydratePaths(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMapper, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+func hydratePaths(ctx context.Context, pool *pgxpool.Pool, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
 
 	nodeIDs, edgeKeys := hydrationKeys(snap, paths)
 
-	nodes, err := hydrateNodes(ctx, pool, kindMapper, snap.Base().GraphID, nodeIDs)
+	nodes, err := hydrateNodes(ctx, pool, kindNames, snap.Base().GraphID, nodeIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	edges, err := hydrateEdges(ctx, pool, kindMapper, snap.Base().GraphID, edgeKeys)
+	edges, err := hydrateEdges(ctx, pool, kindNames, snap.Base().GraphID, edgeKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +104,7 @@ func hydrationKeys(snap *snapshot.View, paths []traverse.Path) ([]uint64, []edge
 
 // hydrateNodes fetches every node in ids from graphID in one query, keyed by
 // database id, erroring if any requested id is missing from the result.
-func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMapper, graphID int32, ids []uint64) (map[uint64]*graph.Node, error) {
+func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, kindNames kindNameResolver, graphID int32, ids []uint64) (map[uint64]*graph.Node, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -127,7 +131,7 @@ func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMap
 			return nil, fmt.Errorf("engine: hydratePaths: scan node: %w", err)
 		}
 
-		kinds, err := kindMapper.MapKindIDs(ctx, kindIDs)
+		kinds, err := kindNames(ctx, kindIDs)
 		if err != nil {
 			return nil, fmt.Errorf("engine: hydratePaths: map kinds for node %d: %w", id, err)
 		}
@@ -148,7 +152,7 @@ func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMap
 // hydrateEdges fetches every edge in keys from graphID, in batches of at
 // most edgeBatchSize triples, keyed by (start, end, kind). It errors if any
 // requested triple is missing from the result.
-func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMapper, graphID int32, keys []edgeKey) (map[edgeKey]*graph.Relationship, error) {
+func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, kindNames kindNameResolver, graphID int32, keys []edgeKey) (map[edgeKey]*graph.Relationship, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -161,7 +165,7 @@ func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMap
 			hi = len(keys)
 		}
 
-		if err := hydrateEdgeBatch(ctx, pool, kindMapper, graphID, keys[lo:hi], out); err != nil {
+		if err := hydrateEdgeBatch(ctx, pool, kindNames, graphID, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -175,7 +179,7 @@ func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMap
 
 // hydrateEdgeBatch runs one edge query over a single batch (at most
 // edgeBatchSize triples), writing results into out.
-func hydrateEdgeBatch(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.KindMapper, graphID int32, batch []edgeKey, out map[edgeKey]*graph.Relationship) error {
+func hydrateEdgeBatch(ctx context.Context, pool *pgxpool.Pool, kindNames kindNameResolver, graphID int32, batch []edgeKey, out map[edgeKey]*graph.Relationship) error {
 	sql, args := edgeBatchQuery(graphID, batch)
 
 	rows, err := pool.Query(ctx, sql, args...)
@@ -194,10 +198,14 @@ func hydrateEdgeBatch(ctx context.Context, pool *pgxpool.Pool, kindMapper pg.Kin
 			return fmt.Errorf("engine: hydratePaths: scan edge: %w", err)
 		}
 
-		mappedKind, err := kindMapper.MapKindID(ctx, kind)
+		mappedKinds, err := kindNames(ctx, []snapshot.KindID{kind})
 		if err != nil {
 			return fmt.Errorf("engine: hydratePaths: map kind for edge %d: %w", id, err)
 		}
+		if len(mappedKinds) != 1 {
+			return fmt.Errorf("engine: hydratePaths: map kind for edge %d: %d kinds for one id", id, len(mappedKinds))
+		}
+		mappedKind := mappedKinds[0]
 
 		key := edgeKey{start: uint64(start), end: uint64(end), kind: kind}
 		out[key] = graph.NewRelationship(graph.ID(uint64(id)), graph.ID(uint64(start)), graph.ID(uint64(end)), graph.AsProperties(properties), mappedKind)

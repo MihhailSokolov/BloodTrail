@@ -178,6 +178,20 @@ func (h ogtHarness) registerKinds(t *testing.T, kinds ...graph.Kind) {
 	}
 }
 
+// refreshOracleKinds reloads the oracle's kind cache before a comparison
+// reads through it. The oracle maps kind ids to names through that cache,
+// which misses every kind the replay defined through bt since the oracle
+// last loaded it. dawgs v0.x refreshes the cache on a miss; dawgs v1.0 fails
+// the mapping instead, and refreshes only on the next read, so the first
+// read after a new kind lost every node carrying it (ops.FetchByQuery keeps
+// a value it cannot map as a literal, not as a node or path).
+func (h ogtHarness) refreshOracleKinds(t *testing.T) {
+	t.Helper()
+	if err := h.oracle.RefreshKinds(h.ctx); err != nil {
+		t.Fatalf("refresh the oracle's kinds: %v", err)
+	}
+}
+
 // resolveObjectID is graphify/endpoint's getNodeObjectID for a match_by
 // name (case-insensitive) or property (exact) endpoint.
 func resolveObjectID(ctx context.Context, db graph.Database, kind graph.Kind, key string, value string, ignoreCase bool) (string, error) {
@@ -228,6 +242,7 @@ func (h ogtHarness) resolveBoth(t *testing.T, kind graph.Kind, key, value string
 // requires the replica to have served it from memory.
 func (h ogtHarness) requireRead(t *testing.T, text string) {
 	t.Helper()
+	h.refreshOracleKinds(t)
 	want, wantErr := runCorpusQuery(t, h.ctx, h.oracle, text)
 	before := markerCount(h.buf, cypherServedMarker)
 	got, gotErr := runCorpusQuery(t, h.ctx, h.bt, text)
@@ -246,6 +261,7 @@ func (h ogtHarness) requireRead(t *testing.T, text string) {
 // results, and requires the replica to have declined it for reason.
 func (h ogtHarness) requireDelegatedRead(t *testing.T, text, reason string) {
 	t.Helper()
+	h.refreshOracleKinds(t)
 	want, wantErr := runCorpusQuery(t, h.ctx, h.oracle, text)
 	logBefore := len(h.buf.String())
 	got, gotErr := runCorpusQuery(t, h.ctx, h.bt, text)
@@ -321,6 +337,7 @@ func pathfind(t *testing.T, ctx context.Context, db graph.Database, startID, end
 // results, and requires the replica's path engine to have served it.
 func (h ogtHarness) requirePathfind(t *testing.T, startID, endID string, wantPaths int) {
 	t.Helper()
+	h.refreshOracleKinds(t)
 	want := pathfind(t, h.ctx, h.oracle, startID, endID, ogtTraversable)
 	if len(want) != wantPaths {
 		t.Fatalf("pathfind %s -> %s: postgresql returned %d paths, want %d: the fixture no longer shows this case", startID, endID, len(want), wantPaths)
@@ -355,6 +372,7 @@ func (h ogtHarness) requireCounts(t *testing.T, nodeKinds, edgeKinds graph.Kinds
 // through both drivers.
 func (h ogtHarness) requireWholeGraph(t *testing.T) {
 	t.Helper()
+	h.refreshOracleKinds(t)
 	requireServedNodeSignaturesEqual(t, h.ctx, h.buf, h.bt, h.oracle, `MATCH (n) RETURN n`, "every node")
 	h.requireRead(t, `MATCH p = ()-[]->() RETURN p`)
 }

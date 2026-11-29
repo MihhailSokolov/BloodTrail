@@ -190,6 +190,15 @@ func TestShortestPathLevelParity(t *testing.T) {
 	if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
+	// The fixture's kinds were defined through the oracle, after the
+	// BloodTrail driver loaded its kind cache. A query the engine declines
+	// is answered by that driver's PostgreSQL delegate, and dawgs v1.0 fails
+	// to map a kind id its cache misses instead of refreshing as v0.x does,
+	// so every path through an SPLevelNode would drop out of that answer.
+	// BloodHound refreshes after registering kinds; so does this test.
+	if err := d.RefreshKinds(ctx); err != nil {
+		t.Fatalf("refresh the bloodtrail driver's kinds: %v", err)
+	}
 	rebuilds := bloodtrail.TestingEngine(d).RebuildCount()
 
 	allPairs := []string{"r0->i1->i2->t9", "r4->i5->t9", "r6->t9", "r7->t9"}

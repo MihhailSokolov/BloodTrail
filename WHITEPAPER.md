@@ -1471,6 +1471,16 @@ needs one more trip to PostgreSQL ([`hydrate.go`](internal/engine/hydrate.go)):
   that triple a key, so edges are fetched by triple, in batches of 500 triples (1,500 query
   parameters).
 
+The kind ids those rows carry, and every kind a builder answer lists ([§10.2](#102-execution)), are
+named from the current view's kind table (`kindNamesByID`). PostgreSQL's `kind` table only ever
+gains rows, so an id the view names has that name in PostgreSQL too. Only an id the view does not
+name goes to DAWGS's kind mapper, and if that fails the engine reloads the mapper's cache
+(`RefreshKinds`) and asks once more. The view comes first because DAWGS's kind cache belongs to one
+driver instance: it misses a kind another instance created, or one this process only met in a row
+it read back. DAWGS v0.x rereads the kind table on a miss, but v1.0 fails the lookup, so under v1.0
+an answer named through that cache declined, and the same driver's PostgreSQL answer could not name
+those kinds either.
+
 If any requested row has disappeared in the meantime (deleted since the view was captured), the
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
 so a cancelled request cancels them too. They draw their connection from BloodHound's pool while
@@ -1480,7 +1490,7 @@ one it holds.
 
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
-`TryCypher`.
+`TryCypher`, `kindNamesByID`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
 [`serve_cypher.go`](internal/engine/serve_cypher.go), [`hydrate.go`](internal/engine/hydrate.go),
 [`result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go).
@@ -1799,11 +1809,12 @@ through a result that reads the arrays as the caller advances. The wrapper alway
 cursors, so an early-returning caller cannot leave the feeding goroutine behind.
 
 Relationship kind listings and the step rows name kinds, so their kind names are resolved once, up
-front, through DAWGS's kind mapper (`resolveSelectedKindNames`). Only the kind ids the view's kind
-table names are resolved: PostgreSQL's kind ids have gaps (an insert of a kind that already exists
-draws an id from the sequence and discards it), and DAWGS's mapper fails on an id that names no
-kind. A kind table that does not name the view's highest kind id, the one inconsistency that can be
-checked without a scan, declines the query (`error`) rather than serve kinds without names.
+front (`resolveSelectedKindNames`), from the view's kind table first
+([§8.4](#84-completing-the-answer)). Only the kind ids the view's kind table names are resolved:
+PostgreSQL's kind ids have gaps (an insert of a kind that already exists draws an id from the
+sequence and discards it), and DAWGS's mapper fails on an id that names no kind. A kind table that
+does not name the view's highest kind id, the one inconsistency that can be checked without a scan,
+declines the query (`error`) rather than serve kinds without names.
 
 ### 10.3 What is deliberately not served
 

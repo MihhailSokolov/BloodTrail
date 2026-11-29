@@ -350,10 +350,11 @@ type Engine struct {
 	// mapKindNames resolves KindIDs back to their graph.Kind names, as
 	// e.kindNamesByID (below) would. Same seam, same motivation, and same
 	// New default (e.kindNamesByID) as mapKind above, just for the opposite
-	// direction -- needed by TryNodeFetchKinds to render its
-	// graph.KindsResult output. Takes the serving request's own ctx so the
-	// PostgreSQL round trip behind a served builder answer honors the
-	// caller's deadline/cancellation.
+	// direction -- needed by the builder's kind listings (TryNodeFetchKinds,
+	// TryRelFetchKinds, TryRelQueryRows) and by path hydration
+	// (servePathQuery's hydratePaths) to name the kinds they return. Takes
+	// the serving request's own ctx so a PostgreSQL round trip behind a
+	// served answer honors the caller's deadline/cancellation.
 	mapKindNames func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)
 }
 
@@ -373,12 +374,66 @@ func New(pgDriver *pg.Driver, pool *pgxpool.Pool, cfg Config) *Engine {
 	return e
 }
 
-// kindNamesByID resolves KindIDs back to their graph.Kind names via the
-// driver's KindMapper -- mapKindNames' production default (New, above),
-// threading the serving caller's own ctx so the lookup's PostgreSQL round
-// trip respects the request's deadline instead of outliving it.
+// kindNamesByID resolves KindIDs back to their graph.Kind names, in ids'
+// order -- mapKindNames' production default (New, above).
+//
+// The serving View's kind table answers first. PostgreSQL's kind table only
+// ever adds rows, so an id the View names is named the same in PostgreSQL,
+// and the View names every kind its nodes and edges carry: the load reads
+// the whole table and the applier registers each kind a write introduces.
+// The View read is the current one, not the one a query captured: hydration
+// names the kinds of rows it has just read from PostgreSQL, and the current
+// View is at least as new as any captured one.
+//
+// Only the ids the View does not name go to the driver's KindMapper. Its
+// cache is per driver instance, so a kind another instance created, or one
+// this process only met in a row it read back, is a miss there, and dawgs
+// v1.0's MapKindIDs answers a miss with an error instead of refetching the
+// kind table as v0.x did. A failure therefore reloads that cache
+// (RefreshKinds) and asks once more; under v0.x, where MapKindIDs had already
+// refetched before failing, the retry only repeats that lookup. The caller's
+// ctx bounds every PostgreSQL round trip here.
 func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error) {
-	return e.pgDriver.KindMapper().MapKindIDs(ctx, ids)
+	kinds := make(graph.Kinds, len(ids))
+
+	var (
+		missing   []snapshot.KindID
+		missingAt []int
+	)
+	var table *snapshot.KindTable
+	if view := e.snap.Load(); view != nil {
+		table = view.Kinds()
+	}
+	for i, id := range ids {
+		if table != nil {
+			if name, ok := table.Name(id); ok {
+				kinds[i] = graph.StringKind(name)
+				continue
+			}
+		}
+		missing = append(missing, id)
+		missingAt = append(missingAt, i)
+	}
+	if len(missing) == 0 {
+		return kinds, nil
+	}
+
+	resolved, err := e.pgDriver.KindMapper().MapKindIDs(ctx, missing)
+	if err != nil {
+		if refreshErr := e.pgDriver.RefreshKinds(ctx); refreshErr != nil {
+			return nil, fmt.Errorf("engine: kindNamesByID: %w (refreshing the kind cache: %v)", err, refreshErr)
+		}
+		if resolved, err = e.pgDriver.KindMapper().MapKindIDs(ctx, missing); err != nil {
+			return nil, fmt.Errorf("engine: kindNamesByID: %w", err)
+		}
+	}
+	if len(resolved) != len(missing) {
+		return nil, fmt.Errorf("engine: kindNamesByID: the kind mapper returned %d kinds for %d ids", len(resolved), len(missing))
+	}
+	for j, i := range missingAt {
+		kinds[i] = resolved[j]
+	}
+	return kinds, nil
 }
 
 // ApplyCount returns how many times Apply (apply.go) has been called,
@@ -1165,7 +1220,8 @@ func mentionsShortestPath(text string) bool {
 //     one of pq.EdgeKinds through kindMapper.MapKind fails).
 //  5. traverse.AllShortestPaths (decline "too_large" / "memory_limit" /
 //     "error").
-//  6. Hydrate the resulting dense paths into graph.Path values (decline
+//  6. Hydrate the resulting dense paths into graph.Path values, naming their
+//     kinds through e.mapKindNames, View first (kindNamesByID) (decline
 //     "hydration" on error).
 //
 // There is no post-execution re-check: snap is an immutable View that was
@@ -1269,7 +1325,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
-	hydrated, err := hydratePaths(ctx, e.pool, kindMapper, snap, dense)
+	hydrated, err := hydratePaths(ctx, e.pool, e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
 		return nil, false

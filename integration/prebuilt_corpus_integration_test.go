@@ -1225,6 +1225,14 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 			fallbacks := markerCount(buf, fallbackEnteredMarker)
 
 			runCorpusWriteThroughPreamble(t, ctx, bt, oracleDB, pool)
+			// The preamble defined kinds through bt, which the oracle's kind
+			// cache misses. dawgs v1.0 fails to map a missed kind id instead
+			// of refreshing as v0.x does, so a node carrying one would drop
+			// out of the oracle's answers (refreshOracleKinds,
+			// opengraph_integration_test.go).
+			if err := oracleDB.RefreshKinds(ctx); err != nil {
+				t.Fatalf("refresh the oracle's kinds: %v", err)
+			}
 
 			var (
 				wtNonEmptyCount int
