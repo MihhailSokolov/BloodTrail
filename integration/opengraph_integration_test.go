@@ -458,6 +458,13 @@ func TestOpenGraphParity(t *testing.T) {
 	// migration-data node, and an AD user in a group from a collector
 	// upload (graphify.IngestNodes/IngestRelationships with ad.Entity).
 	t.Run("ADBaseline", func(t *testing.T) {
+		// BloodHound's schema defines every AD and Azure kind before any
+		// upload. The replay writes no AZBase node, so define the kind here:
+		// DeleteSourcelessData excludes it, and DeleteNodesByKinds refuses
+		// to exclude an undefined kind. Without this, the replay passed on
+		// a fresh dawgs v1.0 database only when an earlier test had already
+		// defined AZBase in it.
+		h.registerKinds(t, azEntity)
 		if err := bt.WriteTransaction(ctx, func(tx graph.Transaction) error {
 			_, err := tx.CreateNode(graph.AsProperties(map[string]any{"Major": 9, "Minor": 6, "Patch": 0}), migrationDataKind)
 			return err
