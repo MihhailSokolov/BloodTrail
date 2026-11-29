@@ -1662,8 +1662,10 @@ reported as a path to itself, matching BloodHound's own filter.
   buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy A uses three), so no search
   goes deeper than 127 steps (`MaxRepresentableDepth`). A larger bound — every search under v1.0, or
   a Cypher `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the
-  query is *refused* (`too_large`, passed to PostgreSQL) only if the search was still going at
-  step 127: nodes were left there to expand and, for a single pair, no path had been found. A
+  query is *refused* and passed to PostgreSQL only if the search was still going at step 127: nodes
+  were left there to expand and, for a single pair, no path had been found. Builder pathfinding
+  logs that refusal as `too_large`; the Cypher interpreter, which reads every refusal of the search
+  as over budget, logs `budget`. A
   search that runs out of nodes first was never limited by the byte, so its answer is exact. A
   wrapped distance is never risked: when that happened in the past, one strategy pruned at the
   first step and the other emitted paths starting at unrelated nodes.
@@ -2322,8 +2324,9 @@ the trail. A row a later fixed step clones from a deep one shares its trail edge
 them. From the 16th step on, the walk also pays for the length: checking a candidate edge against a
 trail of *d* steps costs *d*/16 more work units (the check scans the trail), a row emitted at that
 depth costs as many more work units and holds as many more live rows (it copies the trail), and each
-frame that deep holds one live row while it is on the stack. A trail DAWGS v0.x's cap allows costs
-exactly what it always did. Over a 2,000-node clique, `*1..` from one node is refused at the
+frame that deep holds one live row while it is on the stack. Those live rows count together with
+the rows of the set being built against the one live-row budget. A trail DAWGS v0.x's cap allows
+costs exactly what it always did. Over a 2,000-node clique, `*1..` from one node is refused at the
 live-row budget ([§11.9](#119-budgets)) after about 73 million work units, with the heap about 200
 MiB above where it started; with per-frame copies and no such charge, the same walk had passed 1 GiB
 a third of a second in, after half a million work units, and was still growing.
@@ -2511,8 +2514,9 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 | Live rows (`maxCypherLiveRows`) | 2,000,000 | The largest intermediate row set held at once; this is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
 
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
-([§11.7](#117-executing-the-pattern)), so these two also bound the depth DAWGS v1.0 leaves
-uncapped.
+([§11.7](#117-executing-the-pattern)); the live rows its long trails hold are added to the size of
+the row set being built, under the one live-row budget. So these two also bound the depth DAWGS
+v1.0 leaves uncapped.
 
 Exceeding any budget declines the query; the interpreter never returns a partial answer. Where
 possible the check happens before the work: the size of a cartesian product is charged before it is

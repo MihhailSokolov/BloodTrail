@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"testing"
 
 	"github.com/specterops/dawgs/cypher/frontend"
@@ -194,4 +195,64 @@ func TestUncappedTrailWalkStaysWithinBudgets(t *testing.T) {
 			t.Logf("refused with the heap %d MiB above its start", peak>>20)
 		})
 	}
+}
+
+// TestNonPositiveDepthCapDeclines: a hop bound that is not positive -- the cap
+// dialect.Unknown reports, which Plan and Execute already refuse before
+// either site is reached -- declines where it is read, rather than reading as
+// "no bound" or as traverse's default of 15.
+func TestNonPositiveDepthCapDeclines(t *testing.T) {
+	snap := buildDepthCapChain(t, 18)
+
+	t.Run("buildStep", func(t *testing.T) {
+		for _, tc := range []struct {
+			query    string
+			depthCap int
+			served   bool
+		}{
+			{`MATCH (a:User {name:'n0'})-[:MemberOf*1..]->(b) RETURN b`, 0, false},
+			{`MATCH (a:User {name:'n0'})-[:MemberOf*]->(b) RETURN b`, -1, false},
+			{`MATCH p = shortestPath((a:User {name:'n0'})-[:MemberOf*1..]->(b:User {name:'n17'})) RETURN p`, 0, false},
+			// A written upper bound does not read the cap.
+			{`MATCH (a:User {name:'n0'})-[:MemberOf*1..3]->(b) RETURN b`, 0, true},
+		} {
+			rq, err := frontend.ParseCypher(frontend.NewContext(), tc.query)
+			if err != nil {
+				t.Fatalf("ParseCypher(%q): %v", tc.query, err)
+			}
+			seq := 0
+			reading := rq.SingleQuery.SinglePartQuery.ReadingClauses
+			if _, _, ok := planPart(snap, map[string]*regexp.Regexp{}, &seq, nil, nil, nil, reading, tc.depthCap); ok != tc.served {
+				t.Errorf("planPart(%q, depthCap %d) ok = %v, want %v", tc.query, tc.depthCap, ok, tc.served)
+			}
+		}
+	})
+
+	t.Run("expandShortestPathComponent", func(t *testing.T) {
+		const query = `MATCH p = shortestPath((a:User {name:'n0'})-[:MemberOf*1..]->(b:User {name:'n17'})) RETURN p`
+
+		// The step's own bound is zero.
+		q := planUnder(t, snap, dialect.V1, query)
+		part := &q.Parts[0]
+		step := part.Chains[0]
+		zero := *step.Range
+		zero.Max = 0
+		step.Range = &zero
+		if _, err := expandShortestPathComponent(&Env{Dialect: dialect.V1, Snap: snap}, &workMeter{budget: engineBudgets}, part, &step); !errors.Is(err, errUnsupportedStep) {
+			t.Errorf("Range.Max 0: err = %v, want errUnsupportedStep", err)
+		}
+
+		// No range on the step, and a dialect whose cap is zero.
+		step.Range = nil
+		if _, err := expandShortestPathComponent(&Env{Dialect: dialect.Unknown, Snap: snap}, &workMeter{budget: engineBudgets}, part, &step); !errors.Is(err, errUnsupportedStep) {
+			t.Errorf("no range under dialect.Unknown: err = %v, want errUnsupportedStep", err)
+		}
+
+		// The same step with its own bound is served.
+		step = part.Chains[0]
+		rows, err := expandShortestPathComponent(&Env{Dialect: dialect.V1, Snap: snap}, &workMeter{budget: engineBudgets}, part, &step)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("unchanged step: %d rows, err %v; want the one path", len(rows), err)
+		}
+	})
 }

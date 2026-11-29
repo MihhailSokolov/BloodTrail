@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -799,8 +800,10 @@ type smallSideDist struct {
 // ctx is the request's context (Query.Ctx), nil for none: each worker checks
 // it once per element, before starting that element's BFS, so a cancelled
 // request stops within one BFS run instead of finishing every element it was
-// assigned. One full BFS is this strategy's unit of work, which is why the
-// check sits here and not inside bfsFrom's own per-node walk (Query.Ctx).
+// assigned. A worker that fails stops its siblings at the same point (the
+// shared stop flag below). One full BFS is this strategy's unit of work,
+// which is why the check sits here and not inside bfsFrom's own per-node
+// walk (Query.Ctx).
 // The returned results slice is always complete in length and must be
 // recycled by the caller even when the error is non-nil -- an aborted worker
 // simply leaves zero-value (nil dists) entries behind, exactly as the
@@ -819,7 +822,17 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 
 	chunk := (len(elems) + workers - 1) / workers
 
-	var g errgroup.Group
+	// stop is set by the first worker that fails: once one BFS has been cut
+	// short (ErrTooLarge), or the request is done, the query declines
+	// whatever the others find, so they stop at their next element instead
+	// of finishing their chunks, and Wait returns that first error. A flag
+	// rather than errgroup.WithContext: a derived context would answer Err()
+	// for the request, and every check in this package reads the request's
+	// own Err().
+	var (
+		g    errgroup.Group
+		stop atomic.Bool
+	)
 	for w := 0; w < workers; w++ {
 		lo := w * chunk
 		hi := lo + chunk
@@ -834,7 +847,11 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 			// and ctx.Err() is.
 			cancel := &cancelCheck{ctx: ctx}
 			for i := lo; i < hi; i++ {
+				if stop.Load() {
+					return nil
+				}
 				if err := cancel.err(); err != nil {
+					stop.Store(true)
 					return err
 				}
 				sc := getScratch(n)
@@ -844,6 +861,7 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 				// it: the search stopped at what scratch.dist can hold, not
 				// at the bound, so the distances it left are incomplete.
 				if deepest == MaxRepresentableDepth && maxDepth > MaxRepresentableDepth {
+					stop.Store(true)
 					return ErrTooLarge
 				}
 			}

@@ -5,6 +5,7 @@ package interpret
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"testing"
@@ -1274,6 +1275,8 @@ func TestExpandShortestPathBudget(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			meter := &workMeter{budget: c.budget, work: c.work, finalRows: c.finalRows}
+			// 0 is traverse's own default bound (traverse.MaxDepth), how
+			// shortestPathBudget reads it; rowCap does not depend on it.
 			rowCap, memLimit, unbounded := shortestPathBudget(meter, 0)
 			if unbounded == c.wantBound {
 				t.Fatalf("unbounded = %v, want %v", unbounded, !c.wantBound)
@@ -1338,6 +1341,16 @@ func TestExpandShortestPathBudgetBoundsTheHazardAtProductionConstants(t *testing
 	if deepLimit <= memLimit {
 		t.Fatalf("deeper query's memLimit = %d, want more than the depth-%d cap %d: the bound must scale with depth",
 			deepLimit, traverse.MaxDepth, memLimit)
+	}
+
+	// The bound is read as traverse reads it: zero is traverse.MaxDepth, and
+	// nothing deeper than MaxRepresentableDepth is reckoned, so dawgs v1.0's
+	// uncapped bound gets exactly an explicit `*1..127`'s room.
+	if _, zeroLimit, _ := shortestPathBudget(meter, 0); zeroLimit != memLimit {
+		t.Fatalf("memLimit at bound 0 = %d, want the depth-%d cap %d", zeroLimit, traverse.MaxDepth, memLimit)
+	}
+	if _, uncappedLimit, _ := shortestPathBudget(meter, math.MaxInt32); uncappedLimit != deepLimit {
+		t.Fatalf("memLimit at bound MaxInt32 = %d, want the depth-%d cap %d", uncappedLimit, traverse.MaxRepresentableDepth, deepLimit)
 	}
 }
 

@@ -216,8 +216,9 @@ type trailFrame struct {
 // since checking it against the trail scans d edges; a row emitted at depth d
 // costs as much more work and holds as many live rows (workMeter.holdTrail),
 // since it copies its trail; and each frame on the stack past that depth
-// holds one live row until it is popped. A trail dawgs v0.x's cap allows
-// costs exactly what it always did.
+// holds one live row until it is popped. Those live rows and the row set
+// being built share the one MaxLiveRows bound (workMeter.checkLive). A trail
+// dawgs v0.x's cap allows costs exactly what it always did.
 type trailWalk struct {
 	nodes []snapshot.NodeID
 	edges []EdgeRef
@@ -1586,12 +1587,17 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		rowCap = live
 	}
 
-	// No path traverse returns is longer than MaxRepresentableDepth hops,
-	// whatever the bound (it declines a search that would need more), so
-	// that is the longest a path is reckoned at. The bound of an unbounded
+	// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
+	// (expandShortestPathComponent never passes zero; it declines a bound
+	// that is not positive), and no deeper than MaxRepresentableDepth, since
+	// no path traverse returns is longer than that whatever the bound (it
+	// declines a search that would need more). The bound of an unbounded
 	// pattern under V1, math.MaxInt32, is no path length at all.
 	depth := maxDepth
-	if depth <= 0 || depth > traverse.MaxRepresentableDepth {
+	if depth <= 0 {
+		depth = traverse.MaxDepth
+	}
+	if depth > traverse.MaxRepresentableDepth {
 		depth = traverse.MaxRepresentableDepth
 	}
 	bytesPerPath := uint64(depth+1)*12 + 48

@@ -164,3 +164,37 @@ func TestUnboundedDepthSearchesTheWholeGraph(t *testing.T) {
 		t.Fatalf("100-node cycle: %d paths, err %v; want 99", len(paths), err)
 	}
 }
+
+// TestPairSearchCutAtTheDistanceBufferDeclines covers strategy A's
+// per-pair search (pairPaths, behind ModeOne and ModeAllPerPair) and its
+// ModeAll search: with the bound past MaxRepresentableDepth, a pair whose
+// shortest path is longer than that is not answered "no path" -- the search
+// stopped at what scratch.dist holds, not at the bound -- but declined. A
+// pair exactly MaxRepresentableDepth hops apart is still served.
+func TestPairSearchCutAtTheDistanceBufferDeclines(t *testing.T) {
+	long := chainView(t, 130)
+	edge := chainView(t, MaxRepresentableDepth)
+
+	for _, mode := range []Mode{ModeOne, ModeAllPerPair, ModeAll} {
+		for _, bound := range []int{MaxRepresentableDepth + 1, math.MaxInt32} {
+			if paths, err := AllShortestPaths(long, Query{
+				Roots:     Endpoint{IDs: []snapshot.NodeID{0}},
+				Terminals: Endpoint{IDs: []snapshot.NodeID{130}},
+				Mode:      mode,
+				MaxDepth:  bound,
+			}); !errors.Is(err, ErrTooLarge) {
+				t.Errorf("mode %v, bound %d, 130 hops: (%d paths, %v), want ErrTooLarge", mode, bound, len(paths), err)
+			}
+
+			paths, err := AllShortestPaths(edge, Query{
+				Roots:     Endpoint{IDs: []snapshot.NodeID{0}},
+				Terminals: Endpoint{IDs: []snapshot.NodeID{MaxRepresentableDepth}},
+				Mode:      mode,
+				MaxDepth:  bound,
+			})
+			if err != nil || len(paths) != 1 || len(paths[0].Nodes) != MaxRepresentableDepth+1 {
+				t.Errorf("mode %v, bound %d, %d hops: (%d paths, %v), want the one path", mode, bound, MaxRepresentableDepth, len(paths), err)
+			}
+		}
+	}
+}

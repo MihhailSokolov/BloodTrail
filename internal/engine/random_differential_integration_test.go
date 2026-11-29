@@ -155,7 +155,8 @@ func TestRandomDifferential(t *testing.T) {
 }
 
 // oracleReachable asks PostgreSQL whether end can be reached from start over
-// edges of kinds, following edge direction, within start's graph. The
+// edges of kinds, following edge direction, within start's graph. No kinds
+// means every kind, as oraclePathsByPair leaves the kind filter out then. The
 // recursive query collects nodes as a set (UNION), so it ends after visiting
 // each reachable node once whatever cycles the graph holds.
 func oracleReachable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, start, end graph.ID, kinds graph.Kinds) bool {
@@ -169,12 +170,15 @@ func oracleReachable(t *testing.T, ctx context.Context, pool *pgxpool.Pool, star
 			from reach
 			join edge e on e.start_id = reach.id
 			where e.graph_id = (select n.graph_id from node n where n.id = $1::int8)
-				and e.kind_id = any (select k.id from kind k where k.name = any ($3::text[]))
+				and (cardinality($3::text[]) = 0
+					or e.kind_id = any (select k.id from kind k where k.name = any ($3::text[])))
 		)
 		select exists (select 1 from reach where id = $2::int8)`
 
+	// An empty, never nil, array: NULL would match no kind at all.
+	names := append([]string{}, kinds.Strings()...)
 	var found bool
-	if err := pool.QueryRow(ctx, reachable, int64(start), int64(end), kinds.Strings()).Scan(&found); err != nil {
+	if err := pool.QueryRow(ctx, reachable, int64(start), int64(end), names).Scan(&found); err != nil {
 		t.Fatalf("oracleReachable(%d, %d, %v): %v", start, end, kinds, err)
 	}
 	return found

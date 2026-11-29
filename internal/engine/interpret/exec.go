@@ -205,7 +205,10 @@ type workMeter struct {
 	// trailRows is the live rows' worth of deep trail state a trail walk
 	// holds (holdTrail): frames on its stack, and rows it copied a long
 	// trail into. Zero for every trail shorter than deepTrailHops.
+	// liveRows is the size observeRows last reported. The two are bounded
+	// together: trailRows + liveRows may not exceed MaxLiveRows.
 	trailRows int64
+	liveRows  int
 }
 
 // observeRows reports the current size of a materialized intermediate row
@@ -216,29 +219,39 @@ type workMeter struct {
 // Checked exactly rather than sampled: unlike work units, where an
 // outstanding balance below the 1024 threshold is immaterial, a single
 // oversized row set IS the failure being prevented.
+//
+// The bound is on n plus the deep trail state the query holds (trailRows,
+// see holdTrail): one live-row budget for both. trailRows is zero unless a
+// trail has reached deepTrailHops, so for every trail dawgs v0.x's cap allows
+// this is n against MaxLiveRows exactly as before.
 func (m *workMeter) observeRows(n int) error {
 	if n > m.peakRows {
 		m.peakRows = n
 	}
-	if m.budget.MaxLiveRows > 0 && n > m.budget.MaxLiveRows {
+	m.liveRows = n
+	return m.checkLive()
+}
+
+// checkLive fails with ErrBudget once the row set last observed and the deep
+// trail state together exceed MaxLiveRows.
+func (m *workMeter) checkLive() error {
+	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows > int64(m.budget.MaxLiveRows) {
 		return ErrBudget
 	}
 	return nil
 }
 
 // holdTrail accounts units more live rows of deep trail state (see expand.go's
-// trailWalk) and fails with ErrBudget once that state alone exceeds
-// MaxLiveRows. observeRows bounds how MANY rows a set holds; it cannot see
-// that a row or frame of a long trail is many times the size the budget was
-// sized for, nor the frames of a trail walk's stack at all, which under
-// dawgs v1.0 -- no cap on an unbounded pattern -- grow with the depth.
-// releaseTrail returns units when a frame is popped.
+// trailWalk) and fails with ErrBudget once that state and the row set last
+// observed together exceed MaxLiveRows (checkLive). observeRows alone
+// bounds how MANY rows a set holds; it cannot see that a row or frame of a
+// long trail is many times the size the budget was sized for, nor the frames
+// of a trail walk's stack at all, which under dawgs v1.0 -- no cap on an
+// unbounded pattern -- grow with the depth. releaseTrail returns units when a
+// frame is popped.
 func (m *workMeter) holdTrail(units int64) error {
 	m.trailRows += units
-	if m.budget.MaxLiveRows > 0 && m.trailRows > int64(m.budget.MaxLiveRows) {
-		return ErrBudget
-	}
-	return nil
+	return m.checkLive()
 }
 
 func (m *workMeter) releaseTrail(units int64) {

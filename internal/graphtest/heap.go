@@ -20,9 +20,17 @@ func HeapGrowthUnder(ceiling uint64, fn func(ctx context.Context)) (peak uint64)
 	runtime.ReadMemStats(&start)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan struct{})
 	var wg sync.WaitGroup
+	// However fn ends -- returning, panicking, or a t.FailNow inside it -- the
+	// sampler is stopped and waited for before HeapGrowthUnder returns. peak
+	// is the named result the sampler writes, so it is returned bare: the
+	// caller reads it only after this wait.
+	defer func() {
+		close(done)
+		wg.Wait()
+		cancel()
+	}()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -40,12 +48,13 @@ func HeapGrowthUnder(ceiling uint64, fn func(ctx context.Context)) (peak uint64)
 			select {
 			case <-done:
 				return
+			case <-ctx.Done():
+				// Cancelled at the ceiling: peak already says so.
+				return
 			case <-tick.C:
 			}
 		}
 	}()
 	fn(ctx)
-	close(done)
-	wg.Wait()
-	return peak
+	return
 }
