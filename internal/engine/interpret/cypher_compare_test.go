@@ -417,9 +417,10 @@ func TestTypedOrderingFollowsTheDialect(t *testing.T) {
 // comparison must be a node property, a string, boolean or null literal or a
 // statically numeric expression, so a property against another, a string, a
 // boolean, a bare numeric WITH alias, or in parentheses is served there and
-// declined under dialect.Legacy, whose casts cannot run them. A coalesce(),
-// arithmetic over a property, a list literal, a WITH-carried property and a
-// relationship's property decline under both. Every V1 answer here is PostgreSQL's, read from
+// declined under dialect.Legacy, whose casts cannot run them; so is a
+// coalesce(), whose jsonb value dawgs v1.0 compares. Arithmetic over a
+// property, a list literal, a WITH-carried property and a relationship's
+// property decline under both. Every V1 answer here is PostgreSQL's, read from
 // dawgs v1.0.2 over this fixture.
 func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
 	const (
@@ -446,7 +447,7 @@ func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
 		{`MATCH (n:K) WHERE n.x < true RETURN n`, []uint64{4}},
 		{`MATCH (n:K) WHERE n.x < null RETURN n`, []uint64{}},
 		{`WITH 4 AS d MATCH (n:K) WHERE n.x < d RETURN n`, []uint64{1}},
-		{`MATCH (n:K) WHERE coalesce(n.x, 0) < 5 RETURN n`, nil},
+		{`MATCH (n:K) WHERE coalesce(n.x, 0) < 5 RETURN n`, []uint64{1, 6, 7}},
 		{`MATCH (n:K) WHERE n.x + 1 < 5 RETURN n`, nil},
 		{`MATCH (n:K) WHERE n.x < [2] RETURN n`, nil},
 		{`MATCH (n:K) WITH n.x AS x WHERE x < 5 RETURN x`, nil},

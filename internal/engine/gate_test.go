@@ -76,6 +76,7 @@ func gateTestSnapshot(t *testing.T) *snapshot.Snapshot {
 
 func TestTranslateGateOK(t *testing.T) {
 	snap := gateTestSnapshot(t)
+	v1 := graphtest.TestDialect() == dialect.V1
 
 	tests := []struct {
 		name string
@@ -92,11 +93,16 @@ func TestTranslateGateOK(t *testing.T) {
 		// fails MapKinds before the query ever reaches pg's own type
 		// checker.
 		{"unknown kind", `MATCH (n:Missing) RETURN n`, false},
-		// COALESCE(n.a, false) types as boolean; comparing it to the string
-		// literal 'x' is a type mismatch pgsql's own type-checker rejects.
-		{"coalesce type mismatch", `MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`, false},
-		// RETURN * has no pgsql translation -- unsupported projection shape.
-		{"return star", `MATCH (n) RETURN *`, false},
+		// COALESCE(n.a, false) types as boolean under dawgs v0.x; comparing
+		// it to the string literal 'x' is a type mismatch pgsql's own
+		// type-checker rejects. dawgs v1.0 types coalesce() jsonb and
+		// translates it (`coalesce(...)::jsonb = to_jsonb('x'::text)`); the
+		// planner declines it (TestPlanDeclinesV1GateShapes).
+		{"coalesce type mismatch", `MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`, v1},
+		// RETURN * has no pgsql translation under dawgs v0.x -- unsupported
+		// projection shape. dawgs v1.0 projects every bound variable; the
+		// planner declines it.
+		{"return star", `MATCH (n) RETURN *`, v1},
 
 		{"simple predicate", `MATCH (n:User) WHERE n.name = 'x' RETURN n`, true},
 		{"shortest path", `MATCH p=shortestPath((s:User)-[:MemberOf*1..]->(t:Group)) WHERE s<>t RETURN p`, true},
@@ -113,6 +119,28 @@ func TestTranslateGateOK(t *testing.T) {
 				t.Fatalf("translateGateOK(%q) = %v, want %v", tc.text, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestPlanDeclinesV1GateShapes pins the planner's answer for the two
+// TestTranslateGateOK shapes dawgs v1.0 translates and v0.x does not: a
+// boolean coalesce() against a string, and RETURN *. Neither is served under
+// either dialect, so PostgreSQL answers them.
+func TestPlanDeclinesV1GateShapes(t *testing.T) {
+	view := snapshot.NewView(gateTestSnapshot(t))
+	for _, text := range []string{
+		`MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`,
+		`MATCH (n) RETURN *`,
+	} {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", text, err)
+		}
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			if _, ok := interpret.Plan(rq, view, d); ok {
+				t.Errorf("Plan(%q, %v) served, want a decline", text, d)
+			}
+		}
 	}
 }
 

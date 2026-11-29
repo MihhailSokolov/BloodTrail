@@ -639,13 +639,14 @@ func evalExclusiveDisjunction(env *Env, row *Row, exprs []cypher.Expression) (Tr
 // Every other predicate shape negates the ordinary way: evaluate positively,
 // then Tri.Not().
 func evalNegation(env *Env, row *Row, expr cypher.Expression) (Tri, error) {
-	// dawgs rewrites a negated STARTS WITH/ENDS WITH/CONTAINS through
+	// dawgs v0.x rewrites a negated STARTS WITH/ENDS WITH/CONTAINS through
 	// coalesce(..., '') only for a PLAIN property operand
 	// (rewriteNegatedStringPredicateExpression coalesces bare property
 	// lookups and nothing else), and never a regex: `NOT n.v =~ 'a'`,
 	// `NOT toLower(n.v) STARTS WITH 'a'` and `NOT (n.v) STARTS WITH 'a'` stay
-	// plain NOT, NULL over a missing or null value.
-	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil && len(cmp.Partials) == 1 {
+	// plain NOT, NULL over a missing or null value. dawgs v1.0 rewrites
+	// none of them (stringPredicateV1).
+	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil && len(cmp.Partials) == 1 && env.Dialect != dialect.V1 {
 		if partial := cmp.Partials[0]; partial != nil && isPlainPropertyLookup(cmp.Left) {
 			switch partial.Operator {
 			case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
@@ -821,6 +822,13 @@ func evalEquality(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Oper
 	}
 	if _, isList := unwrapParens(rightExpr).(*cypher.ListLiteral); isList && aOk && aVal == nil {
 		return TriNull, nil
+	}
+	if env.Dialect == dialect.V1 {
+		// Two plain properties -- the only property operands that get
+		// this far (equalityShapeServed) -- are `nullif(p -> 'k', 'null')`
+		// each under dawgs v1.0, so a JSON null is NULL, not a value.
+		aVal, aOk = nullifPropertyV1(leftExpr, aVal, aOk)
+		bVal, bOk = nullifPropertyV1(rightExpr, bVal, bOk)
 	}
 	t := PropEq(aVal, aOk, bVal, bOk)
 	if op == cypher.OperatorNotEquals {
@@ -1265,7 +1273,14 @@ func evalStringPredicate(env *Env, row *Row, leftExpr cypher.Expression, op cyph
 	if !known {
 		return TriNull, ErrUnsupported
 	}
-	if likeNeedle(leftExpr, rightExpr) {
+	if env.Dialect == dialect.V1 {
+		t := stringPredicateV1(val, ok, func(s string) bool { return matchString(sop, s, needle) })
+		if negated {
+			t = t.Not()
+		}
+		return t, nil
+	}
+	if likeNeedle(env.Dialect, leftExpr, rightExpr) {
 		re, err := env.compiledLike(likePatternFor(sop, needle))
 		if err != nil {
 			return TriNull, err
@@ -1297,7 +1312,15 @@ func stringOpFor(op cypher.Operator) (StringOp, bool) {
 // cypher_starts_with() or, from dawgs v0.9.2 when it reads no row, a LIKE
 // pattern cypher_like_escape() escapes; both compare text. See plan.go's
 // likeNeedleServed.
-func likeNeedle(subject, needle cypher.Expression) bool {
+//
+// That is dialect.Legacy. dawgs v1.0 escapes every literal needle, whatever
+// the subject (stringPredicateV1), so under dialect.V1 no needle is a LIKE
+// pattern: the evaluator, the planner's pattern check and the string-index
+// anchors all take it literally.
+func likeNeedle(d dialect.Dialect, subject, needle cypher.Expression) bool {
+	if d == dialect.V1 {
+		return false
+	}
 	lit, bare := needle.(*cypher.Literal)
 	if !bare || lit == nil || lit.Null {
 		return false
@@ -1319,6 +1342,20 @@ func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expressi
 	pattern, err := literalStringValue(env, row, rightExpr)
 	if err != nil {
 		return TriNull, err
+	}
+	if env.Dialect == dialect.V1 {
+		// The string type check of stringPredicateV1 guards `~` too; the
+		// pattern itself reaches PostgreSQL as written under both dialects
+		// for every pattern PgRegexCompatible admits.
+		m, compileErr := env.compiledRegex(pattern)
+		if compileErr != nil {
+			m = nil
+		}
+		t := stringPredicateV1(val, ok, m.MatchString)
+		if negated {
+			t = t.Not()
+		}
+		return t, nil
 	}
 	return evalRegexPredicate(env, val, ok, pattern, negated)
 }
@@ -2716,10 +2753,10 @@ func castTextAs(text string, kind coalesceKind) (any, error) {
 // construct a call this function would see, so a non-list, non-absent
 // argument here is ErrUnsupported rather than a silent wrong answer.
 //
-// Both dialects take this path unchanged, so under dialect.V1 two answers
-// decline where v1.0's cypher_size gives one: a JSON null, which v1.0 turns
-// into SQL NULL first (`nullif(p -> 'k', 'null')`), and a string, whose
-// character count it returns. Neither is a wrong answer.
+// That is dialect.Legacy. Under dialect.V1 dawgs lowers size() to
+// cypher_size(), which answers a JSON null (NULL) and a string (its character
+// count) too: cypherSizeV1. The planner admits only a property argument
+// (checkFunction), whose SQL that is.
 func evalSizeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported
@@ -2727,6 +2764,9 @@ func evalSizeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, b
 	val, ok, err := EvalValue(env, row, fi.Arguments[0])
 	if err != nil {
 		return nil, false, err
+	}
+	if env.Dialect == dialect.V1 {
+		return cypherSizeV1(val, ok)
 	}
 	if !ok {
 		// Absent: pg's `->` yields SQL NULL and jsonb_array_length(NULL)

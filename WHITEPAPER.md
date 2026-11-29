@@ -417,10 +417,10 @@ follows.
 
   With a literal on the right, `STARTS WITH`, `ENDS WITH` and `CONTAINS` become SQL's `LIKE` pattern
   match: `n.objectid ENDS WITH '-512'` becomes `… LIKE '%-512'`. In a `LIKE` pattern, `_` stands for
-  any one character and `%` for any run of characters. DAWGS escapes these characters in the literal
-  only when the left side is a plain property; for any other left side, the literal goes in as
-  written. So `coalesce(n.system_tags, '') CONTAINS 'admin_tier_0'`, a form BloodHound's pre-built
-  queries use, also matches `admin-tier-0`.
+  any one character and `%` for any run of characters. DAWGS v0.x escapes these characters in the
+  literal only when the left side is a plain property; for any other left side, the literal goes in
+  as written. So `coalesce(n.system_tags, '') CONTAINS 'admin_tier_0'`, a form BloodHound's
+  pre-built queries use, also matches `admin-tier-0` (not under v1.0, below).
 
   The consequences are real: the number `12345` matches `STARTS WITH '12'`, and the text `"7"`
   satisfies `n.p > 5`. BloodTrail reproduces exactly this behaviour, not the textbook Cypher one, or
@@ -436,6 +436,21 @@ follows.
   fails the query, whatever the stored values; an operand still can (`cypher_size` raises an error
   for a number, so `n.p < size(n.q)` fails on one). A comparison between two plain numbers
   (`id(n) < 5`) is unchanged, and so are `=`, `IN` and `ORDER BY`.
+
+  v1.0 also changes the text operators, `coalesce()`, equality between two properties and
+  `size()`. `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~` read a property or another `jsonb`
+  value only behind a check that it is text (`jsonb_typeof(...) = 'string'`): a number, a boolean,
+  a list, an object, a JSON `null` or an absent value gives unknown, never a match on its text, and
+  `NOT` negates that plainly, so an absent `objectid` no longer satisfies
+  `NOT n.objectid ENDS WITH '-512'`. Every literal on the right has `_`, `%` and `\` escaped,
+  whatever the left side, so `toLower(n.name) STARTS WITH 'a_b'` matches only the text `a_b`.
+  `coalesce()` works on the stored `jsonb` values, with no cast: `coalesce(n.x, 0) = 0` no longer
+  matches the text `"0"`, and `coalesce(n.s, '') CONTAINS 'admin_tier_0'` no longer matches
+  `admin-tier-0`. Two properties compared by `=` or `<>` each become `nullif(..., 'null')`, so a
+  JSON `null` on either side gives unknown where v0.x compared it as a value. `size()` of a
+  property is `cypher_size`, which answers unknown for a JSON `null` and a character count for
+  text, where v0.x fails both. And `n IN []` for a node or relationship variable becomes an
+  expression PostgreSQL cannot type (SQLSTATE `42P18`), where v0.x answered `false`.
 
 **Collation.** Databases sort text according to rules called a **collation**: whether uppercase
 sorts before lowercase, where accented letters go, and so on. The rules depend on the database's
@@ -1138,8 +1153,10 @@ look at the numeric node, and could return a shorter answer than PostgreSQL. So 
 text-based index, the planner asks the view `StringValuesOnly(name)` (or `StringListValuesOnly` for
 list properties): "does every node that carries this property carry it as text?". If not, the index
 is not used, and the per-row evaluation sees every candidate (and declines if it meets a value it
-cannot evaluate the way PostgreSQL would). The first such question for a property after each new
-base scans all nodes once; the answer is then memoized. On an overlay, each view also keeps the same
+cannot evaluate the way PostgreSQL would). Under DAWGS v1.0 these operators match text values only,
+so there the guard declines lookups it need not; it is kept, since skipping an index costs time,
+never correctness. The first such question for a property after each new base scans all nodes once;
+the answer is then memoized. On an overlay, each view also keeps the same
 two flags for the values written since its base was built, and `StringValuesOnly` and
 `StringListValuesOnly` consult both. The regular-expression anchor
 ([§11.5](#115-turning-conditions-into-index-lookups)), which gathers its candidates through
@@ -1953,14 +1970,18 @@ BloodTrail applies the same rules where a value leaves the engine
   DAWGS v0.x did ([Section 19](#19-limitations)).
 - **`size()`** of a property is `cypher_size(...)::int8` in v1.0, so it comes back as a 64-bit
   integer, not v0.x's 32-bit one (`projectionValueKindsAs`). `cypher_size` also answers null for a
-  JSON null and a character count for a text value, where v0.x fails both; BloodTrail declines
-  those, as before.
+  JSON null and a character count for a text value, where v0.x fails both, and BloodTrail serves
+  both (`cypherSizeV1`; a character is a Unicode code point, as in PostgreSQL). A number, a
+  boolean or an object is PostgreSQL's error `22023`, and declines.
 - **`coalesce()`** is `jsonb` in v1.0: absent and JSON-null arguments drop out, and the first one
   left is the answer as stored, with no cast to the literal default's type (`evalCoalesceV1`).
   `RETURN coalesce(n.x, 'none')` is the number 0 for `x = 0`, not v0.x's text `"0"`, and a list
   or object is served as one, where v0.x declines it. The same value is what a condition
-  compares. One answer declines: an integral float default such as `2.0`, which v1.0 returns as
-  the float 2 and BloodTrail cannot tell from the integer 2.
+  compares: `=` is `jsonb` equality, `<` and its siblings are `cypher_compare`, and a text
+  operator reads it behind the text check of [§2.6](#26-cypher-and-how-dawgs-translates-it).
+  Arithmetic over it declines: v1.0 computes it with `cypher_arithmetic` from the runtime values
+  (comparisons table below). One answer declines: an integral float default such as `2.0`, which
+  v1.0 returns as the float 2 and BloodTrail cannot tell from the integer 2.
 
 Under the `legacy` dialect none of this applies, and every number is a float as before.
 
@@ -2004,48 +2025,54 @@ The decline is deliberately broad (even `RETURN n.p` declines), and such propert
 | `n.p = -5`, `n.p = (5)`, `n.p = 5+0` | A text-then-cast route with different null and error behaviour | Declined at plan time |
 | `n.p < 5`, `n.p > 5.0` (DAWGS v0.x) | The property's text is cast to the type DAWGS infers for the other side: `int8` next to an integer literal or `id()`, `float8` next to a float literal, `int4` next to `size()`, `numeric` next to `datetime()`'s accessors | Same cast: the text `"7"` satisfies `n.p > 5`. A value the cast would reject (`"abc"`, `7.5` against an integer literal, a value outside `int4` next to `size()`) makes PostgreSQL fail the query, so BloodTrail declines |
 | `n.p < n.q`, `n.p < 'b'` (DAWGS v0.x) | Raw `jsonb` ordering, or text collation | Declined at plan time |
-| `n.p < 5`, `n.p < n.q`, `n.p < 'b'`, `(n.p) < 5`, `n.p < days` (DAWGS v1.0) | `cypher_compare` on the stored JSON values ([§2.6](#26-cypher-and-how-dawgs-translates-it)): numbers by value, text byte by byte, `false` before `true`, lists element by element; unknown across types, for a JSON `null`, an object or an absent value | The function, transcribed (`cypherCompare`): the text `"7"` does not satisfy `n.p > 5`, and no stored type makes the comparison decline; a number stored in a spelling the replica cannot spell back still declines, as in any read (above). Served when every side is a node's property, a text, boolean or `null` literal, or a number expression (`5`, `id(n)`, `size(n.l)`, a numeric `WITH` alias, arithmetic over those); a relationship's property, `coalesce()`, arithmetic over a property, a list literal or a property carried through `WITH` declines |
-| `n.p STARTS WITH 'x'`, `ENDS WITH`, `CONTAINS` (a plain property) | `LIKE` over the property's text, with `_`, `%` and `\` in the literal escaped, so the literal matches only itself; under `NOT`, DAWGS rewrites `n.p` as `coalesce(n.p, '')` | Text values are matched literally; absent → unknown; under `NOT`, an absent value is treated as empty text; **any non-text value declines** (BloodTrail does not imitate PostgreSQL's text rendering for these operators) |
-| The same operators on any other text value, with a literal: `toLower(n.name) STARTS WITH 'a_b'`, `coalesce(n.tags, '') CONTAINS 'admin_tier_0'` | `LIKE` with the literal unescaped: `_` matches any one character, `%` any run of characters, `\` escapes the next character; no rewrite under `NOT` | The same `LIKE` matching (the pattern is compiled once per query into an equivalent regular expression); a pattern PostgreSQL rejects (one ending in a lone backslash) declines; under `NOT`, an absent value stays unknown; non-text values decline |
-| `=~` | A regular expression over the property's text; no rewrite under `NOT` | Text values are matched; absent → unknown, under `NOT` too; non-text values decline |
+| `n.p < 5`, `n.p < n.q`, `n.p < 'b'`, `(n.p) < 5`, `n.p < days` (DAWGS v1.0) | `cypher_compare` on the stored JSON values ([§2.6](#26-cypher-and-how-dawgs-translates-it)): numbers by value, text byte by byte, `false` before `true`, lists element by element; unknown across types, for a JSON `null`, an object or an absent value | The function, transcribed (`cypherCompare`): the text `"7"` does not satisfy `n.p > 5`, and no stored type makes the comparison decline; a number stored in a spelling the replica cannot spell back still declines, as in any read (above). Served when every side is a node's property, a `coalesce()` over node properties and literals (`evalCoalesceV1` gives the value the function compares), a text, boolean or `null` literal, or a number expression (`5`, `id(n)`, `size(n.l)`, a numeric `WITH` alias, arithmetic over those); a relationship's property, arithmetic over a property, a list literal or a property carried through `WITH` declines |
+| `n.p STARTS WITH 'x'`, `ENDS WITH`, `CONTAINS` (a plain property, DAWGS v0.x) | `LIKE` over the property's text, with `_`, `%` and `\` in the literal escaped, so the literal matches only itself; under `NOT`, DAWGS rewrites `n.p` as `coalesce(n.p, '')` | Text values are matched literally; absent → unknown; under `NOT`, an absent value is treated as empty text; **any non-text value declines** (BloodTrail does not imitate PostgreSQL's text rendering for these operators) |
+| The same operators on any other text value, with a literal (DAWGS v0.x): `toLower(n.name) STARTS WITH 'a_b'`, `coalesce(n.tags, '') CONTAINS 'admin_tier_0'` | `LIKE` with the literal unescaped: `_` matches any one character, `%` any run of characters, `\` escapes the next character; no rewrite under `NOT` | The same `LIKE` matching (the pattern is compiled once per query into an equivalent regular expression); a pattern PostgreSQL rejects (one ending in a lone backslash) declines; under `NOT`, an absent value stays unknown; non-text values decline |
+| `=~` (DAWGS v0.x) | A regular expression over the property's text; no rewrite under `NOT` | Text values are matched; absent → unknown, under `NOT` too; non-text values decline |
+| `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` (DAWGS v1.0) | Every literal is escaped, whatever the left side; a property, a `coalesce()` or another `jsonb` value is read only behind a text check, so a non-text value, a JSON `null` or an absent value gives unknown; `NOT` negates the result plainly | The same (`stringPredicateV1`): text values are matched literally, everything else is unknown, and no value declines for its type; a pattern ending in a lone backslash is served (it is escaped) |
 | `n.p IN ['a', 'b']` | The property's text is compared | Same for text, number and boolean values: the number `12345` matches `'12345'`. A stored list or object equals no element (PostgreSQL's text for it starts with `[` or `{`); if an element itself starts with `[` or `{`, the query declines |
 | `n.p IN [1, 2]` | The property's text is cast to the list's number type, a 64-bit integer for an integer list: the text `'1'` matches 1, while `'1.0'`, `1.5`, `true` or a list is an error | The same cast: the text `'1'` matches 1, and every value the cast rejects declines. A number stored as `1.0` declines as well (above) |
 | `'x' IN n.list` | Every list element is converted to text and cast to the literal's type first (`jsonb_to_text_array`) | Same, element by element; one element that cannot be cast declines, and the left side must be a text or number literal |
-| `coalesce(n.a, 'default') ...` | Each property's text, cast to the type of the literal default | Same; arguments must be properties or literals of one type, and a failed cast declines |
-| `coalesce(n.a, n.b) = 1` (no literal argument) | The call takes the type of what it is compared with: the chosen property's text is cast to the literal's type | Same cast, and a value the cast rejects declines. Inside `IN`, compared with anything but a literal or a text value, or under `IS NULL`, the call declines |
+| `coalesce(n.a, 'default') ...` (DAWGS v0.x) | Each property's text, cast to the type of the literal default | Same; arguments must be properties or literals of one type, and a failed cast declines |
+| `coalesce(n.a, n.b) = 1` (no literal argument, DAWGS v0.x) | The call takes the type of what it is compared with: the chosen property's text is cast to the literal's type | Same cast, and a value the cast rejects declines. Inside `IN`, compared with anything but a literal or a text value, or under `IS NULL`, the call declines |
+| `coalesce(...) = ...`, `coalesce(...) < ...` (DAWGS v1.0) | `jsonb`: the first argument that is neither absent nor a JSON `null`, as stored; `=` is `jsonb` equality and `<` is `cypher_compare`. Arithmetic over it is `cypher_arithmetic`, computed from the runtime values: two integers divide as integers and overflow with an error, a text partner concatenates under `+` and fails otherwise, and the result takes no sign and no `IN` list | `=` and `<` the same (`evalCoalesceV1`). Arithmetic over it declines (`coalesceArithmeticV1`): the evaluator types each step when the query is planned, as v0.x does, which gave `coalesce(n.x, 0.5) / 2` as 1.5 over a stored 3 where PostgreSQL answers 1 |
+| `n.p = n.q`, `n.p <> n.q` (two plain properties) | v0.x: `jsonb` equality, in which a JSON `null` equals a JSON `null`; v1.0: `nullif(..., 'null')` of each side, so a JSON `null` on either side gives unknown | Same, per dialect (`nullifPropertyV1`); the hash join over such a condition skips a JSON `null` under v1.0 too |
 | Two node variables, `a = b` | Identity | Identity (not property-map equality, which would equate distinct nodes with identical properties). A node or relationship variable is compared only with another of its own kind or with `null`; anything else declines (below) |
 
 Between two expressions that are not plain properties, `=` and `<>` are served only when PostgreSQL
 gives both sides the same kind of SQL value: text with text (`toLower(n.name) = 'admin'`), a number
 with a number (`size(n.spn) = 2`), a boolean with a boolean. PostgreSQL either rejects a mixed pair
 or converts one side, so `id(n) = 'a'` or `toLower(n.name) = 1` declines. A plain property is served
-against a literal, another plain property (compared as `jsonb` values) or a text concatenation, and
-against nothing else: `n.p = id(n)` or `n.p = toLower(m.q)` declines. A node or relationship
-variable is a value of its own kind in DAWGS's SQL (a composite row), comparable only with another
-of the same kind or with `null`: `n <> 5` has no operator in PostgreSQL, and `n <> 'a'` makes it
-read the text as a composite, which it refuses.
+against a literal, another plain property (compared as `jsonb` values; under DAWGS v1.0 a JSON
+`null` on either side gives unknown) or a text concatenation, and against nothing else:
+`n.p = id(n)` or `n.p = toLower(m.q)` declines. A node or relationship variable is a value of its
+own kind in DAWGS's SQL (a composite row), comparable only with another of the same kind or with
+`null`: `n <> 5` has no operator in PostgreSQL, and `n <> 'a'` makes it read the text as a
+composite, which it refuses.
 
 **Regular expressions.** PostgreSQL's `.` matches a newline; Go's does not by default, so patterns
-are compiled with the `(?s)` flag. DAWGS doubles every backslash in a pattern applied to a property,
-and PostgreSQL's inline-flag syntax differs from Go's, so a pattern containing any backslash, or any
-inline flag group other than a leading `(?i)` or a plain non-capturing group `(?:`, is declined at
-plan time (`PgRegexCompatible`). So are the constructs the two dialects read differently: POSIX
-bracket constructs (`[[:alpha:]]` follows the database's locale in PostgreSQL, where it matches
-`é`, and is ASCII in Go; `[[.a.]]` and `[[=a=]]` do not exist in Go); a repetition bound PostgreSQL
-rejects or reads differently (above 255, unclosed as in `a{1`, or zero-padded as in `a{01}`, a
-bound in PostgreSQL and literal text in Go); a quantifier directly after `^` or `$` (`^*a`, which
-Go accepts and PostgreSQL rejects); and, under `(?i)`, any non-ASCII text in the pattern, because
-PostgreSQL matches a character only against the pattern character's own upper and lower case,
-while Go uses Unicode's whole case-folding set (σ also matches ς). For an ASCII pattern under
-`(?i)` the one remaining difference is in two subject characters, the Kelvin sign and the long s,
-which Go folds onto `k` and `s` and PostgreSQL does not; the matcher replaces them in the subject
-before matching (`pgFoldSubject`), so it answers as PostgreSQL does. Go's regular-expression engine
-(RE2) also rejects some PostgreSQL constructs outright; such patterns fail to compile and are
-declined. The subject must have a text type in PostgreSQL:
-over arithmetic, or a function that returns a number or a list (`(n.v + 1) =~ 'a'`, `id(n) =~ '1'`),
-PostgreSQL raises an error, so the planner declines such a query. A plain property always has a text
-type there, and a stored number or list is matched against its JSON text; BloodTrail does not
-imitate that text, so it declines when it meets such a value.
+are compiled with the `(?s)` flag. DAWGS v0.x doubles every backslash in a pattern applied to a
+property (v1.0 passes the pattern as written), and PostgreSQL's inline-flag syntax differs from
+Go's, so a pattern containing any backslash, or any inline flag group other than a leading `(?i)` or
+a plain non-capturing group `(?:`, is declined at plan time (`PgRegexCompatible`). So are the
+constructs the two dialects read differently: POSIX bracket constructs (`[[:alpha:]]` follows the
+database's locale in PostgreSQL, where it matches `é`, and is ASCII in Go; `[[.a.]]` and `[[=a=]]`
+do not exist in Go); a repetition bound PostgreSQL rejects or reads differently (above 255, unclosed
+as in `a{1`, or zero-padded as in `a{01}`, a bound in PostgreSQL and literal text in Go); a
+quantifier directly after `^` or `$` (`^*a`, which Go accepts and PostgreSQL rejects); and, under
+`(?i)`, any non-ASCII text in the pattern, because PostgreSQL matches a character only against the
+pattern character's own upper and lower case, while Go uses Unicode's whole case-folding set (σ also
+matches ς). For an ASCII pattern under `(?i)` the one remaining difference is in two subject
+characters, the Kelvin sign and the long s, which Go folds onto `k` and `s` and PostgreSQL does not;
+the matcher replaces them in the subject before matching (`pgFoldSubject`), so it answers as
+PostgreSQL does. Go's regular-expression engine (RE2) also rejects some PostgreSQL constructs
+outright; such patterns fail to compile and are declined. The subject must have a text type in
+PostgreSQL: over arithmetic, or a function that returns a number or a list (`(n.v + 1) =~ 'a'`,
+`id(n) =~ '1'`), PostgreSQL raises an error, so the planner declines such a query. A plain property
+always has a text type there, and a stored number or list is matched against its JSON text;
+BloodTrail does not imitate that text, so it declines when it meets such a value. Under DAWGS v1.0
+such a value makes the match unknown instead (the text check of
+[§2.6](#26-cypher-and-how-dawgs-translates-it)), which BloodTrail serves.
 
 **Logic and nulls.** Conditions use SQL's three-valued logic: FALSE dominates AND, TRUE dominates
 OR, `NOT unknown` is unknown, and a comparison with a `null` literal on either side is unknown
@@ -2101,7 +2128,7 @@ be reproduced exactly:
 | `x IS NULL`/`IS NOT NULL` where `x` is not a plain property | DAWGS drops the test (every row passes) |
 | `XOR` | DAWGS writes it as `!=` |
 | `STARTS WITH`, `ENDS WITH`, `CONTAINS` or `=~` on an expression whose SQL type is not text: arithmetic, `id()`, `size()`, `labels()`, `split()` (`(n.v + 1) STARTS WITH 'a'`) | PostgreSQL has no such operator for numbers or arrays |
-| A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
+| A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash (DAWGS v0.x; v1.0 escapes every literal) | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
 | A `null` or boolean `WITH` constant | PostgreSQL types the column by the literal; nulls and boolean comparisons would differ |
 | A `WITH` that carries only constants after a `MATCH` (`MATCH (n) WITH 60 AS d RETURN d`) | DAWGS computes it once, not once per matched row |
 | An undirected relationship after the first step of a pattern, or between a node and itself (`(a)-->(b)--(c)`, `(a)--(a)`) | DAWGS v0.x does not exclude the node the pattern arrived from; v1.0 matches both with its first-step rule, but BloodTrail declines them under both versions |
@@ -2279,7 +2306,9 @@ planner tries to turn it into a candidate set:
   operators against the text of *any* value, which the string index does not hold. On a property in
   parentheses, `(n.p) STARTS WITH 'a_b'`, DAWGS passes the literal into `LIKE` unescaped, as for
   `COALESCE` below, so the lookup uses the same stretch of plain text every match must carry (or no
-  lookup at all), never the literal itself: `aXb2` matches that pattern too.
+  lookup at all), never the literal itself: `aXb2` matches that pattern too. Under DAWGS v1.0 the
+  literal is escaped for every left side, so the lookup uses the literal itself
+  (`likeNeedle`).
 - **`COALESCE`.** BloodHound often writes `COALESCE(n.system_tags, '') CONTAINS 'admin_tier_0'` (26
   of the 183 pre-built entries in BloodHound v9.6.0 use `COALESCE`, 19 of them in this
   `COALESCE(x, '') CONTAINS` form), meaning "treat a missing property as empty text". Such a
@@ -2290,6 +2319,8 @@ planner tries to turn it into a candidate set:
   stretch of plain text that every match must contain: the longest one for `CONTAINS` (`admin`), the
   leading one for `STARTS WITH`, the trailing one for `ENDS WITH`. That gives a superset, and the
   per-row `LIKE` test then decides exactly. A pattern with no such stretch gets no index lookup.
+  Under DAWGS v1.0 the literal is escaped here too, so the default is tested against, and the index
+  searched for, the literal itself.
 - **Values.** `n.p = <literal>`, `'x' IN n.list` (text literal, and only if the property holds lists
   of text), and OR-combinations of those use the value index, but only if the result is at least
   four times smaller than the alternative. A code comment records that an unselective
@@ -2631,6 +2662,8 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `integerArithmetic`, `float8Arithmetic`).
 [`cypher_compare.go`](internal/engine/interpret/cypher_compare.go): DAWGS v1.0's ordered
 comparisons (`cypherCompare`, `typedOrderingServed`).
+[`text_v1.go`](internal/engine/interpret/text_v1.go): DAWGS v1.0's text operators, equality between
+two properties and `size()` (`stringPredicateV1`, `nullifPropertyV1`, `cypherSizeV1`).
 [`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
 `predicatesAdmit`, `chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`,
@@ -4147,6 +4180,10 @@ in the [README](README.md).
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
   serves the query it answers instead, with the number as a float, as DAWGS v0.x returned it
   ([§11.2](#112-matching-dawgss-semantics)).
+- **An empty list under DAWGS v1.0.** v1.0 writes `n IN []` for a node variable as an expression
+  PostgreSQL cannot type, so the query fails (SQLSTATE `42P18`). BloodTrail answers it as DAWGS
+  v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
+  since PostgreSQL gives none. The same test on a relationship variable is declined.
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a second connection
   from BloodHound's pool while the caller's read transaction holds one
@@ -4255,7 +4292,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
 | [`internal/engine/traverse/`](internal/engine/traverse) | The shortest-path engine |
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
-| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names (`names_v1.go`), regex support (`regexfast.go`) |
+| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), regex support (`regexfast.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
 | `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |

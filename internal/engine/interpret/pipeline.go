@@ -103,6 +103,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -1876,7 +1877,9 @@ func evalNegationWithMembership(env *Env, row *Row, expr cypher.Expression, memb
 		if t, matched := tryMembershipComparison(env, row, cmp, membership); matched {
 			return t.Not(), nil
 		}
-		if len(cmp.Partials) == 1 {
+		// dawgs v1.0 negates every string predicate plainly
+		// (stringPredicateV1), so under dialect.V1 none of them is special.
+		if len(cmp.Partials) == 1 && env.Dialect != dialect.V1 {
 			if partial := cmp.Partials[0]; partial != nil {
 				switch partial.Operator {
 				case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:

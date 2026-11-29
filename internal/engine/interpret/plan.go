@@ -2182,7 +2182,7 @@ func (pb *partBuilder) extractRegexAnchor(sym string, conjunct cypher.Expression
 		// signature; its default-value test is written for the string
 		// operators and cannot decide a regex. The real check is below, once
 		// the pattern is compiled, and `coalesced` is what forces it.
-		name, pattern, ok = coalescePropOpLiteral(left, right, sym, snapshot.StringEquals)
+		name, pattern, ok = coalescePropOpLiteral(pb.dialect, left, right, sym, snapshot.StringEquals)
 		coalesced = ok
 	}
 	if !ok {
@@ -2288,7 +2288,7 @@ func (pb *partBuilder) extractStringAnchor(sym string, conjunct cypher.Expressio
 	name, operand, ok := propOpLiteral(left, right, sym)
 	coalesced := false
 	if !ok {
-		name, operand, ok = coalescePropOpLiteral(left, right, sym, match)
+		name, operand, ok = coalescePropOpLiteral(pb.dialect, left, right, sym, match)
 		coalesced = ok
 	}
 	if !ok {
@@ -2300,11 +2300,12 @@ func (pb *partBuilder) extractStringAnchor(sym string, conjunct cypher.Expressio
 		}
 	}
 	// A parenthesised property, `(sym.prop) STARTS WITH 'a_b'`, is not a
-	// plain property to dawgs, so the needle reaches LIKE unescaped
+	// plain property to dawgs v0.x, so the needle reaches LIKE unescaped
 	// (likeNeedle): _ and % are wildcards, and narrowing on the needle
 	// itself would miss `aXb2`. Narrow on a literal run every match carries
-	// instead, as likeCoalesceAnchor does.
-	if !coalesced && match != snapshot.StringEquals && likeNeedle(left, right) {
+	// instead, as likeCoalesceAnchor does. dawgs v1.0 escapes the needle,
+	// so under dialect.V1 the needle itself is what every match carries.
+	if !coalesced && match != snapshot.StringEquals && likeNeedle(pb.dialect, left, right) {
 		lp, parsed := likeNeedlePattern(match, operand)
 		if !parsed {
 			return
@@ -2726,7 +2727,7 @@ func literalValue(expr cypher.Expression) (any, bool) {
 // a superset of the matches -- which is the contract every candidate source
 // here owes. If the default DID satisfy it, absent nodes would match and the
 // population would be SHORT, which is a wrong answer rather than a slow one.
-func coalescePropOpLiteral(propSide, litSide cypher.Expression, sym string, match snapshot.StringMatch) (name, operand string, ok bool) {
+func coalescePropOpLiteral(d dialect.Dialect, propSide, litSide cypher.Expression, sym string, match snapshot.StringMatch) (name, operand string, ok bool) {
 	fi, isFunc := unwrapParens(propSide).(*cypher.FunctionInvocation)
 	if !isFunc || fi == nil || strings.ToLower(fi.Name) != "coalesce" || len(fi.Arguments) != 2 {
 		return "", "", false
@@ -2756,7 +2757,7 @@ func coalescePropOpLiteral(propSide, litSide cypher.Expression, sym string, matc
 	if err != nil {
 		return "", "", false
 	}
-	if match != snapshot.StringEquals && likeNeedle(propSide, litSide) {
+	if match != snapshot.StringEquals && likeNeedle(d, propSide, litSide) {
 		return likeCoalesceAnchor(pl.Symbol, defLit, match, decoded)
 	}
 	if !coalesceDefaultRejects(defLit, match, decoded) {
@@ -3431,7 +3432,7 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 			// with an escaped LIKE when the needle reads no row), which
 			// needs a text subject:
 			// `(n.v + 1) STARTS WITH 'a'` is `bigint ~~ unknown`.
-			if !pb.textOperand(left) || !likeNeedleServed(partial.Operator, left, partial.Right) {
+			if !pb.textOperand(left) || !likeNeedleServed(pb.dialect, partial.Operator, left, partial.Right) {
 				return false
 			}
 		default:
@@ -3954,9 +3955,10 @@ func (pb *partBuilder) textOperand(expr cypher.Expression) bool {
 // dawgs puts into a LIKE pattern unescaped (eval.go's likeNeedle) makes a
 // pattern PostgreSQL accepts: one ending in an unpaired backslash -- `ENDS
 // WITH 'a\\'` against toLower() is `like '%a\'` -- is an error there. The
-// evaluator matches every other such pattern the way LIKE does.
-func likeNeedleServed(op cypher.Operator, subject, needle cypher.Expression) bool {
-	if !likeNeedle(subject, needle) {
+// evaluator matches every other such pattern the way LIKE does. Under
+// dialect.V1 no needle is unescaped, so every one is served.
+func likeNeedleServed(d dialect.Dialect, op cypher.Operator, subject, needle cypher.Expression) bool {
+	if !likeNeedle(d, subject, needle) {
 		return true
 	}
 	sop, known := stringOpFor(op)
@@ -4650,6 +4652,12 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 //     arithmetic).
 func (pb *partBuilder) checkArithmetic(ae *cypher.ArithmeticExpression) bool {
 	if ae == nil || !pb.checkExpr(ae.Left, false) {
+		return false
+	}
+	// dawgs v1.0 computes arithmetic over a coalesce() with
+	// cypher_arithmetic, from the runtime values; the evaluator does not
+	// reproduce it (coalesceArithmeticV1).
+	if pb.dialect == dialect.V1 && coalesceArithmeticV1(ae) {
 		return false
 	}
 	// Each numeric step is computed at the type PostgreSQL resolves it to

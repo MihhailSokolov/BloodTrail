@@ -56,8 +56,9 @@ import (
 // a stored JSON null reaches the function as SQL NULL, like a missing
 // property; any other operand becomes to_jsonb(...) of its SQL value. The
 // planner serves the route only where every operand is one this package
-// reproduces exactly (relationalComparisonSafe): a node property, a string,
-// boolean or null literal, or a statically numeric expression.
+// reproduces exactly (relationalComparisonSafe): a node property, a
+// coalesce() over node properties and literals, a string, boolean or null
+// literal, or a statically numeric expression.
 //
 // The function is never an error, only NULL, and PostgreSQL runs it after
 // cheaper quals (plpgsql, cost 100), so a row it rejects may still meet a
@@ -182,11 +183,27 @@ func cypherCompareJSON(a, b any) (int, bool, error) {
 // typedOrderingOperand reports whether expr makes dawgs v1.0 lower an ordered
 // comparison it is an operand of to cypher_compare, among the operands the
 // planner serves: a variable's property, parentheses aside -- `n.x` and
-// `(n.x)` alike, which dawgs v0.x told apart (parenthesisedPropertyLookup).
-// The planner has checked every operand first (checkPropertyLookup), which
-// refuses any property but a node's: a relationship's stays in PostgreSQL.
+// `(n.x)` alike, which dawgs v0.x told apart (parenthesisedPropertyLookup) --
+// or a coalesce() call, which dawgs v1.0 types jsonb:
+//
+//	cypher_compare(coalesce(nullif(nullif(p -> 'x', 'null'), 'null'),
+//	                        nullif(to_jsonb(0::int8), 'null')), to_jsonb(5::int8)) < 0
+//
+// whose value evalCoalesceV1 reproduces (an integral float literal it does
+// not, and declines). The planner has checked every operand first
+// (checkPropertyLookup, coalesceCastKind), which refuses any property but a
+// node's: a relationship's stays in PostgreSQL.
 func typedOrderingOperand(expr cypher.Expression) bool {
-	return isPlainPropertyLookup(unwrapParens(expr))
+	expr = unwrapParens(expr)
+	if isPlainPropertyLookup(expr) {
+		return true
+	}
+	fi, ok := expr.(*cypher.FunctionInvocation)
+	if !ok || fi == nil || !strings.EqualFold(fi.Name, cypher.CoalesceFunction) {
+		return false
+	}
+	_, ok = coalesceCastKind(fi)
+	return ok
 }
 
 // typedOrderingLiteral reports whether expr, parentheses aside, is a string,
@@ -232,10 +249,11 @@ func evalTypedOrder(a any, aOk bool, op cypher.Operator, b any, bOk bool) (Tri, 
 // `to_jsonb(s0.i0::int8)` where v0.x left it untyped -- or a string, boolean
 // or null literal (typedOrderingLiteral).
 //
-// Everything else declines: a coalesce() or arithmetic over a property, a
-// WITH-carried property and a list literal are jsonb values too, but the
-// evaluator does not produce the jsonb value dawgs v1.0 compares for them
-// (coalesce, cypher_arithmetic, a typed SQL array).
+// A coalesce() is a typed operand like a property (typedOrderingOperand).
+// Everything else declines: arithmetic over a property, a WITH-carried
+// property and a list literal are jsonb values too, but the evaluator does
+// not produce the jsonb value dawgs v1.0 compares for them
+// (cypher_arithmetic, a typed SQL array).
 func typedOrderingServed(left, right cypher.Expression, leftNumeric, rightNumeric bool) bool {
 	if leftNumeric && rightNumeric {
 		return true

@@ -558,6 +558,11 @@ func propertyLookupSymbol(expr cypher.Expression) (string, bool) {
 // it does need the skip to test presence, NOT nil-ness: skipping nil would
 // drop rows the WHERE that follows would have kept.
 //
+// That is dialect.Legacy. dawgs v1.0 compares `nullif(p -> 'k', 'null')` of
+// each side (evalEquality, nullifPropertyV1), so under dialect.V1 a JSON null
+// is NULL too and is skipped like an absent key: the WHERE would drop every
+// pair it joins.
+//
 // distinctEdges drops a pair whose rows used one edge within one EdgeScope,
 // as cartesianJoin does. A dropped pair is charged one unit, like an emitted
 // one: cartesianJoin pays for every pair up front (spendProduct), but here the
@@ -571,6 +576,9 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 		v, present, err := EvalValue(env, r, rightExpr)
 		if err != nil {
 			return nil, err
+		}
+		if env.Dialect == dialect.V1 {
+			v, present = nullifPropertyV1(rightExpr, v, present)
 		}
 		if !present {
 			continue
@@ -590,6 +598,9 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 		}
 		if err := meter.spend(1); err != nil {
 			return nil, err
+		}
+		if env.Dialect == dialect.V1 {
+			v, present = nullifPropertyV1(leftExpr, v, present)
 		}
 		if !present {
 			continue
