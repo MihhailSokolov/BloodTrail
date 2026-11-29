@@ -133,19 +133,20 @@ func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, claus
 // boundSuffixFails reports whether dawgs' expansion-suffix lowering fails on
 // the variable-length step at element i, whose root and terminal are both
 // already bound (by an earlier pattern, clause or WITH, the root by the
-// pattern's previous step, and the terminal also by being that root). The lowering joins the bound terminal to the
-// earlier frame from inside the recursive CTE, which cannot see it:
-// "missing FROM-clause entry" (42P01), raised while PostgreSQL analyses the
-// statement, whatever the data. It applies where dawgs counts a fixed suffix
-// (expansionSuffixPushdownLength: the directed steps without a range that
-// follow; an exact range or an undirected step ends it). dawgs v0.x applies
-// it to every such suffix. dawgs v1.0 skips the supplemental filter that
-// fails for a suffix of three or more steps whose path, relationships or
-// nodes the query part uses elsewhere ("observed", suffixBindingsObserved),
-// and answers those. With a fresh root, either release starts the expansion
-// from the bound terminal instead and answers (an OPTIONAL MATCH is never
-// lowered); so does dawgs with a root carried through WITH and a terminal
-// bound in the same query part, which this still declines (an over-decline).
+// pattern's previous step, and the terminal also by being that root). The
+// lowering joins the bound terminal to the earlier frame from inside the
+// recursive CTE, which cannot see it: "missing FROM-clause entry" (42P01),
+// raised while PostgreSQL analyses the statement, whatever the data. It applies
+// where dawgs counts a fixed suffix (expansionSuffixPushdownLength: the
+// directed steps without a range that follow; a step with any range, or an
+// undirected one, ends it). dawgs v0.x applies it to every such suffix. dawgs
+// v1.0 skips the supplemental filter that fails for a suffix of three or more
+// steps whose path, relationships or nodes the query part uses elsewhere
+// ("observed", suffixBindingsObserved), and answers those. With a fresh root,
+// either release starts the expansion from the bound terminal instead and
+// answers (an OPTIONAL MATCH is never lowered); so does dawgs with a root
+// carried through WITH and a terminal bound in the same query part, which this
+// still declines (an over-decline).
 func boundSuffixFails(part *cypher.PatternPart, i int, refs map[string]bool, d dialect.Dialect) bool {
 	elements := part.PatternElements
 	length := 0

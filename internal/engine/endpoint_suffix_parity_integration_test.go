@@ -458,3 +458,93 @@ func TestTryCypherBoundRootSuffixIsDeclined(t *testing.T) {
 		})
 	}
 }
+
+// TestTryCypherBoundRootThreeStepSuffixFollowsTheDialect: the root-as-terminal
+// bound suffix of TestTryCypherBoundRootSuffixIsDeclined, with a suffix of
+// three fixed steps the query uses (the path, the last node, a WHERE on the
+// first). dawgs v1.0 lowers that suffix without the failing join (keeping
+// `root_id = next_id`) and answers; dawgs v0.x still fails it (42P01).
+//
+//	a -RtR-> b -RtR-> x -RtR-> b       (b back to itself in two hops)
+//	b -RtS-> c -RtS-> d -RtS-> e,  b -RtS-> c2 -RtS-> d
+//
+// Rows reach the closing expansion here, and the executor declines it there
+// under both dialects (b repeats: not a strict linear chain), so under V1 the
+// engine is held to never being wrong. Over an edge kind the kind table
+// registers and no edge carries (RtQuiet), it answers without walking, under
+// V1 with PostgreSQL's answer. Under Legacy every form declines.
+func TestTryCypherBoundRootThreeStepSuffixFollowsTheDialect(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	ids := map[string]graph.ID{}
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for _, n := range []struct {
+			name string
+			v    any
+		}{{"a", 0}, {"b", 2}, {"x", 0}, {"c", 1}, {"c2", 3}, {"d", 0}, {"e", 0}} {
+			created, err := tx.CreateNode(graph.NewProperties().Set("name", n.name).Set("v", n.v))
+			if err != nil {
+				return err
+			}
+			ids[n.name] = created.ID
+		}
+		for _, e := range []pathParityEdge{
+			{"a", "b", "RtR"}, {"b", "x", "RtR"}, {"x", "b", "RtR"},
+			{"b", "c", "RtS"}, {"c", "d", "RtS"}, {"d", "e", "RtS"}, {"b", "c2", "RtS"}, {"c2", "d", "RtS"},
+			{"a", "e", "RtQuiet"},
+		} {
+			if _, err := tx.CreateRelationshipByIDs(ids[e.from], ids[e.to], graph.StringKind(e.kind), graph.NewProperties()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	if err := pgDriver.DeleteRelationshipsByKinds(ctx, graph.Kinds{graph.StringKind("RtQuiet")}); err != nil {
+		t.Fatalf("delete RtQuiet edges: %v", err)
+	}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+	names := map[graph.ID]string{}
+	for name, id := range ids {
+		names[id] = name
+	}
+	g := &pathParityGraph{pg: pgDriver, eng: eng, ids: ids, names: names}
+	v1 := graphtest.TestDialect() == dialect.V1
+
+	const suffix = `(b)-[:RtR*1..2]->(b)-[:RtS]->(c)-[:RtS]->(d)-[:RtS]->(e)`
+	for _, tc := range []struct {
+		query   string
+		reached bool
+	}{
+		{`MATCH p = (a)-[:RtR]->` + suffix + ` RETURN p`, true},
+		{`MATCH (a)-[:RtR]->` + suffix + ` RETURN e`, true},
+		{`MATCH (a)-[:RtR]->` + suffix + ` WHERE c.v = 1 RETURN a`, true},
+		{`MATCH p = (a)-[:RtQuiet]->` + suffix + ` RETURN p`, false},
+		{`MATCH (a)-[:RtQuiet]->` + suffix + ` RETURN e`, false},
+		{`MATCH (a)-[:RtQuiet]->` + suffix + ` WHERE c.v = 1 RETURN a`, false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			switch {
+			case !v1:
+				g.assertAlwaysDeclines(t, tc.query)
+				if _, err := g.oracleRows(t, tc.query); sqlstateClass(err) != "42" {
+					t.Errorf("PostgreSQL returned error %v, want a class 42 SQLSTATE", err)
+				}
+			case tc.reached:
+				if rows, err := g.oracleRows(t, tc.query); err != nil || len(rows) == 0 {
+					t.Fatalf("PostgreSQL returned %v, error %v; the fixture must reach the suffix", rows, err)
+				}
+				g.assertNeverWrong(t, tc.query)
+			default:
+				g.assertServesOracle(t, tc.query)
+			}
+		})
+	}
+}
