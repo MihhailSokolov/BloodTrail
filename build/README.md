@@ -136,7 +136,14 @@ run against that same fixture, still installed, before rollback:
    before the OpenGraph phase, plus the 13 that `graph.json` adds, but that is a
    cross-check, not a measurement on stock PostgreSQL. It is specific to v9.6.0's ingest
    and analysis and must be re-derived when the BloodHound version the e2e validates
-   changes. Every answer must carry its `cypher engine served` or `path engine served`
+   changes. Where dawgs v0.x and v1.0 answer differently, the expectation follows the
+   release under test: `e2e.sh` resolves the release's dawgs version with
+   `build-image.sh <tag> --dawgs-only` and passes it as `DAWGS_VERSION`, and
+   `build/e2e-dialect.sh` maps it to `legacy` (v0.x) or `v1` (v1.0), failing on a version
+   it does not list. The one such query is `allShortestPaths` with only the end constrained:
+   v0.x keeps the overall shortest paths (GHX_USER_3's two edges), v1.0 answers every
+   reachable user's own shortest path per pair. Every answer must carry its
+   `cypher engine served` or `path engine served`
    marker, and the phase must log no `snapshot rebuilt` and no `fallback entered`.
    `CHECK_SERVED=0` runs the same expectations against a BloodHound on the PostgreSQL
    driver.

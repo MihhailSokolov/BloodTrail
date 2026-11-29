@@ -365,6 +365,26 @@ run_suites "$ALL_TAGS" FAKE_RESOLVED_v9_6_0=v0.8.0 FAKE_RESOLVED_v9_7_0=v0.8.0 F
 expect "it fails" test "$CODE" -ne 0
 expect "go.mod and go.sum are restored all the same" logged "^git checkout -- go.mod go.sum$"
 
+echo "e2e-dialect.sh, the dawgs dialect the end-to-end expectations follow"
+# shellcheck source=build/e2e-dialect.sh
+. "$HERE/e2e-dialect.sh"
+# The dawgs version each supported release resolves (build-image.sh --dawgs-only).
+for pair in v9.6.0:v0.8.0 v9.7.1:v0.8.1 v9.8.0:v0.9.0 v9.9.0:v0.9.3; do
+  expect "${pair%%:*} (dawgs ${pair##*:}) expects the v0.x answers" test "$(dawgs_dialect "${pair##*:}")" = "legacy"
+done
+for pair in v9.10.0:v1.0.0 v9.10.1:v1.0.2; do
+  expect "${pair%%:*} (dawgs ${pair##*:}) expects the v1.0 answers" test "$(dawgs_dialect "${pair##*:}")" = "v1"
+done
+for v in v0.99.0 v1.0.1 "(devel)" ""; do
+  expect "dawgs '$v' is refused and names nothing" test -z "$(dawgs_dialect "$v" 2> /dev/null)"
+  expect "dawgs '$v' fails" bash -c '. "$1"; ! dawgs_dialect "$2" 2> /dev/null' _ "$HERE/e2e-dialect.sh" "$v"
+done
+# The table must say what internal/engine/dialect/dialect.go says.
+go_table="$(awk -F'[":, \t]+' '/^[ \t]*"v[0-9.]+": *(Legacy|V1),$/ { print $2, ($3 == "V1" ? "v1" : "legacy") }' "$HERE/../internal/engine/dialect/dialect.go" | sort)"
+sh_table="$(for v in $(echo "$go_table" | cut -d' ' -f1); do echo "$v $(dawgs_dialect "$v")"; done | sort)"
+expect "the Go table was read" test -n "$go_table"
+expect "e2e-dialect.sh agrees with dialect.go on every listed version" test "$go_table" = "$sh_table"
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"
   exit 1

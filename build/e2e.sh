@@ -57,6 +57,12 @@ api_ready() {
   [ "$code" = "200" ] || [ "$code" = "401" ]
 }
 
+# The dawgs version this release's image resolves picks the expected answers
+# where dawgs v0.x and v1.0 differ (build/e2e-dialect.sh); an unsupported release
+# stops here, before the long build.
+DAWGS_VERSION="$("$ROOT/build/build-image.sh" "$TAG" --dawgs-only ${PLATFORM:+--platform "$PLATFORM"})" || { echo "could not resolve the dawgs version for $TAG" >&2; exit 1; }
+echo "==> dawgs $DAWGS_VERSION for $TAG"
+
 echo "==> Building image $IMAGE"
 # No --platform unless PLATFORM asks for one: build-image.sh then targets the
 # Docker daemon's own platform, so the stack below runs the image natively
@@ -346,7 +352,7 @@ echo "==> OpenGraph: extension schema, uploads, queries and deletes"
 # driver, and a CHECK_SERVED=0 left in the caller's shell (from running the
 # phase against a PostgreSQL-driver BloodHound) would otherwise be inherited
 # and silently switch off every serve, fallback and rebuild check.
-env BASE_URL=http://127.0.0.1:8080 PASSWORD="$PASSWORD" WORK="$WORK/opengraph" CHECK_SERVED=1 \
+env BASE_URL=http://127.0.0.1:8080 PASSWORD="$PASSWORD" DAWGS_VERSION="$DAWGS_VERSION" WORK="$WORK/opengraph" CHECK_SERVED=1 \
   LOGS_CMD="docker compose --project-directory '$WORK' -f '$WORK/docker-compose.yml' logs bloodhound" \
   "$ROOT/build/e2e-opengraph.sh"
 

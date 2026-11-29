@@ -23,6 +23,11 @@
 #   LOGS_CMD  a shell command printing the server's log so far
 #   WORK      a scratch directory
 #
+#   DAWGS_VERSION  the dawgs version the release under test resolves (e2e.sh
+#                  takes it from build-image.sh --dawgs-only); it picks the
+#                  expected answers where dawgs v0.x and v1.0 differ, and an
+#                  unlisted version fails the phase
+#
 # CHECK_SERVED=0 skips the serve, fallback and rebuild checks, for running
 # the same expectations against stock BloodHound on PostgreSQL.
 #
@@ -37,6 +42,10 @@ BASE_URL="${BASE_URL:-http://127.0.0.1:8080}"
 : "${PASSWORD:?PASSWORD must be set}"
 : "${WORK:?WORK must be set}"
 CHECK_SERVED="${CHECK_SERVED:-1}"
+: "${DAWGS_VERSION:?DAWGS_VERSION must be set}"
+# shellcheck source=build/e2e-dialect.sh
+. "$ROOT/build/e2e-dialect.sh"
+DIALECT="$(dawgs_dialect "$DAWGS_VERSION")" || exit 1
 [ "$CHECK_SERVED" = "0" ] || : "${LOGS_CMD:?LOGS_CMD must be set}"
 mkdir -p "$WORK"
 
@@ -267,6 +276,7 @@ T1_HASROLE_R2="GHX_TEAM_1:ghx_HasRole:GHX_ROLE_2"
 R2_CANWRITE_REPO1="GHX_ROLE_2:ghx_CanWrite:GHX_REPO_1"
 U3_HASROLE_R1="GHX_USER_3:ghx_HasRole:GHX_ROLE_1"
 R1_CANADMIN_REPO1="GHX_ROLE_1:ghx_CanAdmin:GHX_REPO_1"
+U9_MEMBER_T2="GHX_USER_9:ghx_MemberOf:GHX_TEAM_2"
 AD_SYNCED_U2="$AD_USER:ghx_SyncedTo:GHX_USER_2"
 # GHX_USER_2 reaches the repository over four edges, and the AD user over five.
 USER2_PATH_NODES="GHX_USER_2 GHX_TEAM_2 GHX_TEAM_1 GHX_ROLE_2 GHX_REPO_1"
@@ -290,11 +300,26 @@ cypher "property-matched edge" "MATCH p=(:ghx_RepoRole)-[:ghx_CanWrite]->(:ghx_R
   "$(graph_answer "GHX_ROLE_2 GHX_REPO_1" "$R2_CANWRITE_REPO1")"
 cypher "shortestPath" "MATCH p=shortestPath((u:ghx_User)-[:$EDGES*1..]->(r:ghx_Repository)) WHERE u.objectid = 'GHX_USER_2' AND r.objectid = 'GHX_REPO_1' RETURN p" "$ANSWER" \
   "$(graph_answer "$USER2_PATH_NODES" "$USER2_PATH_EDGES")"
-# Users at 2, 3 and 4 hops from the repository: PostgreSQL keeps only the
-# overall shortest paths here (GHX_USER_3's two edges), but every pair's own
-# shortest path when both endpoints carry a property constraint.
-cypher "allShortestPaths, overall shortest" "MATCH p=allShortestPaths((u:ghx_User)-[:$EDGES*1..]->(r:ghx_Repository)) WHERE r.objectid = 'GHX_REPO_1' RETURN p" "$ANSWER" \
-  "$(graph_answer "GHX_USER_3 GHX_ROLE_1 GHX_REPO_1" "$U3_HASROLE_R1 $R1_CANADMIN_REPO1")"
+# Users at 2, 3, 3 and 4 hops from the repository (GHX_USER_3, GHX_USER_1, and
+# GHX_USER_2 and GHX_USER_9, whose paths share a tail). Under dawgs v0.x
+# PostgreSQL keeps only the overall shortest paths here (GHX_USER_3's two edges),
+# but every pair's own shortest path when both endpoints carry a property
+# constraint. Under dawgs v1.0 every allShortestPaths answers per pair, so this
+# one returns each reachable user's own shortest path at its own length.
+# GHX_USER_4 has no edge in $EDGES and GHX_USER_9 is the stub that one edge
+# creates; each other user has exactly one shortest path:
+#   GHX_USER_3 (2): U3_HASROLE_R1, R1_CANADMIN_REPO1
+#   GHX_USER_1 (3): U1_MEMBER_T1, T1_HASROLE_R2, R2_CANWRITE_REPO1
+#   GHX_USER_2 (4): U2_MEMBER_T2, T2_MEMBER_T1, T1_HASROLE_R2, R2_CANWRITE_REPO1
+#   GHX_USER_9 (4): U9_MEMBER_T2, T2_MEMBER_T1, T1_HASROLE_R2, R2_CANWRITE_REPO1
+ALL_SP_LABEL="allShortestPaths, overall shortest"
+ALL_SP_WANT="$(graph_answer "GHX_USER_3 GHX_ROLE_1 GHX_REPO_1" "$U3_HASROLE_R1 $R1_CANADMIN_REPO1")"
+if [ "$DIALECT" = "v1" ]; then
+  ALL_SP_LABEL="allShortestPaths, per pair under dawgs v1.0"
+  ALL_SP_WANT="$(graph_answer "GHX_USER_1 GHX_USER_2 GHX_USER_3 GHX_USER_9 GHX_TEAM_1 GHX_TEAM_2 GHX_ROLE_1 GHX_ROLE_2 GHX_REPO_1" "$U1_MEMBER_T1 $U2_MEMBER_T2 $T2_MEMBER_T1 $T1_HASROLE_R2 $R2_CANWRITE_REPO1 $U3_HASROLE_R1 $R1_CANADMIN_REPO1 $U9_MEMBER_T2")"
+fi
+cypher "$ALL_SP_LABEL" "MATCH p=allShortestPaths((u:ghx_User)-[:$EDGES*1..]->(r:ghx_Repository)) WHERE r.objectid = 'GHX_REPO_1' RETURN p" "$ANSWER" \
+  "$ALL_SP_WANT"
 cypher "allShortestPaths, per pair" "MATCH p=allShortestPaths((u:ghx_User)-[:$EDGES*1..]->(r:ghx_Repository)) WHERE u.objectid IN ['GHX_USER_1', 'GHX_USER_2', 'GHX_USER_3'] AND r.objectid = 'GHX_REPO_1' RETURN p" "$ANSWER" \
   "$(graph_answer "GHX_USER_1 GHX_USER_2 GHX_USER_3 GHX_TEAM_1 GHX_TEAM_2 GHX_ROLE_1 GHX_ROLE_2 GHX_REPO_1" "$U1_MEMBER_T1 $U2_MEMBER_T2 $T2_MEMBER_T1 $T1_HASROLE_R2 $R2_CANWRITE_REPO1 $U3_HASROLE_R1 $R1_CANADMIN_REPO1")"
 cypher "hybrid AD-to-OpenGraph path" "MATCH p=shortestPath((u:User)-[:ghx_SyncedTo|$EDGES*1..]->(r:ghx_Repository)) WHERE u.objectid = '$AD_USER' AND r.objectid = 'GHX_REPO_1' RETURN p" "$ANSWER" \

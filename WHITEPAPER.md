@@ -3861,7 +3861,10 @@ analysis run, and then checks, through BloodHound's HTTP API and the container l
    fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and is
    specific to v9.6.0's ingest and analysis). Every checked answer must carry its
    `cypher engine served` or `path engine served` marker, and the phase must log no
-   `snapshot rebuilt` and no `fallback entered`. With `CHECK_SERVED=0` the script checks the same
+   `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query whose answer differs between dawgs v0.x (the overall
+   shortest paths) and v1.0 (each reachable user's own shortest path, per pair) is expected per the
+   dawgs version the release under test resolves, and a version the test does not list fails it.
+   With `CHECK_SERVED=0` the script checks the same
    expectations against BloodHound on the PostgreSQL driver;
 5. a restart with a snapshot directory saves the file on shutdown and then either uses it (no
    reload, matching stamp) or rejects it for one of two legitimate reasons: a counter gap the
