@@ -35,6 +35,9 @@ const (
 
 	// budgetStateLimit is the traversal state limit of the low-budget pool,
 	// far below what one shortest-path search over the fixture admits.
+	// budgetEdgeCount is the number of edges seedBudgetFixture writes.
+	budgetEdgeCount = budgetRoots*budgetWidth + (budgetLayers-1)*budgetWidth*budgetWidth + budgetWidth
+
 	budgetStateLimit = "50"
 
 	// pgProgramLimitExceeded is the SQLSTATE dawgs v1.0's traversal functions
@@ -147,15 +150,67 @@ func openLowBudgetPool(t *testing.T, dsn string) *pgxpool.Pool {
 	return pool
 }
 
+// budgetEdge is one TlE edge of the fixture as PostgreSQL stores it.
+type budgetEdge struct{ start, end graph.ID }
+
+// budgetEdgeSet reads every TlE edge, by id, through db.
+func budgetEdgeSet(ctx context.Context, db graph.Database) (map[graph.ID]budgetEdge, error) {
+	edges := map[graph.ID]budgetEdge{}
+	err := db.ReadTransaction(ctx, func(tx graph.Transaction) error {
+		result := tx.Query(`MATCH ()-[r:TlE]->() RETURN r`, map[string]any{})
+		defer result.Close()
+		for result.Next() {
+			var r graph.Relationship
+			if err := result.Scan(&r); err != nil {
+				return err
+			}
+			edges[r.ID] = budgetEdge{r.StartID, r.EndID}
+		}
+		return result.Error()
+	})
+	return edges, err
+}
+
+// budgetCheckPath reports why p is not a TlRoot-to-TlSink path over edges
+// of the fixture: every edge must exist in pgEdges under its id with the
+// same start and end, in the direction the path walks it, and carry kind
+// TlE, and the path's ends must have the root and sink kinds.
+func budgetCheckPath(p graph.Path, pgEdges map[graph.ID]budgetEdge) error {
+	if len(p.Nodes) < 2 || len(p.Edges) != len(p.Nodes)-1 {
+		return fmt.Errorf("path has %d nodes and %d edges", len(p.Nodes), len(p.Edges))
+	}
+	if !p.Nodes[0].Kinds.ContainsOneOf(graph.StringKind("TlRoot")) {
+		return fmt.Errorf("path starts at node %d of kinds %v, want TlRoot", p.Nodes[0].ID, p.Nodes[0].Kinds)
+	}
+	if last := p.Nodes[len(p.Nodes)-1]; !last.Kinds.ContainsOneOf(graph.StringKind("TlSink")) {
+		return fmt.Errorf("path ends at node %d of kinds %v, want TlSink", last.ID, last.Kinds)
+	}
+	for i, e := range p.Edges {
+		want, ok := pgEdges[e.ID]
+		if !ok {
+			return fmt.Errorf("edge %d of a path (id %d) is not a TlE edge in postgresql", i, e.ID)
+		}
+		if e.Kind.String() != "TlE" {
+			return fmt.Errorf("edge %d (id %d) has kind %v, want TlE", i, e.ID, e.Kind)
+		}
+		if e.StartID != want.start || e.EndID != want.end {
+			return fmt.Errorf("edge %d (id %d) runs %d->%d, postgresql has %d->%d", i, e.ID, e.StartID, e.EndID, want.start, want.end)
+		}
+		if e.StartID != p.Nodes[i].ID || e.EndID != p.Nodes[i+1].ID {
+			return fmt.Errorf("edge %d (id %d) runs %d->%d but the path walks %d->%d", i, e.ID, e.StartID, e.EndID, p.Nodes[i].ID, p.Nodes[i+1].ID)
+		}
+	}
+	return nil
+}
+
 // budgetPathShapes runs text in one default ReadTransaction, as BloodHound
 // runs it, and renders each returned path as "start->end/hops", sorted, or
-// returns the query's error. It also fails the test on a path whose edges do
-// not chain from its first node to its last. Every root has many equally
-// short paths to the sink and shortestPath leaves the choice among them
-// open, so the paths' endpoints and length are what two answers must agree
-// on, not which of the ties each picked.
-func budgetPathShapes(t *testing.T, ctx context.Context, db graph.Database, text string) ([]string, error) {
-	t.Helper()
+// returns the query's error. With pgEdges it also fails on a path that
+// budgetCheckPath rejects. Every root has many equally short paths to the
+// sink and shortestPath leaves the choice among them open, so the paths'
+// endpoints and length are what two answers must agree on, not which of the
+// ties each picked.
+func budgetPathShapes(ctx context.Context, db graph.Database, text string, pgEdges map[graph.ID]budgetEdge) ([]string, error) {
 	var shapes []string
 	err := db.ReadTransaction(ctx, func(tx graph.Transaction) error {
 		result := tx.Query(text, map[string]any{})
@@ -165,12 +220,9 @@ func budgetPathShapes(t *testing.T, ctx context.Context, db graph.Database, text
 			if err := result.Scan(&p); err != nil {
 				return err
 			}
-			if len(p.Nodes) == 0 || len(p.Edges) != len(p.Nodes)-1 {
-				t.Fatalf("path has %d nodes and %d edges", len(p.Nodes), len(p.Edges))
-			}
-			for i, e := range p.Edges {
-				if e.StartID != p.Nodes[i].ID || e.EndID != p.Nodes[i+1].ID {
-					t.Fatalf("edge %d of a path does not join its neighbouring nodes", i)
+			if pgEdges != nil {
+				if err := budgetCheckPath(p, pgEdges); err != nil {
+					return fmt.Errorf("invalid path: %w", err)
 				}
 			}
 			shapes = append(shapes, fmt.Sprintf("%d->%d/%d", p.Nodes[0].ID, p.Nodes[len(p.Nodes)-1].ID, len(p.Edges)))
@@ -242,8 +294,16 @@ func TestEngineAnswersWherePostgreSQLExceedsItsBudget(t *testing.T) {
 
 	const text = `MATCH p = shortestPath((a:TlRoot)-[:TlE*1..]->(b:TlSink)) RETURN p`
 
+	pgEdges, err := budgetEdgeSet(ctx, lifted)
+	if err != nil {
+		t.Fatalf("read the TlE edges through the lifted pool: %v", err)
+	}
+	if len(pgEdges) != budgetEdgeCount {
+		t.Fatalf("postgresql has %d TlE edges, want %d", len(pgEdges), budgetEdgeCount)
+	}
+
 	// With the budget lifted, PostgreSQL answers one path per root.
-	want, err := budgetPathShapes(t, ctx, lifted, text)
+	want, err := budgetPathShapes(ctx, lifted, text, pgEdges)
 	if err != nil {
 		t.Fatalf("postgresql with the budget lifted: %v", err)
 	}
@@ -252,7 +312,7 @@ func TestEngineAnswersWherePostgreSQLExceedsItsBudget(t *testing.T) {
 	}
 
 	// Stock PostgreSQL at the low limit refuses.
-	_, err = budgetPathShapes(t, ctx, stock, text)
+	_, err = budgetPathShapes(ctx, stock, text, nil)
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != pgProgramLimitExceeded {
 		t.Fatalf("stock postgresql at dawgs.traversal_state_limit = %s: error %v, want SQLSTATE %s", budgetStateLimit, err, pgProgramLimitExceeded)
@@ -260,7 +320,7 @@ func TestEngineAnswersWherePostgreSQLExceedsItsBudget(t *testing.T) {
 
 	// BloodTrail on the same pool serves it, from memory.
 	before := markerCount(buf, cypherServedMarker)
-	got, err := budgetPathShapes(t, ctx, d, text)
+	got, err := budgetPathShapes(ctx, d, text, pgEdges)
 	if err != nil {
 		t.Fatalf("bloodtrail at dawgs.traversal_state_limit = %s: %v", budgetStateLimit, err)
 	}
