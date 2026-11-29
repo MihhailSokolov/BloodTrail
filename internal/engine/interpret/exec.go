@@ -523,7 +523,12 @@ func propertyLookupSymbol(expr cypher.Expression) (string, bool) {
 // drop rows the WHERE that follows would have kept.
 //
 // distinctEdges drops a pair whose rows used one edge within one EdgeScope,
-// as cartesianJoin does.
+// as cartesianJoin does. A dropped pair is charged one unit, like an emitted
+// one: cartesianJoin pays for every pair up front (spendProduct), but here the
+// pairs are found bucket by bucket, and a left row whose edge every row of its
+// bucket shares would otherwise walk the whole bucket uncharged --
+// |left| x |bucket| comparisons, where the buckets and probes cost only
+// |left| + |right|.
 func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExpr cypher.Expression, distinctEdges bool) ([]*Row, error) {
 	buckets := make(map[string][]*Row, len(right))
 	for _, r := range right {
@@ -558,6 +563,9 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 				if shared, err := sharesScopedEdge(meter, l, r); err != nil {
 					return nil, err
 				} else if shared {
+					if err := meter.spend(1); err != nil {
+						return nil, err
+					}
 					continue
 				}
 			}
@@ -792,15 +800,19 @@ func mergeRowInto(dst, src *Row) {
 
 // sharesScopedEdge reports whether some edge b consumed, by a fixed step or a
 // trail, a consumed too within the same EdgeScope -- the pair cartesianJoin
-// and hashJoin drop under dialect.V1. Each of b's entries is checked against
-// all of a's, charged the way a trail walk charges its own scan
-// (trailDepthUnits): nothing extra while a holds fewer than deepTrailHops
-// entries, so only rows carrying deep trails pay for the comparison.
+// and hashJoin drop under dialect.V1. Each of b's k entries is checked against
+// all of a's m, m*k comparisons, charged at the rate a trail walk pays for
+// scanning its trail (trailDepthUnits): one unit per deepTrailHops
+// comparisons. A pair of short rows costs nothing extra, and a row carrying a
+// deep trail pays for the scan whichever side of the pair it is on. The pair
+// itself is charged by the caller.
 func sharesScopedEdge(meter *workMeter, a, b *Row) (bool, error) {
-	if len(a.usedEdges)+len(a.trailEdges) == 0 || len(b.usedEdges)+len(b.trailEdges) == 0 {
+	m := len(a.usedEdges) + len(a.trailEdges)
+	k := len(b.usedEdges) + len(b.trailEdges)
+	if m == 0 || k == 0 {
 		return false, nil
 	}
-	if err := chargeTrailCandidates(meter, len(a.usedEdges)+len(a.trailEdges), len(b.usedEdges)+len(b.trailEdges)); err != nil {
+	if err := meter.spend(int64(m) * int64(k) / deepTrailHops); err != nil {
 		return false, err
 	}
 	for _, sets := range [2][]patternEdge{b.usedEdges, b.trailEdges} {

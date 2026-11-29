@@ -3,6 +3,7 @@
 package interpret
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/specterops/dawgs/cypher/frontend"
+	"github.com/specterops/dawgs/cypher/models/cypher"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -305,4 +307,56 @@ func TestEdgeScopeFollowsTheDialect(t *testing.T) {
 			t.Fatal("planned under an unrecognised dialect")
 		}
 	})
+}
+
+// TestHashJoinChargesThePairsItDrops: under V1 hashJoin drops a pair whose
+// rows used one edge in one scope, and a dropped pair must cost the meter a
+// unit as an emitted one does. Otherwise a left row whose edge every row of
+// its bucket shares walks the whole bucket for nothing: |left| x |bucket|
+// comparisons the budget never sees, where building the buckets and probing
+// them charged only |left| + |right|. Here 1,000 x 1,000 pairs, every one
+// sharing an edge, must run past a 100,000-unit budget.
+func TestHashJoinChargesThePairsItDrops(t *testing.T) {
+	snap := buildExecSnapshot(t, euKinds, []execNodeSpec{euNode(1, "x")}, nil)
+	rows := func(n int) []*Row {
+		out := make([]*Row, n)
+		for i := range out {
+			r := NewRow()
+			r.SetScalar("k", "same")
+			r.markEdgeUsed(1, 42)
+			out[i] = r
+		}
+		return out
+	}
+	key := &cypher.Variable{Symbol: "k"}
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 100_000}}
+	out, err := hashJoin(&Env{Dialect: dialect.V1, Snap: snap}, meter, rows(1000), rows(1000), key, key, true)
+	if !errors.Is(err, ErrBudget) {
+		t.Fatalf("hashJoin returned %d rows, err %v, after %d work units; want ErrBudget", len(out), err, meter.work)
+	}
+}
+
+// TestEdgeScopeJoinChargesTheComparisonScan: checking a pair for a shared
+// edge compares every entry of one row with every entry of the other, and that
+// scan is charged at the trail-walk rate whichever row is the long one. A row
+// carrying one fixed-step edge paired with rows carrying 2,000-hop trails
+// compares 2,000 entries per pair; 100 x 100 such pairs that share nothing
+// must run past a 200,000-unit budget, where the pairs alone cost 20,000.
+func TestEdgeScopeJoinChargesTheComparisonScan(t *testing.T) {
+	trail := make([]patternEdge, 2000)
+	for i := range trail {
+		trail[i] = patternEdge{scope: 1, identity: uint64(1_000_000 + i)}
+	}
+	short, long := make([]*Row, 100), make([]*Row, 100)
+	for i := range short {
+		short[i] = NewRow()
+		short[i].markEdgeUsed(1, uint64(i))
+		long[i] = NewRow()
+		long[i].trailEdges = trail[:len(trail):len(trail)]
+	}
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 200_000}}
+	out, err := cartesianJoin(meter, short, long, true)
+	if !errors.Is(err, ErrBudget) {
+		t.Fatalf("cartesianJoin returned %d rows, err %v, after %d work units; want ErrBudget", len(out), err, meter.work)
+	}
 }

@@ -2362,9 +2362,12 @@ pair of trails that overlap). Separate `MATCH` clauses, an `OPTIONAL MATCH`, the
 `WITH` and a pattern predicate still do not constrain each other. Under the `v1` dialect every step
 of a clause carries the clause's scope (`edgeScopeForPattern`), a variable-length walk checks both
 sets, and joining two components of one clause drops each pair of rows that used the same edge
-(`sharesScopedEdge`). So under v1.0 the first query above no longer pairs a user with itself through
-one membership edge, and over edges a→b, b→c and c→b,
-`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
+(`sharesScopedEdge`). Both checks are paid for: a walk's candidate charge also counts the earlier
+trails it scans, every pair the join examines costs a work unit whether it is kept or dropped (a
+hash join finds its pairs bucket by bucket, so a dropped pair would otherwise be free), and
+comparing two rows' edges costs one more unit per 16 comparisons. So under v1.0 the first query
+above no longer pairs a user with itself through one membership edge, and over edges a→b, b→c and
+c→b, `MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
 
 **Self-loops.** PostgreSQL's recursive query applies a cycle rule to whichever edge of the pattern
 DAWGS's planner chose to start the recursion from, and that choice depends on internal heuristics

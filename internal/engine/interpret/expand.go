@@ -1084,6 +1084,15 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 	}
 	minDepth, maxHops := step.Range.Min, step.Range.Max
 
+	// The forward walker's trail-vs-trail rule and its charge (see
+	// expandVarLengthTrailsForSeed): a no-op while a reverse seed is always a
+	// fresh row with no trail edges.
+	trailsApart := env.Dialect == dialect.V1
+	seedTrailScan := 0
+	if trailsApart {
+		seedTrailScan = len(seed.trailEdges)
+	}
+
 	// A node binds the near endpoint only if it satisfies fromNC COMPLETELY:
 	// kinds, ids and objectid anchor, and every pushed single-symbol WHERE
 	// predicate too -- the same admission scanAnchor applies to an anchor.
@@ -1221,7 +1230,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		if err != nil {
 			return nil, err
 		}
-		if err := chargeTrailCandidates(meter, depth, len(cands)); err != nil {
+		if err := chargeTrailCandidates(meter, depth+seedTrailScan, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {
@@ -1239,7 +1248,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
-			if env.Dialect == dialect.V1 && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
+			if trailsApart && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 
