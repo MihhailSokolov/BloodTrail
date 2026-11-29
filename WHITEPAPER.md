@@ -856,15 +856,16 @@ return.
 Three details keep the lazy transaction invisible. A builder query made before PostgreSQL is open
 records its `Filter`, `Filterf`, `OrderBy`, `Offset` and `Limit` calls and replays them onto DAWGS's
 own builder when a call first needs it. DAWGS's builder takes what it is given at the call:
-`Filterf` calls its provider then, and every criterion is deep-copied. The recording does the same
-when each call is made (`snapshotCriteria`), the replay hands DAWGS those values, and the engine is
-offered the same ones, so PostgreSQL runs the query as the caller built it, whatever the caller
-changes afterwards, and the engine and PostgreSQL never answer two different questions.
-`GraphQueryMemoryLimit`, which the shortest-path engine reads for every query
-it serves, answers from the driver's configuration (the value DAWGS's transactions report) until a
-transaction is open. And if DAWGS cannot open a transaction (no connection, or options it cannot
-use, say), every call that needs PostgreSQL returns its error, and so does `ReadTransaction`, just
-as when DAWGS opened first; so does a context already done when a call first needs PostgreSQL.
+`Filterf` calls its provider then, once, and every criterion is deep-copied. Every recording builder
+does the same when each call is made (`snapshotCriteria`), before PostgreSQL is open or after, and
+hands DAWGS those values, at the call or at the replay, and the engine is offered the same ones, so
+PostgreSQL runs the query as the caller built it, whatever the caller changes afterwards, and the
+engine and PostgreSQL never answer two different questions. `GraphQueryMemoryLimit`, which the
+shortest-path engine reads for every query it serves, answers from the driver's configuration (the
+value DAWGS's transactions report) until a transaction is open. And if DAWGS cannot open a
+transaction (no connection, or options it cannot use, say), every call that needs PostgreSQL returns
+its error, and so does `ReadTransaction`, just as when DAWGS opened first; so does a context already
+done when a call first needs PostgreSQL.
 
 **Context.** Engine-served reads run under the context BloodHound passed to `ReadTransaction`. In
 production that context comes from BloodHound's `DatabaseSwitch` and is cancelled with the request,

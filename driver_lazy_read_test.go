@@ -895,8 +895,9 @@ func zeroArgument(typ reflect.Type) reflect.Value {
 }
 
 // replayNodeQuery is a backend node query that logs every call it gets, in
-// order, with the criteria it was handed: a Filterf provider is called, as
-// dawgs' own Filterf calls it, and its result logged. Count and Fetch answer.
+// order, and keeps what each builder call was handed the way dawgs does: a
+// Filterf provider is called at the call, and criteria are deep-copied then.
+// Count and Fetch answer.
 type replayNodeQuery struct {
 	graph.NodeQuery
 
@@ -907,19 +908,19 @@ type replayNodeQuery struct {
 
 func (q *replayNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
 	q.calls = append(q.calls, "Filter")
-	q.filters = append(q.filters, criteria)
+	q.filters = append(q.filters, cypher.Copy(criteria))
 	return q
 }
 
 func (q *replayNodeQuery) Filterf(provider graph.CriteriaProvider) graph.NodeQuery {
 	q.calls = append(q.calls, "Filterf")
-	q.filters = append(q.filters, provider())
+	q.filters = append(q.filters, cypher.Copy(provider()))
 	return q
 }
 
 func (q *replayNodeQuery) OrderBy(criteria ...graph.Criteria) graph.NodeQuery {
 	q.calls = append(q.calls, "OrderBy")
-	q.orders = append(q.orders, criteria)
+	q.orders = append(q.orders, copyEach(criteria))
 	return q
 }
 
@@ -943,11 +944,46 @@ func (q *replayNodeQuery) Fetch(func(graph.Cursor[*graph.Node]) error, ...graph.
 	return nil
 }
 
-// specRecordingEngine declines everything, recording the spec of every node
-// count it is offered.
+// copyEach is cypher.Copy of each of criteria, as dawgs' builder copies an
+// order's items.
+func copyEach(criteria []graph.Criteria) []graph.Criteria {
+	copied := make([]graph.Criteria, len(criteria))
+	for i, item := range criteria {
+		copied[i] = cypher.Copy(item)
+	}
+	return copied
+}
+
+// replayRelationshipQuery is replayNodeQuery's relationship counterpart.
+type replayRelationshipQuery struct {
+	graph.RelationshipQuery
+
+	filters []graph.Criteria
+	orders  [][]graph.Criteria
+}
+
+func (q *replayRelationshipQuery) Filter(criteria graph.Criteria) graph.RelationshipQuery {
+	q.filters = append(q.filters, cypher.Copy(criteria))
+	return q
+}
+
+func (q *replayRelationshipQuery) Filterf(provider graph.CriteriaProvider) graph.RelationshipQuery {
+	q.filters = append(q.filters, cypher.Copy(provider()))
+	return q
+}
+
+func (q *replayRelationshipQuery) OrderBy(criteria ...graph.Criteria) graph.RelationshipQuery {
+	q.orders = append(q.orders, copyEach(criteria))
+	return q
+}
+
+func (q *replayRelationshipQuery) Count() (int64, error) { return 11, nil }
+
+// specRecordingEngine declines everything, recording the kinds of every
+// node or relationship count it is offered.
 type specRecordingEngine struct {
 	servingEngine
-	specs []recognize.NodeSpec
+	offered []graph.Kinds
 }
 
 func (e *specRecordingEngine) TryCypher(context.Context, graph.Transaction, string, map[string]any) (graph.Result, bool) {
@@ -955,7 +991,12 @@ func (e *specRecordingEngine) TryCypher(context.Context, graph.Transaction, stri
 }
 
 func (e *specRecordingEngine) TryNodeCount(_ context.Context, spec recognize.NodeSpec) (int64, bool) {
-	e.specs = append(e.specs, spec)
+	e.offered = append(e.offered, spec.ConstraintKinds())
+	return 0, false
+}
+
+func (e *specRecordingEngine) TryRelCount(_ context.Context, spec recognize.RelSpec) (int64, bool) {
+	e.offered = append(e.offered, spec.EdgeKinds)
 	return 0, false
 }
 
@@ -970,92 +1011,200 @@ func matcherKinds(criteria graph.Criteria) graph.Kinds {
 
 // TestLazyReadReplaysTheQueryAsBuilt: dawgs takes what a builder call is
 // given at the call -- Filterf calls its provider, and every criteria is
-// deep-copied -- so a builder query made before PostgreSQL is open must hand
-// the backend, when it first needs it, the query as it stood at each call,
-// whatever the caller changes in between, and the engine must be offered
-// that same query, so the two cannot answer different questions.
+// deep-copied -- so a builder query must hand the backend the query as it
+// stood at each call, whatever the caller changes before the call that runs
+// it, and the engine must be offered that same query, so the two cannot
+// answer different questions. That holds for a query made before PostgreSQL
+// is open, whose calls are replayed, and for one made after (bound), whose
+// calls reach the backend at once; for node and relationship queries; and for
+// a Filterf provider that returns something else when called again.
 func TestLazyReadReplaysTheQueryAsBuilt(t *testing.T) {
 	user, mutated := graph.StringKind("User"), graph.StringKind("Mutated")
 
-	run := func(t *testing.T, delegate func(tx graph.Transaction) error) (*replayNodeQuery, *specRecordingEngine) {
-		t.Helper()
-		noGoroutineLeak(t)
-		f := newLazyFixture()
-		backendQuery := &replayNodeQuery{}
-		f.inner.nodesReturn = backendQuery
-		eng := &specRecordingEngine{}
-		f.d.servingOverride = eng
-		if err := f.d.ReadTransaction(context.Background(), delegate); err != nil {
-			t.Fatalf("ReadTransaction: %v", err)
+	// changing is a Filterf provider whose answer changes on every call but
+	// the first, and once its kind is set to mutated.
+	changing := func(kind *graph.Kind) graph.CriteriaProvider {
+		calls := 0
+		return func() graph.Criteria {
+			if calls++; calls > 1 {
+				return query.Kind(query.Node(), mutated)
+			}
+			return query.Kind(query.Node(), *kind)
 		}
-		if f.backend.calls != 1 {
-			t.Fatalf("backend ReadTransaction called %d times, want 1", f.backend.calls)
-		}
-		return backendQuery, eng
 	}
-	agree := func(t *testing.T, backendQuery *replayNodeQuery, eng *specRecordingEngine) {
-		t.Helper()
-		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
-			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s as it stood at the builder call", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
-		}
-		if len(eng.specs) != 1 || !reflect.DeepEqual(eng.specs[0].ConstraintKinds(), graph.Kinds{user}) {
-			t.Fatalf("the engine was offered %v, want kind %s, what PostgreSQL was handed", eng.specs, user)
+	changingRel := func(kind *graph.Kind) graph.CriteriaProvider {
+		calls := 0
+		return func() graph.Criteria {
+			if calls++; calls > 1 {
+				return query.Kind(query.Relationship(), mutated)
+			}
+			return query.Kind(query.Relationship(), *kind)
 		}
 	}
 
-	t.Run("Filter, the criteria change, a declined Count", func(t *testing.T) {
-		backendQuery, eng := run(t, func(tx graph.Transaction) error {
-			criteria := query.Kind(query.Node(), user)
-			q := tx.Nodes().Filter(criteria)
-			criteria.Kinds[0] = mutated
-			_, err := q.Count()
-			return err
-		})
-		agree(t, backendQuery, eng)
-	})
+	cases := []struct {
+		name string
+		// build makes the builder calls, then changes what they were given,
+		// and returns the call that runs the query.
+		build func(tx graph.Transaction) (terminal func() error)
+		// offered: the terminal call offers the engine the query first.
+		offered bool
+		// nodeFilter, relFilter and order name what the backend must have
+		// been handed as it stood at the builder call.
+		nodeFilter, relFilter, nodeOrder, relOrder bool
+	}{
+		{
+			name: "node Filter, the criteria change, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Node(), user)
+				q := tx.Nodes().Filter(criteria)
+				criteria.Kinds[0] = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, nodeFilter: true,
+		},
+		{
+			name: "node Filterf, the provider changes, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				kind := user
+				q := tx.Nodes().Filterf(changing(&kind))
+				kind = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, nodeFilter: true,
+		},
+		{
+			name: "node Filterf, the criteria it returned change, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Node(), user)
+				q := tx.Nodes().Filterf(func() graph.Criteria { return criteria })
+				criteria.Kinds[0] = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, nodeFilter: true,
+		},
+		{
+			name: "node Filter and OrderBy, both change, Fetch",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Node(), user)
+				order := query.Order(query.NodeID(), query.Ascending())
+				q := tx.Nodes().Filter(criteria).OrderBy(order)
+				criteria.Kinds[0] = mutated
+				order.Ascending = false
+				return func() error { return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil }) }
+			},
+			nodeFilter: true, nodeOrder: true,
+		},
+		{
+			name: "node Filterf, the provider changes, Fetch",
+			build: func(tx graph.Transaction) func() error {
+				kind := user
+				q := tx.Nodes().Filterf(changing(&kind))
+				kind = mutated
+				return func() error { return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil }) }
+			},
+			nodeFilter: true,
+		},
+		{
+			name: "relationship Filter, the criteria change, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Relationship(), user)
+				q := tx.Relationships().Filter(criteria)
+				criteria.Kinds[0] = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, relFilter: true,
+		},
+		{
+			name: "relationship Filterf, the provider changes, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				kind := user
+				q := tx.Relationships().Filterf(changingRel(&kind))
+				kind = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, relFilter: true,
+		},
+		{
+			name: "relationship Filterf, the criteria it returned change, a declined Count",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Relationship(), user)
+				q := tx.Relationships().Filterf(func() graph.Criteria { return criteria })
+				criteria.Kinds[0] = mutated
+				return func() error { _, err := q.Count(); return err }
+			},
+			offered: true, relFilter: true,
+		},
+		{
+			name: "relationship Filter and OrderBy, both change, an ordered Count",
+			build: func(tx graph.Transaction) func() error {
+				criteria := query.Kind(query.Relationship(), user)
+				order := query.Order(query.RelationshipID(), query.Ascending())
+				q := tx.Relationships().Filter(criteria).OrderBy(order)
+				criteria.Kinds[0] = mutated
+				order.Ascending = false
+				return func() error { _, err := q.Count(); return err }
+			},
+			relFilter: true, relOrder: true,
+		},
+	}
 
-	t.Run("Filterf, the provider's state changes, a declined Count", func(t *testing.T) {
-		backendQuery, eng := run(t, func(tx graph.Transaction) error {
-			kind := user
-			q := tx.Nodes().Filterf(func() graph.Criteria { return query.Kind(query.Node(), kind) })
-			kind = mutated
-			_, err := q.Count()
-			return err
-		})
-		agree(t, backendQuery, eng)
-	})
+	for _, bound := range []bool{false, true} {
+		for _, tc := range cases {
+			name := "before PostgreSQL is open, " + tc.name
+			if bound {
+				name = "after PostgreSQL is open, " + tc.name
+			}
+			t.Run(name, func(t *testing.T) {
+				noGoroutineLeak(t)
+				f := newLazyFixture()
+				nodes, rels := &replayNodeQuery{}, &replayRelationshipQuery{}
+				f.inner.nodesReturn, f.inner.relationshipsReturn = nodes, rels
+				eng := &specRecordingEngine{}
+				f.d.servingOverride = eng
 
-	t.Run("Filter and OrderBy, both change, Fetch", func(t *testing.T) {
-		backendQuery, _ := run(t, func(tx graph.Transaction) error {
-			criteria := query.Kind(query.Node(), user)
-			order := query.Order(query.NodeID(), query.Ascending())
-			q := tx.Nodes().Filter(criteria).OrderBy(order)
-			criteria.Kinds[0] = mutated
-			order.Ascending = false
-			return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil })
-		})
-		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
-			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
-		}
-		if len(backendQuery.orders) != 1 || len(backendQuery.orders[0]) != 1 {
-			t.Fatalf("PostgreSQL was handed orders %v, want one", backendQuery.orders)
-		}
-		if item, ok := backendQuery.orders[0][0].(*cypher.SortItem); !ok || !item.Ascending {
-			t.Fatalf("PostgreSQL was handed order %#v, want the ascending sort as it stood at the builder call", backendQuery.orders[0][0])
-		}
-	})
+				if err := f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+					if bound {
+						_ = tx.Query("MATCH (n) RETURN n", nil)
+					}
+					return tc.build(tx)()
+				}); err != nil {
+					t.Fatalf("ReadTransaction: %v", err)
+				}
 
-	t.Run("Filterf, the provider's state changes, Fetch", func(t *testing.T) {
-		backendQuery, _ := run(t, func(tx graph.Transaction) error {
-			kind := user
-			q := tx.Nodes().Filterf(func() graph.Criteria { return query.Kind(query.Node(), kind) })
-			kind = mutated
-			return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil })
-		})
-		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
-			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
+				check := func(what string, filters []graph.Criteria) {
+					t.Helper()
+					if len(filters) != 1 || !reflect.DeepEqual(matcherKinds(filters[0]), graph.Kinds{user}) {
+						t.Fatalf("PostgreSQL's %s query was handed %d filters, the first of kinds %v, want one, of kind %s as it stood at the builder call", what, len(filters), firstKinds(filters), user)
+					}
+				}
+				checkOrder := func(what string, orders [][]graph.Criteria) {
+					t.Helper()
+					if len(orders) != 1 || len(orders[0]) != 1 {
+						t.Fatalf("PostgreSQL's %s query was handed orders %v, want one", what, orders)
+					}
+					if item, ok := orders[0][0].(*cypher.SortItem); !ok || !item.Ascending {
+						t.Fatalf("PostgreSQL's %s query was handed order %#v, want the ascending sort as it stood at the builder call", what, orders[0][0])
+					}
+				}
+				if tc.nodeFilter {
+					check("node", nodes.filters)
+				}
+				if tc.relFilter {
+					check("relationship", rels.filters)
+				}
+				if tc.nodeOrder {
+					checkOrder("node", nodes.orders)
+				}
+				if tc.relOrder {
+					checkOrder("relationship", rels.orders)
+				}
+				if tc.offered && (len(eng.offered) != 1 || !reflect.DeepEqual(eng.offered[0], graph.Kinds{user})) {
+					t.Fatalf("the engine was offered %v, want kind %s, what PostgreSQL was handed", eng.offered, user)
+				}
+			})
 		}
-	})
+	}
 }
 
 // TestLazyReadReplaysInCallOrder: the recorded builder calls reach the
@@ -1134,6 +1283,8 @@ func TestLazyReadBackendGoexitEndsTheCallersGoroutine(t *testing.T) {
 			noGoroutineLeak(t)
 			f := newLazyFixture()
 			f.d.pgOverride = &goexitPGBackend{tx: f.inner, afterDelegate: afterDelegate}
+			var logs bytes.Buffer
+			f.d.log = slog.New(slog.NewTextHandler(&logs, nil))
 
 			returned, done := false, make(chan struct{})
 			go func() {
@@ -1148,6 +1299,9 @@ func TestLazyReadBackendGoexitEndsTheCallersGoroutine(t *testing.T) {
 
 			if returned {
 				t.Fatalf("ReadTransaction returned; the backend's Goexit must end the caller's goroutine")
+			}
+			if got := logs.String(); !strings.Contains(got, "PostgreSQL read transaction called runtime.Goexit") || !strings.Contains(got, "goexitPGBackend") || strings.Contains(got, "panicked") {
+				t.Fatalf("want an Error log naming the Goexit, with its stack, and no panic, got:\n%s", got)
 			}
 			if wantApplied := uint64(0); afterDelegate {
 				if got := f.eng.ApplyCount(); got != 1 {

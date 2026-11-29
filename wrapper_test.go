@@ -438,13 +438,15 @@ func TestRecordingRelationshipQueryFilterfRecordsAndPassesProviderThrough(t *tes
 	if innerRel.filterfCalls != 1 {
 		t.Fatalf("Filterf did not delegate to the inner query: filterfCalls = %d", innerRel.filterfCalls)
 	}
-	// Called once by recordingRelationshipQuery.Filterf itself (to record
-	// the result) and once more inside the inner mock's own Filterf (which
-	// also calls the delegate it was handed) -- proving the *same* provider
-	// was passed through rather than a closure wrapping the already-observed
-	// value.
-	if providerCalls != 2 {
-		t.Fatalf("provider called %d times, want exactly 2 (record + inner delegate)", providerCalls)
+	// Called once, by recordingRelationshipQuery.Filterf itself, when dawgs'
+	// own Filterf would call it; the inner query's Filterf is handed a
+	// provider of the recorded value, so it and the engine see one value
+	// (TestLazyReadReplaysTheQueryAsBuilt).
+	if providerCalls != 1 {
+		t.Fatalf("provider called %d times, want exactly 1", providerCalls)
+	}
+	if len(innerRel.filterCalls) != 1 || innerRel.filterCalls[0] != criteria {
+		t.Fatalf("the inner query's Filterf got %v, want the recorded [%v]", innerRel.filterCalls, criteria)
 	}
 }
 
@@ -1050,13 +1052,15 @@ func TestRecordingNodeQueryFilterfRecordsAndPassesProviderThrough(t *testing.T) 
 	if innerNode.filterfCalls != 1 {
 		t.Fatalf("Filterf did not delegate to the inner query: filterfCalls = %d", innerNode.filterfCalls)
 	}
-	// Called once by recordingNodeQuery.Filterf itself (to record the
-	// result) and once more inside the inner mock's own Filterf (which also
-	// calls the delegate it was handed) -- proving the *same* provider was
-	// passed through rather than a closure wrapping the already-observed
-	// value.
-	if providerCalls != 2 {
-		t.Fatalf("provider called %d times, want exactly 2 (record + inner delegate)", providerCalls)
+	// Called once, by recordingNodeQuery.Filterf itself, when dawgs' own
+	// Filterf would call it; the inner query's Filterf is handed a provider
+	// of the recorded value, so it and the engine see one value
+	// (TestLazyReadReplaysTheQueryAsBuilt).
+	if providerCalls != 1 {
+		t.Fatalf("provider called %d times, want exactly 1", providerCalls)
+	}
+	if len(innerNode.filterCalls) != 1 || innerNode.filterCalls[0] != criteria {
+		t.Fatalf("the inner query's Filterf got %v, want the recorded [%v]", innerNode.filterCalls, criteria)
 	}
 }
 

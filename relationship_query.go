@@ -36,12 +36,12 @@ type recordingRelationshipQuery struct {
 	tx *wrappedTransaction
 
 	// pending holds the builder calls made while the inner query did not
-	// exist yet, in call order, with Filterf's provider called and the
-	// criteria copied when each call was made (recordingNodeQuery.pending's
-	// doc).
+	// exist yet, in call order (recordingNodeQuery.pending's doc).
 	pending []func(graph.RelationshipQuery) graph.RelationshipQuery
 
-	// criteria accumulates every Filter/Filterf argument, in call order.
+	// criteria accumulates every Filter/Filterf argument, in call order, as
+	// it stood at the call: a copy taken then, which the inner query is
+	// handed too (recordingNodeQuery.criteria's doc).
 	// FetchAllShortestPaths, Count/FetchIDs/FetchTriples/FetchKinds, and
 	// Query all only attempt to recognize and serve the query when exactly
 	// one criteria was recorded -- recognize.FromCriteria's and
@@ -107,36 +107,24 @@ func (r *recordingRelationshipQuery) inner() (graph.RelationshipQuery, error) {
 	return r.RelationshipQuery, nil
 }
 
-// Filter records criteria and delegates to the inner query, returning this
-// same wrapper so the fluent chain keeps flowing through
-// recordingRelationshipQuery. Without an inner query yet, what it records and
-// later replays is a copy taken now (recordingNodeQuery.pending's doc).
+// Filter records a copy of criteria taken now and delegates it to the inner
+// query (criteria's doc), returning this same wrapper so the fluent chain
+// keeps flowing through recordingRelationshipQuery.
 func (r *recordingRelationshipQuery) Filter(criteria graph.Criteria) graph.RelationshipQuery {
-	if r.RelationshipQuery == nil {
-		criteria = snapshotCriteria(criteria)
-	}
+	criteria = snapshotCriteria(criteria)
 	r.criteria = append(r.criteria, criteria)
 	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery { return q.Filter(criteria) })
 	return r
 }
 
-// Filterf calls criteriaDelegate once to record its result. With an inner
-// query, it then passes criteriaDelegate itself through to the inner query's
-// own Filterf -- rather than a closure fixed to the already-observed value --
-// so the inner query's own semantics for calling the provider are
-// unaffected. Without one, the replay hands the inner query's Filterf a
-// provider of a copy of that result, the one the engine is offered, exactly
-// as recordingNodeQuery.Filterf does.
+// Filterf calls criteriaDelegate once, now, records a copy of the result, and
+// hands the inner query's Filterf a provider of that copy, exactly as
+// recordingNodeQuery.Filterf does (see its doc, including why the provider
+// is now called once rather than twice).
 func (r *recordingRelationshipQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.RelationshipQuery {
-	criteria := criteriaDelegate()
-	if r.RelationshipQuery != nil {
-		r.criteria = append(r.criteria, criteria)
-		r.RelationshipQuery = r.RelationshipQuery.Filterf(criteriaDelegate)
-		return r
-	}
-	criteria = snapshotCriteria(criteria)
+	criteria := snapshotCriteria(criteriaDelegate())
 	r.criteria = append(r.criteria, criteria)
-	r.pending = append(r.pending, func(q graph.RelationshipQuery) graph.RelationshipQuery {
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery {
 		return q.Filterf(func() graph.Criteria { return criteria })
 	})
 	return r
@@ -146,13 +134,10 @@ func (r *recordingRelationshipQuery) Filterf(criteriaDelegate graph.CriteriaProv
 // requests ascending order on the relationship's id
 // (recognize.OrderIsEdgeIDAscending); otherwise it taints the query (see
 // tainted's doc). Either way, OrderBy always delegates to the inner query
-// and returns this same wrapper, exactly like Offset/Limit below, copying
-// criteria now when there is no inner query yet
-// (recordingNodeQuery.pending's doc).
+// and returns this same wrapper, exactly like Offset/Limit below, handing it
+// a copy of criteria taken now (criteria's doc).
 func (r *recordingRelationshipQuery) OrderBy(criteria ...graph.Criteria) graph.RelationshipQuery {
-	if r.RelationshipQuery == nil {
-		criteria = snapshotCriteriaList(criteria)
-	}
+	criteria = snapshotCriteriaList(criteria)
 	if recognize.OrderIsEdgeIDAscending(criteria) {
 		r.orderByEdgeID = true
 	} else {

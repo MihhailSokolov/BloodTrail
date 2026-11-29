@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/url"
 	"strings"
@@ -44,6 +45,22 @@ func (b *dialectLogBuffer) String() string {
 	return b.buf.String()
 }
 
+// setDefaultLogger makes logger slog's default until tb ends -- Open builds
+// the engine's logger from it, and takes no logger of its own -- and then puts
+// back everything that changed: slog's default, and the log package's output
+// and flags, which slog.SetDefault redirects to the new handler and a later
+// slog.SetDefault of the original default does not restore.
+func setDefaultLogger(tb testing.TB, logger *slog.Logger) {
+	tb.Helper()
+	previous, output, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(logger)
+	tb.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	})
+}
+
 // TestOpenWithUnknownDialectNeverLoadsTheReplica: a dawgs version the dialect table does not know
 // turns the engine off, as BLOODTRAIL_ENGINE=off does. No load ever runs, no replica is built, a
 // write is not applied to one, and a read goes to PostgreSQL. A driver opened with the linked
@@ -57,9 +74,7 @@ func TestOpenWithUnknownDialectNeverLoadsTheReplica(t *testing.T) {
 	graphtest.WipeGraph(t, pgDriver)
 
 	logs := &dialectLogBuffer{}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	setDefaultLogger(t, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	open := func(t *testing.T) *Driver {
 		t.Helper()
@@ -186,9 +201,7 @@ func TestBootLoadDisablesTheEngineWhenTheDialectCheckFails(t *testing.T) {
 	graphtest.WipeGraph(t, pgDriver)
 
 	logs := &dialectLogBuffer{}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	setDefaultLogger(t, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	open := func(t *testing.T) *Driver {
 		t.Helper()
@@ -321,9 +334,7 @@ func TestBootLoadConfirmsTheDialectOnAFreshDatabase(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	logs := &dialectLogBuffer{}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	setDefaultLogger(t, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	db, err := dawgs.Open(ctx, DriverName, dawgs.Config{ConnectionString: freshDSN, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool})
 	if err != nil {

@@ -151,19 +151,29 @@ func (p *pgRead) open() (graph.Transaction, error) {
 
 // run calls the backend's ReadTransaction, on the goroutine open starts, and
 // delivers what it did on outcome however it ends. Its delegate hands each
-// transaction over and returns whatever it is sent back. A panic is logged
-// with its stack here, the only place that stack exists: the value is raised
-// again on the caller's goroutine (backendOutcome.rethrow).
+// transaction over and returns whatever it is sent back. A panic, or a
+// runtime.Goexit, is logged with its stack here, the only place that stack
+// exists: it is raised again on the caller's goroutine
+// (backendOutcome.rethrow).
 func (p *pgRead) run() {
 	var out backendOutcome
 	returned := false
 	defer func() {
 		if !returned {
-			out.panicked, out.value = true, recover()
-			p.logger().ErrorContext(applyContext(p.ctx), "bloodtrail: PostgreSQL read transaction panicked",
-				slog.Any("panic", out.value),
-				slog.String("stack", string(debug.Stack())),
-			)
+			recovered := recover()
+			out.panicked, out.value = true, recovered
+			if recovered == nil {
+				// It did not return, yet nothing panicked (a nil panic
+				// recovers as a *runtime.PanicNilError): runtime.Goexit.
+				p.logger().ErrorContext(applyContext(p.ctx), "bloodtrail: PostgreSQL read transaction called runtime.Goexit",
+					slog.String("stack", string(debug.Stack())),
+				)
+			} else {
+				p.logger().ErrorContext(applyContext(p.ctx), "bloodtrail: PostgreSQL read transaction panicked",
+					slog.Any("panic", recovered),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
 		}
 		p.outcome <- out
 	}()

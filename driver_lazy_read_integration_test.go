@@ -75,10 +75,7 @@ func openLazyReadDriver(tb testing.TB, dsn string) (*Driver, *pgxpool.Pool) {
 	tb.Cleanup(pool.Close)
 
 	if _, benchmarking := tb.(*testing.B); benchmarking {
-		// Open builds the engine's logger from slog.Default()'s handler.
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		tb.Cleanup(func() { slog.SetDefault(previous) })
+		setDefaultLogger(tb, slog.New(slog.DiscardHandler))
 	}
 
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}

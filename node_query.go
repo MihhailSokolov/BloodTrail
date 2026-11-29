@@ -31,17 +31,19 @@ type recordingNodeQuery struct {
 
 	// pending holds the Filter, Filterf, OrderBy, Offset and Limit calls made
 	// while the inner query did not exist yet, in call order; inner replays
-	// them on it. dawgs' builder methods take what they are given at the
-	// call -- Filterf calls its provider, and every criteria is deep-copied
-	// (query.Builder.Apply) -- so a call kept here keeps it the same way:
-	// Filterf's provider is called when the call is made, and the criteria
-	// are copied then (snapshotCriteria). The replay hands the backend those
-	// values, and criteria holds the same ones for the engine, so the query
-	// PostgreSQL runs is the one the caller built, and the one the engine
-	// was offered, whatever the caller changes in between.
+	// them on it.
 	pending []func(graph.NodeQuery) graph.NodeQuery
 
-	// criteria accumulates every Filter/Filterf argument, in call order.
+	// criteria accumulates every Filter/Filterf argument, in call order, as
+	// it stood at the call. dawgs' builder methods take what they are given
+	// at the call -- Filterf calls its provider, and every criteria is
+	// deep-copied (query.Builder.Apply) -- so these do the same, whether the
+	// inner query exists yet or not: Filterf calls its provider once, and the
+	// criteria are copied then (snapshotCriteria). The inner query is handed
+	// those copies, at the call or at the replay, and the engine reads the
+	// same ones here, so the query PostgreSQL runs is the one the caller
+	// built, and the one the engine was offered, whatever the caller changes
+	// before the call that runs it.
 	// Count/FetchIDs/FetchKinds only attempt to recognize and serve the query
 	// when exactly one criteria was recorded -- recognize.FromNodeCriteria's
 	// accepted shape is always a single conjunction built in one Filter (or
@@ -72,8 +74,11 @@ func (r *recordingNodeQuery) build(call func(graph.NodeQuery) graph.NodeQuery) {
 
 // snapshotCriteria is criteria as dawgs' query builder keeps it once a builder
 // call has applied it: a deep copy (query.Builder.Apply's cypher.Copy). A
-// value cypher.Copy does not know is kept as it is: dawgs' builder meets it
-// at the replay as it would have at the call.
+// value cypher.Copy does not know is kept as it is. dawgs' builder panics on
+// such a value when it is handed it: at the builder call when the inner query
+// exists, as before, and at the replay -- the first call that needs
+// PostgreSQL -- when it does not. Nothing is served from one meanwhile: the
+// recognize functions decline every value they cannot read.
 func snapshotCriteria(criteria graph.Criteria) graph.Criteria {
 	return cypher.Copy(criteria, keepUncopyableCriteria)
 }
@@ -116,49 +121,36 @@ func (r *recordingNodeQuery) inner() (graph.NodeQuery, error) {
 	return r.NodeQuery, nil
 }
 
-// Filter records criteria and delegates to the inner query, returning this
-// same wrapper so the fluent chain keeps flowing through recordingNodeQuery.
-// Without an inner query yet, what it records and later replays is a copy
-// taken now (pending's doc).
+// Filter records a copy of criteria taken now and delegates it to the inner
+// query (criteria's doc), returning this same wrapper so the fluent chain
+// keeps flowing through recordingNodeQuery.
 func (r *recordingNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
-	if r.NodeQuery == nil {
-		criteria = snapshotCriteria(criteria)
-	}
+	criteria = snapshotCriteria(criteria)
 	r.criteria = append(r.criteria, criteria)
 	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Filter(criteria) })
 	return r
 }
 
-// Filterf calls criteriaDelegate once to record its result. With an inner
-// query, it then passes criteriaDelegate itself through to the inner query's
-// own Filterf -- rather than a closure fixed to the already-observed value --
-// so the inner query's own semantics for calling the provider are
-// unaffected. Without one, the provider has been called now, when dawgs'
-// Filterf would have called it, and the replay hands the inner query's
-// Filterf a provider of a copy of that result, the one the engine is offered
-// (pending's doc).
+// Filterf calls criteriaDelegate once, now, when dawgs' own Filterf calls it,
+// records a copy of the result, and hands the inner query's Filterf a
+// provider of that copy (criteria's doc), so the inner query and the engine
+// see one value. The provider is called once, where it was called twice
+// before (once to record, once by the inner query): dawgs calls it once
+// itself, so a provider can count on nothing more.
 func (r *recordingNodeQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.NodeQuery {
-	criteria := criteriaDelegate()
-	if r.NodeQuery != nil {
-		r.criteria = append(r.criteria, criteria)
-		r.NodeQuery = r.NodeQuery.Filterf(criteriaDelegate)
-		return r
-	}
-	criteria = snapshotCriteria(criteria)
+	criteria := snapshotCriteria(criteriaDelegate())
 	r.criteria = append(r.criteria, criteria)
-	r.pending = append(r.pending, func(q graph.NodeQuery) graph.NodeQuery {
+	r.build(func(q graph.NodeQuery) graph.NodeQuery {
 		return q.Filterf(func() graph.Criteria { return criteria })
 	})
 	return r
 }
 
-// OrderBy taints the query (see tainted's doc) and delegates, copying
-// criteria now when there is no inner query yet (pending's doc).
+// OrderBy taints the query (see tainted's doc) and delegates a copy of
+// criteria taken now (criteria's doc).
 func (r *recordingNodeQuery) OrderBy(criteria ...graph.Criteria) graph.NodeQuery {
 	r.tainted = true
-	if r.NodeQuery == nil {
-		criteria = snapshotCriteriaList(criteria)
-	}
+	criteria = snapshotCriteriaList(criteria)
 	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.OrderBy(criteria...) })
 	return r
 }
