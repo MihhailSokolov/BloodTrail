@@ -21,17 +21,28 @@ prints the version upstream pins and the one the image resolves, and fails the b
 differ unless that exact pair is listed, with the reason, in `dawgs_shift_reason` in
 `build-image.sh` (v9.6.0: v0.7.0 to v0.8.0 is the only entry). It also fails for a resolved
 version that is neither the one `go.mod` names nor in `dawgs_tested_versions`, the versions the
-unit and integration suites are run against (v0.8.0, v0.8.1, v0.9.0 and v0.9.3 today). The
+unit and integration suites are run against (v0.8.0, v0.8.1, v0.9.0, v0.9.3, v1.0.0 and v1.0.2
+today). The
 release and weekly image workflows run this script for every supported release and run no suite
 themselves, so a new upstream release that pins a dawgs nobody has tried would otherwise publish
 an image before any suite ran on it, which is how v9.7.1's image came to ship v0.8.1 while
 `go.mod` said v0.8.0. Such a build now fails (v9.8.0's did, on v0.9.0, and v9.9.0's on v0.9.3,
-until each was listed), and so does `ci.yml`'s `dawgs` job (`build/dawgs-suites.sh`, which
-resolves every supported release the same way), until the version is listed; that same job then
-runs the suites against it, as it already does against v0.8.1, v0.9.0 and v0.9.3, and the change
-should merge only if they pass. `--dawgs-only` stops after these checks and prints the resolved
+until each was listed), and so does `ci.yml`'s `dawgs-versions` job (`build/dawgs-suites.sh
+--list`, which resolves every supported release the same way), until the version is listed; its
+`dawgs` job then runs the suites against it, one matrix leg per version, as it already does against
+v0.8.1, v0.9.0, v0.9.3, v1.0.0 and v1.0.2, and the change should merge only if they pass.
+`--dawgs-only` stops after these checks and prints the resolved
 version. `build/test-build-image.sh` tests both scripts against stand-ins for git, go and
 docker.
+
+Vetting a dawgs version also means a row for it in the engine's dialect table
+(`internal/engine/dialect/dialect.go`), in the same change that lists it in
+`dawgs_tested_versions`: the engine reproduces one of two rule sets, `legacy` (v0.8.0 to v0.9.3)
+or `v1` (v1.0.0 and v1.0.2), and turns itself off, with an Error log line, on a version the table
+does not name. `TestTableMatchesTestedVersions` fails until the table equals `go.mod`'s version
+plus `dawgs_tested_versions`. A row claims the version behaves as its rule set says; the startup
+self-check probes only a few of those behaviours, so it is the suites that back the claim, and a
+version that fits neither rule set needs engine work first.
 
 Vendoring copies the driver's root Go files plus `internal/engine` -- the in-memory path
 engine -- into `packages/go/bloodtrail`, which the upstream Dockerfile's builder stage already
@@ -60,7 +71,9 @@ binary while leaving no trace in the source tree: after one, publish a release b
 against the new name and verify an anonymous pull of the exact `<tag>-bt<version>` the
 new CLI will ask for.)
 
-Requires Go 1.26+, Docker with Buildx, and network access to GitHub.
+Requires Go 1.27.4 or newer, the version BloodHound v9.10.0 and v9.10.1 name in their `go.mod`
+(dawgs v1.0.0 and v1.0.2 themselves need 1.27.3, and BloodTrail's own `go.mod` names 1.26.4),
+Docker with Buildx, and network access to GitHub.
 
 A local build targets the Docker daemon's own platform unless `--platform` says otherwise,
 so on Apple Silicon it produces a native `linux/arm64` image:

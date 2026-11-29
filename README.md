@@ -359,6 +359,8 @@ set or BloodHound's own log level is debug.
 | Marker | Level | Meaning |
 |---|---|---|
 | `BloodTrail driver active` | Info | The driver started (the installer's verification waits for this line from the container's current run) |
+| `dawgs version not recognised, engine disabled` | Error | The image links a dawgs version the engine has no rules for (`dawgs`); the engine stays off and every query goes to PostgreSQL |
+| `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup check found dawgs behaving unlike the rules picked for its version (`mismatches`); the engine stays off for the rest of the process and every query goes to PostgreSQL |
 | `path engine served` | Info | A shortest-path request was answered from memory |
 | `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
@@ -429,7 +431,11 @@ re-keyed, or the nameable one a hub above that bound -- the upsert costs a reloa
 than a missing row, except when its own batch later failed, where its edge stays out of the
 replica until a later write names it or a reload, because read-back can see that a failed
 batch committed something but never which of its keys did (an endpoint the replica already
-holds is followed through the re-key either way).
+holds is followed through the re-key either way). Of several equally short paths, a
+`shortestPath` may return a different one than PostgreSQL. And under dawgs v1.0
+(BloodHound v9.10 on), BloodTrail answers some queries PostgreSQL fails while running
+them: one past dawgs' traversal budget, which BloodTrail does not apply, a node holding an
+integer beyond 64 bits (returned as a float), and `n IN []` on a node.
 
 Out of scope today: interpreting mutating Cypher and arbitrary update/delete criteria
 (both trigger a fallback rebuild), cache coherence across more than one BloodTrail
@@ -446,11 +452,12 @@ data does, so BloodTrail needs nothing OpenGraph-specific:
   objectid-keyed node and edge upserts, including stub endpoints and an AD node gaining
   the source kind through a hybrid edge.
 - **Reads are served from memory**: Cypher over custom kinds and every OpenGraph value
-  type, variable-length paths, `shortestPath`, both `allShortestPaths` answers (PostgreSQL
-  gives every pair's own shortest paths when both endpoints carry a property or id
-  constraint, and only the overall shortest paths otherwise; BloodTrail reads which one
-  applies from DAWGS's own translation of the query), aggregates, and the pathfinding
-  endpoint with an extension's traversable kinds.
+  type, variable-length paths, `shortestPath`, both `allShortestPaths` answers (under
+  dawgs v0.x, PostgreSQL gives every pair's own shortest paths when both endpoints carry a
+  property or id constraint, and only the overall shortest paths otherwise; under v1.0,
+  BloodHound v9.10 on, always every pair's own; BloodTrail reads which one applies from
+  DAWGS's own translation of the query), aggregates, and the pathfinding endpoint with an
+  extension's traversable kinds.
 - **Deletes replay incrementally**: "Clear database" by source kind, of sourceless data,
   and by edge kind.
 - **Still answered by PostgreSQL**: a query naming a kind no row carries yet (such as a
@@ -470,9 +477,16 @@ a quarter more ingest time ([BENCHMARK.md](BENCHMARK.md#opengraph), [bench/oggen
 Developed and continuously validated against `github.com/specterops/bloodhound`
 **v9.6.0** and `github.com/specterops/dawgs` `v0.8.0` (`0ea9646`). CI also runs the unit
 and integration suites against every other dawgs version a supported BloodHound release
-resolves to in its image (v0.8.1 for v9.7.1, v0.9.0 for v9.8.0 and v0.9.3 for v9.9.0
-today), and an image build fails when a release would ship a dawgs version that is
-neither of those nor listed as tested.
+resolves to in its image (v0.8.1 for v9.7.1, v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to
+v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1 today), and an image build fails when a
+release would ship a dawgs version that is neither of those nor listed as tested.
+
+dawgs v1.0 changed what some Cypher returns, so the engine reproduces the rules of the
+dawgs version it is linked against: the v0.x rules for v0.8.0 to v0.9.3, the v1.0 rules
+for v1.0.0 and v1.0.2. It picks them from the linked version and checks them against
+PostgreSQL at startup; a dawgs version it does not list, or a check that disagrees, turns
+the engine off with an Error log line (see [Log markers](#log-markers)), and every query
+then goes to PostgreSQL.
 
 **Supported upstream tags** are every stable BloodHound CE release from **v9.6.0** on
 -- derived from upstream's own release list by `build/upstream-tags.sh`, not written
@@ -484,7 +498,7 @@ CLI installs it only once a BloodTrail release has published its
 `<upstream>-bt<version>` image; until then `--image <upstream>` selects the alias, which
 may be an unreleased build. The validation levels differ, deliberately:
 
-- **v9.6.0** and the **newest supported tag** (v9.9.0 today) are the tags CI validates
+- **v9.6.0** and the **newest supported tag** (v9.10.1 today) are the tags CI validates
   most deeply: the full install-and-rollback e2e runs against both on every change,
   alongside the patch-application guard.
 - **Tags in between** (v9.7.0 was verified end to end by hand on 2026-09-12) get the

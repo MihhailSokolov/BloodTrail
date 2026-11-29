@@ -5638,7 +5638,10 @@ func containsArithmetic(expr cypher.Expression) bool {
 // makes it float8: dawgs casts it `::float8` to match the float literal.
 // Without one the literals keep PostgreSQL's own type, numeric -- `1.5 *
 // 2.0` is a numeric 3.0, not the float64 this package computes -- and a
-// datetime() accessor is numeric too.
+// datetime() accessor is numeric too. The engine's projectsFloat8
+// (serve_cypher.go) relies on this: it types every arithmetic RETURN item as
+// a float8 column, which holds only because Plan serves no other arithmetic
+// item, so a change here must keep the two in step.
 func isFloat8Arithmetic(expr cypher.Expression) bool {
 	sawFloat, sawProperty := false, false
 	var walk func(cypher.Expression) bool

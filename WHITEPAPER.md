@@ -7,10 +7,11 @@ then walk through the design and the implementation one component at a time, wit
 source files and functions involved, so that a reader can move from the explanation straight into
 the code.
 
-The paper describes BloodTrail as of its latest revision (after release v0.1.2), built against
-BloodHound CE v9.6.0 and later and DAWGS v0.8.0. Operator-facing instructions (installation,
-configuration, troubleshooting) live in the [README](README.md); measured results live in
-[BENCHMARK.md](BENCHMARK.md).
+The paper describes BloodTrail as of its latest revision (after release v0.2.2), built against
+BloodHound CE v9.6.0 and later, and so against every DAWGS version from v0.8.0 to v1.0.2 that those
+releases' images resolve ([§2.4](#24-dawgs-the-layer-between-bloodhound-and-its-database)).
+Operator-facing instructions (installation, configuration, troubleshooting) live in the
+[README](README.md); measured results live in [BENCHMARK.md](BENCHMARK.md).
 
 ---
 
@@ -241,6 +242,16 @@ query's meaning, called a **syntax tree** or AST. The query builder builds the s
 directly. The PostgreSQL driver then translates that tree into SQL. BloodTrail relies on this: it
 can inspect the tree to understand any question, whichever way it was asked.
 
+**Versions.** Each BloodHound release pins one DAWGS version in its `go.mod`: v9.6.0 pins v0.7.0
+(its BloodTrail image carries v0.8.0, [§5.1](#51-the-patch)), v9.7.0 v0.8.0, v9.7.1 v0.8.1, v9.8.0
+v0.9.0, v9.9.0 to v9.9.2 v0.9.3, v9.10.0 v1.0.0 and v9.10.1 v1.0.2. DAWGS v1.0 changed what a
+number of Cypher constructs return, how deep a pattern may go and how numbers are decoded
+([§2.6](#26-cypher-and-how-dawgs-translates-it)), so BloodTrail reproduces two rule sets, called
+**dialects**: `legacy` for v0.8.0 to v0.9.3 and `v1` for v1.0.0 and v1.0.2, chosen from the DAWGS
+version the binary links ([§5.2](#52-registration-and-open)). Where DAWGS's behaviour differs
+between the two, this paper says which versions each behaviour applies to; "v0.x" means the
+`legacy` versions and "v1.0" both `v1` versions.
+
 ### 2.5 The PostgreSQL backend
 
 **Tables.** A relational database stores data in tables: columns are fields, rows are records, and
@@ -370,7 +381,8 @@ follows.
   These functions also decide what "shortest" means when a query has several start/end pairs at
   different distances. The `shortestPath` function keeps a separate search for each start, until
   that start has reached all of its ends or the depth cap, so it returns one shortest path for every
-  connected pair, however long. The `allShortestPaths` functions give one of two answers. Usually
+  connected pair, however long. In DAWGS v0.x the `allShortestPaths` functions give one of two
+  answers. Usually
   they search from all the starts at once and stop at the first ring in which any start reaches any
   end: the answer is every path of the query's **overall** shortest length, and a pair that lies
   farther apart contributes nothing. That search keeps no record of the nodes it has visited, so a
@@ -403,17 +415,18 @@ follows.
   read with no isolation option, which is how BloodHound reads, opens no explicit transaction and is
   unaffected. And v1.0.2's `FetchAllShortestPaths` refuses a start that is also the end whether or
   not the node has an outgoing edge.
-- **Property conditions** are mostly evaluated on the **text** form of the property. `STARTS WITH`,
-  `ENDS WITH`, `CONTAINS`, `=~`, `IN [...]`, `coalesce(...)`, `<`/`>` comparisons and arithmetic all
-  read `properties ->> 'k'` and cast it to the type of the other operand when needed:
-  `n.p IN [1, 2]` and `n.p + 1` cast the text to a 64-bit integer, so the text `'5'` plus 1 is 6,
-  and the text `'1.5'` is an error that aborts the whole query. Equality and inequality are
-  type-aware only when written plainly: `n.p = 'text'` and `n.p <> 'text'` also check that the
-  stored value is text, and `n.p = 5` or `n.p = true`, with the property on the left, compares
-  `jsonb` values directly. Small changes of spelling change the SQL. With the number on the left
-  (`5 = n.p`), DAWGS parses the property's text as JSON, so the text `'5'` equals 5 and the text
-  `'abc'` is an error; with the property in parentheses (`(n.p) = 5`), it compares text with a
-  number, which PostgreSQL refuses to run.
+- **Property conditions** are mostly evaluated on the **text** form of the property. In DAWGS v0.x
+  (v1.0's changes follow below), `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, `IN [...]`,
+  `coalesce(...)`, `<`/`>` comparisons and arithmetic all read `properties ->> 'k'` and cast it to
+  the type of the other operand when needed: `n.p IN [1, 2]` and `n.p + 1` cast the text to a
+  64-bit integer, so the text `'5'` plus 1 is 6, and the text `'1.5'` is an error that aborts the
+  whole query. Equality and inequality are type-aware only when written plainly: `n.p = 'text'` and
+  `n.p <> 'text'` also check that the stored value is text, and `n.p = 5` or `n.p = true`, with the
+  property on the left, compares `jsonb` values directly. Small changes of spelling change the SQL.
+  With the number on the left (`5 = n.p`), DAWGS v0.x parses the property's text as JSON, so the
+  text `'5'` equals 5 and the text `'abc'` is an error (v1.0 compares the stored `jsonb` value
+  there); with the property in parentheses (`(n.p) = 5`), both compare text with a number, which
+  PostgreSQL refuses to run.
 
   With a literal on the right, `STARTS WITH`, `ENDS WITH` and `CONTAINS` become SQL's `LIKE` pattern
   match: `n.objectid ENDS WITH '-512'` becomes `… LIKE '%-512'`. In a `LIKE` pattern, `_` stands for
@@ -422,9 +435,9 @@ follows.
   as written. So `coalesce(n.system_tags, '') CONTAINS 'admin_tier_0'`, a form BloodHound's
   pre-built queries use, also matches `admin-tier-0` (not under v1.0, below).
 
-  The consequences are real: the number `12345` matches `STARTS WITH '12'`, and the text `"7"`
-  satisfies `n.p > 5`. BloodTrail reproduces exactly this behaviour, not the textbook Cypher one, or
-  declines the query ([§11.2](#112-matching-dawgss-semantics)).
+  The consequences are real: under DAWGS v0.x the number `12345` matches `STARTS WITH '12'`, and
+  the text `"7"` satisfies `n.p > 5`. BloodTrail reproduces exactly this behaviour, not the textbook
+  Cypher one, or declines the query ([§11.2](#112-matching-dawgss-semantics)).
 
   **DAWGS v1.0** no longer casts text for `<`, `<=`, `>` and `>=`. When either side is a property
   (in parentheses or not) or another `jsonb` value, it calls `cypher_compare(left, right)`, a
@@ -435,7 +448,8 @@ follows.
   satisfies `n.p > 5`, and `n.p < 'b'` and `n.p < n.q` get an answer. The comparison itself never
   fails the query, whatever the stored values; an operand still can (`cypher_size` raises an error
   for a number, so `n.p < size(n.q)` fails on one). A comparison between two plain numbers
-  (`id(n) < 5`) is unchanged, and so are `=`, `IN` and `ORDER BY`.
+  (`id(n) < 5`) is unchanged, and so are `=`, `IN`, arithmetic over a property (`n.p + 1` still
+  casts its text) and `ORDER BY`.
 
   v1.0 also changes the text operators, `coalesce()`, equality between two properties and
   `size()`. `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~` read a property or another `jsonb`
@@ -635,7 +649,9 @@ Once a replica has been loaded, the engine is in one of two states:
 - **FALLBACK**: every read goes to PostgreSQL while a background task reloads the replica.
 
 Before the first load finishes, or with `BLOODTRAIL_ENGINE=off`, there is no view and every read
-goes to PostgreSQL. Reads never wait for writes, and writes never wait for readers.
+goes to PostgreSQL; so too with a DAWGS version the engine does not recognise, or one whose
+behaviour its startup self-check rejects ([§5.2](#52-registration-and-open)). Reads never wait for
+writes, and writes never wait for readers.
 
 ---
 
@@ -665,6 +681,9 @@ of two files:
 
    BloodHound then calls `dawgs.Open` with that connection pool and its configured per-query memory
    limit, and wraps the result in a `graph.DatabaseSwitch`, exactly as it does for PostgreSQL.
+   BloodHound v9.10.1 also passes its traversal limits, by default 5,000,000 states and 2 GiB,
+   which DAWGS v1.0.2 takes as `dawgs.Config.TraversalStateLimit` and `TraversalByteLimit`
+   ([Section 19](#19-limitations)); v9.10.0's DAWGS v1.0.0 has no such fields.
 
 2. **A PostgreSQL check in a migration** (`cmd/api/src/migrations/manifest.go`). One of BloodHound's
    own graph migrations, `Version_852_Migration`, only runs "if the graph is on PostgreSQL", which
@@ -700,7 +719,10 @@ func init() { dawgs.Register(DriverName, Open) }
 1. parses the `BLOODTRAIL_*` environment variables (`SettingsFromEnv` in
    [`settings.go`](settings.go)); a malformed value fails startup with an error naming the variable;
 2. requires BloodHound's connection pool (`dawgs.Config.Pool`);
-3. opens the stock PostgreSQL driver with the **same** configuration, `dawgs.Open(ctx, "pg", cfg)`;
+3. opens the stock PostgreSQL driver with the **same** configuration, `dawgs.Open(ctx, "pg", cfg)`,
+   traversal limits included, so under DAWGS v1.0.2 PostgreSQL applies BloodHound's limits exactly
+   as it would without BloodTrail; the engine itself never reads them
+   ([Section 19](#19-limitations));
 4. creates the engine (`engine.New`), handing it that driver (for kind-name lookups and loading) and
    the raw pool (for its own queries). The one pool the engine creates itself is a small one for
    the write path (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two
@@ -895,7 +917,9 @@ there (`shortest_semantics`) and the caller gets PostgreSQL's error. Under v0.x 
 level does not matter.
 
 **Writes made through a read transaction.** DAWGS's PostgreSQL `ReadTransaction` does not actually
-open a database transaction: it runs each statement on its own, committing immediately. So a write
+open a database transaction: it runs each statement on its own, committing immediately. (DAWGS v1.0
+opens one, and commits it at the end, when an option sets an isolation level; BloodHound's reads set
+none, and the wrapper treats a write the same way in either case.) So a write
 issued inside a "read" transaction (a `CreateNode`, an `UpdateNode`, a relationship create or
 update, a `Raw` statement, a Cypher query that changes data, a builder `Update`/`Delete`, or a
 builder `Query` (or a node builder's `Fetch`) handed an updating clause, such as a delete, in its
@@ -910,7 +934,11 @@ through write transactions, so in ordinary use this is a safety net.
 **Consistency.** Because DAWGS's PostgreSQL read transaction is a sequence of independent
 statements, PostgreSQL itself gives no single consistent snapshot across the statements of one "read
 transaction". BloodTrail likewise takes the current view per call, not per transaction: two reads in
-one read transaction may see two views if a write lands in between.
+one read transaction may see two views if a write lands in between. Under DAWGS v1.0 a read given
+`REPEATABLE READ` or `SERIALIZABLE` does run in one PostgreSQL transaction, with one snapshot for
+all its statements, while BloodTrail still takes its view per call, so two served reads in such a
+transaction can see two views where PostgreSQL would show one. BloodHound's reads set no isolation
+level.
 
 ### 5.5 The write side
 
@@ -924,6 +952,13 @@ transaction or batch, it increments the watermark counter (`ensureBumped`, [Sect
 The observers wrap the raw PostgreSQL transaction, never a `wrappedTransaction`, so **nothing read
 inside a write transaction is ever answered from memory**. A transaction must be able to read its
 own uncommitted changes, and only PostgreSQL has them.
+
+Under DAWGS v1.0 each statement that inserts, updates or deletes rows of the `node` or `edge` table
+also updates the row of every graph it touched in `graph_traversal_epoch` (statement triggers in
+v1.0's schema), and that row stays locked until the transaction commits. Writers on one graph
+therefore wait for each other, and a write on another connection, made while a transaction that
+has already written to the same graph is still open, waits for that commit: in stock BloodHound as
+with BloodTrail, since the observers forward every write unchanged. DAWGS v0.x has no such row.
 
 Query builders and `WithGraph` children handed out by an observer do not hold their own copy of the
 write scope; they hold a pointer to the *root* observer's scope field. When code calls `Commit` in
@@ -989,18 +1024,20 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
   transaction of its own. That read is a builder `Query` returning a property, which the wrapper
   never answers from memory ([§5.4](#54-the-read-side)), so it goes to PostgreSQL.
 - **Reads** are answered from memory: Cypher over custom kinds (scans over every OpenGraph value
-  type, multi-kind and stub nodes, variable-length paths, `shortestPath`, both of PostgreSQL's
-  `allShortestPaths` answers, hybrid AD-to-OpenGraph paths, aggregates), builder counts, and the
-  pathfinding endpoint. That endpoint looks both nodes up with `First`, which goes to PostgreSQL,
-  then asks `FetchAllShortestPaths` for the pair over the edge kinds the extension marks
-  traversable, which the path engine answers ([Section 9](#9-the-shortest-path-engine)).
+  type, multi-kind and stub nodes, variable-length paths, `shortestPath`, `allShortestPaths` (both
+  of PostgreSQL's answers under DAWGS v0.x, [§2.6](#26-cypher-and-how-dawgs-translates-it)), hybrid
+  AD-to-OpenGraph paths, aggregates), builder counts, and the pathfinding endpoint. That endpoint
+  looks both nodes up with `First`, which goes to PostgreSQL, then asks `FetchAllShortestPaths` for
+  the pair over the edge kinds the extension marks traversable, which the path engine answers
+  ([Section 9](#9-the-shortest-path-engine)).
 - **"Clear database"** calls `DeleteRelationshipsByKinds` for the chosen edge kinds, and
   `DeleteNodesByKinds` for the chosen source kinds (those kinds included) or for sourceless data (no
   kind included, every registered source kind excluded); both node deletes also exclude BloodHound's
   `MigrationData` kind. Each is applied by reading back, from PostgreSQL, the rows of the replica it
   may have removed ([§12.1](#121-record-the-keys-then-read-back-the-truth)). A failed upload can
   leave behind a source kind that PostgreSQL has registered but no row carries. The replica learns
-  kinds from its last full load and from the rows it reads back, so it may not know that name;
+  kinds from its last full load (or, started from a snapshot file, from the kind table the boot
+  merges in, [§14.3](#143-boot)) and from the rows it reads back, so it may not know that name;
   read-back resolves it out of PostgreSQL's kind table ([§12.3](#123-reading-back)), and the
   sourceless delete that excludes it replays without a fallback.
 - **What still goes to PostgreSQL**: a query naming a kind no row carries yet, such as that failed
@@ -1019,6 +1056,9 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
 `observingNodeQuery`, `observingRelationshipQuery`, `hasUpdatingClause`,
 `recordUpdatingFinalCriteria`, `scopeSlot`, `ensureBumped`, `settleCommitPanic`.
 [`writepool.go`](internal/engine/writepool.go): `writePathPool`.
+[`dialect.go`](internal/engine/dialect/dialect.go): `Dialect`, `Linked`, `LinkedDawgsVersion`,
+`FromDawgsVersion`, the version table. [`dialect_check.go`](internal/engine/dialect_check.go):
+`CheckDialect`, `confirmDialect`, `rejectDialect`, `dialectOff`.
 
 ---
 
@@ -1200,7 +1240,7 @@ always re-checked, but must never omit one. None is stored in the snapshot file.
 | Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, whenever a new base is adopted (`Snapshot.Warm`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
 
 **Why the value-shape guard exists.** The string index only contains nodes whose value *is* text.
-But DAWGS evaluates `STARTS WITH`, `CONTAINS`, `IN [...]` and similar on the *text form* of any
+But DAWGS v0.x evaluates `STARTS WITH`, `CONTAINS`, `IN [...]` and similar on the *text form* of any
 value ([§2.6](#26-cypher-and-how-dawgs-translates-it)), so in PostgreSQL the number `12345` matches
 `STARTS WITH '12'`. If BloodTrail started such a query from the string index, it would never even
 look at the numeric node, and could return a shorter answer than PostgreSQL. So before using a
@@ -1404,7 +1444,7 @@ instant of the database:
    `could not read the watermark counter during the load`, which is what later refuses saves
    ([§13.4](#134-one-writer)) since nothing rebased the ledger onto it.
 
-**Lock order.** dawgs v1.0's schema DDL (`AssertSchema`, its `schema_up.sql`) runs in one
+**Lock order.** DAWGS v1.0's schema DDL (`AssertSchema`, its `schema_up.sql`) runs in one
 transaction that takes `ACCESS EXCLUSIVE` on `graph` and then on `node` and `edge`. Another driver
 can run it while a load is in flight: BloodHound's tool API (`/graph-db/switch/pg`,
 `/pg-migration/neo-to-pg`), a second BloodHound process on the same database, or BloodHound's
@@ -1413,7 +1453,7 @@ scans, the load held `node` while it waited for `graph`, and the DDL held `graph
 for `node`. PostgreSQL then aborted one of the two with a deadlock: either the load, which is
 retried, or the BloodHound operation, which fails. With `graph` read first, the DDL waits for the
 load to finish instead. Every statement reads the same snapshot, so the order changes no result.
-dawgs v0.x takes no strong lock on `graph`, so its DDL waits on `node` either way
+DAWGS v0.x takes no strong lock on `graph`, so its DDL waits on `node` either way
 (`TestSnapshotLoadDoesNotDeadlockWithSchemaDDL`).
 
 Decoding each node's JSON properties is the expensive step, so rows stream from a single cursor into
@@ -1488,10 +1528,11 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   `no_snapshot`.
 - **FALLBACK**: declined with reason `fallback`.
 - **A database with more than one populated graph**: declined with reason `multi_graph`, by every
-  serving path right after this check (the Cypher path a little later, after planning). DAWGS's
-  PostgreSQL reads are not scoped to a graph, so a count, a listing or a path query there spans
-  every graph, while the replica holds only the default one: an answer from it would be short. A
-  standard BloodHound deployment has nodes in one graph only.
+  serving path right after this check (the Cypher path a little later, after planning). DAWGS
+  v0.x's PostgreSQL reads are not scoped to a graph, so a count, a listing or a path query there
+  spans every graph, while the replica holds only the default one: an answer from it would be
+  short. DAWGS v1.0 scopes those reads to the transaction's target graph, but the engine declines
+  under both versions. A standard BloodHound deployment has nodes in one graph only.
 - **Otherwise** the query runs from start to finish against **that** view. Views are immutable, so a
   write that lands while the query runs publishes a *new* view for later queries and cannot change
   what this query sees. The query never takes the publishing lock, and nothing is re-checked
@@ -1522,8 +1563,8 @@ A decline is logged at Debug level with a `reason`:
 
 | Reason | Meaning |
 |---|---|
-| `disabled` | `BLOODTRAIL_ENGINE=off` |
-| `dialect` | The engine has no known dialect; `Open` never builds such an engine on, so this is a second line behind `disabled` ([§5.2](#52-registration-and-open)) |
+| `disabled` | `BLOODTRAIL_ENGINE=off`, or a DAWGS version the dialect table does not list ([§5.2](#52-registration-and-open)) |
+| `dialect` | The startup self-check rejected the dialect, for the rest of the process; or the engine has no known dialect, which `Open` never builds an enabled engine with, so that case is a second line behind `disabled` ([§5.2](#52-registration-and-open)) |
 | `no_snapshot` | No view has been adopted yet |
 | `fallback` | The engine is in FALLBACK |
 | `unresolvable` | A shortest-path endpoint could not be resolved |
@@ -1642,9 +1683,10 @@ mode. A builder question with several starts or ends is not recognized and goes 
    also an end node and the search can take a first step out of it. BloodTrail declines
    (`self_endpoint`) whenever the two sets share a node that has an outgoing edge of *any* kind
    (`traverse.SelfEndpointConflict`). That condition covers every case PostgreSQL rejects, so on the
-   pathfinding and builder paths BloodTrail never answers a query PostgreSQL would refuse (Cypher's
-   `shortestPath`, whose PostgreSQL error depends on the query plan, is covered in
-   [§11.7](#117-executing-the-pattern)); it may occasionally decline one PostgreSQL would have
+   pathfinding and builder paths BloodTrail never answers a query PostgreSQL would refuse with
+   this error (Cypher's `shortestPath`, whose PostgreSQL error depends on the query plan, is covered
+   in [§11.7](#117-executing-the-pattern); DAWGS v1.0's traversal budget, which BloodTrail does not
+   apply, in [Section 19](#19-limitations)); it may occasionally decline one PostgreSQL would have
    answered. Under DAWGS v1.0 any shared node declines, outgoing edge or not
    (`traverse.EndpointsIntersect`): v1.0.2 refuses every such pair, and v1.0.0's answer for a node
    without one (nothing) is what PostgreSQL gives the declined call.
@@ -1746,19 +1788,20 @@ reported as a path to itself, matching BloodHound's own filter.
 
 - **Depth.** A search stops at the query's hop bound (`Query.MaxDepth`), which every engine caller
   sets from the DAWGS dialect (`Dialect.ExpansionDepthCap`): without an explicit limit, 15 steps
-  under DAWGS v0.x, as DAWGS stops there, and no limit under v1.0, which has none.
-  (`traverse.MaxDepth`, 15, is only the default for a caller that leaves the bound unset, which the
-  engine never does.) Distances are stored in one signed byte per node, which keeps each search
-  buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy A uses three), so no search
-  goes deeper than 127 steps (`MaxRepresentableDepth`). A larger bound — every search under v1.0, or
-  a Cypher `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the
-  query is *refused* and passed to PostgreSQL only if the search was still going at step 127: nodes
-  were left there to expand and, for a single pair, no path had been found. Builder pathfinding
-  logs that refusal as `too_large`; the Cypher interpreter, which reads every refusal of the search
-  as over budget, logs `budget`. A
-  search that runs out of nodes first was never limited by the byte, so its answer is exact. A
-  wrapped distance is never risked: when that happened in the past, one strategy pruned at the
-  first step and the other emitted paths starting at unrelated nodes.
+  under DAWGS v0.x, as DAWGS stops there, and no limit under v1.0, which has none (PostgreSQL stops
+  such a search only at its traversal budget, which BloodTrail does not apply,
+  [Section 19](#19-limitations)). (`traverse.MaxDepth`, 15, is only the default for a caller that
+  leaves the bound unset, which the engine never does.) Distances are stored in one signed byte per
+  node, which keeps each search buffer at 5 bytes per node (about 24 MB at 5 million nodes;
+  strategy A uses three), so no search goes deeper than 127 steps (`MaxRepresentableDepth`). A
+  larger bound — every search without an explicit upper bound under v1.0, or a Cypher
+  `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the query
+  is *refused* and passed to PostgreSQL only if the search was still going at step 127: nodes were
+  left there to expand and, for a single pair, no path had been found. Builder pathfinding logs
+  that refusal as `too_large`; the Cypher interpreter, which reads every refusal of the search as
+  over budget, logs `budget`. A search that runs out of nodes first was never limited by the byte,
+  so its answer is exact. A wrapped distance is never risked: when that happened in the past, one
+  strategy pruned at the first step and the other emitted paths starting at unrelated nodes.
 - **Reusable buffers.** Each search needs a few buffers as large as the node count. They come from a
   `sync.Pool` instead of being allocated fresh, because the allocation and zeroing of multi-megabyte
   buffers had landed inside exactly the hub-heavy queries. A buffer is "cleared" in constant time by
@@ -1938,7 +1981,7 @@ edge-id paging order, and any builder with more than one chained `Filter`.
 
 ## 11. The Cypher interpreter
 
-[`internal/engine/interpret`](internal/engine/interpret) (about 18,200 lines) plans and executes a
+[`internal/engine/interpret`](internal/engine/interpret) (about 20,100 lines) plans and executes a
 large subset of Cypher directly against a view. It backs `POST /api/v2/graphs/cypher`: every
 pre-built and selector query in BloodHound's UI, and the queries users type.
 
@@ -1947,16 +1990,17 @@ pre-built and selector query in BloodHound's UI, and the queries users type.
 `Engine.TryCypher` ([`engine.go`](internal/engine/engine.go)) takes a query through these steps; any
 of them can decline:
 
-1. `BLOODTRAIL_ENGINE=off`, or an unrecognised DAWGS version → `disabled`; an engine with no known
-   dialect → `dialect`.
+1. `BLOODTRAIL_ENGINE=off`, or an unrecognised DAWGS version → `disabled`; an engine whose
+   dialect the startup self-check rejected, or with no known dialect → `dialect`.
 2. A non-empty parameter map → `params`. BloodHound's Cypher endpoint always sends an empty one.
 3. **Parse** with DAWGS's own parser (`frontend.ParseCypher`), the same one the PostgreSQL driver
    uses; a parse failure → `unsupported`.
 4. No view yet → `no_snapshot`.
 5. **Plan** (`interpret.Plan`): check that the query is a shape the interpreter handles and decide
    how to run it; otherwise → `unsupported`.
-6. The database holds more than one populated graph → `multi_graph`. PostgreSQL's reads span every
-   graph there, while the replica holds only the default one
+6. The database holds more than one populated graph → `multi_graph`. Under DAWGS v0.x
+   PostgreSQL's reads span every graph there, while the replica holds only the default one; v1.0
+   scopes them to one graph, and the engine declines all the same
    ([§8.1](#81-the-serving-gate-and-the-two-states)).
 7. **Translate gate**: DAWGS's real SQL translator must accept the query → otherwise
    `translate_gate` ([§11.10](#1110-the-translate-gate)). For a query with an `allShortestPaths`
@@ -2007,16 +2051,18 @@ seconds. Arithmetic in `RETURN` is served only when it is built from properties 
 with at least one of each, which PostgreSQL computes in double precision just as BloodTrail does.
 
 **Values under DAWGS v1.0.** v1.0 decodes `jsonb` with its own codec, which types a number by its
-spelling: an integer (no `.`, `e` or `E`) is a 64-bit integer and anything else a float. It also no
-longer decodes a text value a second time when the text looks like JSON. Under the `v1` dialect
-BloodTrail applies the same rules where a value leaves the engine
-([`values_v1.go`](internal/engine/values_v1.go)); the replica and the interpreter keep their floats.
+spelling: an integer (no `.`, `e` or `E`) is a 64-bit integer, or an error if it does not fit one
+(below), and anything else a float. It also no longer decodes a text value a second time when the
+text looks like JSON. Under the `v1` dialect BloodTrail applies the same rules where a value leaves
+the engine ([`values_v1.go`](internal/engine/values_v1.go)); the replica and the interpreter keep
+their floats.
 
-- **A property read in `RETURN`** is a `jsonb` column. A number in it, inside lists and objects
-  too, comes back as a 64-bit integer when its value is integral (`normalizeNumbersV1`). That
-  agrees with v1.0's spelling rule because every number served there is stored in its canonical
-  spelling, which for an integral value has no `.` or exponent ([§6.2](#62-node-properties); the
-  planner declines the rest). A text value stays text, even `"[1]"`.
+- **A property read in `RETURN`** is a `jsonb` column. A number in it, inside lists and objects too,
+  comes back as a 64-bit integer when its value is integral and within the 64-bit range
+  (`normalizeNumbersV1`; beyond that range, a float, below). That agrees with v1.0's spelling rule
+  because every number served there is stored in its canonical spelling, which for an integral value
+  has no `.` or exponent ([§6.2](#62-node-properties); the planner declines the rest). A text value
+  stays text, even `"[1]"`.
 - **A node returned whole**, alone or on a path, has its lists and objects decoded from their
   stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and
   `[9007199254740993]` that exact integer. A node holding a number stored in a non-canonical
@@ -2048,10 +2094,13 @@ Under the `legacy` dialect none of this applies, and every number is a float as 
 **Arithmetic in conditions** follows the type PostgreSQL gives each step (`sqlnum.go`). DAWGS prints
 an integer literal as written, which PostgreSQL types as a 32-bit integer (`int4`) when it fits and
 a 64-bit one (`int8`) otherwise, and folds a minus sign into the constant (`-2147483648` is an
-`int4`). It prints a float literal without a trailing `.0`, so `2.0` is the integer `2`, and a
-literal with a fraction (`0.1`) is an exact decimal (`numeric`). `size()` is an `int4`, `id()` an
-`int8`, `datetime()`'s epoch accessors an exact decimal, and a property is typed by the cast DAWGS
-gives it from its partner (`n.p + 1`, and under DAWGS v0.x `n.p < 5`, below). A step over two types
+`int4`). DAWGS v0.x prints a float literal without a trailing `.0`, so `2.0` is the integer `2`,
+and a literal with a fraction (`0.1`) is an exact decimal (`numeric`). `size()` is an `int4` in
+v0.x, `id()` an `int8`, `datetime()`'s epoch accessors an exact decimal, and a property is typed by
+the cast DAWGS gives it from its partner (`n.p + 1`, and under DAWGS v0.x `n.p < 5`, below). DAWGS
+v1.0 keeps the `.0` (`2.0` is an exact decimal) and makes `size()` an `int8`; `sqlnum.go` gives
+both their v0.x types under either dialect, which under v1.0 can only decline more (an `int4` step
+overflows where v1.0's wider type would not), never answer differently. A step over two types
 takes the wider: `float8` over `numeric` over `int8` over `int4`. Integer steps are computed
 exactly, and a result outside `int4` for two `int4` operands is PostgreSQL's "integer out of range",
 so the query declines; so does any integer beyond 2⁵³, which a `float64` cannot hold exactly, in a
@@ -2137,16 +2186,19 @@ such a value makes the match unknown instead (the text check of
 **Logic and nulls.** Conditions use SQL's three-valued logic: FALSE dominates AND, TRUE dominates
 OR, `NOT unknown` is unknown, and a comparison with a `null` literal on either side is unknown
 (`null <> 0` is unknown). `IS NULL` treats absent and JSON null alike. It is served only on a plain
-property (`n.p IS NULL`): for any other operand, DAWGS leaves the test out of the SQL, so
-`WHERE id(n) IS NULL` returns every row in PostgreSQL, and BloodTrail declines it. `XOR` declines
-too: DAWGS writes it as SQL's `!=`, which is a syntax error between two comparisons and treats nulls
-differently.
+property (`n.p IS NULL`): for any other operand, DAWGS v0.x leaves the test out of the SQL, so
+`WHERE id(n) IS NULL` returns every row in PostgreSQL, and BloodTrail declines it (v1.0 keeps the
+test, and BloodTrail declines it there too). `XOR` declines too: DAWGS writes it as SQL's `!=`,
+which treats nulls differently and, in v0.x, which writes no parentheses, is a syntax error between
+two comparisons.
 
-**Names.** Output columns are named the way PostgreSQL reports them: DAWGS writes aliases without
-quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS Total` yields a
-column `total`. An unaliased property lookup is named `?column?`, an unaliased count `count`. The
-same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases differ only in
-case, so that declines (`orderByNameMisresolved`, below).
+**Names.** Output columns are named the way PostgreSQL reports them: DAWGS v0.x writes aliases
+without quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS Total`
+yields a column `total`. An unaliased property lookup is named `?column?`, an unaliased count
+`count`. The same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases
+differ only in case, so that declines (`orderByNameMisresolved`, below). v1.0 quotes such an alias
+and its `ORDER BY` reference, so the query is not ambiguous there, but BloodTrail declines it under
+both versions.
 
 DAWGS v1.0 names every column itself (`translateProjectionItem`). An alias keeps its case
 (`Total`), and a backticked alias is decoded (`` `object id` `` is `object id`). An unaliased item
@@ -2178,14 +2230,14 @@ be reproduced exactly:
 | Two properties combined with `-`, `*`, `/` or `%` (`n.a * n.b`) | Text times text: PostgreSQL rejects it |
 | A signed property, `-n.p` | DAWGS converts the property to a boolean, which PostgreSQL cannot negate |
 | Integer arithmetic, a numeric literal, arithmetic over float literals alone, or `datetime().epochseconds`/`.epochmillis` in `RETURN` | PostgreSQL returns integer or exact-decimal (`numeric`) columns |
-| `5 = n.p`, `true = n.p` (a number or boolean literal left of a property) | DAWGS parses the property's text as JSON |
+| `5 = n.p`, `true = n.p` (a number or boolean literal left of a property) | DAWGS v0.x parses the property's text as JSON; v1.0 compares the stored `jsonb` value, and BloodTrail declines the shape under both versions |
 | A property in parentheses in `=`/`<>`, in `<`/`>` against a number, or in arithmetic: `(n.p) = 1`, `(n.p) < 5`, `(n.p) + 1` | The parentheses keep it text: against a number that is an error, and `=`/`<>` would compare text instead of JSON values. Under DAWGS v1.0, `(n.p) < 5` is `cypher_compare` like `n.p < 5` and is served |
 | A property compared with a bare `WITH` alias: `n.p = x`, `n.p < days`; a property in arithmetic with one: `n.p * x`, `n.p + x` | DAWGS compares the property's text with the alias's column, and leaves the property text in arithmetic (`text * integer`, which PostgreSQL rejects). Arithmetic over the alias alone has a type and is served, as in the pre-built `n.lastlogontimestamp < (datetime().epochseconds - (inactive_days * 86400))`, and so is `n.p * (x * 1)`. Under DAWGS v1.0, `n.p < days` with a numeric alias is `cypher_compare` and is served |
 | `=`/`<>` between a property and a function or arithmetic result (`n.p = id(n)`), or between two values of different SQL types (`id(n) = 'a'`, `toLower(n.name) = 1`) | PostgreSQL converts one side or rejects the comparison |
 | A node or relationship variable compared with a scalar or a list: `n <> 5`, `n = 'a'`, `n IN [1, 2]`, `n <> size(n.p)` | PostgreSQL has no operator between a composite and a number (42883), cannot read the text as a composite (0A000), or cannot cast the composite (42846) |
 | `labels(n)` or `split(...)` compared with `=`/`<>` | DAWGS compares the call's array with the other side: against a single value, PostgreSQL fails the query ("malformed array literal"); against a list, it compares two arrays in order, which the evaluator does not reproduce |
-| `coalesce(n.a, n.b)` (no literal argument) inside `IN`, compared with anything but a literal or a text value, or under `IS NULL` | DAWGS types the call by its surroundings; inside `IN` it becomes the constant `false` |
-| `x IS NULL`/`IS NOT NULL` where `x` is not a plain property | DAWGS drops the test (every row passes) |
+| `coalesce(n.a, n.b)` (no literal argument) inside `IN`, compared with anything but a literal or a text value, or under `IS NULL` | DAWGS v0.x types the call by its surroundings; inside `IN` it becomes the constant `false`. v1.0 types it `jsonb`, and its translator rejects it inside `IN` against a list |
+| `x IS NULL`/`IS NOT NULL` where `x` is not a plain property | DAWGS v0.x drops the test (every row passes); v1.0 keeps it, but BloodTrail declines the shape under both versions |
 | `XOR` | DAWGS writes it as `!=` |
 | `STARTS WITH`, `ENDS WITH`, `CONTAINS` or `=~` on an expression whose SQL type is not text: arithmetic, `id()`, `size()`, `labels()`, `split()` (`(n.v + 1) STARTS WITH 'a'`) | PostgreSQL has no such operator for numbers or arrays |
 | A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash (DAWGS v0.x; v1.0 escapes every literal) | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
@@ -2198,10 +2250,10 @@ be reproduced exactly:
 | A `RETURN` or `WITH` item aliased with the name of a binding it does not project, and that name used again later in the projection or in the `ORDER BY` (`RETURN g.v AS g ORDER BY g.v`, `RETURN g.name AS u, count(u) AS c`; DAWGS v1.0 only) | v1.0 reads the later use through the alias's own identifier, which no `FROM` clause carries: `order by (i0.properties -> 'v')`, 42P01 (or 42703), raised while PostgreSQL analyses the statement, whatever the data, so it is the translation that fails (`shadowedBindingReferencedV1`). v0.x keeps the binding, and the query is served under `legacy` |
 | `ORDER BY` a text value | Collation |
 | `RETURN DISTINCT … ORDER BY` a key that is not returned | PostgreSQL rejects it ("for SELECT DISTINCT, ORDER BY expressions must appear in select list") |
-| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries |
-| `ORDER BY (x)`, an alias in parentheses | DAWGS replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist |
+| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries. The fold is v0.x's: DAWGS v1.0 quotes an alias that folding would change, so two aliases that differ only in case stay two names there, and BloodTrail declines the pair under both versions |
+| `ORDER BY (x)`, an alias in parentheses | DAWGS v0.x replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist; v1.0 sorts by the aliased expression, but BloodTrail declines the shape under both versions |
 | `ORDER BY x` where `x` is a word PostgreSQL reserves (`select`, `table`, `group`, `user`, `left`, …) | DAWGS writes the name unquoted: a syntax error, or for `user`, `true` or `current_date`, a sort by a constant |
-| A backquoted alias (`` AS `My Col` ``) | DAWGS passes the backquotes through, which is invalid SQL, so PostgreSQL rejects the query |
+| A backquoted alias (`` AS `My Col` ``; DAWGS v0.x only) | v0.x passes the backquotes through, which is invalid SQL, so PostgreSQL rejects the query. v1.0 decodes the alias into a quoted name, and the query is served under `v1` |
 
 One known difference in values remains, in `datetime()`'s epoch accessors (`epochseconds`,
 `epochmillis`) inside conditions, such as the pre-built
@@ -2251,7 +2303,7 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   test becomes a test of whether the node the search starts from has an incoming edge of any kind
   (an outgoing one when it searches backwards), which drops the one-hop paths of every start
   without one. A bare first-written endpoint is fine. An `allShortestPaths` query is served only
-  when its DAWGS translation shows which of PostgreSQL's two answers it gets
+  when its DAWGS translation shows which of PostgreSQL's answers it gets
   ([§11.7](#117-executing-the-pattern)).
 - **`OPTIONAL MATCH`.** One, as the last reading clause of a single-stage query or of the stage
   before a `WITH` (one after a `WITH` is declined when executed), after a mandatory `MATCH`, sharing
@@ -2535,7 +2587,11 @@ bidirectional function counts only when its depth bound is 1, where every answer
 paths it loses ([§2.6](#26-cypher-and-how-dawgs-translates-it)) cannot occur; any other call to it,
 or to an all-shortest-paths function the table does not list, declines. If the SQL contains no such
 call, or calls of both kinds, the query declines (`shortest_semantics`). The choice reaches the
-interpreter as `Env.AllShortestPerPair`.
+interpreter as `Env.AllShortestPerPair`. So on DAWGS v1.0.0, which BloodHound v9.10.0 pins, an
+`allShortestPaths` over a range bounded above 1 with both endpoints bound goes to PostgreSQL, and
+BloodHound gets the answer it would get without BloodTrail, the one that loses those paths: a
+slower answer, not a wrong one. v1.0.2 sends the same shape to `all_shortest_paths_dag_v2`, which
+the engine serves.
 
 In the overall-shortest mode, which pairs exist decides the answer, so the endpoint sets must be
 exactly the ones PostgreSQL's search starts from, already filtered by the `WHERE` clause. An
@@ -2809,7 +2865,8 @@ view's kind bitsets (or every node for an empty `include`) or the edge-kind colu
 `Apply`; it never touches a query's read path, and the re-reads go 50,000 ids per round trip.
 
 The criteria must also name kinds the way PostgreSQL does. The replica learns kind names when its
-base is built and from the rows that writes bring back, but PostgreSQL can know more: an OpenGraph
+base is built (or adopted from a snapshot file, [§14.3](#143-boot)) and from the rows that writes
+bring back, but PostgreSQL can know more: an OpenGraph
 upload registers its source kind before it writes any node, so a failed upload leaves a kind that
 PostgreSQL knows and no row carries, and BloodHound's "delete sourceless data" then names it as an
 `exclude` kind. So during read-back, any kind the criteria name that the view does not know is
@@ -2965,8 +3022,9 @@ sides -- a fan-out of exactly 5,000 edges read and staged, one more falling back
 
 Kind names and kind ids are resolved on this same pool, out of the kind table itself (`kindCatalog`,
 `pgKindCatalog`), rather than through DAWGS's kind mapper. That mapper answers from an in-process
-cache, but a name or id the cache lacks makes it re-read the whole kind table through a connection
-of BloodHound's pool -- the one thing a read-back holding `applyMu` must not ask for, since a
+cache, but a name or id the cache lacks makes DAWGS v0.x re-read the whole kind table through a
+connection of BloodHound's pool (v1.0 still takes one for a missing name, and fails the lookup of a
+missing id outright) -- the one thing a read-back holding `applyMu` must not ask for, since a
 saturated pool then waits for the connection the write itself is holding. The view's own kind table
 answers first and costs no query at all; a kind registered since the replica loaded takes one
 lookup:
@@ -3217,6 +3275,10 @@ as a restored backup usually leaves it; and one whose id-sequence positions show
 behind the counter (both [§13.6](#136-rows-inserted-behind-the-counter)). Otherwise, if BloodTrail
 can account for every number from N+1 to P as a write it observed itself and can replay, the file
 plus those replays is complete. If it cannot, the file is not ([§14.3](#143-boot)).
+
+The counter proves the graph's rows complete, not the kind table: a kind inserted with plain SQL
+moves no counter, as BloodHound v9.10's startup does for the two edge kinds it adds. So the adoption
+also reads PostgreSQL's kind table and merges it into the file's ([§14.3](#143-boot)).
 
 ### 13.3 When a bump fails
 
@@ -3491,6 +3553,11 @@ lineage, so nothing can prove it belongs to the lineage PostgreSQL is in now, an
 calls every number canonical, which would let the planner serve reads of a property it must
 decline.
 
+The format records no DAWGS dialect, and needs none: it holds stored values, spellings included,
+and kinds, not answers, so a file is served under the dialect of the build that adopts it. A file a
+BloodHound v9.9 image saved and a v9.10 image adopts answers by the v1.0 rules, and the kinds v9.10
+added are merged in at boot ([§14.3](#143-boot)).
+
 Only the packed arrays are stored; every derived structure is rebuilt on load by the same
 `finalizeDerived` used after a fresh build. The file is written to a temporary file (readable only
 by its owner, since it contains every property), flushed to disk, and renamed into place, so a crash
@@ -3705,7 +3772,7 @@ project checks that in four layers.
 
 ### 16.1 Unit tests
 
-About 1,065 unit tests in 154 files cover every component on its own: the data structures (including
+About 1,156 unit tests in 168 files cover every component on its own: the data structures (including
 randomized tests that compare the overlay fast paths with a slow, obviously correct walk, edge by
 edge, and folded bases with the layered views they came from), the search engine (bidirectional
 search checked against brute force, the depth ceiling, buffer reuse), the recognizers, the
@@ -3715,7 +3782,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (206 tests in 84 files, behind the `integration` build tag) runs against a
+The integration suite (253 tests in 97 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,
@@ -3744,6 +3811,15 @@ log lines per call, to tell "BloodTrail answered, correctly" apart from "BloodTr
 PostgreSQL answered correctly". Most suites also set minimum counts of served and non-empty answers,
 so that a change which quietly makes BloodTrail decline *everything* (always correct, and therefore
 invisible to a plain comparison) fails them.
+
+Both suites run against every DAWGS version a supported release resolves to
+([§18.2](#182-supported-versions-and-ci)), and the PostgreSQL side of each differential runs that
+same version. Under DAWGS v1.0 it runs with the traversal budget lifted (`graphtest.OpenPG` sets
+both settings on every connection), so PostgreSQL is the reference for the query rather than for its
+budget. One test (`TestEngineAnswersWherePostgreSQLExceedsItsBudget`) sets a low budget instead and
+checks both halves: stock PostgreSQL refuses a `shortestPath` with SQLSTATE `54000`, and BloodTrail,
+on the same connections, answers with paths that match PostgreSQL's with the budget lifted, endpoint
+for endpoint and hop for hop ([Section 19](#19-limitations)).
 
 ### 16.3 The blind spot, and the end-to-end test
 
@@ -3812,8 +3888,10 @@ derived from a measurement and pinned by a test.
 
 [`BENCHMARK.md`](BENCHMARK.md) compares two complete BloodHound CE v9.7.0 installations, stock with
 PostgreSQL and with BloodTrail, on the same graph and the same machine. It was measured with the
-BloodTrail engine as of v0.1.1. `BENCHMARK.md` also holds a separate, smaller comparison on
-OpenGraph data ([§17.5](#175-opengraph)).
+BloodTrail engine as of v0.1.1, on the DAWGS v0.8.0 that v9.7.0 pins, and with the pre-built queries
+as `testdata/prebuilt` held them then, extracted from BloodHound v9.6.0; it has not been measured
+again since that corpus was refreshed at v9.10.1. `BENCHMARK.md` also holds a separate, smaller
+comparison on OpenGraph data ([§17.5](#175-opengraph)).
 
 | | |
 |---|---|
@@ -3903,7 +3981,7 @@ without `BLOODTRAIL_ENGINE=off`:
 | `bench/pathbench`: random user → computer shortest paths | median 0.02–0.05 ms, 95th percentile 85–104 ms |
 | `bench/pathbench`: "shortest paths to Domain Admins" for every Domain Admins group | 0.28–0.49 s |
 | `bench/cypherbench`: objectid lookup | 579–1,590× faster than delegating |
-| `bench/cypherbench`: pre-built "Shortest paths to Domain Admins" | 42–59× faster (about 0.3 s against 15–17 s) |
+| `bench/cypherbench`: pre-built "Shortest paths to Domain Admins" | 42–59× faster (about 0.3 s against 15–17 s), measured with the query's 64-kind alternation, before it tracked v9.10.1's 67 |
 | `bench/cypherbench`: pre-built `COLLECT` anti-join | 8.4–14.5 s; PostgreSQL did not finish within its 120 s cap |
 | `bench/cypherbench`: `ENDS WITH '-512'` scan, two-flag scan with `LIMIT` | 1.31× and 1.87× on an idle machine (PostgreSQL is fast here too) |
 | `bench/builderbench`: count nodes of a kind | about 30,000–44,000× |
@@ -3997,10 +4075,13 @@ after an early run in which a declined query kept PostgreSQL busy for 17.5 hours
    resolves, and fails unless they are equal or that exact (release, pinned, resolved) triple is
    listed with its reason in `dawgs_shift_reason` (v9.6.0, v0.7.0 to v0.8.0, is the only entry), and
    unless the resolved version is the one BloodTrail's own `go.mod` names or one listed in
-   `dawgs_tested_versions`, the versions the suites run against (v0.8.0, v0.8.1, v0.9.0 and v0.9.3
-   today). An image therefore never silently ships a DAWGS that no suite has run against, as the
-   v9.7.1 image once did (v0.8.1). `--dawgs-only` stops after this check and prints the resolved
-   version;
+   `dawgs_tested_versions`, the versions the suites run against (v0.8.0, v0.8.1, v0.9.0, v0.9.3,
+   v1.0.0 and v1.0.2 today). An image therefore never silently ships a DAWGS that no suite has run
+   against, as the v9.7.1 image once did (v0.8.1). Each listed version also needs its row in the
+   engine's dialect table ([`dialect.go`](internal/engine/dialect/dialect.go)), added in the same
+   change, which a unit test (`TestTableMatchesTestedVersions`) keeps equal to that list plus
+   `go.mod`'s version; a version the table lacks would build, and run with the engine off.
+   `--dawgs-only` stops after this check and prints the resolved version;
 5. compiles the API server once as a quick check;
 6. builds the image with BloodHound's own Dockerfile, for the host's platform in a local build (a
    pushed build defaults to `linux/amd64`; releases build both `linux/amd64` and `linux/arm64`).
@@ -4015,7 +4096,8 @@ and names the alias, which `--image` can select explicitly.
 
 The supported BloodHound versions are every stable release from **v9.6.0** on, derived from
 upstream's own release list by [`build/upstream-tags.sh`](build/upstream-tags.sh) (v9.6.0, v9.7.0,
-v9.7.1, v9.8.0 and v9.9.0 at the time of writing). The same list drives:
+v9.7.1, v9.8.0, v9.9.0, v9.9.1, v9.9.2, v9.10.0 and v9.10.1 at the time of writing). The same list
+drives:
 
 - the CI patch guard, which checks on every change that the patch still applies to each supported
   release;
@@ -4026,11 +4108,13 @@ v9.7.1, v9.8.0 and v9.9.0 at the time of writing). The same list drives:
 CI also runs the unit and integration suites with the race detector, the linter over all the code
 (the integration-tagged test code included), the tests of the benchmark and build scripts, and the
 full end-to-end install-and-rollback test, OpenGraph phase included, against the oldest and the
-newest supported release (v9.6.0 and v9.9.0 today;
-[§16.3](#163-the-blind-spot-and-the-end-to-end-test)). A `dawgs` job resolves every supported
-release with `build-image.sh --dawgs-only` and runs the unit and integration suites against each
-DAWGS version they resolve to other than the one in `go.mod` (`build/dawgs-suites.sh`; v0.8.1 for
-v9.7.1, v0.9.0 for v9.8.0 and v0.9.3 for v9.9.0, today). The releases in between otherwise get only
+newest supported release (v9.6.0 and v9.10.1 today;
+[§16.3](#163-the-blind-spot-and-the-end-to-end-test)). A `dawgs-versions` job resolves every
+supported release with `build-image.sh --dawgs-only` (`build/dawgs-suites.sh --list`), and a `dawgs`
+job runs the unit and integration suites against each DAWGS version they resolve to other than the
+one in `go.mod`, one matrix leg per version (`build/dawgs-suites.sh --dawgs`; v0.8.1 for v9.7.1,
+v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1, today).
+The releases in between otherwise get only
 the patch guard on each change; their images are compiled, patch applied, by the release and weekly
 workflows, and no end-to-end run covers them. The two workflows that run on pull requests, `ci.yml`
 and `e2e.yml`, each end in one aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job
@@ -4248,7 +4332,9 @@ in the [README](README.md).
   that have a self-loop, under the `legacy` dialect the variable-length shapes DAWGS v0.x translates
   wrongly and v1.0 correctly ([§11.2](#112-matching-dawgss-semantics)), queries reading a property
   that holds a number the replica cannot spell back (and under DAWGS v1.0 queries returning a node
-  that holds one), every query (Cypher, builder or pathfinding) on a database holding several
+  that holds one), under DAWGS v1.0.0 (BloodHound v9.10.0) an `allShortestPaths` over a range
+  bounded above 1 with both endpoints bound ([§11.7](#117-executing-the-pattern)), every query
+  (Cypher, builder or pathfinding) on a database holding several
   graphs, and a query naming a kind that no row carries yet and the replica has not learned (a
   failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
   these rules decline more than strictly necessary, by design.
@@ -4259,10 +4345,26 @@ in the [README](README.md).
   condition that fails on a row BloodTrail never examines, because no candidate source proposes it
   (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
   depending on its plan ([§11.4](#114-components-and-anchors)).
+- **Traversal budgets under DAWGS v1.0.** v1.0 has no depth cap; instead PostgreSQL refuses a query
+  whose traversal admits more states, or more estimated bytes, than a budget allows (SQLSTATE
+  `54000`, "DAWGS traversal resource limit exceeded"). A variable-length pattern with no upper bound
+  is charged, and so is a `shortestPath` or `allShortestPaths` with none, pathfinding included
+  ([§9.1](#91-what-bloodhound-sends)); under v1.0.2, so is `all_shortest_paths_dag_v2`, bounded or
+  not. The budget is two PostgreSQL settings, `dawgs.traversal_state_limit` and
+  `dawgs.traversal_byte_limit`, which DAWGS's functions read, falling back to 100,000 states and
+  64 MiB when they are unset. BloodHound v9.10.0 sets neither, so the fallback applies; v9.10.1
+  passes 5,000,000 states and 2 GiB by default, which DAWGS v1.0.2 applies to each transaction it
+  opens ([§5.1](#51-the-patch), [§5.4](#54-the-read-side)). BloodTrail never consults either: it
+  answers within its own budgets ([§9.4](#94-limits-and-engineering-details),
+  [§11.9](#119-budgets)). So where it serves the shape, it answers a query PostgreSQL refuses on
+  its budget, with the answer PostgreSQL gives once the budget is lifted (a test pins it,
+  [§16.2](#162-differential-tests-against-postgresql)), and where its own budgets run out it
+  declines, and PostgreSQL refuses as it would without BloodTrail.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a
-  hand-computed fixture. Besides the plan-dependent errors above, that covers BloodHound's pre-built
+  hand-computed fixture. Besides the plan-dependent errors and the budget above, that covers
+  BloodHound's pre-built
   Kerberoastable filters (`NOT COALESCE(u.gmsa, false) = true`, ...) under the `legacy` dialect over
   a user whose `gmsa` or `msa` holds text that is not a boolean: DAWGS v0.x casts it, and PostgreSQL
   runs that cast before the `hasspn` and `enabled` tests, which cost more, so the query fails
@@ -4281,6 +4383,14 @@ in the [README](README.md).
   PostgreSQL cannot type, so the query fails (SQLSTATE `42P18`). BloodTrail answers it as DAWGS
   v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
   since PostgreSQL gives none. The same test on a relationship variable is declined.
+- **Tied shortest paths and row order.** Where a pair has several shortest paths, a `shortestPath`
+  returns one of them, and BloodTrail and PostgreSQL may pick different ones, equally short; DAWGS
+  v1.0 states that the choice is unspecified (its `docs/shortest_path_tie_policy.md`). Without an
+  `ORDER BY`, neither promises an order either, so a `LIMIT` there may keep different rows, as may
+  one under an `ORDER BY` whose keys tie ([§11.8](#118-after-matching)). The differential tests
+  compare such answers by what is determined: tied paths by node set, or by each path's endpoints
+  and length; rows as sets or multisets, tied `ORDER BY` keys group by group, and a cut-off `LIMIT`
+  by its number of rows.
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a connection from
   BloodHound's pool, a second one if a call in the same read transaction, this one included, has
@@ -4296,6 +4406,9 @@ in the [README](README.md).
 - **Tied to BloodHound and DAWGS.** If BloodHound changes how it phrases queries or identifies the
   objects it writes, more queries may be declined and more writes may cause reloads: safe, but
   silent. The patch guard, the release checks and the installer's verification are the backstops.
+  A DAWGS version the dialect table does not list (a new release, a `(devel)` build, or a `replace`
+  pointing at a local checkout) turns the engine off, with one Error log line, until it is vetted
+  and listed ([§5.2](#52-registration-and-open), [§18.1](#181-the-image)).
 
 ---
 
@@ -4326,7 +4439,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | Message | Level | Meaning |
 |---|---|---|
 | `BloodTrail driver active` (no prefix) | Info | The driver opened; its `mode` is logged before the startup self-check, so a later rejection shows only as the Error below ([§5.2](#52-registration-and-open)) |
-| `dawgs version not recognised, engine disabled` | Error | The linked DAWGS version (`dawgs`) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when the build information names none) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
@@ -4378,7 +4491,9 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
-| [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption, the boot buffer |
+| [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
+| [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information, and the expansion depth cap per dialect |
+| [`internal/engine/dialect_check.go`](internal/engine/dialect_check.go) | The startup self-check (`CheckDialect`), decided once per process (`confirmDialect`), and the engine-off state a rejection leaves |
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
@@ -4417,6 +4532,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | **DAWGS** | SpecterOps' library between BloodHound and its database |
 | **Decline** | Passing a query, unchanged, to the PostgreSQL driver |
 | **Dense id** | A node's position `0 … N−1` in the replica, assigned in database-id order |
+| **Dialect** | The rule set the engine reproduces, `legacy` (DAWGS v0.8.0 to v0.9.3) or `v1` (v1.0.0 and v1.0.2), chosen from the DAWGS version the binary links and confirmed at startup |
 | **Differential test** | A test that asks BloodTrail and PostgreSQL the same question and compares the answers |
 | **Driver** | Code that implements DAWGS's interfaces for one database |
 | **FALLBACK** | The state in which every query goes to PostgreSQL while a fresh replica loads |

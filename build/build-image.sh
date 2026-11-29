@@ -104,7 +104,10 @@ dawgs_shift_reason() {
 # does ci.yml's dawgs job, which resolves every supported release the same way,
 # until the version is listed. List it in the change whose dawgs job then runs the
 # suites against it (for every supported release that resolves to it), and merge
-# that only if they pass.
+# that only if they pass. The same change gives the version its row in the
+# engine's dialect table (internal/engine/dialect/dialect.go), whose unit test
+# TestTableMatchesTestedVersions fails until the table equals this list plus
+# go.mod's version; the engine turns itself off on a version the table lacks.
 #
 #   v0.8.0  what go.mod names; ci.yml's test job.
 #   v0.8.1  ci.yml's dawgs job, for the releases that pin it (v9.7.1). Checked when

@@ -105,8 +105,9 @@ const (
 )
 
 var (
-	// errDialectRejected is a load's refusal once the self-check has
-	// rejected the dialect.
+	// errDialectRejected is a load's refusal once the dialect is rejected:
+	// by the self-check, or, for an Unknown dialect, by confirmDialect
+	// without probing. Its text names the self-check either way.
 	errDialectRejected = errors.New("engine: the dawgs dialect failed the startup self-check")
 	// errDialectUnconfirmed is a load's refusal while the self-check has no
 	// verdict yet: the default graph has not resolved, or the check was

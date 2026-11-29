@@ -771,8 +771,9 @@ func (e *Engine) startFallbackRebuild() {
 // engine whose dialect the startup self-check rejected (dialectOff) is
 // disabled for good in the same way.
 //
-// Every winning CAS also bumps rebuildLoopStarts (engine.go), in this same
-// calling goroutine, before the caller's own "go" statement runs the loop --
+// Every claim it keeps (a winning CAS not given back to a rejected dialect)
+// also bumps rebuildLoopStarts (engine.go), in this same calling goroutine,
+// before the caller's own "go" statement runs the loop --
 // that is what makes rebuildLoopStarts a race-free way for a test to observe
 // "a relaunch happened" even when the relaunched goroutine goes on to clear
 // fallbackRebuilding again immediately.

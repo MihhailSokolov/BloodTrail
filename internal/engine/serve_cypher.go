@@ -69,11 +69,13 @@ const (
 	// (`(u)-[:MemberOf|AdminTo*1..]->(c:Computer)` under an aggregate)
 	// peaked at 6.7 GiB and OOM-killed the container rather than declining.
 	//
-	// 2,000,000 rows is roughly 600 MB at this executor's per-row cost, and
-	// about four times the largest legitimate intermediate the shipped
-	// corpus produces (a ~500k-member group listing). Past it, PostgreSQL
-	// serves the query -- more slowly, but it spills to disk instead of
-	// dying.
+	// 2,000,000 rows is roughly 600 MB at this executor's per-row cost for
+	// short rows, and about four times the largest legitimate intermediate
+	// the shipped corpus produces (a ~500k-member group listing). A row holds
+	// its trail's edges, so deep trails cost more: at dawgs v0.x's 15-hop
+	// cap, 2M rows of 15-hop trails over a 2,000-node clique held over 1 GiB
+	// before this cap refused them. Past it, PostgreSQL serves the query --
+	// more slowly, but it spills to disk instead of dying.
 	maxCypherLiveRows = 2_000_000
 
 	// edgePropsBatchSize caps how many database edge ids one edge-property
@@ -196,8 +198,10 @@ var errCypherPanic = errors.New("interpret: recovered panic during Execute")
 // canonical rendering of its float64 (snapshot's propKindNumberNonCanonical,
 // e.g. 9007199254740993 or 1.0). dawgs v1.0 returns such a number as its
 // exact int64, or types it float64 by its spelling, and the replica keeps
-// neither, only the float64 and the mark. cypherExecReason maps it to
-// reasonNumberSpelling.
+// neither, only the float64 and the mark. It also labels a list or object
+// the node holds that the v1.0 decoder fails on (PropNodeMapExact refuses
+// the bag either way), which declines with the same reason.
+// cypherExecReason maps it to reasonNumberSpelling.
 var errNumberSpelling = errors.New("engine: a node to return holds a number whose spelling the replica does not keep")
 
 // executeCypher is interpret.Execute, called through this package-level

@@ -532,7 +532,8 @@ var returnClauseTextPattern = regexp.MustCompile(`(?i)RETURN\s+([\s\S]*)`)
 // fixture happens to produce -- can distinguish the two.
 //
 // Verified against every active query in testdata/prebuilt/{agt,agi,
-// selectors}.json (2026-09-09): 129 of the corpus' 222 active queries
+// selectors}.json (2026-09-09, when the corpus was BloodHound v9.6.0's 222
+// active queries; it has held v9.10.1's 228 since): 129 of those 222
 // project a path variable this way (all named "p", always returned bare,
 // e.g. "MATCH p = (:Domain)-[:SameForestTrust|CrossForestTrust]->(:Domain)
 // RETURN p LIMIT 1000" or "MATCH p=shortestPath((s)-[:...]->(t)) ... RETURN
@@ -1355,7 +1356,8 @@ func runOneCorpusQueryComparison(t *testing.T, ctx context.Context, buf *lockedB
 // # Measured blast radius
 //
 // Exactly 9 of the 222 active queries return different content in the
-// rerun (measured 2026-09-09 by diffing each query's own rendered result,
+// rerun (measured 2026-09-09, on the v9.6.0 corpus of 222 queries that the
+// v9.10.1 refresh grew to 228, by diffing each query's own rendered result,
 // oracle-side only, before vs. after runCorpusWriteThroughPreamble against
 // a freshly loaded fixture -- independent of bt/write-through fidelity,
 // which the rerun itself separately checks): "All Kerberoastable users"

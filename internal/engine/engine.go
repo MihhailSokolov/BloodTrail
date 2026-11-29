@@ -124,7 +124,10 @@ type Engine struct {
 
 	// dialectMu runs confirmDialect's check one caller at a time: whoever
 	// finds the state pending probes under it, and a concurrent caller waits
-	// for that verdict instead of probing again.
+	// for that verdict instead of probing again. The wait is not
+	// context-aware: a waiting caller blocks until the probing one is done,
+	// however its own context ends. dialectCheckTimeout (dialect_check.go)
+	// bounds the probes at 30 s, and so the wait.
 	dialectMu sync.Mutex
 
 	// applyMu serializes Apply calls with each other and with a rebuild's
@@ -174,8 +177,9 @@ type Engine struct {
 	lastTrustRebuildNano atomic.Int64
 	trustRebuildPending  atomic.Bool
 
-	// rebuildLoopStarts counts every time claimRebuildLoop's CAS on
-	// fallbackRebuilding actually wins -- i.e. every relaunch of either
+	// rebuildLoopStarts counts every claim claimRebuildLoop keeps: each time
+	// its CAS on fallbackRebuilding wins and the claim is not then given
+	// back to a rejected dialect -- i.e. every relaunch of either
 	// retry-until-adopted rebuild loop, regardless of which of the two
 	// triggered it. It only ever increases, and the increment happens
 	// synchronously in the claiming goroutine, before that goroutine's own

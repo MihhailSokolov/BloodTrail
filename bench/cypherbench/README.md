@@ -37,8 +37,9 @@ per driver (comparing result row counts as a correctness guard) followed by
 4. **`shortest_path_prebuilt`**: BloodHound's own pre-built "Shortest paths
    to Domain Admins" query, copied verbatim from
    [`testdata/prebuilt/agt.json`](../../testdata/prebuilt/agt.json) -- a
-   `shortestPath` alternated over its full ~64-member Active Directory
-   pathfinding edge-kind list.
+   `shortestPath` alternated over its full 67-member Active Directory
+   pathfinding edge-kind list (BloodHound v9.10.1's; 64 before the corpus was
+   refreshed at that release, see the measured numbers below).
 5. **`collect_antijoin_prebuilt`**: BloodHound's own pre-built "Domain
    Admins logons to non-Domain Controllers" query, copied verbatim from the
    same corpus -- a `WITH COLLECT(...)` anti-join (`NOT c IN exclude`)
@@ -59,7 +60,7 @@ Every shape prints a human-readable line and a machine-greppable
 
 ## Every kind a query references must be declared first
 
-Shape 4's `shortestPath` alternates over ~64 relationship kinds, most of
+Shape 4's `shortestPath` alternates over 67 relationship kinds, most of
 which `adgen`'s generated graph never actually creates an edge of. dawgs'
 pgsql translator fails the *entire* query ("unable to map kinds") if even
 one alternative was never asserted into the schema -- it does not degrade to
@@ -197,7 +198,10 @@ GIN-narrowed or LIMIT-bounded scan, which is why those two bars are
 measured-physics values rather than 5x (see the threshold table above).
 Every shape's row output matched between the two drivers on every run
 (`match=true` / `match=skip` only where `pg_capped` legitimately skipped
-the check), so none of this is a correctness question:
+the check), so none of this is a correctness question. These runs predate
+the corpus refresh at BloodHound v9.10.1: `shortest_path_prebuilt` then
+alternated over 64 edge kinds, not today's 67, and has not been measured
+again with the longer list:
 
 | Shape                       | Bar | Measured p50 ratio (pg/bt), 3 runs | Verdict | Why |
 |------------------------------|:---:|:---------------------------:|:-------:|-----|
