@@ -57,8 +57,6 @@ func TestStringAndDepthCap(t *testing.T) {
 // dawgs_tested_versions, so vetting a version and teaching the engine its
 // rules cannot drift apart.
 func TestTableMatchesTestedVersions(t *testing.T) {
-	t.Skip("enabled by Task 17")
-
 	mod, err := os.ReadFile("../../../go.mod")
 	if err != nil {
 		t.Fatal(err)
