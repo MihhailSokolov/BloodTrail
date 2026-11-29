@@ -106,6 +106,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -144,11 +145,10 @@ type caseFile struct {
 // so the inline data doesn't persist.
 //
 // Verbatim from upstream's integration/cypher_test.go (v0.8.0), plus v1.0's
-// NodeParams and NodeListParams. Upstream v1.0 also has PostAssertions
-// (state checks after a fixture case's query) and decodes Params through
-// testutil.Params, which expands "$type"-tagged values; neither is ported.
-// v1.0.0 and v1.0.2 carry post-assertions on two fixture cases, which run
-// without them, and tag no parameter (resolveFixtureParams refuses one).
+// NodeParams, NodeListParams and PostAssertions. Upstream v1.0 also decodes
+// Params through testutil.Params, which expands "$type"-tagged values; that
+// is not ported, and since v1.0.0 and v1.0.2 tag no parameter,
+// resolveFixtureParams refuses one rather than run it unexpanded.
 type testCase struct {
 	Name    string           `json:"name"`
 	Cypher  string           `json:"cypher"`
@@ -162,6 +162,28 @@ type testCase struct {
 	// identifiers into database ids. v0.x corpora never set either field.
 	NodeParams     map[string]string   `json:"node_params,omitempty"`
 	NodeListParams map[string][]string `json:"node_list_params,omitempty"`
+
+	// PostAssertions are state checks a fixture case runs after its own query
+	// and assertion, in the same transaction (runStateAssertions). dawgs
+	// v1.0.0 and v1.0.2 put them on two write cases: "relationship mutation
+	// assertions preserve every decoy" (mutation_post_state_inline.json),
+	// whose own assertion is only no_error, and "fan-out updates preserve
+	// rows through a later mutation" (update_row_stream_inline.json). v0.x
+	// corpora never set the field.
+	PostAssertions []stateAssertion `json:"post_assertions,omitempty"`
+}
+
+// stateAssertion is one post-state check: a query run after the case's own
+// query has been drained, in the same transaction and against the same
+// fixture id map, and the assertion its result must meet.
+//
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), save for
+// Params being a plain map (see testCase's doc).
+type stateAssertion struct {
+	Name   string          `json:"name,omitempty"`
+	Cypher string          `json:"cypher"`
+	Params map[string]any  `json:"params,omitempty"`
+	Assert json.RawMessage `json:"assert"`
 }
 
 // resolveFixtureParams returns the parameters tc's query runs with: its
@@ -720,6 +742,9 @@ func TestDAWGSCorpus(t *testing.T) {
 //	{"contains_edge": {start,end,kind,props}} — some row/path has a relationship matching all listed fields
 //	{"node_ids": ["a", "b"]}              — exact multiset of returned fixture node IDs, order-independent
 //	{"node_id_set": ["a", "b"]}           — exact set of returned fixture node IDs, order-independent
+//	{"node_records": [{id,kinds,props}]}     — exact returned nodes, including kinds and properties
+//	{"relationship_triples": [{start,end,kind}]} — exact returned relationship triples
+//	{"relationship_records": [{start,end,kind,props}]} — exact returned relationships and properties
 //	{"ordered_node_ids": ["a", "b"]}      — first returned node ID per row, preserving row order
 //	{"node_list_ids": [["a", "b"]]}       — exact multiset of returned node-list ID sequences
 //	{"path_node_ids": [["a", "b"]]}       — exact multiset of returned path node ID sequences
@@ -729,7 +754,11 @@ func TestDAWGSCorpus(t *testing.T) {
 //
 // Object assertions may combine multiple keys; every assertion must pass.
 //
-// Verbatim from upstream's integration/cypher_test.go.
+// Verbatim from upstream's integration/cypher_test.go (v0.8.0), plus v1.0.2's
+// node_records, relationship_triples and relationship_records, which dawgs
+// v1.0's post-state assertions use (testCase.PostAssertions). v1.0.2's
+// ordered_column_values and path_relationship_records are not ported: no
+// v1.0.0 or v1.0.2 case uses them, and an unknown key fails the test.
 func parseAssertion(t *testing.T, raw json.RawMessage) caseAssertion {
 	t.Helper()
 
@@ -798,6 +827,15 @@ func parseAssertion(t *testing.T, raw json.RawMessage) caseAssertion {
 
 		case "node_id_set":
 			assertions = append(assertions, assertNodeIDs(decodeAssertionValue[[]string](t, key, val), true))
+
+		case "node_records":
+			assertions = append(assertions, assertNodeRecords(decodeAssertionValue[[]nodeExpectation](t, key, val)))
+
+		case "relationship_triples":
+			assertions = append(assertions, assertRelationshipRecords(decodeAssertionValue[[]edgeExpectation](t, key, val), false))
+
+		case "relationship_records":
+			assertions = append(assertions, assertRelationshipRecords(decodeAssertionValue[[]edgeExpectation](t, key, val), true))
 
 		case "ordered_node_ids":
 			assertions = append(assertions, assertOrderedNodeIDs(decodeAssertionValue[[]string](t, key, val)))
@@ -868,12 +906,22 @@ func runReadOnly(t *testing.T, ctx context.Context, db graph.Database, idMap ope
 }
 
 // runWithFixture creates inline fixture data in a write transaction, runs the
-// query, checks the assertion, then rolls back so the data doesn't persist.
+// query, checks the assertion, runs the case's post-state assertions, then
+// rolls back so the data doesn't persist.
 //
-// Verbatim from upstream's integration/cypher_test.go (v0.8.0), save for
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), save for
 // constructing integration.Session directly (DB/Ctx only) instead of via
-// integration.Open, and for resolving the parameters against the fixture's
-// ids as v1.0's does.
+// integration.Open.
+//
+// The post-state assertions run in the case's own write transaction on db,
+// the bloodtrail driver, exactly where upstream runs them on its own driver.
+// This harness has no oracle side. A write transaction's queries never reach
+// the engine (only a ReadTransaction's do: see this file's package doc), and
+// the rollback means Apply never sees the write, so the checks read
+// PostgreSQL's in-transaction state through bloodtrail's write transaction:
+// they verify what the case's write did through the driver BloodHound calls,
+// not the in-memory replica. They could not run on the replica: the write is
+// uncommitted, and a ReadTransaction would see the pre-fixture graph.
 func runWithFixture(t *testing.T, ctx context.Context, db graph.Database, tc testCase, assertion caseAssertion) {
 	t.Helper()
 
@@ -881,13 +929,14 @@ func runWithFixture(t *testing.T, ctx context.Context, db graph.Database, tc tes
 	session := &integration.Session{DB: db, Ctx: ctx}
 	err := session.WithRollbackFixture(t, tc.Fixture, true, func(tx graph.Transaction, idMap opengraph.IDMap) error {
 		result := tx.Query(tc.Cypher, resolveFixtureParams(t, tc, idMap))
-		defer result.Close()
 		assertion.checkResult(t, result, newAssertionContext(idMap))
+		result.Close()
 		if assertion.expectQueryError {
 			queryErrorObserved = true
+			return nil
 		}
 
-		return nil
+		return runStateAssertions(t, tx, idMap, tc.PostAssertions)
 	})
 
 	if assertion.expectQueryError && queryErrorObserved && err != nil {
@@ -899,9 +948,47 @@ func runWithFixture(t *testing.T, ctx context.Context, db graph.Database, tc tes
 	}
 }
 
+// runStateAssertions executes and checks each postcondition query in the
+// fixture's transaction.
+//
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), plus the
+// tagged-parameter refusal resolveFixtureParams applies to a case's own
+// parameters.
+func runStateAssertions(t *testing.T, tx graph.Transaction, idMap opengraph.IDMap, assertions []stateAssertion) error {
+	t.Helper()
+
+	for idx, spec := range assertions {
+		name := spec.Name
+		if name == "" {
+			name = fmt.Sprintf("post assertion %d", idx+1)
+		}
+		if spec.Cypher == "" {
+			t.Fatalf("%s has no Cypher query", name)
+		}
+		for param, value := range spec.Params {
+			if taggedParamValue(value) {
+				t.Fatalf("%s: parameter %q is a tagged (\"$type\") value, which this harness does not expand", name, param)
+			}
+		}
+
+		check := parseAssertion(t, spec.Assert)
+		if check.expectQueryError {
+			t.Fatalf("%s may not expect a query error", name)
+		}
+
+		result := tx.Query(spec.Cypher, spec.Params)
+		check.checkResult(t, result, newAssertionContext(idMap))
+		result.Close()
+	}
+
+	return nil
+}
+
 // --- Assertion implementations ---
 //
-// Everything below is verbatim from upstream's integration/cypher_test.go.
+// Everything below is verbatim from upstream's integration/cypher_test.go
+// (v0.8.0), except the record assertions after edgeExpectation, which are
+// verbatim from v1.0.2's cypher_test.go and record_expectation_test.go.
 
 type caseAssertion struct {
 	check            resultAssertion
@@ -1300,6 +1387,160 @@ type edgeExpectation struct {
 	Kind  string         `json:"kind,omitempty"`
 	Props map[string]any `json:"props,omitempty"`
 }
+
+// --- Record assertions, from dawgs v1.0.2 ---
+
+// nodeExpectation describes the stable identity, kinds, and optional
+// properties required of a node result.
+type nodeExpectation struct {
+	ID    string         `json:"id"`
+	Kinds []string       `json:"kinds,omitempty"`
+	Props map[string]any `json:"props,omitempty"`
+}
+
+// UnmarshalJSON rejects misspelled record fields instead of losing assertions.
+func (s *nodeExpectation) UnmarshalJSON(raw []byte) error {
+	type record nodeExpectation
+	return decodeRecordExpectation(raw, (*record)(s))
+}
+
+// UnmarshalJSON rejects misspelled record fields instead of losing assertions.
+func (s *edgeExpectation) UnmarshalJSON(raw []byte) error {
+	type record edgeExpectation
+	return decodeRecordExpectation(raw, (*record)(s))
+}
+
+func decodeRecordExpectation(raw []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(target)
+}
+
+// assertNodeRecords compares returned nodes with expected fixture IDs, kinds,
+// and properties independent of order.
+func assertNodeRecords(expected []nodeExpectation) resultAssertion {
+	return func(t *testing.T, result queryResult, ctx assertionContext) {
+		t.Helper()
+
+		got := make([]string, 0, len(expected))
+		for _, row := range result.rows {
+			for _, rawValue := range row.values {
+				var node graph.Node
+				if result.mapper.Map(rawValue, &node) {
+					got = append(got, nodeRecordSignature(t, node, ctx))
+				}
+			}
+		}
+
+		want := make([]string, len(expected))
+		for idx, node := range expected {
+			want[idx] = expectedNodeRecordSignature(node)
+		}
+
+		assertStringMultiset(t, got, want, "node records")
+	}
+}
+
+// assertRelationshipRecords compares returned relationships with expected
+// records, optionally including properties.
+func assertRelationshipRecords(expected []edgeExpectation, includeProperties bool) resultAssertion {
+	return func(t *testing.T, result queryResult, ctx assertionContext) {
+		t.Helper()
+
+		relationships := collectRelationships(t, result)
+		got := make([]string, len(relationships))
+		for idx, relationship := range relationships {
+			got[idx] = relationshipRecordSignature(t, relationship, ctx, includeProperties)
+		}
+
+		want := make([]string, len(expected))
+		for idx, relationship := range expected {
+			want[idx] = expectedRelationshipRecordSignature(relationship, includeProperties)
+		}
+
+		assertStringMultiset(t, got, want, "relationship records")
+	}
+}
+
+// nodeRecordSignature renders a returned node into a stable fixture ID,
+// sorted kinds, and property signature.
+func nodeRecordSignature(t *testing.T, node graph.Node, ctx assertionContext) string {
+	t.Helper()
+
+	kinds := node.Kinds.Strings()
+	sort.Strings(kinds)
+
+	return strings.Join([]string{
+		ctx.fixtureID(t, node.ID),
+		strings.Join(kinds, ","),
+		propertyMapSignature(node.Properties.MapOrEmpty()),
+	}, "\x00")
+}
+
+// expectedNodeRecordSignature renders a node expectation in the same
+// canonical form as a returned node.
+func expectedNodeRecordSignature(node nodeExpectation) string {
+	kinds := append([]string(nil), node.Kinds...)
+	sort.Strings(kinds)
+
+	return strings.Join([]string{
+		node.ID,
+		strings.Join(kinds, ","),
+		propertyMapSignature(node.Props),
+	}, "\x00")
+}
+
+// relationshipRecordSignature renders a returned relationship into canonical
+// fixture endpoints, kind, and optional properties.
+func relationshipRecordSignature(t *testing.T, relationship graph.Relationship, ctx assertionContext, includeProperties bool) string {
+	t.Helper()
+
+	kind := ""
+	if relationship.Kind != nil {
+		kind = relationship.Kind.String()
+	}
+
+	parts := []string{
+		ctx.fixtureID(t, relationship.StartID),
+		ctx.fixtureID(t, relationship.EndID),
+		kind,
+	}
+	if includeProperties {
+		parts = append(parts, propertyMapSignature(relationship.Properties.MapOrEmpty()))
+	}
+
+	return strings.Join(parts, "\x00")
+}
+
+// expectedRelationshipRecordSignature renders a relationship expectation in
+// the same canonical form as a returned relationship.
+func expectedRelationshipRecordSignature(relationship edgeExpectation, includeProperties bool) string {
+	parts := []string{relationship.Start, relationship.End, relationship.Kind}
+	if includeProperties {
+		parts = append(parts, propertyMapSignature(relationship.Props))
+	}
+
+	return strings.Join(parts, "\x00")
+}
+
+// propertyMapSignature renders properties in key order using canonical scalar
+// signatures.
+func propertyMapSignature(properties map[string]any) string {
+	keys := make([]string, 0, len(properties))
+	for key := range properties {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, len(keys))
+	for idx, key := range keys {
+		parts[idx] = key + "=" + scalarSignature(properties[key])
+	}
+
+	return strings.Join(parts, "\x01")
+}
+
+// --- End of the record assertions ---
 
 func assertContainsEdge(expected edgeExpectation) resultAssertion {
 	return func(t *testing.T, result queryResult, ctx assertionContext) {
