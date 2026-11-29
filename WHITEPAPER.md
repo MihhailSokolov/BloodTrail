@@ -767,10 +767,11 @@ and `dialectOff`). A wrong table entry therefore costs speed, never a wrong answ
 
 ```go
 type Driver struct {
-    *pg.Driver            // the stock DAWGS PostgreSQL driver, embedded
-    settings Settings
-    engine   *engine.Engine
-    // plus a test-only override of the pg backend
+    *pg.Driver                      // the stock DAWGS PostgreSQL driver, embedded
+    settings              Settings
+    engine                *engine.Engine
+    graphQueryMemoryLimit size.Size // what the PostgreSQL driver's transactions report
+    // plus test-only overrides of the pg backend and of the serving engine
 }
 ```
 
@@ -780,7 +781,7 @@ rest pass straight through. BloodTrail overrides nine methods:
 
 | Method | Why it is overridden |
 |---|---|
-| `ReadTransaction` | Wraps each transaction so reads can be answered from memory ([§5.4](#54-the-read-side)) |
+| `ReadTransaction` | Wraps each transaction so reads can be answered from memory, and opens PostgreSQL's only when a read needs it ([§5.4](#54-the-read-side)) |
 | `WriteTransaction`, `BatchOperation` | Wrap the transaction or batch in an *observer* that records what each write touched, then call `engine.Apply` ([§5.5](#55-the-write-side)) |
 | `Close` | Stops the engine and saves the snapshot file, then closes the write path's pool and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
@@ -794,9 +795,10 @@ driver, so the assertion lands on `*bloodtrail.Driver` and the methods must be d
 ### 5.4 The read side
 
 `Driver.ReadTransaction` hands BloodHound's code a `wrappedTransaction`
-([`transaction.go`](transaction.go)) around the PostgreSQL transaction. The wrapper carries the
-engine, the caller's context, a `declined` flag, a record of any writes made through it, and
-whether the read is autocommit or `REPEATABLE READ` or stronger (**Isolation**, below).
+([`transaction.go`](transaction.go)) that stands for the PostgreSQL read transaction, which it opens
+only when a call first needs it (**Opening PostgreSQL only when needed**, below). The wrapper
+carries the engine, the caller's context, a `declined` flag, a record of any writes made through
+it, and whether the read is autocommit or `REPEATABLE READ` or stronger (**Isolation**, below).
 
 **What it intercepts.**
 
@@ -822,6 +824,39 @@ Every engine entry point returns `(result, served bool)`. `served == false` mean
 instead", and the wrapper does exactly that; the engine never returns an error for a query it chose
 not to serve.
 
+**Opening PostgreSQL only when needed.** The wrapper calls the PostgreSQL driver's
+`ReadTransaction` only when something first needs PostgreSQL: a query the engine declines, a write,
+`Raw`, a builder call it does not serve (`First`, say), `Commit` or `WithGraph` (`pgRead` in
+[`transaction.go`](transaction.go)). A read the engine answers whole never opens one, so it holds no
+pooled connection and pays nothing DAWGS does per transaction. That cost is large under DAWGS
+v1.0.2 when its traversal limits are configured, as BloodHound v9.10.1 configures them: for an
+autocommit read, which is how BloodHound reads, it reads both settings and sets them on the session
+before running the callback, and restores them afterwards, three round trips on every read.
+`BenchmarkServedReadTransaction` (an Apple M3 Pro against a local PostgreSQL 18, medians of ten)
+measured a read that runs nothing at 0.11 µs under v1.0.2 with BloodHound's limits, the same as
+under v0.9.3, where opening PostgreSQL's transaction first had cost about 540 µs under v1.0.2 and
+0.6 µs under v0.9.3. A read that runs one served builder count took 0.39 µs and 0.37 µs.
+
+DAWGS's `ReadTransaction` runs its callback inside the call, so the wrapper starts it on a
+goroutine of its own when a call first needs PostgreSQL. DAWGS's callback hands its transaction
+over and waits, while BloodHound's code keeps running on its own goroutine, where every call needing
+PostgreSQL then uses that transaction. When BloodHound's code returns, its result is what DAWGS's
+callback returns, so DAWGS commits or rolls back exactly as before, and `ReadTransaction` returns
+what DAWGS's did; if nothing needed PostgreSQL, it returns what BloodHound's code did. So every
+PostgreSQL statement of one read still runs on one transaction, and DAWGS v1.0's rule of one open
+compact-search result per transaction holds as before. Should DAWGS ever invoke its callback again,
+BloodHound's code runs again on the new transaction, through a fresh wrapper. Nothing outlives the
+call: on every way out, a panic included, the wrapper waits for DAWGS's `ReadTransaction` to
+return.
+
+Three details keep the lazy transaction invisible. A builder query made before PostgreSQL is open
+records its `Filter`, `OrderBy`, `Offset` and `Limit` calls and replays them onto DAWGS's own
+builder when a call first needs it; those calls only record what they are given, so the replayed
+builder is the same. `GraphQueryMemoryLimit`, which the shortest-path engine reads for every query
+it serves, answers from the driver's configuration (the value DAWGS's transactions report) until a
+transaction is open. And if DAWGS cannot open a transaction (no connection, say), every call that
+needs PostgreSQL returns its error, and so does `ReadTransaction`, just as when DAWGS opened first.
+
 **Context.** Engine-served reads run under the context BloodHound passed to `ReadTransaction`. In
 production that context comes from BloodHound's `DatabaseSwitch` and is cancelled with the request,
 so a cancelled request also cancels the engine's own PostgreSQL round trips (such as fetching edge
@@ -834,7 +869,9 @@ next check of whatever was running: the shortest-path search's own
 and a 1,024-row check inside the builder's row projections, whose rows are produced as the caller
 reads them. Either way the query goes to PostgreSQL, which returns the context's own error. The one
 case nothing reports is a cancellation that arrives when fewer rows than those cadences are left to
-deliver, which is also when PostgreSQL has already sent them.
+deliver, which is also when PostgreSQL has already sent them. A request whose context is already
+done when PostgreSQL is first needed gets the context's own error from that call, and PostgreSQL's
+transaction is never opened.
 
 **Isolation.** `ReadTransaction` applies its options to a fresh PostgreSQL driver configuration, as
 the driver itself does, and records whether they leave the read with no isolation level
@@ -854,11 +891,11 @@ update, a `Raw` statement, a Cypher query that changes data, a builder `Update`/
 builder `Query` (or a node builder's `Fetch`) handed an updating clause, such as a delete, in its
 final criteria) is durable the moment it runs. The wrapper therefore notes each such write before it
 runs: it records a fallback reason and, at the first such write, increments the watermark counter
-([Section 13](#13-the-watermark)). When the read transaction ends, whatever it returned, the engine
-applies that record, which switches it to FALLBACK and rebuilds the replica
-([§12.5](#125-fallback)). From the first such write on, nothing else in that read transaction is
-answered from memory. BloodHound's Cypher endpoint sends data-changing queries through write
-transactions, so in ordinary use this is a safety net.
+([Section 13](#13-the-watermark)). When the read transaction ends, whatever it returned, and once
+DAWGS has closed its transaction, the engine applies that record, which switches it to FALLBACK and
+rebuilds the replica ([§12.5](#125-fallback)). From the first such write on, nothing else in that
+read transaction is answered from memory. BloodHound's Cypher endpoint sends data-changing queries
+through write transactions, so in ordinary use this is a safety net.
 
 **Consistency.** Because DAWGS's PostgreSQL read transaction is a sequence of independent
 statements, PostgreSQL itself gives no single consistent snapshot across the statements of one "read
@@ -911,7 +948,11 @@ happened", and one that panicked after its code returned settles like a failed f
 mid-transaction `Commit` whose own commit panics is the exception, and settles itself before the
 panic unwinds any further, because that panic can land after PostgreSQL made the commit durable; a
 batch records a fallback and applies, because the panic may have come between a write and its
-record; a read transaction applies the writes it noted. The overridden methods settle a panic too,
+record; a read transaction has DAWGS close its transaction, if it opened one, without committing,
+and applies the writes it noted. A panic inside DAWGS's own `ReadTransaction`, which runs on a
+goroutine of its own once a read needs it ([§5.4](#54-the-read-side)), reaches BloodHound with its
+own value too, raised again on BloodHound's goroutine, so its stack shows where BloodTrail raised it
+rather than where it arose. The overridden methods settle a panic too,
 and do not catch it either: `Run` and `WipeGraph` split it exactly as the table above splits their
 errors, because their own "reached the commit step" flag is as true for a panic as for an error,
 while `SetDefaultGraph` and the two kind deletes record a fallback and apply -- unlike an error
@@ -961,7 +1002,7 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
 `WipeGraph`, `settleOverrideWrite`, `settleOverridePanic`, `SetDefaultGraph`,
 `DeleteNodesByKinds`, `DeleteRelationshipsByKinds`, `settleDeleteFailure`, `Close`.
 [`transaction.go`](transaction.go):
-`wrappedTransaction`, `readWrites`, `readQueryMutates`. [`node_query.go`](node_query.go),
+`wrappedTransaction`, `pgRead`, `readWrites`, `readQueryMutates`. [`node_query.go`](node_query.go),
 [`relationship_query.go`](relationship_query.go): the recording builders.
 [`write_observer.go`](write_observer.go): `observingTransaction`, `observingBatch`,
 `observingNodeQuery`, `observingRelationshipQuery`, `hasUpdatingClause`,
@@ -1523,7 +1564,8 @@ cannot name those kinds either.
 If any requested row has disappeared in the meantime (deleted since the view was captured), the
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
 so a cancelled request cancels them too. They draw their connection from BloodHound's pool while
-the caller's read transaction may already hold one, so on a pool exhausted by such transactions a
+the caller's read transaction may already hold one (if an earlier call in it went to PostgreSQL,
+[§5.4](#54-the-read-side)), so on a pool exhausted by such transactions a
 served read that needs them waits for a connection, where the plain PostgreSQL driver would use the
 one it holds. The kind-cache reload above is one more such trip, and a hydration names its kinds
 once, after its node and edge queries have returned their connections, so the reload never waits
@@ -4228,9 +4270,9 @@ in the [README](README.md).
   v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
   since PostgreSQL gives none. The same test on a relationship variable is declined.
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
-  trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a second connection
-  from BloodHound's pool while the caller's read transaction holds one
-  ([§8.4](#84-completing-the-answer)).
+  trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a connection from
+  BloodHound's pool, a second one if an earlier call in the same read transaction went to
+  PostgreSQL ([§8.4](#84-completing-the-answer)).
 - **Cancellation is checked in batches, not per row.** Every served read declines a request whose
   context is already done, and one cancelled while it runs stops at the next check of whatever was
   running — the interpreter's 1,024-unit work check, the path search's per-pair or per-BFS check, or
@@ -4311,7 +4353,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | Path | What it contains |
 |---|---|
 | [`driver.go`](driver.go) | Driver registration, `Open`, the nine overridden methods (six from `graph.Database`, three driver capabilities), error classification for writes, `Close` |
-| [`transaction.go`](transaction.go) | `wrappedTransaction`: read-side interception, context propagation, writes through read transactions |
+| [`transaction.go`](transaction.go) | `wrappedTransaction`: read-side interception, context propagation, writes through read transactions; `pgRead`: the PostgreSQL read transaction, opened when a read first needs it |
 | [`node_query.go`](node_query.go), [`relationship_query.go`](relationship_query.go) | The recording query builders that offer structural queries and `FetchAllShortestPaths` to the engine |
 | [`write_observer.go`](write_observer.go) | The write observers, key recording, `ensureBumped`, `cypherMutates` |
 | [`settings.go`](settings.go) | `BLOODTRAIL_*` settings and size parsing |

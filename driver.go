@@ -27,6 +27,7 @@ import (
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
@@ -85,11 +86,22 @@ type Driver struct {
 	settings Settings
 	engine   *engine.Engine
 
+	// graphQueryMemoryLimit is the dawgs.Config.GraphQueryMemoryLimit Open
+	// built the embedded driver with, which is what every one of its
+	// transactions reports from GraphQueryMemoryLimit. A read wrapper reports
+	// it without opening a PostgreSQL transaction (pgRead).
+	graphQueryMemoryLimit size.Size
+
 	// pgOverride, when non-nil, stands in for the embedded driver in every
 	// call backend makes. Only unit tests set it: the outcomes the overrides
 	// below branch on (a write that failed after it may have committed, a
 	// delegate that ran) cannot be produced on demand by a live PostgreSQL.
 	pgOverride pgBackend
+
+	// servingOverride, when non-nil, stands in for engine in the read
+	// wrappers ReadTransaction hands out. Only unit tests set it, to have a
+	// read served without a loaded replica.
+	servingOverride servingEngine
 }
 
 // pgBackend is the slice of *pg.Driver the overrides below call through.
@@ -108,6 +120,15 @@ func (d *Driver) backend() pgBackend {
 		return d.pgOverride
 	}
 	return d.Driver
+}
+
+// serving is the engine the read wrappers consult, or servingOverride when
+// a test set one.
+func (d *Driver) serving() servingEngine {
+	if d.servingOverride != nil {
+		return d.servingOverride
+	}
+	return d.engine
 }
 
 // Settings returns the driver's parsed configuration.
@@ -267,29 +288,44 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 		slog.Bool("engine", enabled),
 	)
 
-	return &Driver{Driver: pgDriver, settings: settings, engine: eng}, nil
+	return &Driver{Driver: pgDriver, settings: settings, engine: eng, graphQueryMemoryLimit: cfg.GraphQueryMemoryLimit}, nil
 }
 
-// ReadTransaction opens a read transaction on the embedded PostgreSQL driver
-// and hands txDelegate a wrappedTransaction, giving every read a chance to
-// be served from the in-memory engine instead. A fresh wrapper is
-// constructed on every invocation of the inner delegate below -- including a
-// retried invocation, should the embedded driver ever retry a
-// TransactionDelegate -- so wrapper state (declined) never leaks from one
-// invocation to another.
+// ReadTransaction runs txDelegate with a wrappedTransaction, giving every
+// read a chance to be served from the in-memory engine instead of the
+// embedded PostgreSQL driver. The driver's own read transaction is opened
+// only when something first needs PostgreSQL -- a query the engine declines,
+// a write, Raw, a builder query it does not serve -- with ctx and options
+// unchanged, so a read the engine answers whole never opens one and pays
+// none of its per-transaction set-up (pgRead's doc). txDelegate itself runs
+// on the calling goroutine, and what it returns is what the driver's own
+// delegate returns, so the driver commits or rolls back on it as before; the
+// call then returns what the driver's ReadTransaction did, or, if nothing
+// opened it, what txDelegate returned.
+//
+// A fresh wrapper is constructed for every invocation of txDelegate -- the
+// first, and a retried one, should the embedded driver ever invoke its
+// delegate again (pgRead.finish) -- so wrapper state (declined) never leaks
+// from one invocation to another.
 //
 // Every wrapper carries ctx, so an engine-served read honors the caller's
 // cancellation and deadline exactly as a PostgreSQL read would
-// (wrappedTransaction.ctx's doc). The wrappers also share one readWrites,
-// which is built outside the delegate -- unlike declined, a write is durable
-// the moment it runs, so it must survive a retried invocation -- and
-// settled after the call whatever it returned (readWrites' doc: dawgs' pg
-// ReadTransaction is not read-only, and a write through it has to reach the
-// replica like any other).
+// (wrappedTransaction.ctx's doc); a ctx already done when PostgreSQL is first
+// needed fails that call with ctx's error and never opens the driver's
+// transaction (pgRead.open). The wrappers also share one readWrites, which is
+// built outside the delegate -- unlike declined, a write is durable the
+// moment it runs, so it must survive a retried invocation -- and settled
+// after the call whatever it returned, once the driver's own transaction has
+// closed (readWrites' doc: dawgs' pg ReadTransaction is not read-only, and a
+// write through it has to reach the replica like any other).
 //
 // The settle is deferred so it also runs while a panic from the delegate
 // unwinds through here: the writes it made are just as durable, and the
-// panic, which is never recovered here, reaches the caller unchanged.
+// panic, which is never recovered here, reaches the caller unchanged, after
+// the driver's own transaction has closed without committing
+// (pgRead.abandon). A panic in the driver's own ReadTransaction reaches the
+// caller with its own value too, raised from the call that opened it or
+// from here.
 //
 // Every wrapper also carries whether options leave the read autocommit or in
 // a READ WRITE REPEATABLE READ or SERIALIZABLE transaction
@@ -300,9 +336,22 @@ func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.Transacti
 	writes := &readWrites{eng: d.engine, ctx: ctx}
 	defer writes.settle()
 	stable := readIsolationStable(options)
-	return d.backend().ReadTransaction(ctx, func(tx graph.Transaction) error {
-		return txDelegate(&wrappedTransaction{Transaction: tx, engine: d.engine, ctx: ctx, writes: writes, stableOrAutocommit: stable})
-	}, options...)
+	read := &pgRead{backend: d.backend(), ctx: ctx, options: options, memoryLimit: d.graphQueryMemoryLimit}
+	wrap := func(tx graph.Transaction) *wrappedTransaction {
+		return &wrappedTransaction{Transaction: tx, pg: read, engine: d.serving(), ctx: ctx, writes: writes, stableOrAutocommit: stable}
+	}
+
+	returned := false
+	defer func() {
+		if !returned {
+			read.abandon()
+		}
+	}()
+	err := read.finish(txDelegate(wrap(nil)), func(tx graph.Transaction) error {
+		return txDelegate(wrap(tx))
+	})
+	returned = true
+	return err
 }
 
 // readIsolationStable reports whether a ReadTransaction opened with options

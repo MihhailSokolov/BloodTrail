@@ -1592,42 +1592,7 @@ func TestDriverReadTransactionHandsTheWrapperItsContext(t *testing.T) {
 // and a write must stop any later read on the same call from being served
 // from the not-yet-updated replica.
 func TestDriverReadTransactionAppliesWritesMadeThroughIt(t *testing.T) {
-	writes := []struct {
-		name  string
-		write func(tx graph.Transaction) error
-	}{
-		{"CreateNode", func(tx graph.Transaction) error {
-			_, err := tx.CreateNode(graph.NewProperties(), graph.StringKind("User"))
-			return err
-		}},
-		{"UpdateNode", func(tx graph.Transaction) error { return tx.UpdateNode(&graph.Node{ID: 1}) }},
-		{"CreateRelationshipByIDs", func(tx graph.Transaction) error {
-			_, err := tx.CreateRelationshipByIDs(1, 2, graph.StringKind("MemberOf"), graph.NewProperties())
-			return err
-		}},
-		{"UpdateRelationship", func(tx graph.Transaction) error { return tx.UpdateRelationship(&graph.Relationship{ID: 1}) }},
-		{"Raw", func(tx graph.Transaction) error { return tx.Raw("delete from node", nil).Error() }},
-		{"mutating Cypher", func(tx graph.Transaction) error { return tx.Query("MATCH (n) DETACH DELETE n", nil).Error() }},
-		{"NodeQuery.Delete", func(tx graph.Transaction) error { return tx.Nodes().Delete() }},
-		{"NodeQuery.Update", func(tx graph.Transaction) error { return tx.Nodes().Update(graph.NewProperties()) }},
-		{"RelationshipQuery.Delete", func(tx graph.Transaction) error { return tx.Relationships().Delete() }},
-		{"RelationshipQuery.Update", func(tx graph.Transaction) error { return tx.Relationships().Update(graph.NewProperties()) }},
-		{"NodeQuery.Query with an updating clause", func(tx graph.Transaction) error {
-			return tx.Nodes().Query(func(graph.Result) error { return nil }, query.Delete(query.Node()))
-		}},
-		{"NodeQuery.Fetch with an updating clause", func(tx graph.Transaction) error {
-			return tx.Nodes().Fetch(func(graph.Cursor[*graph.Node]) error { return nil }, query.Delete(query.Node()))
-		}},
-		{"RelationshipQuery.Query with an updating clause", func(tx graph.Transaction) error {
-			return tx.Relationships().Query(func(graph.Result) error { return nil }, query.Delete(query.Relationship()))
-		}},
-		{"write through a WithGraph child", func(tx graph.Transaction) error {
-			_, err := tx.WithGraph(graph.Graph{Name: "other"}).CreateNode(graph.NewProperties())
-			return err
-		}},
-	}
-
-	for _, w := range writes {
+	for _, w := range readTransactionWrites() {
 		for _, delegateFails := range []bool{false, true} {
 			name := w.name
 			if delegateFails {
@@ -1662,6 +1627,50 @@ func TestDriverReadTransactionAppliesWritesMadeThroughIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// readTransactionWrite is one way to write through a ReadTransaction.
+type readTransactionWrite struct {
+	name  string
+	write func(tx graph.Transaction) error
+}
+
+// readTransactionWrites lists every way to write through a ReadTransaction
+// (readWrites' doc). Each runs against fakeTransaction, fakeNodeQuery and
+// mockRelationshipQuery inner fakes, with the inner transaction's WithGraph
+// returning itself.
+func readTransactionWrites() []readTransactionWrite {
+	return []readTransactionWrite{
+		{"CreateNode", func(tx graph.Transaction) error {
+			_, err := tx.CreateNode(graph.NewProperties(), graph.StringKind("User"))
+			return err
+		}},
+		{"UpdateNode", func(tx graph.Transaction) error { return tx.UpdateNode(&graph.Node{ID: 1}) }},
+		{"CreateRelationshipByIDs", func(tx graph.Transaction) error {
+			_, err := tx.CreateRelationshipByIDs(1, 2, graph.StringKind("MemberOf"), graph.NewProperties())
+			return err
+		}},
+		{"UpdateRelationship", func(tx graph.Transaction) error { return tx.UpdateRelationship(&graph.Relationship{ID: 1}) }},
+		{"Raw", func(tx graph.Transaction) error { return tx.Raw("delete from node", nil).Error() }},
+		{"mutating Cypher", func(tx graph.Transaction) error { return tx.Query("MATCH (n) DETACH DELETE n", nil).Error() }},
+		{"NodeQuery.Delete", func(tx graph.Transaction) error { return tx.Nodes().Delete() }},
+		{"NodeQuery.Update", func(tx graph.Transaction) error { return tx.Nodes().Update(graph.NewProperties()) }},
+		{"RelationshipQuery.Delete", func(tx graph.Transaction) error { return tx.Relationships().Delete() }},
+		{"RelationshipQuery.Update", func(tx graph.Transaction) error { return tx.Relationships().Update(graph.NewProperties()) }},
+		{"NodeQuery.Query with an updating clause", func(tx graph.Transaction) error {
+			return tx.Nodes().Query(func(graph.Result) error { return nil }, query.Delete(query.Node()))
+		}},
+		{"NodeQuery.Fetch with an updating clause", func(tx graph.Transaction) error {
+			return tx.Nodes().Fetch(func(graph.Cursor[*graph.Node]) error { return nil }, query.Delete(query.Node()))
+		}},
+		{"RelationshipQuery.Query with an updating clause", func(tx graph.Transaction) error {
+			return tx.Relationships().Query(func(graph.Result) error { return nil }, query.Delete(query.Relationship()))
+		}},
+		{"write through a WithGraph child", func(tx graph.Transaction) error {
+			_, err := tx.WithGraph(graph.Graph{Name: "other"}).CreateNode(graph.NewProperties())
+			return err
+		}},
 	}
 }
 

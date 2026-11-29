@@ -15,8 +15,11 @@ import (
 // shape, e.g. FetchNodeIDsByKind's single KindMatcher, possibly combined with
 // an id() filter) and serve it from the in-memory engine.
 //
-// graph.NodeQuery is embedded, so the one method this file does not override
-// (First) is promoted straight through to the inner query unchanged.
+// The embedded graph.NodeQuery is the PostgreSQL transaction's own query,
+// built when the owning wrapper is bound to that transaction and otherwise
+// the first time a call needs PostgreSQL (inner), so building and serving a
+// query never opens the transaction. Every method is overridden for that
+// reason, First only to delegate.
 //
 // The zero value is not useful; construct one via wrappedTransaction's own
 // Nodes().
@@ -24,6 +27,12 @@ type recordingNodeQuery struct {
 	graph.NodeQuery
 
 	tx *wrappedTransaction
+
+	// pending holds the Filter, Filterf, OrderBy, Offset and Limit calls made
+	// while the inner query did not exist yet, in call order; inner replays
+	// them on it. The inner query's builder methods only record what they
+	// are given, so replaying them later builds the same query.
+	pending []func(graph.NodeQuery) graph.NodeQuery
 
 	// criteria accumulates every Filter/Filterf argument, in call order.
 	// Count/FetchIDs/FetchKinds only attempt to recognize and serve the query
@@ -44,11 +53,40 @@ type recordingNodeQuery struct {
 	tainted bool
 }
 
+// build applies one builder call to the inner query, or keeps it in pending
+// until there is one.
+func (r *recordingNodeQuery) build(call func(graph.NodeQuery) graph.NodeQuery) {
+	if r.NodeQuery == nil {
+		r.pending = append(r.pending, call)
+		return
+	}
+	r.NodeQuery = call(r.NodeQuery)
+}
+
+// inner returns the PostgreSQL transaction's own query, building it first if
+// it does not exist yet: from the owning wrapper's transaction, opening it if
+// nothing has yet (wrappedTransaction.pgTx), with the pending builder calls
+// replayed on it. Its error is pgTx's.
+func (r *recordingNodeQuery) inner() (graph.NodeQuery, error) {
+	if r.NodeQuery == nil {
+		tx, err := r.tx.pgTx()
+		if err != nil {
+			return nil, err
+		}
+		q := tx.Nodes()
+		for _, call := range r.pending {
+			q = call(q)
+		}
+		r.NodeQuery, r.pending = q, nil
+	}
+	return r.NodeQuery, nil
+}
+
 // Filter records criteria and delegates to the inner query, returning this
 // same wrapper so the fluent chain keeps flowing through recordingNodeQuery.
 func (r *recordingNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
 	r.criteria = append(r.criteria, criteria)
-	r.NodeQuery = r.NodeQuery.Filter(criteria)
+	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Filter(criteria) })
 	return r
 }
 
@@ -58,28 +96,30 @@ func (r *recordingNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
 // own semantics for calling the provider are unaffected.
 func (r *recordingNodeQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.NodeQuery {
 	r.criteria = append(r.criteria, criteriaDelegate())
-	r.NodeQuery = r.NodeQuery.Filterf(criteriaDelegate)
+	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Filterf(criteriaDelegate) })
 	return r
 }
 
 // OrderBy taints the query (see tainted's doc) and delegates.
 func (r *recordingNodeQuery) OrderBy(criteria ...graph.Criteria) graph.NodeQuery {
 	r.tainted = true
-	r.NodeQuery = r.NodeQuery.OrderBy(criteria...)
+	// A copy: replayed later, the call must not see the caller reuse its slice.
+	criteria = append([]graph.Criteria(nil), criteria...)
+	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.OrderBy(criteria...) })
 	return r
 }
 
 // Offset taints the query (see tainted's doc) and delegates.
 func (r *recordingNodeQuery) Offset(skip int) graph.NodeQuery {
 	r.tainted = true
-	r.NodeQuery = r.NodeQuery.Offset(skip)
+	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Offset(skip) })
 	return r
 }
 
 // Limit taints the query (see tainted's doc) and delegates.
 func (r *recordingNodeQuery) Limit(limit int) graph.NodeQuery {
 	r.tainted = true
-	r.NodeQuery = r.NodeQuery.Limit(limit)
+	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Limit(limit) })
 	return r
 }
 
@@ -87,16 +127,24 @@ func (r *recordingNodeQuery) Limit(limit int) graph.NodeQuery {
 // transaction (readWrites' doc, transaction.go), and delegates.
 func (r *recordingNodeQuery) Update(properties *graph.Properties) error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	r.tx.writes.note("ReadTransaction: NodeQuery.Update escapes changelog tracking")
-	return r.NodeQuery.Update(properties)
+	return q.Update(properties)
 }
 
 // Delete taints the query (see tainted's doc), notes the write on the owning
 // transaction (readWrites' doc, transaction.go), and delegates.
 func (r *recordingNodeQuery) Delete() error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	r.tx.writes.note("ReadTransaction: NodeQuery.Delete escapes changelog tracking")
-	return r.NodeQuery.Delete()
+	return q.Delete()
 }
 
 // Query taints the query (see tainted's doc) and delegates. Unlike Count/
@@ -113,10 +161,14 @@ func (r *recordingNodeQuery) Delete() error {
 // transaction first (readWrites' doc, transaction.go), like Update/Delete.
 func (r *recordingNodeQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	if hasUpdatingClause(finalCriteria) {
 		r.tx.writes.note("ReadTransaction: NodeQuery.Query updating clause escapes changelog tracking")
 	}
-	return r.NodeQuery.Query(delegate, finalCriteria...)
+	return q.Query(delegate, finalCriteria...)
 }
 
 // Fetch taints the query and notes a write exactly as Query does (see its
@@ -125,10 +177,24 @@ func (r *recordingNodeQuery) Query(delegate func(results graph.Result) error, fi
 // Fetch itself is never served from the engine.
 func (r *recordingNodeQuery) Fetch(delegate func(cursor graph.Cursor[*graph.Node]) error, finalCriteria ...graph.Criteria) error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	if hasUpdatingClause(finalCriteria) {
 		r.tx.writes.note("ReadTransaction: NodeQuery.Fetch updating clause escapes changelog tracking")
 	}
-	return r.NodeQuery.Fetch(delegate, finalCriteria...)
+	return q.Fetch(delegate, finalCriteria...)
+}
+
+// First delegates to the inner query: it returns a whole node, properties
+// included, which the engine never serves.
+func (r *recordingNodeQuery) First() (*graph.Node, error) {
+	q, err := r.inner()
+	if err != nil {
+		return nil, err
+	}
+	return q.First()
 }
 
 // Count attempts to serve the query from the engine when nothing has tainted
@@ -146,7 +212,11 @@ func (r *recordingNodeQuery) Count() (int64, error) {
 			}
 		}
 	}
-	return r.NodeQuery.Count()
+	q, err := r.inner()
+	if err != nil {
+		return 0, err
+	}
+	return q.Count()
 }
 
 // FetchIDs attempts to serve the query from the engine under the same
@@ -169,7 +239,11 @@ func (r *recordingNodeQuery) FetchIDs(delegate func(cursor graph.Cursor[graph.ID
 			}
 		}
 	}
-	return r.NodeQuery.FetchIDs(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchIDs(delegate)
 }
 
 // FetchKinds attempts to serve the query from the engine under the same
@@ -184,5 +258,9 @@ func (r *recordingNodeQuery) FetchKinds(delegate func(cursor graph.Cursor[graph.
 			}
 		}
 	}
-	return r.NodeQuery.FetchKinds(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchKinds(delegate)
 }
