@@ -1811,14 +1811,13 @@ func evalPatternPredicate(env *Env, row *Row, pp *cypher.PatternPredicate) (Tri,
 }
 
 // chargePatternEdge charges one edge a pattern predicate's scan examines,
-// under dialect.V1 only, the way adjacency charges every candidate edge of
-// an expansion. Under dialect.V1 predicatesAdmit evaluates every pushed
-// predicate of every candidate, a pattern predicate included, so its edge
-// scans are no longer cut short by an earlier predicate and are paid for.
-// dialect.Legacy charges nothing here, as before; neither does an evaluation
-// outside Execute (no meter).
+// the way adjacency charges every candidate edge of an expansion.
+// predicatesAdmit evaluates every pushed predicate of every candidate, a
+// pattern predicate included, under both dialects, so its edge scans are
+// never cut short by an earlier predicate and are paid for. An evaluation
+// outside Execute (no meter) charges nothing.
 func chargePatternEdge(env *Env) error {
-	if env.Dialect != dialect.V1 || env.meter == nil {
+	if env.meter == nil {
 		return nil
 	}
 	return env.meter.spend(1)
@@ -1910,8 +1909,8 @@ func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID
 // unlabelled end is a plain EXISTS over the edges there, and a directed one
 // joins the far endpoint only; both count the self-loop under both.
 //
-// Under dialect.V1 each edge examined is charged (chargePatternEdge); an
-// exhausted budget stops the scan with its error.
+// Each edge examined is charged (chargePatternEdge); an exhausted budget
+// stops the scan with its error.
 func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) (bool, error) {
 	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0 && env.Dialect != dialect.V1
 	match := func(n snapshot.NodeID, k snapshot.KindID) bool {
@@ -1974,9 +1973,9 @@ func nodeHasAllKinds(env *Env, n snapshot.NodeID, kinds []snapshot.KindID) bool 
 // as a targeted probe against one already-known (src, dst) pair rather than
 // a full candidate enumeration -- a pattern predicate never produces a new,
 // unbound row the way a MATCH step's own adjacency walk does, so
-// adjacency()'s row-growing machinery does not apply. Under dialect.V1 each
-// edge examined is charged all the same (chargePatternEdge): predicatesAdmit
-// evaluates the probe for every candidate there.
+// adjacency()'s row-growing machinery does not apply. Each edge examined is
+// charged all the same (chargePatternEdge): predicatesAdmit evaluates the
+// probe for every candidate.
 func hasAdjacentEdge(env *Env, src, dst snapshot.NodeID, kinds []snapshot.KindID) (bool, error) {
 	if !env.Snap.Overlay() {
 		targets, edgeKinds, _ := env.Snap.Out(src)

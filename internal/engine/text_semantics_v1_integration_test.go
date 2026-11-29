@@ -55,6 +55,35 @@ func TestTryCypherNegatedStringPredicateFollowsTheDialect(t *testing.T) {
 		[]string{"node:x|"})
 }
 
+// TestTryCypherNegatedStringPredicateBesideMembershipFollowsTheDialect: the
+// same negations in the residual WHERE of a query with a COLLECT membership,
+// which pipeline.go's evalNegationWithMembership evaluates. dawgs v0.x
+// coalesces the operand of a negated STARTS WITH/ENDS WITH/CONTAINS with the
+// empty string only when it is a plain property, and never a regex: `NOT toLower(n.x) STARTS WITH 'a'` is `not (p ->> 'x' ilike 'a%'
+// and lower(p ->> 'x') like 'a%')` and `NOT n.x =~ 'a.*'` is `not (p ->> 'x'
+// ~ 'a.*')`, both NULL over a missing or JSON-null x (dumped). The engine
+// applied the coalesce to any subject and to the regex there and returned
+// the missing and JSON-null rows too. dawgs v1.0 rewrites none of them.
+func TestTryCypherNegatedStringPredicateBesideMembershipFollowsTheDialect(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"NegMem", map[string]any{"name": "missing"}},
+		{"NegMem", map[string]any{"name": "jsonnull", "x": nil}},
+		{"NegMem", map[string]any{"name": "stra", "x": "a"}},
+		{"NegMem", map[string]any{"name": "str3", "x": "3"}},
+		{"NegMem", map[string]any{"name": "int3", "x": 3}},
+		{"NegMem", map[string]any{"name": "neg"}},
+	})
+	const prefix = `MATCH (g:NegMem {name: 'int3'}) WITH collect(g) AS gs MATCH (n:NegMem), (m:NegMem {name: 'neg'}) WHERE n.name IN ['missing', 'jsonnull', 'stra', 'str3'] AND NOT n IN gs AND `
+	assertServedByDialect(t, pgDriver, eng, prefix+`(NOT toLower(n.x) STARTS WITH 'a' OR n.name = m.name) RETURN n`,
+		[]string{"node:str3|"}, []string{"node:str3|"})
+	assertServedByDialect(t, pgDriver, eng, prefix+`(NOT n.x =~ 'a.*' OR n.name = m.name) RETURN n`,
+		[]string{"node:str3|"}, []string{"node:str3|"})
+	assertServedByDialect(t, pgDriver, eng, prefix+`(NOT (n.x) STARTS WITH 'a' OR n.name = m.name) RETURN n`,
+		[]string{"node:str3|"}, []string{"node:str3|"})
+	assertServedByDialect(t, pgDriver, eng, prefix+`(NOT n.x STARTS WITH 'a' OR n.name = m.name) RETURN n`,
+		[]string{"node:jsonnull|", "node:missing|", "node:str3|"}, []string{"node:str3|"})
+}
+
 // TestTryCypherCoalesceFollowsTheDialect (S9): dawgs v0.x coalesces the `->>`
 // text and casts it to the default's type, so the string "0" equals 0, and
 // CONTAINS 'admin_tier_0' over a coalesce() with an empty-string default is

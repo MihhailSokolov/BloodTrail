@@ -295,38 +295,29 @@ func assertCypherCompare(t *testing.T, r pgCompareRow, a, b any, aPresent, bPres
 // ["86400"] makes the query an error (EXPLAIN shows the filter reordered;
 // the statement fails with 22P02). Among several cypher_compare quals the
 // cheapest runs first, so no written order is safe: predicatesAdmit
-// evaluates every pushed predicate of a row under dialect.V1, and an error
-// in any declines (the last four queries: `size(n.a) > size(n.b)` and
-// `n.x < size(n.l)` are FALSE or NULL for the second node, so in written
-// order they ended its evaluation before the failing IN). Under dialect.Legacy
-// the engine keeps its written-order short-circuit, a known gap of its own
-// (PostgreSQL reorders v0.x's quals by cost too), so the one query whose
-// failing qual comes after a FALSE size() comparison runs under V1 only; the
-// others fail under Legacy on the comparison's own cast. Under dialect.Legacy the comparison is itself the cheap cast,
-// which fails on the list first.
+// evaluates every pushed predicate of a row, and an error in any declines
+// (the last four queries: `size(n.a) > size(n.b)` and `n.x < size(n.l)` are
+// FALSE or NULL for the second node, so in written order they ended its
+// evaluation before the failing IN). PostgreSQL reorders dawgs v0.x's quals
+// by cost too, so dialect.Legacy evaluates every pushed predicate as well;
+// there most of these fail on the comparison's own cast, the cheap one,
+// which meets the list first.
 func TestTypedOrderingDoesNotMaskACastError(t *testing.T) {
 	const k snapshot.KindID = 1
 	snap := buildExecSnapshot(t, map[snapshot.KindID]string{k: "K"}, []execNodeSpec{
 		{1, []snapshot.KindID{k}, map[string]any{"x": 3, "l": []any{1, 2}, "y": 1, "z": 1, "a": []any{1, 2, 3}, "b": []any{1}}},
 		{2, []snapshot.KindID{k}, map[string]any{"x": []any{"86400"}, "l": []any{1}, "y": "c", "z": []any{"q"}, "a": []any{1}, "b": []any{1, 2}}},
 	}, nil)
-	for _, tc := range []struct {
-		query string
-		v1    bool // only under dialect.V1: dialect.Legacy keeps written order
-	}{
-		{`MATCH (n:K) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`, false},
-		{`MATCH (n:K) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`, false},
-		{`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`, false},
-		{`MATCH (n:K) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`, false},
-		{`MATCH (n:K) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, true},
-		{`MATCH (n:K) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
-		{`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
+	for _, query := range []string{
+		`MATCH (n:K) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`,
+		`MATCH (n:K) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`,
+		`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`,
+		`MATCH (n:K) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`,
+		`MATCH (n:K) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:K) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:K) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
 	} {
 		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
-			if tc.v1 && d != dialect.V1 {
-				continue
-			}
-			query := tc.query
 			q := planUnder(t, snap, d, query)
 			if _, err := Execute(&Env{Dialect: d, Snap: snap}, q, generousBudget); !errors.Is(err, ErrRuntimeCast) {
 				t.Errorf("%v %s: got %v, want ErrRuntimeCast (PostgreSQL's cast error)", d, query, err)
@@ -467,13 +458,12 @@ func TestTypedOrderingShapesFollowTheDialect(t *testing.T) {
 	}
 }
 
-// TestPushedPatternPredicateEdgeScanIsMetered: under dialect.V1
-// predicatesAdmit evaluates every pushed predicate of every candidate, so a
+// TestPushedPatternPredicateEdgeScanIsMetered: predicatesAdmit evaluates
+// every pushed predicate of every candidate, under both dialects, so a
 // pattern predicate's edge scan (hasKindedNeighbor) runs for each one and is
 // charged per edge examined, as an expansion's adjacency is. 60 users with
 // 60 edges each to a non-Group node make `NOT (u)-[:R]->(:Group)` scan 3,600
-// edges: past a 2,000-unit budget under V1, while dialect.Legacy, which does
-// not charge the scan, serves all 60 users within it.
+// edges: past a 2,000-unit budget, and served in full within a generous one.
 func TestPushedPatternPredicateEdgeScanIsMetered(t *testing.T) {
 	const (
 		user  snapshot.KindID = 1
@@ -504,16 +494,14 @@ func TestPushedPatternPredicateEdgeScanIsMetered(t *testing.T) {
 	const query = `MATCH (u:User) WHERE NOT (u)-[:R]->(:Group) RETURN u`
 	small := Budgets{MaxRows: 10000, MaxWork: 2000}
 
-	q := planUnder(t, snap, dialect.V1, query)
-	if _, err := Execute(&Env{Dialect: dialect.V1, Snap: snap}, q, small); !errors.Is(err, ErrBudget) {
-		t.Fatalf("v1: got %v, want ErrBudget (3,600 edge visits charged)", err)
-	}
-	if rs, err := Execute(&Env{Dialect: dialect.V1, Snap: snap}, q, generousBudget); err != nil || len(rs.Rows) != users {
-		t.Fatalf("v1 generous budget: %v rows, %v; want %d rows", rowCount(rs), err, users)
-	}
-	q = planUnder(t, snap, dialect.Legacy, query)
-	if rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, small); err != nil || len(rs.Rows) != users {
-		t.Fatalf("legacy: %v rows, %v; want %d rows within the small budget (scan not charged)", rowCount(rs), err, users)
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		q := planUnder(t, snap, d, query)
+		if _, err := Execute(&Env{Dialect: d, Snap: snap}, q, small); !errors.Is(err, ErrBudget) {
+			t.Fatalf("%v: got %v, want ErrBudget (3,600 edge visits charged)", d, err)
+		}
+		if rs, err := Execute(&Env{Dialect: d, Snap: snap}, q, generousBudget); err != nil || len(rs.Rows) != users {
+			t.Fatalf("%v generous budget: %v rows, %v; want %d rows", d, rowCount(rs), err, users)
+		}
 	}
 }
 

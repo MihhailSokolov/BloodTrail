@@ -2102,29 +2102,29 @@ func scanAnchor(env *Env, meter *workMeter, sym string, nc *NodeConstraint) ([]*
 //
 // PostgreSQL sorts a scan's quals by estimated cost (order_qual_clauses) and
 // stops at the first that is not true, so it fails a query on a row only if
-// it reaches the qual that fails there, whatever order the query wrote.
+// it reaches the qual that fails there, whatever order the query wrote. The
+// cost order differs from the written one under both dawgs dialects:
 //
-// Under dialect.Legacy the first predicate that is not TRUE ends the row's
-// evaluation, in written order. That is a known gap, left for later work:
-// dawgs v0.x's quals differ in cost too -- `n.x IN [1, 2, 3] AND n.y < 5`
-// is `(p ->> 'x')::int8 = any(array[1, 2, 3]) and (p ->> 'y')::int8 < 5`,
-// and PostgreSQL runs the `< 5` cast first, an ANY over three or more
-// elements costing more -- so a row the engine rejects early may meet a
-// qual that fails the query in PostgreSQL.
+//   - dawgs v0.x writes `n.x IN [1, 2, 3] AND n.y < 5` as `(p ->> 'x')::int8
+//     = any(array[1, 2, 3]) and (p ->> 'y')::int8 < 5`, and PostgreSQL runs
+//     the `< 5` cast first, an ANY over three or more elements costing more,
+//     so a row the IN rejects can still fail the query on the cast;
+//   - dawgs v1.0's cypher_compare, cypher_size and the other plpgsql helpers
+//     cost 100 each and a cast next to nothing, and its comparisons are NULL
+//     where v0.x's casts failed: in `n.x < 5 AND NOT n.x IN [-1.0, 0.0]` the
+//     comparison is only NULL for a list, while the IN's cast, which
+//     PostgreSQL runs first, raises an error.
 //
-// Under dialect.V1 a row is rejected by such a predicate but its remaining
-// predicates are still evaluated, so an error in any of them declines the
-// query. dawgs v1.0's quals differ in cost far more -- cypher_compare,
-// cypher_size and the other plpgsql helpers cost 100 each, a cast next to
-// nothing -- and its comparisons are NULL where v0.x's casts failed: in
-// `n.x < 5 AND NOT n.x IN [-1.0, 0.0]` the comparison is only NULL for a
-// list, while the IN's cast, which PostgreSQL runs first, raises an error.
-// Evaluating everything raises a superset of PostgreSQL's errors, which only
-// ever adds declines, and needs no model of its cost order. The extra evaluations are paid for like the first ones: every
-// caller charges a candidate before its predicates run (the anchor scan in
+// So a row rejected by one predicate still has its remaining predicates
+// evaluated, under both dialects, and an error in any of them declines the
+// query. Evaluating everything raises a superset of PostgreSQL's errors,
+// which only ever adds declines, and needs no model of either cost order.
+// The extra evaluations are paid for like the first ones: every caller
+// charges a candidate before its predicates run (the anchor scan in
 // scanAnchorVisitReusing, adjacency for an expansion's far endpoint, the
-// trail walk for a reverse walk's near endpoint), and a candidate has only
-// as many predicates as the query wrote.
+// trail walk for a reverse walk's near endpoint), a pattern predicate
+// charges each edge it examines (chargePatternEdge), and a candidate has
+// only as many predicates as the query wrote.
 func predicatesAdmit(env *Env, r *Row, nc *NodeConstraint) (bool, error) {
 	if nc == nil {
 		return true, nil
@@ -2135,13 +2135,9 @@ func predicatesAdmit(env *Env, r *Row, nc *NodeConstraint) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if t == TriTrue {
-			continue
+		if t != TriTrue {
+			admit = false
 		}
-		if env.Dialect != dialect.V1 {
-			return false, nil
-		}
-		admit = false
 	}
 	return admit, nil
 }

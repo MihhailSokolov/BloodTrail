@@ -387,6 +387,47 @@ func TestTryCypherTypedOrderingFollowsTheDialect(t *testing.T) {
 	}
 }
 
+// TestTryCypherPushedPredicateQualOrderMatchesOracle: PostgreSQL sorts a
+// scan's quals by estimated cost and fails a query on the first qual that
+// fails on a row it reaches, whatever order the query wrote. Under dawgs v0.x
+// `n.x IN [1, 2, 3] AND n.y < 5` is `(p ->> 'x')::int8 = any(array[1, 2,
+// 3]::int8[]) and (p ->> 'y')::int8 < 5`; the ANY over three elements costs
+// more, so the `< 5` cast runs first and fails on "abc" (22P02), though the
+// row the IN rejects is the only one holding it. The engine rejected that row
+// at the IN and served [ok]. predicatesAdmit now evaluates every pushed
+// predicate of a candidate under both dialects, so the cast's error declines
+// whichever order the conjuncts are written in. Under dawgs v1.0 the
+// comparison is cypher_compare, NULL for a string against a number, and
+// PostgreSQL answers [ok], which the engine serves.
+func TestTryCypherPushedPredicateQualOrderMatchesOracle(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"QualOrd", map[string]any{"name": "ok", "x": 1, "y": 1}},
+		{"QualOrd", map[string]any{"name": "bad", "x": 99, "y": "abc"}},
+	})
+	v1 := graphtest.TestDialect() == dialect.V1
+	queries := []string{
+		`MATCH (n:QualOrd) WHERE n.x IN [1, 2, 3] AND n.y < 5 RETURN n`,
+		`MATCH (n:QualOrd) WHERE n.y < 5 AND n.x IN [1, 2, 3] RETURN n`,
+	}
+	var cases []typedCase
+	for _, q := range queries {
+		cases = append(cases, typedCase{q, v1})
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, cases)
+	if v1 {
+		for _, q := range queries {
+			assertServedByDialect(t, pgDriver, eng, q, nil, []string{"node:ok|"})
+		}
+		return
+	}
+	assertPostgresRefuses(t, pgDriver, "22P02", queries)
+	for _, q := range queries {
+		if rows, served := servedTypedRows(t, pgDriver, eng, q); served {
+			t.Errorf("%s: served %v under Legacy, want a decline (PostgreSQL fails with 22P02)", q, rows)
+		}
+	}
+}
+
 // TestTryCypherTypedOrderingMatchesOracle compares `<`, `<=`, `>` and `>=`
 // over a property of every JSON type with PostgreSQL. Under dawgs v1.0
 // every ordered comparison with a property operand is cypher_compare

@@ -565,6 +565,11 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	if !ok {
 		return nil, false
 	}
+	// Variable-length shapes the running dawgs answers wrongly or cannot
+	// run: declined rather than modelled.
+	if expansionSuffixDiverges(stages, d) {
+		return nil, false
+	}
 
 	regexes := map[string]*regexp.Regexp{}
 	known := map[string]symKind{}
@@ -581,6 +586,11 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 		}
 
 		if st.with != nil {
+			// planWith serves no shadowing item today; this keeps a wider
+			// one from serving what dawgs v1.0 cannot translate.
+			if d == dialect.V1 && shadowedBindingReferencedV1(nextKnown, st.with.Projection) {
+				return nil, false
+			}
 			wc, outputKnown, ok := planWith(nextKnown, st.with)
 			if !ok {
 				return nil, false
@@ -622,6 +632,9 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				return nil, false
 			}
 			if orderByNameMisresolved(known, st.ret) {
+				return nil, false
+			}
+			if d == dialect.V1 && shadowedBindingReferencedV1(known, st.ret.Projection) {
 				return nil, false
 			}
 			ret, returnGroup, groupKnown, ok := desugarReturnAggregates(known, st.ret, d)

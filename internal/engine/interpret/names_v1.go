@@ -79,3 +79,67 @@ func PGColumnNameV1(alias string) (string, bool) {
 	}
 	return value, true
 }
+
+// shadowedBindingReferencedV1 reports whether a RETURN or WITH projection
+// aliases an item with the name of a binding it does not itself project
+// (`RETURN g.v AS g`, g a node) and then names that binding again, in a
+// later item or the ORDER BY. dawgs v1.0 resolves every such later reference
+// to the alias's own identifier, which no FROM clause names: `select
+// ((s0.n0).properties -> 'v') as g from s0 order by (i0.properties -> 'v')`
+// is 42P01, `count(i0)` 42703. PostgreSQL raises either while analysing the
+// statement, whatever the graph holds, so it is dawgs' translation that
+// fails, and the engine declines rather than answer it (WHITEPAPER §19).
+// dawgs v0.x keeps the binding there and stays served. known is the scope
+// the projection reads. A path alias is exempt: dawgs v1.0 rebuilds a path
+// from its frame columns and never reads it through the alias. A reference
+// written before the shadowing item, or an item aliasing a variable as
+// itself, keeps the binding. A reference the walk cannot read declines.
+func shadowedBindingReferencedV1(known map[string]symKind, proj *cypher.Projection) bool {
+	if proj == nil {
+		return false
+	}
+	shadowed := map[string]bool{}
+	names := func(expr cypher.Expression) bool {
+		if len(shadowed) == 0 {
+			return false
+		}
+		deps, ok := variableReferences(expr)
+		if !ok {
+			return true
+		}
+		for sym := range deps {
+			if shadowed[sym] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, raw := range proj.Items {
+		item, ok := raw.(*cypher.ProjectionItem)
+		if !ok || item == nil {
+			continue
+		}
+		if names(item.Expression) {
+			return true
+		}
+		if item.Alias == nil || item.Alias.Symbol == "" {
+			continue
+		}
+		kind, bound := known[item.Alias.Symbol]
+		if !bound || kind == symPath {
+			continue
+		}
+		if v, isVar := unwrapParens(item.Expression).(*cypher.Variable); isVar && v != nil && v.Symbol == item.Alias.Symbol {
+			continue
+		}
+		shadowed[item.Alias.Symbol] = true
+	}
+	if proj.Order != nil {
+		for _, sortItem := range proj.Order.Items {
+			if sortItem != nil && names(sortItem.Expression) {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -2136,6 +2136,10 @@ be reproduced exactly:
 | A `null` or boolean `WITH` constant | PostgreSQL types the column by the literal; nulls and boolean comparisons would differ |
 | A `WITH` that carries only constants after a `MATCH` (`MATCH (n) WITH 60 AS d RETURN d`) | DAWGS computes it once, not once per matched row |
 | An undirected relationship after the first step of a pattern, or between a node and itself (`(a)-->(b)--(c)`, `(a)--(a)`) | DAWGS v0.x does not exclude the node the pattern arrived from; v1.0 matches both with its first-step rule, but BloodTrail declines them under both versions |
+| A variable-length step that a fixed step follows, with a `WHERE` condition naming two of its root, relationship and end and nothing bound after it (`MATCH (s)-[:R*1..2]->(g)-[:T]->(d) WHERE s = g`; DAWGS v0.x only) | v0.x drops the condition from its SQL: the expansion leaves it for the next step, which consumes it as its left node's condition and writes that only for a pattern's first step. v1.0 keeps it, and the engine answers as v1.0 does, so it is declined under the `legacy` dialect and served under `v1` (`expansionSuffixDiverges`). DAWGS splits only a `WHERE`'s top-level `AND`, not one in parentheses; a condition that also names a node of the fixed steps stays served |
+| A variable-length step whose two ends are both already bound, followed by a fixed step (`MATCH (r:Root), (b:Mid) MATCH (r)-[:E*0..16]->(b)-[:S]->(h)`) | DAWGS joins the end to the earlier result from inside its recursive CTE, which cannot see it: `missing FROM-clause entry` (42P01), whatever the data (`boundSuffixFails`). v1.0 does so too, except for a suffix of three or more fixed steps whose path, relationships or nodes the query uses elsewhere, which it lowers without that join and which is served under `v1`. With a fresh start node DAWGS walks from the bound end instead and answers, and that stays served |
+| `MATCH (s:A) MATCH (s:B)-[:R*1..2]->(t) WITH s, count(t) AS c RETURN s, c ORDER BY c DESC LIMIT 10`, or the same with `t` written `s` (DAWGS v0.x only) | v0.x's aggregate-count rewrite filters the sources by the first `MATCH` alone, so `:B` (or `t = s`) is lost; v1.0 refuses the rewrite there. A label the first `MATCH` already requires changes nothing and stays served |
+| A `RETURN` or `WITH` item aliased with the name of a binding it does not project, and that name used again later in the projection or in the `ORDER BY` (`RETURN g.v AS g ORDER BY g.v`, `RETURN g.name AS u, count(u) AS c`; DAWGS v1.0 only) | v1.0 reads the later use through the alias's own identifier, which no `FROM` clause carries: `order by (i0.properties -> 'v')`, 42P01 (or 42703), raised while PostgreSQL analyses the statement, whatever the data, so it is the translation that fails (`shadowedBindingReferencedV1`). v0.x keeps the binding, and the query is served under `legacy` |
 | `ORDER BY` a text value | Collation |
 | `RETURN DISTINCT … ORDER BY` a key that is not returned | PostgreSQL rejects it ("for SELECT DISTINCT, ORDER BY expressions must appear in select list") |
 | `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries |
@@ -2277,22 +2281,24 @@ pure optimizations: they may propose too many nodes, never too few.
 PostgreSQL stops at the first condition of a scan that does not hold, and so it fails a query on a
 row only if it reaches the condition that fails there. Which conditions it reaches depends on their
 order, and it sorts them by estimated cost (`order_qual_clauses`), whatever order the query wrote.
-Under the `legacy` dialect a candidate is dropped at the first pushed-down condition that does not
-hold, in written order (`predicatesAdmit`). That is a known gap: DAWGS v0.x's conditions differ in
-cost too, and PostgreSQL reorders them. `n.x IN [1, 2, 3] AND n.y < 5` casts both properties, and
-PostgreSQL runs the `< 5` cast first, because an `= any(...)` over three or more elements costs
-more, so a row BloodTrail rejects early can still fail the query in PostgreSQL. DAWGS v1.0's
-conditions differ in cost far more: `cypher_compare`, `cypher_size` and its other PL/pgSQL helpers
-cost 100 each, a cast next to nothing, and among several helpers the cheapest runs first. And its
-comparisons are unknown where v0.x's casts failed: in `u.pwdlastset < X AND NOT u.pwdlastset IN
-[-1.0, 0.0]` PostgreSQL casts the property for the `IN` first, so a list value fails the query,
-while the comparison is only unknown for it. Under the `v1` dialect a candidate is therefore
-rejected by its first condition that does not hold, but its other pushed-down conditions are still
-evaluated, and an error in any of them declines the query. That raises every error PostgreSQL can
-raise on the candidates BloodTrail examines, and more, which only adds declines. A row that no
-candidate source proposes (a node of another kind, or one an index rules out) is never examined;
-whether PostgreSQL evaluates a failing condition on such a row depends on its plan, the
-plan-dependent errors of [Section 19](#19-limitations).
+The cost order differs from the written one under both DAWGS dialects. DAWGS v0.x casts:
+`n.x IN [1, 2, 3] AND n.y < 5` is
+`(p ->> 'x')::int8 = any(array[1, 2, 3]) and (p ->> 'y')::int8 < 5`, and PostgreSQL runs the `< 5`
+cast first, because an `= any(...)` over three or more elements costs more, so a row the `IN`
+rejects still fails the query on a `y` of `"abc"`. DAWGS v1.0's conditions differ in cost far more:
+`cypher_compare`, `cypher_size` and its other PL/pgSQL helpers cost 100 each, a cast next to
+nothing, and among several helpers the cheapest runs first. And its comparisons are unknown where
+v0.x's casts failed: in `u.pwdlastset < X AND NOT u.pwdlastset IN [-1.0, 0.0]` PostgreSQL casts the
+property for the `IN` first, so a list value fails the query, while the comparison is only unknown
+for it. So under both dialects a candidate is rejected by its first pushed-down condition that does
+not hold, but its other pushed-down conditions are still evaluated, and an error in any of them
+declines the query (`predicatesAdmit`). That raises every error PostgreSQL can raise on the
+candidates BloodTrail examines, and more, which only adds declines; it needs no model of either cost
+order. (Earlier releases dropped a candidate at the first condition that did not hold, in written
+order, and so served `[1]` for the query above over `{x: 1, y: 1}` and `{x: 99, y: "abc"}`, where
+PostgreSQL fails.) A row that no candidate source proposes (a node of another kind, or one an index
+rules out) is never examined; whether PostgreSQL evaluates a failing condition on such a row depends
+on its plan, the plan-dependent errors of [Section 19](#19-limitations).
 
 ### 11.5 Turning conditions into index lookups
 
@@ -2612,9 +2618,9 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
 ([§11.7](#117-executing-the-pattern)); the live rows its long trails hold are added to the size of
 the row set being built, under the one live-row budget. So these two also bound the depth DAWGS
-v1.0 leaves uncapped. Under the `v1` dialect a pattern predicate's edge scan (`WHERE NOT
-(u)-[:MemberOf]->(:Group)`) is charged per edge examined too (`chargePatternEdge`), because every
-candidate there evaluates all of its pushed-down conditions ([§11.4](#114-components-and-anchors)).
+v1.0 leaves uncapped. A pattern predicate's edge scan (`WHERE NOT (u)-[:MemberOf]->(:Group)`) is
+charged per edge examined too (`chargePatternEdge`), because every candidate evaluates all of its
+pushed-down conditions ([§11.4](#114-components-and-anchors)).
 
 Exceeding any budget declines the query; the interpreter never returns a partial answer. Where
 possible the check happens before the work: the size of a cartesian product is charged before it is
@@ -4165,21 +4171,32 @@ in the [README](README.md).
   text, queries with `$parameters`, Cypher spellings whose DAWGS translation BloodTrail does not
   reproduce exactly ([§11.2](#112-matching-dawgss-semantics)), `allShortestPaths` queries whose
   translation does not settle which answer PostgreSQL gives, variable-length patterns over kinds
-  that have a self-loop, queries reading a property that holds a number the replica cannot spell
-  back (and under DAWGS v1.0 queries returning a node that holds one), every query (Cypher,
-  builder or pathfinding) on a database holding several graphs, and a query naming a kind that no
-  row carries yet and the replica has not learned (a failed OpenGraph upload's source kind, say)
-  go to PostgreSQL: correct, but not faster. Several of these rules decline more than strictly
-  necessary, by design.
+  that have a self-loop, under the `legacy` dialect the variable-length shapes DAWGS v0.x translates
+  wrongly and v1.0 correctly ([§11.2](#112-matching-dawgss-semantics)), queries reading a property
+  that holds a number the replica cannot spell back (and under DAWGS v1.0 queries returning a node
+  that holds one), every query (Cypher, builder or pathfinding) on a database holding several
+  graphs, and a query naming a kind that no row carries yet and the replica has not learned (a
+  failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
+  these rules decline more than strictly necessary, by design.
 - **A plan-dependent PostgreSQL error.** For a `shortestPath` without `s <> t`, whether PostgreSQL
   raises its shared-endpoint error can depend on its query plan, more widely than BloodTrail's
   decline rule covers; where PostgreSQL answers, the answers agree, but on some plans PostgreSQL
   fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)). The same holds for a
   condition that fails on a row BloodTrail never examines, because no candidate source proposes it
   (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
-  depending on its plan ([§11.4](#114-components-and-anchors)). Under the `legacy` dialect it also
-  holds for a row BloodTrail rejects at an earlier written condition, which PostgreSQL may never
-  reach, because it runs the conditions in order of cost.
+  depending on its plan ([§11.4](#114-components-and-anchors)).
+- **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
+  on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
+  answer to an independent reference: another DAWGS release that answers the query, or a
+  hand-computed fixture. Besides the plan-dependent errors above, that covers BloodHound's pre-built
+  Kerberoastable filters (`NOT COALESCE(u.gmsa, false) = true`, ...) under the `legacy` dialect over
+  a user whose `gmsa` or `msa` holds text that is not a boolean: DAWGS v0.x casts it, and PostgreSQL
+  runs that cast before the `hasspn` and `enabled` tests, which cost more, so the query fails
+  (22P02). Where BloodTrail never examines that user, it serves what DAWGS v1.0 returns, which a
+  test pins; where it does, the same cast fails and it declines. A statement PostgreSQL rejects
+  while analysing it fails whatever the data holds, so it is DAWGS's translation that fails, and
+  BloodTrail declines it under that release (the bound-suffix paths and shadowed aliases of
+  [§11.2](#112-matching-dawgss-semantics)); the empty list below is the one exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
   `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
@@ -4297,7 +4314,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
 | [`internal/engine/traverse/`](internal/engine/traverse) | The shortest-path engine |
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
-| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), regex support (`regexfast.go`) |
+| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
 | `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |

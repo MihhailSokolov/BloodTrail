@@ -1866,26 +1866,29 @@ func evalWhereWithMembership(env *Env, row *Row, expr cypher.Expression, members
 // collect-membership shape is checked first (a simple Tri.Not() over the
 // positive membership answer is correct here, since membership is total --
 // never TriNull -- for the one operand shape Plan allows, a bound node
-// variable), then eval.go's own STARTS WITH/ENDS WITH/CONTAINS/regex
-// negation special case (evaluated directly via eval.go's leaf-level
-// helpers, which cannot themselves contain a nested collect-membership
-// comparison), and only then the generic "evaluate positively (through this
-// same recursive function, so a deeper nested membership comparison is still
-// intercepted), then negate" fallback.
+// variable), then eval.go's own negated STARTS WITH/ENDS WITH/CONTAINS
+// special case (evaluated directly via eval.go's leaf-level helper, which
+// cannot itself contain a nested collect-membership comparison), and only
+// then the generic "evaluate positively (through this same recursive
+// function, so a deeper nested membership comparison is still intercepted),
+// then negate" fallback.
+//
+// The special case is exactly evalNegation's, dawgs v0.x's coalesce rewrite
+// (rewriteNegatedStringPredicateExpression): a plain property operand only,
+// never a regex. `NOT toLower(n.x) STARTS WITH 'a'`, `NOT (n.x) STARTS WITH
+// 'a'` and `NOT n.x =~ 'a.*'` stay plain NOT in v0.x's SQL here too, NULL
+// over a missing or null value. dawgs v1.0 negates every string predicate
+// plainly (stringPredicateV1), so under dialect.V1 none of them is special.
 func evalNegationWithMembership(env *Env, row *Row, expr cypher.Expression, membership membershipTable) (Tri, error) {
 	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil {
 		if t, matched := tryMembershipComparison(env, row, cmp, membership); matched {
 			return t.Not(), nil
 		}
-		// dawgs v1.0 negates every string predicate plainly
-		// (stringPredicateV1), so under dialect.V1 none of them is special.
 		if len(cmp.Partials) == 1 && env.Dialect != dialect.V1 {
-			if partial := cmp.Partials[0]; partial != nil {
+			if partial := cmp.Partials[0]; partial != nil && isPlainPropertyLookup(cmp.Left) {
 				switch partial.Operator {
 				case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
 					return evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
-				case cypher.OperatorRegexMatch:
-					return evalRegexComparison(env, row, cmp.Left, partial.Right, true)
 				}
 			}
 		}
