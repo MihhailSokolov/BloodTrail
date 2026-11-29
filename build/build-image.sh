@@ -137,7 +137,7 @@ dawgs_shift_reason() {
 #           follows them under a dialect it detects from the linked dawgs version
 #           (v0.8.0 to v0.9.3 keep the legacy rules; an unknown version turns the
 #           engine off) and confirms against PostgreSQL at startup, again turning
-#           itself off on any disagreement. It needs Go 1.27.4, which `go get`
+#           itself off on any disagreement. It needs Go 1.27.3, which `go get`
 #           switches to.
 #   v1.0.2  ci.yml's dawgs job, for the releases that pin it (v9.10.1). Checked when
 #           it was listed: the unit and integration suites pass unchanged under it
@@ -145,7 +145,7 @@ dawgs_shift_reason() {
 #           It adds budgeted translations for allShortestPaths and for endpoint
 #           inequality on top of v1.0.0; the engine's dialect and startup self-check
 #           apply unchanged, and no served answer moves. v1.0.1 was never vetted and
-#           is not listed. It needs Go 1.27.4.
+#           is not listed. It needs Go 1.27.3, which `go get` switches to.
 dawgs_tested_versions() { echo "v0.8.0 v0.8.1 v0.9.0 v0.9.3 v1.0.0 v1.0.2"; }
 
 # check_dawgs fails the build unless UPSTREAM_DAWGS and RESOLVED_DAWGS are equal or
