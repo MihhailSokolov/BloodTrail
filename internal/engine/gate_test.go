@@ -352,7 +352,7 @@ func TestHarnessSemanticsRules(t *testing.T) {
 		{"bidirectional_asp_harness, no pair filter, several hops", harnessStatement(bidirectional(4, "")), allShortestOverall, allShortestUnknown},
 		{"bidirectional_asp_harness, pair filter, one hop", harnessStatement(bidirectional(1, "insert into traversal_pair_filter ...")), allShortestPerPair, allShortestPerPair},
 		{"bidirectional_asp_harness, no pair filter, one hop", harnessStatement(bidirectional(1, "")), allShortestOverall, allShortestPerPair},
-		{"all_shortest_paths_dag (never seen translated)", harnessStatement(harnessCall("all_shortest_paths_dag", depth(1))), allShortestNone, allShortestUnknown},
+		{"all_shortest_paths_dag (v1.0.0 bounded ids, v1.0.2 READ COMMITTED)", harnessStatement(harnessCall("all_shortest_paths_dag", depth(1))), allShortestNone, allShortestUnknown},
 		{"all_shortest_paths_no_path_probe beside a known harness", harnessStatement(unidirectionalV2, harnessCall("all_shortest_paths_no_path_probe", depth(1))), allShortestNone, allShortestUnknown},
 		{"two per-pair functions", harnessStatement(dagV2, unidirectionalV2), allShortestNone, allShortestPerPair},
 		{"unidirectional and bidirectional with a pair filter", harnessStatement(unidirectional, bidirectional(4, "insert into traversal_pair_filter ...")), allShortestMixed, allShortestUnknown},

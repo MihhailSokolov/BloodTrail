@@ -196,18 +196,25 @@ const (
 //	function (shapes it is emitted for)     v1.0.0          v1.0.2          READ COMMITTED
 //	unidirectional_asp_harness_v2           per pair        per pair        refused
 //	  (unbounded: kind-only, one-sided
-//	  property or id, and on v1.0.0 also
-//	  both sides bound)
+//	  property or id, and both sides
+//	  bound, on v1.0.2 only otherwise than
+//	  by an equality or IN on each)
 //	unidirectional_asp_harness (S5)         per pair        per pair        refused
 //	  (bounded *1..n; v0.x's SQL text,
 //	  v1.0's body)
 //	all_shortest_paths_dag_v2               not emitted     per pair        not emitted
 //	  (v1.0.2, autocommit/REPEATABLE READ:
-//	  property or id bound on both sides)
-//	bidirectional_asp_harness               see below       not emitted     refused
-//	  (v1.0.0: bounded, both sides bound;
-//	  v1.0.2: READ COMMITTED only)
-//	any other all_shortest_paths_* name     never emitted by either translator
+//	  an equality or IN on a property or
+//	  id on both sides, bounded or not)
+//	bidirectional_asp_harness               see below       see below       refused
+//	  (bounded, both sides bound; on
+//	  v1.0.2 outside READ COMMITTED only
+//	  when a side is bound otherwise:
+//	  STARTS WITH, s <> t, an earlier MATCH)
+//	all_shortest_paths_dag                  not probed      not emitted     refused
+//	  (v1.0.0: bounded, an id on each
+//	  side; v1.0.2: READ COMMITTED only)
+//	any other all_shortest_paths_* name     never seen translated; declined
 //
 // Per pair means traverse.ModeAllPerPair's answer: every shortest path of
 // every pair, each at its own length (unidirectional_asp_harness no longer
@@ -221,15 +228,17 @@ const (
 // (unidirectional_sp_harness_v2, unidirectional_sp_harness,
 // bidirectional_sp_harness) still answer one path per pair, as under v0.x.
 //
-// bidirectional_asp_harness's body is v0.x's, and resolves pairs one by one,
-// but v1.0.0 assembles each returned path with ordered_edge_ids_to_path from
-// the Cypher start node: when the translator walks the pattern from its end
+// bidirectional_asp_harness's body is v0.x's (byte for byte the same in
+// v1.0.0 and v1.0.2), and resolves pairs one by one, but both translators
+// assemble each returned path with ordered_edge_ids_to_path from the Cypher
+// start node: when the translator walks the pattern from its end
 // (the more selective side), a path of more than one hop comes back in
 // end-first order, ordered_edge_ids_to_path yields NULL, and PostgreSQL's
 // answer silently loses it. Only a call whose depth bound is a literal 1 is
 // classified (every answer is then one hop, and per pair and overall
-// coincide); any other is allShortestUnknown, as is every all-shortest-paths
-// name the table does not list, so the query declines.
+// coincide); any other is allShortestUnknown, as is all_shortest_paths_dag
+// and every all-shortest-paths name the table does not list, so the query
+// declines.
 //
 // Any other dialect has no rules here and gets allShortestUnknown, so a new
 // dialect never inherits V1's by default.

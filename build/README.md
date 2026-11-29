@@ -71,9 +71,10 @@ binary while leaving no trace in the source tree: after one, publish a release b
 against the new name and verify an anonymous pull of the exact `<tag>-bt<version>` the
 new CLI will ask for.)
 
-Requires Go 1.27.4 or newer, the version BloodHound v9.10.0 and v9.10.1 name in their `go.mod`
-(dawgs v1.0.0 and v1.0.2 themselves need 1.27.3, and BloodTrail's own `go.mod` names 1.26.4),
-Docker with Buildx, and network access to GitHub.
+Requires a Go toolchain new enough for the upstream tag being built, since the script runs
+`go mod tidy` and a compile in that checkout (v9.10.0 and v9.10.1 name Go 1.27.4 in their `go.mod`,
+v9.9.0 names 1.27.3; dawgs v1.0.0 and v1.0.2 themselves need 1.27.3, and BloodTrail's own `go.mod`
+names 1.26.4), Docker with Buildx, and network access to GitHub.
 
 A local build targets the Docker daemon's own platform unless `--platform` says otherwise,
 so on Apple Silicon it produces a native `linux/arm64` image:

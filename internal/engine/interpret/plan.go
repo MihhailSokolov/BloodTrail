@@ -5877,8 +5877,13 @@ func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projected
 
 // orderByNameMisresolved reports whether ret's ORDER BY names a column that
 // dawgs resolves differently from planOrder, which sorts by whichever RETURN
-// item carries the name. dawgs' SQL (dumped per shape) resolves a bare
-// ORDER BY name the other way round:
+// item carries the name. dawgs v0.x's SQL (dumped per shape) resolves a bare
+// ORDER BY name the other way round, as the two bullets below describe.
+// dawgs v1.0 sorts by the alias, as planOrder does (`order by u`, `order by
+// g`), resolves a parenthesised alias to its expression, and quotes an alias
+// that folding would change, so under dialect.V1 those shapes are
+// answerable (a reserved word still reaches PostgreSQL unquoted); the check
+// runs under every dialect all the same, an over-decline there.
 //
 //   - A name the MATCH or WITH scope binds -- a node, an edge, or a carried
 //     COUNT, COLLECT or constant -- sorts by that binding, whatever a RETURN
