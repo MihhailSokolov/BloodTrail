@@ -92,6 +92,11 @@ type Driver struct {
 	// it without opening a PostgreSQL transaction (pgRead).
 	graphQueryMemoryLimit size.Size
 
+	// log is the logger Open built for the engine (buildLogger), which the
+	// driver's own logging uses too. nil for a Driver a unit test builds,
+	// which logs to slog.Default().
+	log *slog.Logger
+
 	// pgOverride, when non-nil, stands in for the embedded driver in every
 	// call backend makes. Only unit tests set it: the outcomes the overrides
 	// below branch on (a write that failed after it may have committed, a
@@ -288,7 +293,7 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 		slog.Bool("engine", enabled),
 	)
 
-	return &Driver{Driver: pgDriver, settings: settings, engine: eng, graphQueryMemoryLimit: cfg.GraphQueryMemoryLimit}, nil
+	return &Driver{Driver: pgDriver, settings: settings, engine: eng, graphQueryMemoryLimit: cfg.GraphQueryMemoryLimit, log: logger}, nil
 }
 
 // ReadTransaction runs txDelegate with a wrappedTransaction, giving every
@@ -301,7 +306,14 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 // on the calling goroutine, and what it returns is what the driver's own
 // delegate returns, so the driver commits or rolls back on it as before; the
 // call then returns what the driver's ReadTransaction did, or, if nothing
-// opened it, what txDelegate returned.
+// opened it, what txDelegate returned (or a refused open's error, below).
+//
+// So whatever the driver's ReadTransaction checks before it runs its
+// delegate is checked only then too. An option it cannot render (one that
+// replaces the driver configuration, say) no longer fails this call before
+// txDelegate runs: it fails the first call that needs PostgreSQL, then this
+// call with the same error, and a read the engine answers whole never meets
+// it.
 //
 // A fresh wrapper is constructed for every invocation of txDelegate -- the
 // first, and a retried one, should the embedded driver ever invoke its
@@ -311,13 +323,14 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 // Every wrapper carries ctx, so an engine-served read honors the caller's
 // cancellation and deadline exactly as a PostgreSQL read would
 // (wrappedTransaction.ctx's doc); a ctx already done when PostgreSQL is first
-// needed fails that call with ctx's error and never opens the driver's
-// transaction (pgRead.open). The wrappers also share one readWrites, which is
-// built outside the delegate -- unlike declined, a write is durable the
-// moment it runs, so it must survive a retried invocation -- and settled
-// after the call whatever it returned, once the driver's own transaction has
-// closed (readWrites' doc: dawgs' pg ReadTransaction is not read-only, and a
-// write through it has to reach the replica like any other).
+// needed fails that call with ctx's error, and so this call too, and never
+// opens the driver's transaction (pgRead.open). The wrappers also share one
+// readWrites, which is built outside the delegate -- unlike declined, a write
+// is durable the moment it runs, so it must survive a retried invocation --
+// and settled after the call whatever it returned, once the driver's own
+// transaction has closed (readWrites' doc: dawgs' pg ReadTransaction is not
+// read-only, and a write through it has to reach the replica like any
+// other).
 //
 // The settle is deferred so it also runs while a panic from the delegate
 // unwinds through here: the writes it made are just as durable, and the
@@ -325,7 +338,8 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 // the driver's own transaction has closed without committing
 // (pgRead.abandon). A panic in the driver's own ReadTransaction reaches the
 // caller with its own value too, raised from the call that opened it or
-// from here.
+// from here; its stack, which only its own goroutine has, is logged at Error
+// (pgRead.run).
 //
 // Every wrapper also carries whether options leave the read autocommit or in
 // a READ WRITE REPEATABLE READ or SERIALIZABLE transaction
@@ -336,7 +350,7 @@ func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.Transacti
 	writes := &readWrites{eng: d.engine, ctx: ctx}
 	defer writes.settle()
 	stable := readIsolationStable(options)
-	read := &pgRead{backend: d.backend(), ctx: ctx, options: options, memoryLimit: d.graphQueryMemoryLimit}
+	read := &pgRead{backend: d.backend(), ctx: ctx, options: options, memoryLimit: d.graphQueryMemoryLimit, log: d.log}
 	wrap := func(tx graph.Transaction) *wrappedTransaction {
 		return &wrappedTransaction{Transaction: tx, pg: read, engine: d.serving(), ctx: ctx, writes: writes, stableOrAutocommit: stable}
 	}

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"reflect"
 	"testing"
@@ -57,7 +58,8 @@ var lazyReadKind = graph.StringKind("LazyReadNode")
 // BloodHound v9.10.1's traversal limits, which make dawgs set them up and
 // restore them on every transaction it opens. It seeds lazyReadNodes nodes
 // and returns once the engine serves them. The driver and pool are closed
-// when tb ends.
+// when tb ends. A benchmark's driver logs nowhere, so no engine line lands in
+// the middle of the benchmark's own output.
 func openLazyReadDriver(tb testing.TB, dsn string) (*Driver, *pgxpool.Pool) {
 	tb.Helper()
 	ctx := context.Background()
@@ -71,6 +73,13 @@ func openLazyReadDriver(tb testing.TB, dsn string) (*Driver, *pgxpool.Pool) {
 		tb.Fatalf("new pool: %v", err)
 	}
 	tb.Cleanup(pool.Close)
+
+	if _, benchmarking := tb.(*testing.B); benchmarking {
+		// Open builds the engine's logger from slog.Default()'s handler.
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		tb.Cleanup(func() { slog.SetDefault(previous) })
+	}
 
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 	tb.Logf("traversal limits configured: %v", setBloodHoundTraversalLimits(&cfg))

@@ -3,6 +3,7 @@
 package bloodtrail
 
 import (
+	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
@@ -30,8 +31,14 @@ type recordingNodeQuery struct {
 
 	// pending holds the Filter, Filterf, OrderBy, Offset and Limit calls made
 	// while the inner query did not exist yet, in call order; inner replays
-	// them on it. The inner query's builder methods only record what they
-	// are given, so replaying them later builds the same query.
+	// them on it. dawgs' builder methods take what they are given at the
+	// call -- Filterf calls its provider, and every criteria is deep-copied
+	// (query.Builder.Apply) -- so a call kept here keeps it the same way:
+	// Filterf's provider is called when the call is made, and the criteria
+	// are copied then (snapshotCriteria). The replay hands the backend those
+	// values, and criteria holds the same ones for the engine, so the query
+	// PostgreSQL runs is the one the caller built, and the one the engine
+	// was offered, whatever the caller changes in between.
 	pending []func(graph.NodeQuery) graph.NodeQuery
 
 	// criteria accumulates every Filter/Filterf argument, in call order.
@@ -63,6 +70,33 @@ func (r *recordingNodeQuery) build(call func(graph.NodeQuery) graph.NodeQuery) {
 	r.NodeQuery = call(r.NodeQuery)
 }
 
+// snapshotCriteria is criteria as dawgs' query builder keeps it once a builder
+// call has applied it: a deep copy (query.Builder.Apply's cypher.Copy). A
+// value cypher.Copy does not know is kept as it is: dawgs' builder meets it
+// at the replay as it would have at the call.
+func snapshotCriteria(criteria graph.Criteria) graph.Criteria {
+	return cypher.Copy(criteria, keepUncopyableCriteria)
+}
+
+// snapshotCriteriaList is snapshotCriteria of each of criteria, in a slice of
+// its own, so the caller reusing its slice changes nothing either.
+func snapshotCriteriaList(criteria []graph.Criteria) []graph.Criteria {
+	if criteria == nil {
+		return nil
+	}
+	snapshot := make([]graph.Criteria, len(criteria))
+	for i, item := range criteria {
+		snapshot[i] = snapshotCriteria(item)
+	}
+	return snapshot
+}
+
+// keepUncopyableCriteria is snapshotCriteria's cypher.Copy extension for a
+// value it does not know.
+func keepUncopyableCriteria(criteria graph.Criteria) (graph.Criteria, bool) {
+	return criteria, true
+}
+
 // inner returns the PostgreSQL transaction's own query, building it first if
 // it does not exist yet: from the owning wrapper's transaction, opening it if
 // nothing has yet (wrappedTransaction.pgTx), with the pending builder calls
@@ -84,27 +118,47 @@ func (r *recordingNodeQuery) inner() (graph.NodeQuery, error) {
 
 // Filter records criteria and delegates to the inner query, returning this
 // same wrapper so the fluent chain keeps flowing through recordingNodeQuery.
+// Without an inner query yet, what it records and later replays is a copy
+// taken now (pending's doc).
 func (r *recordingNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
+	if r.NodeQuery == nil {
+		criteria = snapshotCriteria(criteria)
+	}
 	r.criteria = append(r.criteria, criteria)
 	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Filter(criteria) })
 	return r
 }
 
-// Filterf calls criteriaDelegate once to record its result, then passes
-// criteriaDelegate itself through to the inner query's own Filterf -- rather
-// than a closure fixed to the already-observed value -- so the inner query's
-// own semantics for calling the provider are unaffected.
+// Filterf calls criteriaDelegate once to record its result. With an inner
+// query, it then passes criteriaDelegate itself through to the inner query's
+// own Filterf -- rather than a closure fixed to the already-observed value --
+// so the inner query's own semantics for calling the provider are
+// unaffected. Without one, the provider has been called now, when dawgs'
+// Filterf would have called it, and the replay hands the inner query's
+// Filterf a provider of a copy of that result, the one the engine is offered
+// (pending's doc).
 func (r *recordingNodeQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.NodeQuery {
-	r.criteria = append(r.criteria, criteriaDelegate())
-	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.Filterf(criteriaDelegate) })
+	criteria := criteriaDelegate()
+	if r.NodeQuery != nil {
+		r.criteria = append(r.criteria, criteria)
+		r.NodeQuery = r.NodeQuery.Filterf(criteriaDelegate)
+		return r
+	}
+	criteria = snapshotCriteria(criteria)
+	r.criteria = append(r.criteria, criteria)
+	r.pending = append(r.pending, func(q graph.NodeQuery) graph.NodeQuery {
+		return q.Filterf(func() graph.Criteria { return criteria })
+	})
 	return r
 }
 
-// OrderBy taints the query (see tainted's doc) and delegates.
+// OrderBy taints the query (see tainted's doc) and delegates, copying
+// criteria now when there is no inner query yet (pending's doc).
 func (r *recordingNodeQuery) OrderBy(criteria ...graph.Criteria) graph.NodeQuery {
 	r.tainted = true
-	// A copy: replayed later, the call must not see the caller reuse its slice.
-	criteria = append([]graph.Criteria(nil), criteria...)
+	if r.NodeQuery == nil {
+		criteria = snapshotCriteriaList(criteria)
+	}
 	r.build(func(q graph.NodeQuery) graph.NodeQuery { return q.OrderBy(criteria...) })
 	return r
 }

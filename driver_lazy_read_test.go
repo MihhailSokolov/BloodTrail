@@ -3,15 +3,19 @@
 package bloodtrail
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
@@ -151,6 +155,7 @@ func newLazyFixture() *lazyFixture {
 			"served 2": f.served2,
 		}},
 		graphQueryMemoryLimit: 3 * size.Gibibyte,
+		log:                   slog.New(slog.DiscardHandler),
 	}
 	return f
 }
@@ -676,6 +681,8 @@ func TestLazyReadBackendPanicReachesTheCaller(t *testing.T) {
 		noGoroutineLeak(t)
 		f := newLazyFixture()
 		f.d.pgOverride = &panickingPGBackend{}
+		var logs bytes.Buffer
+		f.d.log = slog.New(slog.NewTextHandler(&logs, nil))
 		recovered := writePathPanicValueOf(func() {
 			_ = f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
 				_ = tx.Query("MATCH (n) RETURN n", nil)
@@ -684,6 +691,11 @@ func TestLazyReadBackendPanicReachesTheCaller(t *testing.T) {
 		})
 		if recovered != driverPanicValue {
 			t.Fatalf("recovered %v, want the backend's own panic %q", recovered, driverPanicValue)
+		}
+		// The re-raised panic's stack shows where BloodTrail raised it; the
+		// one that shows where it arose is logged.
+		if got := logs.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "PostgreSQL read transaction panicked") || !strings.Contains(got, "panickingPGBackend") {
+			t.Fatalf("want an Error log carrying the backend panic's own stack, got:\n%s", got)
 		}
 	})
 
@@ -750,10 +762,10 @@ func (q *firstNodeQuery) First() (*graph.Node, error) { return q.node, nil }
 
 // TestLazyReadBuilderReplaysOnOpen: a builder query made before the backend
 // is open records its Filter, Filterf, OrderBy, Offset and Limit calls, and the
-// first call that needs PostgreSQL builds the backend's own query from them, in
-// order, without calling a Filterf provider any more often than before.
-// Builder methods the wrapper does not intercept (First) reach the backend
-// too.
+// first call that needs PostgreSQL builds the backend's own query from them.
+// A Filterf provider is called once, when Filterf is called, and the backend's
+// Filterf is handed that result (TestLazyReadReplaysTheQueryAsBuilt). Builder
+// methods the wrapper does not intercept (First) reach the backend too.
 func TestLazyReadBuilderReplaysOnOpen(t *testing.T) {
 	noGoroutineLeak(t)
 	f := newLazyFixture()
@@ -786,8 +798,8 @@ func TestLazyReadBuilderReplaysOnOpen(t *testing.T) {
 	if len(f.nodes.filterCalls) != 3 || f.nodes.filterfCalls != 1 || f.nodes.orderByCalls != 1 || f.nodes.offsetCalls != 1 || f.nodes.limitCalls != 1 || f.nodes.countCalls != 1 {
 		t.Fatalf("backend query got filters %d (Filterf %d), OrderBy %d, Offset %d, Limit %d, Count %d", len(f.nodes.filterCalls), f.nodes.filterfCalls, f.nodes.orderByCalls, f.nodes.offsetCalls, f.nodes.limitCalls, f.nodes.countCalls)
 	}
-	if providerCalls != 2 {
-		t.Fatalf("Filterf provider called %d times, want 2 (record + the backend query's own)", providerCalls)
+	if providerCalls != 1 {
+		t.Fatalf("Filterf provider called %d times, want 1, when Filterf was called", providerCalls)
 	}
 	if first == nil || first.ID != 42 {
 		t.Fatalf("First = %v, want the backend's node", first)
@@ -880,4 +892,356 @@ func zeroArgument(typ reflect.Type) reflect.Value {
 		}
 		return results
 	})
+}
+
+// replayNodeQuery is a backend node query that logs every call it gets, in
+// order, with the criteria it was handed: a Filterf provider is called, as
+// dawgs' own Filterf calls it, and its result logged. Count and Fetch answer.
+type replayNodeQuery struct {
+	graph.NodeQuery
+
+	calls   []string
+	filters []graph.Criteria
+	orders  [][]graph.Criteria
+}
+
+func (q *replayNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
+	q.calls = append(q.calls, "Filter")
+	q.filters = append(q.filters, criteria)
+	return q
+}
+
+func (q *replayNodeQuery) Filterf(provider graph.CriteriaProvider) graph.NodeQuery {
+	q.calls = append(q.calls, "Filterf")
+	q.filters = append(q.filters, provider())
+	return q
+}
+
+func (q *replayNodeQuery) OrderBy(criteria ...graph.Criteria) graph.NodeQuery {
+	q.calls = append(q.calls, "OrderBy")
+	q.orders = append(q.orders, criteria)
+	return q
+}
+
+func (q *replayNodeQuery) Offset(skip int) graph.NodeQuery {
+	q.calls = append(q.calls, fmt.Sprintf("Offset(%d)", skip))
+	return q
+}
+
+func (q *replayNodeQuery) Limit(limit int) graph.NodeQuery {
+	q.calls = append(q.calls, fmt.Sprintf("Limit(%d)", limit))
+	return q
+}
+
+func (q *replayNodeQuery) Count() (int64, error) {
+	q.calls = append(q.calls, "Count")
+	return 11, nil
+}
+
+func (q *replayNodeQuery) Fetch(func(graph.Cursor[*graph.Node]) error, ...graph.Criteria) error {
+	q.calls = append(q.calls, "Fetch")
+	return nil
+}
+
+// specRecordingEngine declines everything, recording the spec of every node
+// count it is offered.
+type specRecordingEngine struct {
+	servingEngine
+	specs []recognize.NodeSpec
+}
+
+func (e *specRecordingEngine) TryCypher(context.Context, graph.Transaction, string, map[string]any) (graph.Result, bool) {
+	return nil, false
+}
+
+func (e *specRecordingEngine) TryNodeCount(_ context.Context, spec recognize.NodeSpec) (int64, bool) {
+	e.specs = append(e.specs, spec)
+	return 0, false
+}
+
+// matcherKinds is the kinds of a *cypher.KindMatcher criteria, nil for any
+// other.
+func matcherKinds(criteria graph.Criteria) graph.Kinds {
+	if matcher, ok := criteria.(*cypher.KindMatcher); ok {
+		return matcher.Kinds
+	}
+	return nil
+}
+
+// TestLazyReadReplaysTheQueryAsBuilt: dawgs takes what a builder call is
+// given at the call -- Filterf calls its provider, and every criteria is
+// deep-copied -- so a builder query made before PostgreSQL is open must hand
+// the backend, when it first needs it, the query as it stood at each call,
+// whatever the caller changes in between, and the engine must be offered
+// that same query, so the two cannot answer different questions.
+func TestLazyReadReplaysTheQueryAsBuilt(t *testing.T) {
+	user, mutated := graph.StringKind("User"), graph.StringKind("Mutated")
+
+	run := func(t *testing.T, delegate func(tx graph.Transaction) error) (*replayNodeQuery, *specRecordingEngine) {
+		t.Helper()
+		noGoroutineLeak(t)
+		f := newLazyFixture()
+		backendQuery := &replayNodeQuery{}
+		f.inner.nodesReturn = backendQuery
+		eng := &specRecordingEngine{}
+		f.d.servingOverride = eng
+		if err := f.d.ReadTransaction(context.Background(), delegate); err != nil {
+			t.Fatalf("ReadTransaction: %v", err)
+		}
+		if f.backend.calls != 1 {
+			t.Fatalf("backend ReadTransaction called %d times, want 1", f.backend.calls)
+		}
+		return backendQuery, eng
+	}
+	agree := func(t *testing.T, backendQuery *replayNodeQuery, eng *specRecordingEngine) {
+		t.Helper()
+		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
+			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s as it stood at the builder call", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
+		}
+		if len(eng.specs) != 1 || !reflect.DeepEqual(eng.specs[0].ConstraintKinds(), graph.Kinds{user}) {
+			t.Fatalf("the engine was offered %v, want kind %s, what PostgreSQL was handed", eng.specs, user)
+		}
+	}
+
+	t.Run("Filter, the criteria change, a declined Count", func(t *testing.T) {
+		backendQuery, eng := run(t, func(tx graph.Transaction) error {
+			criteria := query.Kind(query.Node(), user)
+			q := tx.Nodes().Filter(criteria)
+			criteria.Kinds[0] = mutated
+			_, err := q.Count()
+			return err
+		})
+		agree(t, backendQuery, eng)
+	})
+
+	t.Run("Filterf, the provider's state changes, a declined Count", func(t *testing.T) {
+		backendQuery, eng := run(t, func(tx graph.Transaction) error {
+			kind := user
+			q := tx.Nodes().Filterf(func() graph.Criteria { return query.Kind(query.Node(), kind) })
+			kind = mutated
+			_, err := q.Count()
+			return err
+		})
+		agree(t, backendQuery, eng)
+	})
+
+	t.Run("Filter and OrderBy, both change, Fetch", func(t *testing.T) {
+		backendQuery, _ := run(t, func(tx graph.Transaction) error {
+			criteria := query.Kind(query.Node(), user)
+			order := query.Order(query.NodeID(), query.Ascending())
+			q := tx.Nodes().Filter(criteria).OrderBy(order)
+			criteria.Kinds[0] = mutated
+			order.Ascending = false
+			return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil })
+		})
+		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
+			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
+		}
+		if len(backendQuery.orders) != 1 || len(backendQuery.orders[0]) != 1 {
+			t.Fatalf("PostgreSQL was handed orders %v, want one", backendQuery.orders)
+		}
+		if item, ok := backendQuery.orders[0][0].(*cypher.SortItem); !ok || !item.Ascending {
+			t.Fatalf("PostgreSQL was handed order %#v, want the ascending sort as it stood at the builder call", backendQuery.orders[0][0])
+		}
+	})
+
+	t.Run("Filterf, the provider's state changes, Fetch", func(t *testing.T) {
+		backendQuery, _ := run(t, func(tx graph.Transaction) error {
+			kind := user
+			q := tx.Nodes().Filterf(func() graph.Criteria { return query.Kind(query.Node(), kind) })
+			kind = mutated
+			return q.Fetch(func(graph.Cursor[*graph.Node]) error { return nil })
+		})
+		if len(backendQuery.filters) != 1 || !reflect.DeepEqual(matcherKinds(backendQuery.filters[0]), graph.Kinds{user}) {
+			t.Fatalf("PostgreSQL was handed %d filters, the first of kinds %v, want one, of kind %s", len(backendQuery.filters), firstKinds(backendQuery.filters), user)
+		}
+	})
+}
+
+// TestLazyReadReplaysInCallOrder: the recorded builder calls reach the
+// backend's query in the order they were made, before the call that needed
+// PostgreSQL.
+func TestLazyReadReplaysInCallOrder(t *testing.T) {
+	noGoroutineLeak(t)
+	f := newLazyFixture()
+	backendQuery := &replayNodeQuery{}
+	f.inner.nodesReturn = backendQuery
+
+	if err := f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+		_, err := tx.Nodes().Limit(2).Filter(servedKind()).OrderBy(query.NodeID()).Filterf(servedKind).Offset(1).Count()
+		return err
+	}); err != nil {
+		t.Fatalf("ReadTransaction: %v", err)
+	}
+	want := []string{"Limit(2)", "Filter", "OrderBy", "Filterf", "Offset(1)", "Count"}
+	if !reflect.DeepEqual(backendQuery.calls, want) {
+		t.Fatalf("backend query got %v, want %v", backendQuery.calls, want)
+	}
+}
+
+// TestLazyReadDelegatePanicInARetriedInvocation: a delegate that panics when
+// the backend invokes it again panics through ReadTransaction with its own
+// value, and the backend closes its transaction without committing.
+func TestLazyReadDelegatePanicInARetriedInvocation(t *testing.T) {
+	noGoroutineLeak(t)
+	f := newLazyFixture()
+	f.backend.retries = 1
+	delegateBug := errors.New("delegate bug on retry")
+
+	invocations := 0
+	recovered := writePathPanicValueOf(func() {
+		_ = f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+			invocations++
+			if invocations == 1 {
+				_ = tx.Query("MATCH (n) RETURN n", nil)
+				return errors.New("serialization failure")
+			}
+			panic(delegateBug)
+		})
+	})
+
+	if recovered != delegateBug {
+		t.Fatalf("recovered %v, want the retried delegate's own panic value", recovered)
+	}
+	if invocations != 2 || f.backend.calls != 1 || f.backend.closes != 1 || f.backend.commits != 0 {
+		t.Fatalf("invocations = %d, backend calls = %d, closes = %d, commits = %d, want 2, 1, 1, 0", invocations, f.backend.calls, f.backend.closes, f.backend.commits)
+	}
+}
+
+// goexitPGBackend calls runtime.Goexit in ReadTransaction, before or after
+// running its delegate.
+type goexitPGBackend struct {
+	pgBackend
+	tx            graph.Transaction
+	afterDelegate bool
+}
+
+func (b *goexitPGBackend) ReadTransaction(_ context.Context, txDelegate graph.TransactionDelegate, _ ...graph.TransactionOption) error {
+	if b.afterDelegate {
+		_ = txDelegate(b.tx)
+	}
+	runtime.Goexit()
+	return nil
+}
+
+// TestLazyReadBackendGoexitEndsTheCallersGoroutine: a backend that calls
+// runtime.Goexit, on the goroutine it now runs on, ends the caller's goroutine
+// as it did when it ran there, with the call's deferred work done and nothing
+// left running.
+func TestLazyReadBackendGoexitEndsTheCallersGoroutine(t *testing.T) {
+	for _, afterDelegate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after the delegate: %v", afterDelegate), func(t *testing.T) {
+			noGoroutineLeak(t)
+			f := newLazyFixture()
+			f.d.pgOverride = &goexitPGBackend{tx: f.inner, afterDelegate: afterDelegate}
+
+			returned, done := false, make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+					_, err := tx.CreateNode(graph.NewProperties(), graph.StringKind("User"))
+					return err
+				})
+				returned = true
+			}()
+			<-done
+
+			if returned {
+				t.Fatalf("ReadTransaction returned; the backend's Goexit must end the caller's goroutine")
+			}
+			if wantApplied := uint64(0); afterDelegate {
+				if got := f.eng.ApplyCount(); got != 1 {
+					t.Fatalf("ApplyCount = %d, want 1: the write before the Goexit never reached the engine", got)
+				}
+			} else if got := f.eng.ApplyCount(); got != wantApplied {
+				t.Fatalf("ApplyCount = %d, want %d: nothing was written", got, wantApplied)
+			}
+		})
+	}
+}
+
+// TestLazyReadDelegateRecoveringAnOpenPanic: a delegate that recovers the
+// backend's panic from the call that opened it carries on, every later call
+// that needs PostgreSQL fails with errNoReadTransaction, and so does
+// ReadTransaction.
+func TestLazyReadDelegateRecoveringAnOpenPanic(t *testing.T) {
+	noGoroutineLeak(t)
+	f := newLazyFixture()
+	f.d.pgOverride = &panickingPGBackend{}
+
+	var recovered any
+	var later error
+	err := f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+		recovered = writePathPanicValueOf(func() { _ = tx.Query("MATCH (n) RETURN n", nil) })
+		later = tx.Query("MATCH (m) RETURN m", nil).Error()
+		if got := tx.Query("served 1", nil); got != f.served1 {
+			t.Fatalf("Query = %v, want the engine's answer", got)
+		}
+		return nil
+	})
+
+	if recovered != driverPanicValue {
+		t.Fatalf("recovered %v, want the backend's own panic %q", recovered, driverPanicValue)
+	}
+	if later != errNoReadTransaction || err != errNoReadTransaction {
+		t.Fatalf("later call = %v, ReadTransaction = %v, want errNoReadTransaction from both", later, err)
+	}
+}
+
+// TestLazyReadRefusedOpenIsTheResult: a delegate that swallows the done
+// context's refusal still gets that error from ReadTransaction, as it did
+// when the backend opened, and failed, first.
+func TestLazyReadRefusedOpenIsTheResult(t *testing.T) {
+	noGoroutineLeak(t)
+	f := newLazyFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := f.d.ReadTransaction(ctx, func(tx graph.Transaction) error {
+		_ = tx.Query("MATCH (n) RETURN n", nil)
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || f.backend.calls != 0 {
+		t.Fatalf("ReadTransaction = %v with %d backend calls, want the context's error and none", err, f.backend.calls)
+	}
+}
+
+// TestLazyReadConcurrentOpensShareOneBackend: wrappers are for one goroutine
+// at a time, but two goroutines that both need PostgreSQL at once still get
+// one backend transaction between them, which the call releases.
+func TestLazyReadConcurrentOpensShareOneBackend(t *testing.T) {
+	noGoroutineLeak(t)
+	f := newLazyFixture()
+	f.inner.queryResult = graph.NewErrorResult(nil)
+
+	if err := f.d.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+		read := tx.(*wrappedTransaction).pg
+		start := make(chan struct{})
+		opened := make(chan graph.Transaction, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				backendTx, _ := read.open()
+				opened <- backendTx
+			}()
+		}
+		close(start)
+		if first, second := <-opened, <-opened; first == nil || first != second {
+			t.Fatalf("concurrent opens got %v and %v, want the one backend transaction", first, second)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadTransaction: %v", err)
+	}
+	if f.backend.calls != 1 {
+		t.Fatalf("backend ReadTransaction called %d times, want 1", f.backend.calls)
+	}
+}
+
+// firstKinds is matcherKinds of the first of filters, nil if there is none.
+func firstKinds(filters []graph.Criteria) graph.Kinds {
+	if len(filters) == 0 {
+		return nil
+	}
+	return matcherKinds(filters[0])
 }
