@@ -800,6 +800,9 @@ func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*R
 			if err := meter.spend(1); err != nil {
 				return nil, err
 			}
+			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+				return nil, err
+			}
 			out = append(out, nr)
 			if err := meter.observeRows(len(out)); err != nil {
 				return nil, err

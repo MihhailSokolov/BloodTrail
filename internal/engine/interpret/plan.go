@@ -138,7 +138,7 @@ type Step struct {
 	// different edges, unique across the whole Query. The executor keys its
 	// used-edge bookkeeping (Row.usedEdges, Row.trailEdges) by it. Which
 	// Steps share one is the dialect's relationship-uniqueness rule, which
-	// addPatternPart applies (edgeScopeForPattern):
+	// addPatternPart applies (drawEdgeScope):
 	//
 	//   - dialect.Legacy: one pattern part, so EdgeScope equals Pattern.
 	//     dawgs v0.x emits `e1.id != e0.id` (and `!= all (path)` for a
@@ -881,9 +881,9 @@ type partBuilder struct {
 	depthCap int
 
 	// dialect is the plan's dialect, which decides how Steps share an
-	// EdgeScope (edgeScopeForPattern). clauseScope is the EdgeScope of the
-	// MATCH clause being walked under dialect.V1, or 0 before the clause's
-	// first pattern part has drawn one; planPart resets it at every clause.
+	// EdgeScope (drawEdgeScope). clauseScope is the EdgeScope of the MATCH
+	// clause being walked under dialect.V1, or 0 before the clause's first
+	// pattern part has drawn one; beginClause resets it.
 	dialect     dialect.Dialect
 	clauseScope int
 
@@ -962,7 +962,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		if len(m.Pattern) == 0 {
 			return Part{}, nil, false
 		}
-		pb.clauseScope = 0
+		pb.beginClause()
 		for _, pp := range m.Pattern {
 			if !pb.addPatternPart(pp) {
 				return Part{}, nil, false
@@ -1072,10 +1072,8 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		textScalars:    textScalars,
 		patternSeq:     outer.patternSeq,
 		depthCap:       outer.depthCap,
-		// clauseScope starts at 0: the OPTIONAL MATCH is a clause of its own,
-		// whose edges the mandatory clause's do not constrain.
-		dialect:     outer.dialect,
-		multiClause: true,
+		dialect:        outer.dialect,
+		multiClause:    true,
 		// Anonymous nodes go on numbering from the mandatory side's: a
 		// counter restarted here named the optional `(:G)` like the
 		// mandatory `()`, and the two were joined as one node.
@@ -1088,6 +1086,10 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	// the mandatory Part's symbols made every one of them look shared, so a
 	// genuinely disjoint OPTIONAL MATCH (nothing in common, hence a
 	// null-padded product) was accepted and served instead of declined.
+	//
+	// The OPTIONAL MATCH is a clause of its own, whose edges the mandatory
+	// clause's do not constrain.
+	pb.beginClause()
 	for _, pp := range rc.Match.Pattern {
 		if !pb.addPatternPart(pp) {
 			return Part{}, nil, false
@@ -1502,7 +1504,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 
 	stepsBefore := len(pb.chains)
 	pattern := pb.nextPattern()
-	scope, ok := pb.edgeScopeForPattern(pattern)
+	scope, ok := pb.drawEdgeScope(pattern)
 	if !ok {
 		return false
 	}
@@ -1562,12 +1564,20 @@ func (pb *partBuilder) nextPattern() int {
 	return *pb.patternSeq
 }
 
-// edgeScopeForPattern returns the Step.EdgeScope of the pattern part nextPattern
+// beginClause starts a MATCH clause (mandatory or OPTIONAL): the next pattern
+// part draws a fresh EdgeScope under dialect.V1 (drawEdgeScope). Every clause
+// walk calls it before adding the clause's first pattern part.
+func (pb *partBuilder) beginClause() {
+	pb.clauseScope = 0
+}
+
+// drawEdgeScope returns the Step.EdgeScope for the pattern part nextPattern
 // just numbered pattern, under pb's dialect: the part's own number under
 // dialect.Legacy, and under dialect.V1 the number of its MATCH clause's first
-// pattern part, as unique across the Query as any pattern number. Any other
-// dialect declines, rather than inherit either rule.
-func (pb *partBuilder) edgeScopeForPattern(pattern int) (int, bool) {
+// pattern part, which the first call after beginClause records in
+// pb.clauseScope -- as unique across the Query as any pattern number. Any
+// other dialect declines, rather than inherit either rule.
+func (pb *partBuilder) drawEdgeScope(pattern int) (int, bool) {
 	switch pb.dialect {
 	case dialect.Legacy:
 		return pattern, true
@@ -1649,7 +1659,7 @@ func (pb *partBuilder) addShortestPathPart(part *cypher.PatternPart) bool {
 		return false
 	}
 	step.Pattern = pb.nextPattern()
-	if step.EdgeScope, ok = pb.edgeScopeForPattern(step.Pattern); !ok {
+	if step.EdgeScope, ok = pb.drawEdgeScope(step.Pattern); !ok {
 		return false
 	}
 	pb.chains = append(pb.chains, step)

@@ -410,8 +410,12 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 	// the scope is a whole MATCH clause (`MATCH (a)-[:E]->(b), (c)-[:E]->(d)`
 	// is two components of one clause): their rows must not share an edge
 	// there. Under Legacy a scope is one pattern part, which is connected,
-	// so it never spans two components.
-	distinctEdges := env.Dialect == dialect.V1
+	// so it never spans two components. Even under V1 the check runs only for
+	// a join whose two sides hold a step of one scope: components of
+	// different clauses, or one with no step at all, cannot share an edge, and
+	// checking them would only cost the comparisons.
+	scopeAware := env.Dialect == dialect.V1
+	var mergedScopes map[int]bool
 	for _, comp := range comps {
 		rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
 		if err != nil {
@@ -419,7 +423,14 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		}
 		if first {
 			merged, mergedSyms, first = rows, append([]string(nil), comp.syms...), false
+			if scopeAware {
+				mergedScopes = addStepScopes(nil, part, comp.stepIdxs)
+			}
 			continue
+		}
+		distinctEdges := scopeAware && stepsShareScope(mergedScopes, part, comp.stepIdxs)
+		if scopeAware {
+			mergedScopes = addStepScopes(mergedScopes, part, comp.stepIdxs)
 		}
 		// A WHERE equality linking the two sides turns what would be a
 		// cartesian product into an equi-join. Cypher writes cross-cloud
@@ -431,7 +442,7 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		if left, right, ok := equiJoinKeys(part.Where, mergedSyms, comp.syms); ok {
 			merged, err = hashJoin(env, meter, merged, rows, left, right, distinctEdges)
 		} else {
-			merged, err = cartesianJoin(meter, merged, rows, distinctEdges)
+			merged, err = cartesianJoin(env, meter, merged, rows, distinctEdges)
 		}
 		if err != nil {
 			return nil, err
@@ -439,6 +450,30 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		mergedSyms = append(mergedSyms, comp.syms...)
 	}
 	return merged, nil
+}
+
+// addStepScopes adds the EdgeScope of every step in stepIdxs to scopes,
+// allocating it on first use, and returns it.
+func addStepScopes(scopes map[int]bool, part *Part, stepIdxs []int) map[int]bool {
+	for _, idx := range stepIdxs {
+		if scopes == nil {
+			scopes = map[int]bool{}
+		}
+		scopes[part.Chains[idx].EdgeScope] = true
+	}
+	return scopes
+}
+
+// stepsShareScope reports whether any step in stepIdxs has an EdgeScope in
+// scopes: whether rows of that component can share an edge with rows built
+// from the steps scopes came from.
+func stepsShareScope(scopes map[int]bool, part *Part, stepIdxs []int) bool {
+	for _, idx := range stepIdxs {
+		if scopes[part.Chains[idx].EdgeScope] {
+			return true
+		}
+	}
+	return false
 }
 
 // equiJoinKeys finds a top-level WHERE conjunct of the form
@@ -574,6 +609,9 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 			if err := meter.spend(1); err != nil {
 				return nil, err
 			}
+			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+				return nil, err
+			}
 			out = append(out, nr)
 			if err := meter.observeRows(len(out)); err != nil {
 				return nil, err
@@ -703,12 +741,14 @@ func groupComponents(part *Part) []component {
 // runtime: out of memory`, which no recover() can catch: the API process
 // dies where declining would have handed the query to PostgreSQL.
 //
-// distinctEdges (matchPart sets it under dialect.V1) drops a pair whose rows
-// used one edge within one EdgeScope (sharesScopedEdge): dawgs v1.0 keeps
-// every relationship of a MATCH clause distinct, its disjoint comma-separated
-// patterns included, so `MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d)` never pairs
-// an edge with itself.
-func cartesianJoin(meter *workMeter, left, right []*Row, distinctEdges bool) ([]*Row, error) {
+// distinctEdges (matchPart sets it under dialect.V1 when the two sides hold
+// steps of one EdgeScope) drops a pair whose rows used one edge within one
+// EdgeScope (sharesScopedEdge): dawgs v1.0 keeps every relationship of a
+// MATCH clause distinct, its disjoint comma-separated patterns included, so
+// `MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d)` never pairs an edge with itself.
+// Under dialect.V1 every merged row that copies a deep trail also holds it
+// (holdMergedTrail).
+func cartesianJoin(env *Env, meter *workMeter, left, right []*Row, distinctEdges bool) ([]*Row, error) {
 	if err := meter.spendProduct(len(left), len(right)); err != nil {
 		return nil, err
 	}
@@ -725,6 +765,9 @@ func cartesianJoin(meter *workMeter, left, right []*Row, distinctEdges bool) ([]
 			nr := cloneRow(l)
 			mergeRowInto(nr, r)
 			if err := meter.spend(1); err != nil {
+				return nil, err
+			}
+			if err := holdMergedTrail(env, meter, nr, r); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
@@ -796,6 +839,32 @@ func mergeRowInto(dst, src *Row) {
 	}
 	dst.usedEdges = append(dst.usedEdges, src.usedEdges...)
 	dst.trailEdges = append(dst.trailEdges, src.trailEdges...)
+}
+
+// holdMergedTrail accounts the trail edges a join just copied into merged by
+// mergeRowInto(merged, src). When src carries any, the append gives merged
+// its own copy of both rows' entries, and a join makes such a copy for every
+// row src is paired with: a node-only component joined with deep-trail rows
+// multiplies the trail memory by the node rows. The copy is charged and held
+// as a trail row the walk emits is (chargeTrailRow, less the unit the merged
+// row already cost), so the one live-row bound covers it: nothing below
+// deepTrailHops entries. A src without trail edges copies nothing -- merged
+// still shares its clone source's entries (cloneRow). Only under
+// dialect.V1, where trails have no length cap; under Legacy a merged row
+// carries trails of at most 15 hops each unless the query writes longer
+// bounds, and stays unheld as it always was.
+func holdMergedTrail(env *Env, meter *workMeter, merged, src *Row) error {
+	if env.Dialect != dialect.V1 || len(src.trailEdges) == 0 {
+		return nil
+	}
+	units := trailDepthUnits(len(merged.trailEdges))
+	if units == 0 {
+		return nil
+	}
+	if err := meter.spend(units); err != nil {
+		return err
+	}
+	return meter.holdTrail(units)
 }
 
 // sharesScopedEdge reports whether some edge b consumed, by a fixed step or a
@@ -2389,6 +2458,19 @@ func edgeKindOK(want []snapshot.KindID, have snapshot.KindID) bool {
 	return false
 }
 
+// chargeFixedStepTrailScan charges a fixed step for checking n candidate
+// edges against r's trail edges (trailEdgeUsed scans all of them), at the
+// rate a trail walk pays for its own scan (chargeTrailCandidates): nothing
+// below deepTrailHops entries. Only under dialect.V1, where a trail has no
+// length cap; under Legacy a trail is at most 15 hops unless the query writes
+// a longer bound, and the scan stays uncharged as it always was.
+func chargeFixedStepTrailScan(env *Env, meter *workMeter, r *Row, n int) error {
+	if env.Dialect != dialect.V1 {
+		return nil
+	}
+	return chargeTrailCandidates(meter, len(r.trailEdges), n)
+}
+
 // expandStep grows rows across a "tree" Step (see runComponent's doc): for
 // every row, it enumerates boundSym's adjacency, keeps candidates whose edge
 // kind step admits and whose far endpoint unboundNC admits (a required,
@@ -2412,6 +2494,9 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 		}
 		cands, err := adjacency(env, meter, step, boundID, boundIsFrom)
 		if err != nil {
+			return nil, err
+		}
+		if err := chargeFixedStepTrailScan(env, meter, r, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {
@@ -2527,6 +2612,9 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 
 		cands, err := adjacency(env, meter, step, fromID, true)
 		if err != nil {
+			return nil, err
+		}
+		if err := chargeFixedStepTrailScan(env, meter, r, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {

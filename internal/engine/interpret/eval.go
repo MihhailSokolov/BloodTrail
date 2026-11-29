@@ -340,7 +340,9 @@ func (r *Row) markTrailEdge(scope int, identity uint64) {
 // in edgeUsed. Under dawgs v0.x a trail is at most 15 hops unless the query
 // writes a longer bound; under v1.0 it can be longer, and the walk that built
 // it charged for its length (expand.go's trailWalk), which bounds how many
-// such rows there are.
+// such rows there are. Under dialect.V1 each caller also pays for its scans:
+// a trail walk in its candidate charge, a fixed step through
+// chargeFixedStepTrailScan.
 func (r *Row) trailEdgeUsed(scope int, identity uint64) bool {
 	for _, used := range r.trailEdges {
 		if used.scope == scope && used.identity == identity {

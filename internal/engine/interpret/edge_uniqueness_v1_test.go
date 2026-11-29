@@ -12,6 +12,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/cypher/models/cypher"
+	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -355,8 +356,125 @@ func TestEdgeScopeJoinChargesTheComparisonScan(t *testing.T) {
 		long[i].trailEdges = trail[:len(trail):len(trail)]
 	}
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 200_000}}
-	out, err := cartesianJoin(meter, short, long, true)
+	out, err := cartesianJoin(&Env{Dialect: dialect.V1}, meter, short, long, true)
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("cartesianJoin returned %d rows, err %v, after %d work units; want ErrBudget", len(out), err, meter.work)
+	}
+}
+
+// TestCrossClauseJoinSkipsTheEdgeScopeCheck: components of two MATCH clauses
+// never share an EdgeScope, so joining them under V1 must not run, or charge,
+// the shared-edge check: the join costs exactly what it costs under Legacy.
+// The same components written as one clause do share a scope, and there V1
+// pays for the check (the control that the measure sees it). Two disjoint
+// 7-edge chains give trails long enough for the check to cost work units and
+// short enough that no merged row's two trails reach deepTrailHops together,
+// so no merged row holds one (holdMergedTrail).
+func TestCrossClauseJoinSkipsTheEdgeScopeCheck(t *testing.T) {
+	var (
+		nodes []execNodeSpec
+		edges []execEdgeSpec
+	)
+	for _, chain := range []struct {
+		base  uint64
+		start snapshot.KindID
+		kind  snapshot.KindID
+	}{{100, euA, euE}, {200, euC, euMemberOf}} {
+		for i := uint64(0); i <= 7; i++ {
+			n := euNode(chain.base+i, fmt.Sprintf("n%d", chain.base+i))
+			if i == 0 {
+				n.kinds = []snapshot.KindID{chain.start}
+			} else {
+				edges = append(edges, execEdgeSpec{10*chain.base + i, chain.base + i - 1, chain.base + i, chain.kind})
+			}
+			nodes = append(nodes, n)
+		}
+	}
+	snap := buildExecSnapshot(t, euKinds, nodes, edges)
+
+	work := func(d dialect.Dialect, query string) int64 {
+		t.Helper()
+		meter := &workMeter{budget: engineBudgets}
+		rs, err := runQuery(&Env{Dialect: d, Snap: snap}, planUnder(t, snap, d, query), meter)
+		if err != nil {
+			t.Fatalf("%v %s: %v", d, query, err)
+		}
+		if got := fmt.Sprint(rs.Rows[0][0].Scalar); got != "49" {
+			t.Fatalf("%v %s: count %s, want 49", d, query, got)
+		}
+		return meter.work
+	}
+
+	const crossClause = `MATCH (a:A)-[:E*1..7]->(b) MATCH (c:C)-[:MemberOf*1..7]->(d) RETURN count(*) AS n`
+	if legacy, v1 := work(dialect.Legacy, crossClause), work(dialect.V1, crossClause); v1 != legacy {
+		t.Errorf("two clauses: V1 spent %d work units, Legacy %d; want equal", v1, legacy)
+	}
+	const oneClause = `MATCH (a:A)-[:E*1..7]->(b), (c:C)-[:MemberOf*1..7]->(d) RETURN count(*) AS n`
+	if legacy, v1 := work(dialect.Legacy, oneClause), work(dialect.V1, oneClause); v1 <= legacy {
+		t.Errorf("one clause: V1 spent %d work units, Legacy %d; want V1 to pay for the check", v1, legacy)
+	}
+}
+
+// TestFixedStepChargesTheTrailItScans: under V1 a fixed step after a
+// variable-length one checks each candidate edge against the row's trail,
+// which has no length cap, so the scan is charged at the trail-walk rate. Ten
+// rows carrying a 16,000-hop trail, each fanning out over 100 edges, scan 16
+// million trail entries; that must run past a 100,000-unit budget, where
+// the candidates and rows alone cost 2,000.
+func TestFixedStepChargesTheTrailItScans(t *testing.T) {
+	nodes := []execNodeSpec{euNode(1, "hub", euUser)}
+	var edges []execEdgeSpec
+	for i := 0; i < 100; i++ {
+		nodes = append(nodes, euNode(uint64(10+i), fmt.Sprintf("leaf%d", i)))
+		edges = append(edges, execEdgeSpec{uint64(5000 + i), 1, uint64(10 + i), euAdminTo})
+	}
+	snap := buildExecSnapshot(t, euKinds, nodes, edges)
+	hub, ok := snap.Dense(1)
+	if !ok {
+		t.Fatal("hub not in snapshot")
+	}
+
+	trail := make([]patternEdge, 16_000)
+	for i := range trail {
+		trail[i] = patternEdge{scope: 1, identity: uint64(1_000_000 + i)}
+	}
+	rows := make([]*Row, 10)
+	for i := range rows {
+		rows[i] = NewRow()
+		rows[i].SetNode("y", hub)
+		rows[i].trailEdges = trail[:len(trail):len(trail)]
+	}
+	step := &Step{FromSym: "y", ToSym: "z", Direction: graph.DirectionOutbound, EdgeKinds: []snapshot.KindID{euAdminTo}, EdgeScope: 1}
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 100_000}}
+	out, err := expandStep(&Env{Dialect: dialect.V1, Snap: snap}, meter, rows, step, "y", "z", true, nil, "")
+	if !errors.Is(err, ErrBudget) {
+		t.Fatalf("expandStep returned %d rows, err %v, after %d work units; want ErrBudget", len(out), err, meter.work)
+	}
+}
+
+// TestJoinHoldsTheTrailsItCopies: under V1 a join that merges a row carrying
+// a deep trail into a row of another component copies the trail into every
+// merged row, so each copy holds live rows the way a trail row the walk
+// emits does. 1,000 node-only rows joined with 10 rows carrying a 1,600-hop
+// trail make 10,000 copies of 100 units each: past a 100,000 live-row
+// budget, where the 10,000 rows alone fit.
+func TestJoinHoldsTheTrailsItCopies(t *testing.T) {
+	snap := buildExecSnapshot(t, euKinds, []execNodeSpec{euNode(1, "x")}, nil)
+	trail := make([]patternEdge, 1_600)
+	for i := range trail {
+		trail[i] = patternEdge{scope: 1, identity: uint64(1_000_000 + i)}
+	}
+	plain, deep := make([]*Row, 1_000), make([]*Row, 10)
+	for i := range plain {
+		plain[i] = NewRow()
+	}
+	for i := range deep {
+		deep[i] = NewRow()
+		deep[i].trailEdges = trail[:len(trail):len(trail)]
+	}
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 1 << 40, MaxLiveRows: 100_000}}
+	out, err := cartesianJoin(&Env{Dialect: dialect.V1, Snap: snap}, meter, plain, deep, false)
+	if !errors.Is(err, ErrBudget) {
+		t.Fatalf("cartesianJoin returned %d rows, err %v, holding %d trail units; want ErrBudget", len(out), err, meter.trailRows)
 	}
 }

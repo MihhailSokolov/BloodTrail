@@ -2360,14 +2360,20 @@ DAWGS v1.0 widens the rule to every relationship of one `MATCH` clause: its comm
 patterns, whether or not they share a variable, and two variable-length steps too (v1.0 drops a
 pair of trails that overlap). Separate `MATCH` clauses, an `OPTIONAL MATCH`, the clauses after a
 `WITH` and a pattern predicate still do not constrain each other. Under the `v1` dialect every step
-of a clause carries the clause's scope (`edgeScopeForPattern`), a variable-length walk checks both
+of a clause carries the clause's scope (`drawEdgeScope`), a variable-length walk checks both
 sets, and joining two components of one clause drops each pair of rows that used the same edge
-(`sharesScopedEdge`). Both checks are paid for: a walk's candidate charge also counts the earlier
-trails it scans, every pair the join examines costs a work unit whether it is kept or dropped (a
-hash join finds its pairs bucket by bucket, so a dropped pair would otherwise be free), and
-comparing two rows' edges costs one more unit per 16 comparisons. So under v1.0 the first query
-above no longer pairs a user with itself through one membership edge, and over edges a→b, b→c and
-c→b, `MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
+(`sharesScopedEdge`); a join between components of different clauses, which cannot share an edge,
+skips the check. The checks are paid for: a walk's candidate charge also counts the earlier trails
+it scans, every pair the join examines costs a work unit whether it is kept or dropped (a hash join
+finds its pairs bucket by bucket, so a dropped pair would otherwise be free), and comparing two
+rows' edges costs one more unit per 16 comparisons. Since a v1.0 trail has no cap, two more costs
+grow with it and are charged under the `v1` dialect only: a fixed step after a variable-length one
+checks each candidate edge against the row's trail, at the same rate as a walk's check
+(`chargeFixedStepTrailScan`), and a join that copies a deep trail into a merged row (one row of a
+node-only component paired with each trail row, say) holds the copy as live rows, as a trail row
+the walk emits does (`holdMergedTrail`). So under v1.0 the first query above no longer pairs a user
+with itself through one membership edge, and over edges a→b, b→c and c→b,
+`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
 
 **Self-loops.** PostgreSQL's recursive query applies a cycle rule to whichever edge of the pattern
 DAWGS's planner chose to start the recursion from, and that choice depends on internal heuristics
@@ -2581,12 +2587,13 @@ parity checks (`equalityShapeServed`, `sqlClassOf`, `classesComparable`, `checkI
 `checkPropertyLookup`, `checkPatternPredicate`, `relationalComparisonSafe`, `likeNeedleServed`,
 `projectionTypingOK`, `isFloat8Arithmetic`, `orderByNameMisresolved`), the shape rules
 (`addPatternPart`, `addShortestPathPart`, `finalizeShortestPaths`, `buildStep`, `planOptionalPart`,
-`optionalJoinKeysEveryMandatoryNode`, `edgeScopeForPattern`), `desugarReturnAggregates`.
+`optionalJoinKeysEveryMandatoryNode`, `drawEdgeScope`), `desugarReturnAggregates`.
 [`sqlnum.go`](internal/engine/interpret/sqlnum.go): the PostgreSQL types of numbers (`sqlNum`,
 `dawgsHint`, `printedFloatSQLNum`, `negatedLiteralSQLNum`, `numericStepServed`,
 `integerArithmetic`, `float8Arithmetic`). [`exec.go`](internal/engine/interpret/exec.go):
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
-`chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`.
+`chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`, `chargeFixedStepTrailScan`,
+`holdMergedTrail`.
 [`expand.go`](internal/engine/interpret/expand.go):
 `varLengthReverseEligible`, `kindOnlyPredicate`, `expandVarLengthTrailsForSeed`,
 `expandVarLengthTrailsToSeed`, `trailWalk`, `deepTrailHops`, `expandShortestPathComponent`,
