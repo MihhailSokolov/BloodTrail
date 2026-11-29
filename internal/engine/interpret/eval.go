@@ -391,6 +391,12 @@ type Env struct {
 	// (context.Canceled, context.DeadlineExceeded). nil means no context.
 	Ctx context.Context
 
+	// meter is the running Execute's work meter, for evaluator work that
+	// walks adjacency: a pattern predicate's edge scan under dialect.V1
+	// (hasKindedNeighbor, hasAdjacentEdge). nil outside Execute, which
+	// charges nothing.
+	meter *workMeter
+
 	regexMu    sync.Mutex
 	regexCache map[string]*RegexMatcher
 	likeCache  map[string]*regexp.Regexp // compiledLike, under regexMu
@@ -1745,16 +1751,38 @@ func evalPatternPredicate(env *Env, row *Row, pp *cypher.PatternPredicate) (Tri,
 		return TriNull, ErrUnsupported
 	}
 
+	var (
+		found bool
+		err   error
+	)
 	switch {
 	case fromOK && toOK:
-		return boolToTri(adjacentInDirection(env, rel.Direction, fromBound, toBound, kinds)), nil
+		found, err = adjacentInDirection(env, rel.Direction, fromBound, toBound, kinds)
 	case fromOK:
-		return boolToTri(hasKindedNeighbor(env, fromBound, rel.Direction, nodeKindIDs(env, toNode), kinds)), nil
+		found, err = hasKindedNeighbor(env, fromBound, rel.Direction, nodeKindIDs(env, toNode), kinds)
 	case toOK:
-		return boolToTri(hasKindedNeighbor(env, toBound, reverseDirection(rel.Direction), nodeKindIDs(env, fromNode), kinds)), nil
+		found, err = hasKindedNeighbor(env, toBound, reverseDirection(rel.Direction), nodeKindIDs(env, fromNode), kinds)
 	default:
 		return TriNull, ErrUnsupported
 	}
+	if err != nil {
+		return TriNull, err
+	}
+	return boolToTri(found), nil
+}
+
+// chargePatternEdge charges one edge a pattern predicate's scan examines,
+// under dialect.V1 only, the way adjacency charges every candidate edge of
+// an expansion. Under dialect.V1 predicatesAdmit evaluates every pushed
+// predicate of every candidate, a pattern predicate included, so its edge
+// scans are no longer cut short by an earlier predicate and are paid for.
+// dialect.Legacy charges nothing here, as before; neither does an evaluation
+// outside Execute (no meter).
+func chargePatternEdge(env *Env) error {
+	if env.Dialect != dialect.V1 || env.meter == nil {
+		return nil
+	}
+	return env.meter.spend(1)
 }
 
 // patternEndpointNode resolves a pattern-predicate endpoint to the node the
@@ -1812,16 +1840,20 @@ func reverseDirection(d graph.Direction) graph.Direction {
 
 // adjacentInDirection is the both-endpoints-bound probe, unchanged: does an
 // admissible edge connect these two specific nodes the declared way round?
-func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID, kinds []snapshot.KindID) bool {
+func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID, kinds []snapshot.KindID) (bool, error) {
 	switch dir {
 	case graph.DirectionOutbound:
 		return hasAdjacentEdge(env, from, to, kinds)
 	case graph.DirectionInbound:
 		return hasAdjacentEdge(env, to, from, kinds)
 	case graph.DirectionBoth:
-		return hasAdjacentEdge(env, from, to, kinds) || hasAdjacentEdge(env, to, from, kinds)
+		found, err := hasAdjacentEdge(env, from, to, kinds)
+		if err != nil || found {
+			return found, err
+		}
+		return hasAdjacentEdge(env, to, from, kinds)
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -1838,7 +1870,10 @@ func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID
 // the reverse), which src's self-loop does, so under dialect.V1 it counts. An
 // unlabelled end is a plain EXISTS over the edges there, and a directed one
 // joins the far endpoint only; both count the self-loop under both.
-func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) bool {
+//
+// Under dialect.V1 each edge examined is charged (chargePatternEdge); an
+// exhausted budget stops the scan with its error.
+func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) (bool, error) {
 	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0 && env.Dialect != dialect.V1
 	match := func(n snapshot.NodeID, k snapshot.KindID) bool {
 		if otherNodeOnly && n == src {
@@ -1847,7 +1882,11 @@ func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeK
 		return edgeKindOK(edgeKinds, k) && nodeHasAllKinds(env, n, nodeKinds)
 	}
 	found := false
+	var err error
 	visit := func(n snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+		if err = chargePatternEdge(env); err != nil {
+			return false
+		}
 		if match(n, k) {
 			found = true
 			return false
@@ -1857,10 +1896,13 @@ func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeK
 	if dir == graph.DirectionOutbound || dir == graph.DirectionBoth {
 		env.Snap.OutEdges(src, visit)
 	}
-	if !found && (dir == graph.DirectionInbound || dir == graph.DirectionBoth) {
+	if err == nil && !found && (dir == graph.DirectionInbound || dir == graph.DirectionBoth) {
 		env.Snap.InEdges(src, visit)
 	}
-	return found
+	if err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 // nodeHasAllKinds reports whether n carries every kind in kinds -- Cypher's
@@ -1893,29 +1935,39 @@ func nodeHasAllKinds(env *Env, n snapshot.NodeID, kinds []snapshot.KindID) bool 
 // as a targeted probe against one already-known (src, dst) pair rather than
 // a full candidate enumeration -- a pattern predicate never produces a new,
 // unbound row the way a MATCH step's own adjacency walk does, so
-// adjacency()'s row-growing machinery (and the *workMeter it requires) does
-// not apply; see evalPatternPredicate's own doc for why this file's other
-// evaluator functions are consistently unmetered.
-func hasAdjacentEdge(env *Env, src, dst snapshot.NodeID, kinds []snapshot.KindID) bool {
+// adjacency()'s row-growing machinery does not apply. Under dialect.V1 each
+// edge examined is charged all the same (chargePatternEdge): predicatesAdmit
+// evaluates the probe for every candidate there.
+func hasAdjacentEdge(env *Env, src, dst snapshot.NodeID, kinds []snapshot.KindID) (bool, error) {
 	if !env.Snap.Overlay() {
 		targets, edgeKinds, _ := env.Snap.Out(src)
 		for i, t := range targets {
+			if err := chargePatternEdge(env); err != nil {
+				return false, err
+			}
 			if t == dst && edgeKindOK(kinds, edgeKinds[i]) {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 
 	found := false
+	var err error
 	env.Snap.OutEdges(src, func(t snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+		if err = chargePatternEdge(env); err != nil {
+			return false
+		}
 		if t == dst && edgeKindOK(kinds, k) {
 			found = true
 			return false
 		}
 		return true
 	})
-	return found
+	if err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 // --- EvalValue: scalar/projection context -----------------------------------

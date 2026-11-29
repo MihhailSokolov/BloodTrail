@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/drivers/pg"
@@ -342,6 +343,26 @@ func servedTypedRows(t *testing.T, pgDriver *pg.Driver, eng *Engine, query strin
 	return rows, served
 }
 
+// assertPostgresRefuses runs each query on PostgreSQL and requires it to fail
+// with sqlstate, so a case the engine declines because PostgreSQL refuses it
+// is checked against PostgreSQL rather than inferred from the decline.
+func assertPostgresRefuses(t *testing.T, pgDriver *pg.Driver, sqlstate string, queries []string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, q := range queries {
+		var qerr error
+		if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+			_, qerr = renderTypedRows(tx.Query(q, map[string]any{}))
+			return nil
+		}); err != nil {
+			t.Fatalf("ReadTransaction (oracle): %v", err)
+		}
+		if qerr == nil || !strings.Contains(qerr.Error(), "SQLSTATE "+sqlstate) {
+			t.Errorf("%s: PostgreSQL returned error %v, want SQLSTATE %s", q, qerr, sqlstate)
+		}
+	}
+}
+
 // TestTryCypherTypedOrderingFollowsTheDialect: dawgs v0.x casts a property's
 // text to the other operand's type for `<` -- `(p ->> 'x')::int8 < 5`, so
 // the string "3" is 3 and matches -- while dawgs v1.0 compares the stored
@@ -487,24 +508,34 @@ func TestTryCypherTypedOrderingMatchesOracle(t *testing.T) {
 		{`MATCH (n:TordAll) WITH n.x AS x WHERE x < 5 RETURN x`, false},
 		{`MATCH (n:TordAll) RETURN n.name, n.x < 5 AS b`, false},
 		{`MATCH (a:TordPair) OPTIONAL MATCH (b:TordPair) WHERE b.x < a.x RETURN a.name, b.name`, false},
-
-		// PostgreSQL runs the cypher_compare qual after the cheaper IN cast,
-		// which fails on the list: an error, never an answer
-		// (predicatesAdmit evaluates every pushed predicate under V1).
-		{`MATCH (n:TordMask) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`, false},
-		{`MATCH (n:TordMask) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`, false},
-		{`MATCH (n:TordMask) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`, false},
-		// PostgreSQL runs the cheapest cypher_compare qual first, not the
-		// first written: whatever order the engine picked, one of each pair
-		// hid the IN cast's error. Evaluating every pushed predicate of a
-		// row under V1 declines all of them.
-		{`MATCH (n:TordRepA) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`, false},
-		{`MATCH (n:TordRepA) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
-		{`MATCH (n:TordRepB) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
-		{`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND n.x < size(n.l) RETURN n`, false},
-		{`MATCH (n:TordRepB) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`, false},
-		{`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND (n.x < 5 OR n.x > 7) RETURN n`, false},
 	})
+
+	// Queries PostgreSQL refuses under dawgs v1.0 (22P02, the IN's cast over
+	// a list): it runs the cypher_compare qual after the cheaper cast, and
+	// among cypher_compare quals the cheapest first, not the first written,
+	// so whatever order the engine picked, one of each pair hid the cast's
+	// error. predicatesAdmit evaluates every pushed predicate under V1 and
+	// declines all of them; the refusal itself is checked against
+	// PostgreSQL, not inferred from the engine's decline.
+	mustError := []string{
+		`MATCH (n:TordMask) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`,
+		`MATCH (n:TordMask) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`,
+		`MATCH (n:TordMask) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`,
+		`MATCH (n:TordRepA) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`,
+		`MATCH (n:TordRepA) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND n.x < size(n.l) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND (n.x < 5 OR n.x > 7) RETURN n`,
+	}
+	var mustErrorCases []typedCase
+	for _, q := range mustError {
+		mustErrorCases = append(mustErrorCases, typedCase{q, false})
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, mustErrorCases)
+	if v1 {
+		assertPostgresRefuses(t, pgDriver, "22P02", mustError)
+	}
 
 	// The literal 9007199254740993 and the stored 9007199254740992 are one
 	// float64; PostgreSQL's numeric tells them apart, so the engine must

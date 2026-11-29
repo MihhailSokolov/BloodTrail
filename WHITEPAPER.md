@@ -2245,20 +2245,23 @@ pure optimizations: they may propose too many nodes, never too few.
 
 PostgreSQL stops at the first condition of a scan that does not hold, and so it fails a query on a
 row only if it reaches the condition that fails there. Which conditions it reaches depends on their
-order, and it sorts them by estimated cost (`order_qual_clauses`). Under the `legacy` dialect the
-pushed-down conditions are about equally cheap casts and comparisons, which PostgreSQL keeps in
-written order, so a candidate is dropped at the first one that does not hold, in written order
-(`predicatesAdmit`). DAWGS v1.0's conditions differ in cost: `cypher_compare`, `cypher_size` and
-its other PL/pgSQL helpers cost 100 each, a cast next to nothing, and among several helpers the
-cheapest runs first. In `u.pwdlastset < X AND NOT u.pwdlastset IN [-1.0, 0.0]` PostgreSQL casts
-the property for the `IN` first, so a list value fails the query, while the comparison is only
-unknown for it. Under the `v1` dialect a candidate is therefore rejected by its first condition that
-does not hold, but its other pushed-down conditions are still evaluated, and an error in any of
-them declines the query. That raises every error PostgreSQL can raise on the candidates BloodTrail
-examines, and more, which only adds declines. A row that no candidate source proposes (a node of
-another kind, or one an index rules out) is never examined; whether PostgreSQL evaluates a failing
-condition on such a row depends on its plan, the plan-dependent errors of
-[Section 19](#19-limitations).
+order, and it sorts them by estimated cost (`order_qual_clauses`), whatever order the query wrote.
+Under the `legacy` dialect a candidate is dropped at the first pushed-down condition that does not
+hold, in written order (`predicatesAdmit`). That is a known gap: DAWGS v0.x's conditions differ in
+cost too, and PostgreSQL reorders them. `n.x IN [1, 2, 3] AND n.y < 5` casts both properties, and
+PostgreSQL runs the `< 5` cast first, because an `= any(...)` over three or more elements costs
+more, so a row BloodTrail rejects early can still fail the query in PostgreSQL. DAWGS v1.0's
+conditions differ in cost far more: `cypher_compare`, `cypher_size` and its other PL/pgSQL helpers
+cost 100 each, a cast next to nothing, and among several helpers the cheapest runs first. And its
+comparisons are unknown where v0.x's casts failed: in `u.pwdlastset < X AND NOT u.pwdlastset IN
+[-1.0, 0.0]` PostgreSQL casts the property for the `IN` first, so a list value fails the query,
+while the comparison is only unknown for it. Under the `v1` dialect a candidate is therefore
+rejected by its first condition that does not hold, but its other pushed-down conditions are still
+evaluated, and an error in any of them declines the query. That raises every error PostgreSQL can
+raise on the candidates BloodTrail examines, and more, which only adds declines. A row that no
+candidate source proposes (a node of another kind, or one an index rules out) is never examined;
+whether PostgreSQL evaluates a failing condition on such a row depends on its plan, the
+plan-dependent errors of [Section 19](#19-limitations).
 
 ### 11.5 Turning conditions into index lookups
 
@@ -2574,7 +2577,9 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
 ([§11.7](#117-executing-the-pattern)); the live rows its long trails hold are added to the size of
 the row set being built, under the one live-row budget. So these two also bound the depth DAWGS
-v1.0 leaves uncapped.
+v1.0 leaves uncapped. Under the `v1` dialect a pattern predicate's edge scan (`WHERE NOT
+(u)-[:MemberOf]->(:Group)`) is charged per edge examined too (`chargePatternEdge`), because every
+candidate there evaluates all of its pushed-down conditions ([§11.4](#114-components-and-anchors)).
 
 Exceeding any budget declines the query; the interpreter never returns a partial answer. Where
 possible the check happens before the work: the size of a cartesian product is charged before it is
@@ -4134,7 +4139,9 @@ in the [README](README.md).
   fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)). The same holds for a
   condition that fails on a row BloodTrail never examines, because no candidate source proposes it
   (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
-  depending on its plan ([§11.4](#114-components-and-anchors)).
+  depending on its plan ([§11.4](#114-components-and-anchors)). Under the `legacy` dialect it also
+  holds for a row BloodTrail rejects at an earlier written condition, which PostgreSQL may never
+  reach, because it runs the conditions in order of cost.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
   `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail

@@ -363,6 +363,7 @@ func Execute(env *Env, q *Query, b Budgets) (*ResultSet, error) {
 		return nil, errUnsupportedStep
 	}
 	meter := &workMeter{budget: b, ctx: env.Ctx}
+	env.meter = meter
 	if err := meter.contextErr(); err != nil {
 		return nil, err
 	}
@@ -2088,20 +2089,27 @@ func scanAnchor(env *Env, meter *workMeter, sym string, nc *NodeConstraint) ([]*
 // (the caller declines the query, exactly as filterRows would have); an
 // unknown (TriNull) result drops the candidate, Cypher's WHERE semantics.
 //
+// PostgreSQL sorts a scan's quals by estimated cost (order_qual_clauses) and
+// stops at the first that is not true, so it fails a query on a row only if
+// it reaches the qual that fails there, whatever order the query wrote.
+//
 // Under dialect.Legacy the first predicate that is not TRUE ends the row's
-// evaluation, in written order, the order PostgreSQL keeps for dawgs v0.x's
-// equally cheap quals. Under dialect.V1 a row is rejected by such a
-// predicate but its remaining predicates are still evaluated, so an error
-// in any of them declines the query: PostgreSQL sorts a scan's quals by
-// estimated cost (order_qual_clauses) and stops at the first that is not
-// true, and dawgs v1.0's quals differ in cost -- cypher_compare,
+// evaluation, in written order. That is a known gap, left for later work:
+// dawgs v0.x's quals differ in cost too -- `n.x IN [1, 2, 3] AND n.y < 5`
+// is `(p ->> 'x')::int8 = any(array[1, 2, 3]) and (p ->> 'y')::int8 < 5`,
+// and PostgreSQL runs the `< 5` cast first, an ANY over three or more
+// elements costing more -- so a row the engine rejects early may meet a
+// qual that fails the query in PostgreSQL.
+//
+// Under dialect.V1 a row is rejected by such a predicate but its remaining
+// predicates are still evaluated, so an error in any of them declines the
+// query. dawgs v1.0's quals differ in cost far more -- cypher_compare,
 // cypher_size and the other plpgsql helpers cost 100 each, a cast next to
-// nothing -- so a row the engine rejects early may meet, in PostgreSQL, a
-// cheaper qual that fails the query on it first: in `n.x < 5 AND NOT n.x IN
-// [-1.0, 0.0]` the comparison is only NULL for a list, while the IN's cast
-// raises an error. Evaluating everything raises a superset of PostgreSQL's
-// errors, which only ever adds declines, and needs no model of its cost
-// order. The extra evaluations are paid for like the first ones: every
+// nothing -- and its comparisons are NULL where v0.x's casts failed: in
+// `n.x < 5 AND NOT n.x IN [-1.0, 0.0]` the comparison is only NULL for a
+// list, while the IN's cast, which PostgreSQL runs first, raises an error.
+// Evaluating everything raises a superset of PostgreSQL's errors, which only
+// ever adds declines, and needs no model of its cost order. The extra evaluations are paid for like the first ones: every
 // caller charges a candidate before its predicates run (the anchor scan in
 // scanAnchorVisitReusing, adjacency for an expansion's far endpoint, the
 // trail walk for a reverse walk's near endpoint), and a candidate has only
