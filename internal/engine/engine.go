@@ -1191,7 +1191,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		}
 	}
 
-	result, err := buildCypherRowsResult(snap, rs, projectionValueKindsAs(q, e.cfg.Dialect), edgeProps, e.cfg.Dialect)
+	result, err := buildCypherRowsResult(ctx, snap, rs, projectionValueKindsAs(q, e.cfg.Dialect), edgeProps, e.cfg.Dialect)
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)
 		return nil, false

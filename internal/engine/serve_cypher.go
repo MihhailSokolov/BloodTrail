@@ -13,12 +13,13 @@
 // safeExecuteCypher/buildCypherRowsResult, into a served graph.Result.
 // Everything here is otherwise pure, snapshot-only
 // materialization: no I/O, no PostgreSQL round trip, nothing that can fail
-// on its own -- exactly the same posture pathResult/rowResult already take
-// (their Error() always returns nil), so cypherRowsResult's does too.
+// on its own once built -- the one error a cypherRowsResult reports, as
+// rowResult's does, is the request's cancellation while its rows are read.
 
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -794,9 +795,24 @@ type cypherRowsResult struct {
 	materialized [][]any
 
 	// idx is the current row, starting one before the first (-1) --
-	// mirroring pathResult/rowResult's identical "Next() advances before
-	// checking bounds" convention (result.go, rowresult.go).
+	// mirroring rowResult's identical "Next() advances before checking
+	// bounds" convention (rowresult.go).
 	idx int
+
+	// ctx is the request's context, nil for none (newCypherRowsResult leaves
+	// it nil; buildCypherRowsResult sets TryCypher's). Next consults it every
+	// cancelCheckInterval rows, as rowResult.Next does, and stops there,
+	// recording the cancellation in err.
+	ctx       context.Context
+	unchecked int
+
+	// done records that Next has returned false -- the rows ran out, the
+	// request was cancelled, or Close was called -- after which it returns
+	// false for good, as PostgreSQL's result does.
+	done bool
+
+	// err is the request's cancellation, once Next has stopped on one.
+	err error
 }
 
 // newCypherRowsResult wraps rs as a graph.Result, eagerly materializing
@@ -855,21 +871,63 @@ func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []v
 // through. This is the constructor TryCypher's pipeline actually calls;
 // newCypherRowsResult itself stays available, unwrapped, for test code
 // exercising known-good fixtures.
-func buildCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (result graph.Result, err error) {
+//
+// ctx is the request's context: the result's Next honours it while the
+// caller reads the rows (cypherRowsResult.ctx).
+func buildCypherRowsResult(ctx context.Context, snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (result graph.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = nil, fmt.Errorf("%w: materializing the result: %v", errCypherPanic, r)
 		}
 	}()
-	return newCypherRowsResult(snap, rs, kinds, edgeProps, d)
+	built, err := newCypherRowsResult(snap, rs, kinds, edgeProps, d)
+	if err != nil {
+		return nil, err
+	}
+	rows := built.(*cypherRowsResult)
+	rows.ctx = ctx
+	return rows, nil
 }
 
 // Next advances to the next row and reports whether one exists. Every
 // row's values were already materialized eagerly by newCypherRowsResult
 // (see that constructor's own doc for why); this just walks r.materialized.
+// Once it has returned false it keeps returning false.
+//
+// Every cancelCheckInterval rows it first consults the request's context
+// and stops there if it is done, recording the cancellation for Error(), as
+// rowResult.Next does: the rows are already computed, so nothing else would
+// notice that the request behind them is gone, where PostgreSQL's cursor
+// reports the cancellation once it reaches the connection.
 func (r *cypherRowsResult) Next() bool {
+	if r.done {
+		return false
+	}
+	if r.ctx != nil {
+		if r.unchecked++; r.unchecked >= cancelCheckInterval {
+			r.unchecked = 0
+			if err := r.ctx.Err(); err != nil {
+				r.err = err
+				r.stop()
+				return false
+			}
+		}
+	}
 	r.idx++
-	return r.idx >= 0 && r.idx < len(r.materialized)
+	if r.idx >= 0 && r.idx < len(r.materialized) {
+		return true
+	}
+	r.done = true
+	return false
+}
+
+// stop ends the result: no current row from here on, and Next returns false.
+// Keys stay as they were, set once a row has been read.
+func (r *cypherRowsResult) stop() {
+	r.done = true
+	if r.idx >= 0 {
+		r.idx = len(r.materialized)
+	}
 }
 
 // materializeRow converts one already-planned row of interpret.OutVal into
@@ -981,18 +1039,21 @@ func (r *cypherRowsResult) Scan(targets ...any) error {
 	return graph.ScanNextResult(r, targets...)
 }
 
-// Error always returns nil: a cypherRowsResult is built from an already-
-// computed interpret.ResultSet (interpret.Execute's own "fully materialized
-// before any row is emitted" contract), so nothing that could fail is left
-// to happen during iteration -- matching pathResult/rowResult's identical
-// posture.
+// Error returns the request's cancellation if Next stopped on one, and
+// otherwise nil: a cypherRowsResult is built from an already-computed
+// interpret.ResultSet (interpret.Execute's own "fully materialized before any
+// row is emitted" contract), so nothing else that could fail is left to
+// happen during iteration -- matching rowResult's identical posture.
 func (r *cypherRowsResult) Error() error {
-	return nil
+	return r.err
 }
 
-// Close is a no-op: a cypherRowsResult holds no external resource (cursor,
-// connection, file, goroutine) to release.
-func (r *cypherRowsResult) Close() {}
+// Close ends the result: Next returns false from here on, as PostgreSQL's
+// result does once its rows are closed. A cypherRowsResult holds no external
+// resource (cursor, connection, file, goroutine) to release.
+func (r *cypherRowsResult) Close() {
+	r.stop()
+}
 
 // mapCypherNodeValue is cypherRowsResult's MapFunc for a *graph.Node target.
 // A cypherRowsResult row's raw node value is always an already-typed

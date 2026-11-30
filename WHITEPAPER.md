@@ -927,7 +927,10 @@ shortest-path pipeline decline a done context on entry. A request cancelled afte
 next check of whatever was running: the shortest-path search's own
 ([§9.4](#94-limits-and-engineering-details)), `channels.Submit` for a cursor-returning builder read,
 and a 1,024-row check inside the builder's row projections, whose rows are produced as the caller
-reads them. Either way the query goes to PostgreSQL, which returns the context's own error. The one
+reads them. Either way the query goes to PostgreSQL, which returns the context's own error. A
+served result the caller is already reading, a Cypher answer or a row projection, checks the
+context every 1,024 rows too, and stops with its error; like PostgreSQL's, it returns no row once
+it has returned none, or once the caller has closed it. The one
 case nothing reports is a cancellation that arrives when fewer rows than those cadences are left to
 deliver, which is also when PostgreSQL has already sent them. A request whose context is already
 done when PostgreSQL is first needed gets the context's own error from that call, and PostgreSQL's
