@@ -3798,15 +3798,22 @@ realistic property bags, the whole estimate came to about **3.76 GiB**.
 
 ### 15.2 What the estimate leaves out
 
-`ApproxBytes` is computed from fixed constants, not measured. It does not include the eagerly built
-edge-kind index and its memo of relationship-kind unions (at most 64 MiB per base,
-[§6.3](#63-read-indexes-that-postgresql-does-not-have)), the lazily built property indexes and
-value-shape memos, several of the view's overlay helper structures (the liveness and override
-bitsets, and the dirty and merged adjacency), or Go's own heap overhead; for a view with segments it
-does count the merged kind bitsets, the edge tombstones and the delta adjacency. It is the figure
-`BLOODTRAIL_MEMORY_LIMIT` is compared against: for a full load, the new base; for each applied
-write, the base plus its segments. Adopting a compaction and merging the segment stack are not
-checked against the limit.
+`ApproxBytes` is computed from fixed constants and array lengths, not measured. For a base it does
+not include the eagerly built edge-kind index and its memo of relationship-kind unions (at most 64
+MiB per base, [§6.3](#63-read-indexes-that-postgresql-does-not-have)), the lazily built property
+indexes and value-shape memos, or Go's own heap overhead. For a view with segments
+(`View.ApproxBytes`) it adds each segment, and then every helper structure `View.Warm` builds,
+building them first if nothing has: the merged segment and the virtual ids, the dead, overridden,
+touched-edge, dirty and delta-adjacency bitsets, the delta adjacency, and the merged adjacency of
+the touched nodes, plus the merged kind table and any merged kind bitsets queries have built.
+Several of these are sized by the base rather than the delta, a bit per node (per base edge for the
+touched-edge set) for each bitset and 4 bytes per node for each side of the merged adjacency, so on
+the 4.76-million-node graph a view with even a one-edge delta is estimated about 40 MB above its
+base. The estimate once left those out, charging 36 bytes for a one-edge delta whose helpers held
+8.7 MB on a million nodes. The delta's own property postings and edge-kind index, built per query,
+are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared against: for a full
+load, the new base; for each applied write, the warmed view. Adopting a compaction and merging the
+segment stack are not checked against the limit.
 
 ### 15.3 Sizing a container
 

@@ -4,6 +4,7 @@ package snapshot
 import (
 	"sort"
 	"sync"
+	"unsafe"
 )
 
 // View is the read surface every query executor runs against: one immutable
@@ -66,8 +67,7 @@ type View struct {
 	kindsOnce sync.Once
 	kindTable *KindTable
 
-	// edgeTombOnce guards edgeTombSlots and edgeTombCount -- see
-	// ensureEdgeTomb.
+	// edgeTombOnce guards edgeTombSlots -- see ensureEdgeTomb.
 	edgeTombOnce sync.Once
 
 	// edgeTombSlots marks the BASE forward-CSR slots the merged delta carries
@@ -77,10 +77,6 @@ type View struct {
 	// probe per edge, and once the bitset existed nothing probed it again.
 	// nil when the delta touches no base-resident edge at all.
 	edgeTombSlots *Bitset
-
-	// edgeTombCount is how many edge records the merged delta carries, kept
-	// only so ApproxBytes can account for this projection.
-	edgeTombCount int
 
 	// maxKindOnce guards maxKindCeil, the merged kind-id ceiling MaxKindID
 	// returns -- see its doc.
@@ -131,6 +127,10 @@ type View struct {
 	deltaAdjOnce sync.Once
 	deltaOut     map[NodeID][]deltaEdge
 	deltaIn      map[NodeID][]deltaEdge
+
+	// deltaAdjEdges is how many edges deltaOut (and, symmetrically, deltaIn)
+	// holds, kept so ApproxBytes can size them without walking either map.
+	deltaAdjEdges int
 
 	// deltaOutBits/deltaInBits mark which dense nodes appear in deltaOut/
 	// deltaIn at all. OutEdges/InEdges consult the maps once per node they
@@ -611,9 +611,7 @@ func (v *View) ensureEdgeTomb() {
 			return
 		}
 		var bits *Bitset
-		n := 0
 		v.merged.IterEdges(func(id uint64, _ EdgeSegState) bool {
-			n++
 			// Projected onto the base slot the edge occupies, when it occupies
 			// one, so the per-edge check in OutEdges/InEdges is a bit test
 			// against the index it is already iterating.
@@ -626,7 +624,6 @@ func (v *View) ensureEdgeTomb() {
 			return true
 		})
 		v.edgeTombSlots = bits
-		v.edgeTombCount = n
 	})
 }
 
@@ -649,6 +646,7 @@ func (v *View) ensureDeltaAdjacency() {
 		out := make(map[NodeID][]deltaEdge)
 		in := make(map[NodeID][]deltaEdge)
 		var outBits, inBits *Bitset
+		edges := 0
 		n := v.NodeCount()
 		v.merged.IterEdges(func(id uint64, st EdgeSegState) bool {
 			if st.Tombstoned {
@@ -661,6 +659,7 @@ func (v *View) ensureDeltaAdjacency() {
 			}
 			out[s] = append(out[s], deltaEdge{other: e, kind: st.Kind, edgeID: id})
 			in[e] = append(in[e], deltaEdge{other: s, kind: st.Kind, edgeID: id})
+			edges++
 			if outBits == nil {
 				outBits, inBits = NewBitset(n), NewBitset(n)
 			}
@@ -670,6 +669,7 @@ func (v *View) ensureDeltaAdjacency() {
 		})
 		v.deltaOut = out
 		v.deltaIn = in
+		v.deltaAdjEdges = edges
 		v.deltaOutBits = outBits
 		v.deltaInBits = inBits
 	})
@@ -1110,19 +1110,36 @@ func (v *View) MultiGraph() bool {
 	return v.base.MultiGraph
 }
 
-// bytesPerDeltaEdge is deltaEdge's fixed in-memory size, used by
-// ApproxBytes for the delta adjacency index -- computed via a struct
-// literal's field sizes rather than guessed, in the same spirit as
-// bytesPerPropEntry in props.go.
-const bytesPerDeltaEdge = 4 + 2 + 8 // NodeID (uint32) + KindID (int16) + uint64, ignoring struct padding
+// bytesPerDeltaEdge is deltaEdge's in-memory size, padding included, used by
+// ApproxBytes for the delta adjacency index.
+const bytesPerDeltaEdge = uint64(unsafe.Sizeof(deltaEdge{}))
+
+// approxDeltaAdjEntryBytes estimates one deltaOut/deltaIn map entry beyond
+// its edges: the NodeID key, the slice header and bucket overhead.
+const approxDeltaAdjEntryBytes = 48
 
 // ApproxBytes estimates this View's resident memory footprint: the base
-// snapshot's own footprint, plus every layered segment's ApproxBytes, plus a
-// rough estimate of whatever overlay projections have been memoized so far
-// (kind bitmaps always; the merged kind table, edge-tombstone set, and delta
-// adjacency index are force-computed here if Overlay() so the estimate
-// doesn't depend on which accessors happen to have been called before this
-// one).
+// snapshot's own footprint (Snapshot.ApproxBytes), every layered segment's
+// ApproxBytes, and the overlay projections Warm builds, which it builds here
+// first if nothing has yet, so the figure does not depend on which accessors
+// happened to run before it. Those are: the merged delta segment and the
+// virtual id assignment; the liveness, override, edge-tombstone, dirty and
+// delta-adjacency bitsets; the delta adjacency index; and the merged
+// adjacency of the nodes the delta touches. Also counted are the merged kind
+// table, when the delta registers kinds, and whichever merged kind bitmaps
+// queries have memoized so far.
+//
+// Several of those projections are sized by the BASE rather than by the
+// delta -- a bit per node or per base edge for each bitset, and 4 bytes per
+// node for each side's merged-adjacency row array -- so a one-edge delta
+// over a million nodes still costs megabytes, and the estimate says so. Each
+// is counted from its length, not by walking it: this runs on every applied
+// write while a memory limit is set.
+//
+// Not counted: what queries build lazily beyond the kind bitmaps -- the
+// delta-side property postings and edge-kind index, the delta's name and kind
+// sets, and this View's entries in its base's endpoint-union memo, which
+// Snapshot.ApproxBytes leaves out as well.
 func (v *View) ApproxBytes() uint64 {
 	total := v.base.ApproxBytes()
 	for _, seg := range v.segments {
@@ -1132,8 +1149,15 @@ func (v *View) ApproxBytes() uint64 {
 		return total
 	}
 
-	v.ensureEdgeTomb()
-	v.ensureDeltaAdjacency()
+	v.Warm()
+
+	if v.merged != nil {
+		// MergeSegments always builds a new Segment, even from one input,
+		// so it is not among the segments counted above.
+		total += v.merged.ApproxBytes()
+	}
+	total += uint64(len(v.virtualPgIDs)) * bytesPerUint64
+	total += uint64(len(v.pgToVirtual)) * approxIdIndexEntryBytes
 
 	if kt := v.Kinds(); kt != v.base.Kinds {
 		total += kt.ApproxBytes()
@@ -1146,14 +1170,16 @@ func (v *View) ApproxBytes() uint64 {
 	}
 	v.kindBitmapMu.Unlock()
 
-	total += uint64(v.edgeTombCount) * bytesPerUint64 // one bit per base edge slot, plus what it was built from
-	for _, edges := range v.deltaOut {
-		total += uint64(len(edges)) * bytesPerDeltaEdge
-	}
-	for _, edges := range v.deltaIn {
-		total += uint64(len(edges)) * bytesPerDeltaEdge
+	for _, bits := range []*Bitset{v.deadBits, v.overBits, v.edgeTombSlots, v.dirtyOut, v.dirtyIn, v.deltaOutBits, v.deltaInBits} {
+		if bits != nil {
+			total += uint64(len(bits.words)) * bytesPerUint64
+		}
 	}
 
+	total += uint64(len(v.deltaOut)+len(v.deltaIn)) * approxDeltaAdjEntryBytes
+	total += 2 * uint64(v.deltaAdjEdges) * bytesPerDeltaEdge
+
+	total += v.mergedOut.approxBytes() + v.mergedIn.approxBytes()
 	return total
 }
 
@@ -1450,6 +1476,12 @@ type mergedAdjacency struct {
 	offsets []int
 	nodes   []NodeID
 	kinds   []KindID
+}
+
+// approxBytes is the memory m's arrays hold, from their capacities.
+func (m *mergedAdjacency) approxBytes() uint64 {
+	return uint64(cap(m.row))*4 + uint64(cap(m.offsets))*8 +
+		uint64(cap(m.nodes))*bytesPerNodeID + uint64(cap(m.kinds))*bytesPerKindID
 }
 
 func (m *mergedAdjacency) get(n NodeID) ([]NodeID, []KindID, bool) {
