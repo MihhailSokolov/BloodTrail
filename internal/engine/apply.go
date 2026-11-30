@@ -68,6 +68,35 @@ const triggerFallback = "fallback"
 // (candidateStagingBound).
 const applyReadBackTimeout = 2 * time.Minute
 
+// shutdownReadBackGrace is how much longer Apply's read-back may run once the
+// engine starts stopping (bgCtx cancelled, by Stop), whatever is left of
+// applyReadBackTimeout.
+//
+// The shutdown save (Driver.Close: Stop, then the save) takes applyMu, so it
+// waits for a read-back still running. Against a PostgreSQL that stopped
+// answering, the read-back's own two-minute bound held shutdown for two
+// minutes -- far past Docker's default ten-second stop grace period, after
+// which the process is killed anyway. Five seconds is the bound the shutdown
+// save gives its own PostgreSQL reads (snapshotSaveTimeout, driver.go), and
+// ample for a read-back of a write whose database still answers. A read-back cut short
+// here is an error like any other, so a fallback, and the save then skips,
+// as it does for any fallback at shutdown; the next boot loads from
+// PostgreSQL. A caller's cancellation alone still never cuts it short.
+const shutdownReadBackGrace = 5 * time.Second
+
+// cutShortAtShutdown arranges for cancel to run shutdownReadBackGrace after
+// the engine starts stopping, or that long from now if it already has, and
+// returns the function that disarms it. An engine with no background context
+// (one a test built without New) never stops, so there is nothing to arm.
+func (e *Engine) cutShortAtShutdown(cancel context.CancelFunc) (disarm func() bool) {
+	if e.bgCtx == nil {
+		return func() bool { return false }
+	}
+	return context.AfterFunc(e.bgCtx, func() {
+		time.AfterFunc(shutdownReadBackGrace, cancel)
+	})
+}
+
 // applyReadBackBound is applyReadBackTimeout, or the engine's test override.
 func (e *Engine) applyReadBackBound() time.Duration {
 	if e.readBackTimeout > 0 {
@@ -263,9 +292,12 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		return
 	}
 
-	// Not on ctx: see applyReadBackTimeout.
+	// Not on ctx: see applyReadBackTimeout. Cut short once the engine is
+	// stopping: see shutdownReadBackGrace.
 	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), e.applyReadBackBound())
+	stopShutdownWatch := e.cutShortAtShutdown(cancelRead)
 	rb, err := e.readBack(readCtx, current, cs)
+	stopShutdownWatch()
 	cancelRead()
 	if err != nil {
 		e.enterFallback(ctx, fmt.Sprintf("read-back failed: %v", err))

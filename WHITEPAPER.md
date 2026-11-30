@@ -3177,7 +3177,11 @@ the engine to FALLBACK.
    has committed by now, so its effect is known whatever became of its caller, and a read-back
    failed by a caller that went away (an aborted analysis sink, a disconnected client, a shutdown)
    would otherwise cost a full reload. Past two minutes, the reload the fallback starts is the
-   cheaper way to the same state, and every other write is waiting on `applyMu` meanwhile.
+   cheaper way to the same state, and every other write is waiting on `applyMu` meanwhile. Once
+   the engine is stopping, the read-back gets at most 5 s more (`shutdownReadBackGrace`): the
+   shutdown save waits for it on `applyMu`, and a PostgreSQL that stopped answering would
+   otherwise hold shutdown for the full two minutes. A read-back cut short there is a fallback, so
+   the save skips, as it does for any fallback at shutdown.
 10. **Build the segment** (`buildApplySegment`) from read-back's answers alone. The order matters,
     because the segment builder keeps the last state written for each id:
     1. newly seen kinds, including any kind a delete's criteria name that the view did not know;
