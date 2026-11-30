@@ -163,7 +163,7 @@ func (f *fixture) tworow(symA string, dbidA uint64, symB string, dbidB uint64) *
 }
 
 func (f *fixture) env() *Env {
-	return &Env{Dialect: dialect.Legacy, Snap: f.snap}
+	return &Env{Dialect: dialect.Legacy, Snap: f.snap, CaseMapping: CaseMappingUnicode}
 }
 
 // --- decodeCypherStringLiteral -----------------------------------------------
@@ -542,7 +542,7 @@ func TestEvalSplitFunction(t *testing.T) {
 func TestEvalDateTimeEpoch(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(2_000_000_000, 123_000_000).UTC()
-	env := &Env{Dialect: dialect.Legacy, Snap: f.snap, Now: now}
+	env := &Env{Dialect: dialect.Legacy, Snap: f.snap, Now: now, CaseMapping: CaseMappingUnicode}
 	row := NewRow()
 
 	t.Run("epochseconds", func(t *testing.T) {
@@ -888,7 +888,7 @@ func TestEvalStringConcatenation(t *testing.T) {
 func TestEvalLastLogonTimestampScenario(t *testing.T) {
 	f := newFixture(t)
 	now := time.Unix(2_000_000_000, 0).UTC()
-	env := &Env{Dialect: dialect.Legacy, Snap: f.snap, Now: now}
+	env := &Env{Dialect: dialect.Legacy, Snap: f.snap, Now: now, CaseMapping: CaseMappingUnicode}
 	query := "MATCH (n) WHERE n.lastlogontimestamp < (datetime().epochseconds - (60 * 86400)) RETURN n"
 	expr := whereExprOf(t, query)
 

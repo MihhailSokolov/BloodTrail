@@ -72,7 +72,7 @@ func servedIDs(t *testing.T, snap *snapshot.View, q string) ([]uint64, bool) {
 	if !ok {
 		return nil, false
 	}
-	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, pq, generousBudget)
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, CaseMapping: CaseMappingUnicode}, pq, generousBudget)
 	if err != nil {
 		return nil, false
 	}

@@ -483,6 +483,19 @@ text *ordering* must therefore come from PostgreSQL. DAWGS v1.0's ordered compar
 exception: they name the `"C"` collation, which orders text by its bytes, the same in every
 database.
 
+**Case mapping.** The same locale configuration decides what `toLower()` and `toUpper()` return:
+DAWGS writes them as PostgreSQL's `lower()` and `upper()`, which map by the database's *ctype* and
+locale provider. The `C` ctype maps only the ASCII letters. A Turkic locale lowers `I` to `ı` and
+raises `i` to `İ`, even in otherwise ASCII text. ICU, and PostgreSQL 18's builtin
+`PG_UNICODE_FAST`, apply full case mapping (`upper('ß')` is `SS`). A libc UTF-8 ctype such as
+`en_US.utf8`, the default of the `postgres` images, maps character by character from the C
+library's Unicode tables, which differ by version: glibc 2.36 (Debian bookworm) has Unicode 14.0,
+glibc 2.41 (Debian trixie, under the `postgres:18` image BloodHound's compose file names) Unicode
+16.0. Go's own tables differ by release too: Go 1.26 has Unicode 15.0, Go 1.27 Unicode 17.0.
+Unicode adds case pairs in every version, some for characters that already existed (`ƛ` gained an
+uppercase in 16.0). So the database, not the Cypher, decides these answers, and BloodTrail reads
+which case it is in at startup ([§11.2](#112-matching-dawgss-semantics)).
+
 ### 2.7 Why path questions are slow in the database
 
 Putting the previous subsections together:
@@ -2348,8 +2361,10 @@ Go's, so a pattern containing any backslash, or any inline flag group other than
 a plain non-capturing group `(?:`, is declined at plan time (`PgRegexCompatible`). So are the
 constructs the two dialects read differently: POSIX bracket constructs (`[[:alpha:]]` follows the
 database's locale in PostgreSQL, where it matches `é`, and is ASCII in Go; `[[.a.]]` and `[[=a=]]`
-do not exist in Go); a repetition bound PostgreSQL rejects or reads differently (above 255, unclosed
-as in `a{1`, or zero-padded as in `a{01}`, a bound in PostgreSQL and literal text in Go); a
+do not exist in Go); a range followed by `-` and another member in a bracket expression
+(`[a-z0-9-.]`, `[A-Z0-9-_]`), which PostgreSQL rejects as an invalid range and Go reads with a
+literal `-` (`pgBracketEnd`); a repetition bound PostgreSQL rejects or reads differently (above 255,
+unclosed as in `a{1`, or zero-padded as in `a{01}`, a bound in PostgreSQL and literal text in Go); a
 quantifier directly after `^` or `$` (`^*a`, which Go accepts and PostgreSQL rejects); and, under
 `(?i)`, any non-ASCII text in the pattern, because PostgreSQL matches a character only against the
 pattern character's own upper and lower case, while Go uses Unicode's whole case-folding set (σ also
@@ -2374,11 +2389,40 @@ test, and BloodTrail declines it there too). `XOR` declines too: DAWGS writes it
 v0.x the operands go in without parentheses, a syntax error between two comparisons, and two
 properties compare as `jsonb` values, which counts a JSON null as a value. v1.0 adds the
 parentheses but compares two properties by their `->>` text, so `'1'` differs from `'true'`, and a
-property beside a boolean literal compares text with a boolean, which PostgreSQL rejects.
+property beside a boolean literal compares text with a boolean, which PostgreSQL rejects. A value
+standing alone as a condition must be one DAWGS gives the boolean type: a plain property, which it
+casts (`WHERE n.enabled`, `WHERE NOT n.enabled`), a boolean or `null` literal, or a `coalesce()`
+with a boolean default (`boolTypedPredicateTerm`). PostgreSQL rejects anything else while it
+analyses the statement (`42804`), so `WHERE (n.enabled)` (the parentheses keep the property text),
+`WHERE 1`, `WHERE n`, `WHERE id(n)` and `WHERE toLower(n.name)` decline, even where no candidate
+would reach the condition. DAWGS v1.0 casts every plain property standing as a condition. v0.x
+casts one in three places only. The first is a condition of its own: the whole `WHERE`, or one
+operand of the `WHERE`'s own `AND` outside parentheses, which v0.x splits into separate conditions
+-- but only until a `WHERE` whose whole condition is an `OR` outside parentheses has been
+translated (`WHERE n.v = 1 OR n.w = 2`, `WHERE NOT n.a OR n.b`). Its translator keeps one count of
+open `OR`s for the whole query and does not count that `OR` back down, so every later `WHERE` --
+in a later `MATCH`, an `OPTIONAL MATCH` or after a `WITH` -- has its top-level `AND` kept whole,
+as in the third case (`legacyWhereOpensOr`). The second is directly under `NOT`. The third is
+inside an `AND` or `OR` kept whole, where a property is cast only when the operand paired with it
+is boolean to DAWGS: another `AND`/`OR`, a `NOT`, a kind test, a boolean literal or `coalesce()`,
+or a comparison by `=`, `<`, `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` or
+`IS [NOT] NULL`. `=~` is not, and neither is `<>`, except a property against a text literal
+(`n.p <> 'x'`), which DAWGS rewrites into an `OR`. A longer chain is nested to the right and each
+operand paired with the rest, so in `n.a OR n.b OR n.c` only `n.a` is cast. `n.a OR n.b`,
+`(n.a AND n.b)`, `n.a OR n.p =~ 'x'`, `n.a OR n.p <> n.q`, `n.a OR null`, and
+`MATCH (n) WHERE n.v = 1 OR n.w = 2 MATCH (m) WHERE m.a AND m.b` leave a property text, and under
+the `legacy` dialect they decline (`legacyPropertiesCast`). An `OR` after an earlier top-level
+`AND` does not raise the count; BloodTrail treats it as if it did, which only declines more.
+
+**Kind tests.** On a node, `n:A:B` means "has every one of these kinds", as DAWGS writes it
+(`kind_ids @> array[A, B]`). On a relationship, which has exactly one kind, every DAWGS release
+writes `r:A:B` as `kind_id = any(array[A, B])`, "has either kind", and BloodTrail follows it
+(`evalKindMatcher`).
 
 **Names.** Output columns are named the way PostgreSQL reports them: DAWGS v0.x writes aliases
 without quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS Total`
-yields a column `total`. An unaliased property lookup is named `?column?`, an unaliased count
+yields a column `total`, and keeps the first 63 bytes of a longer name, cut at a character boundary
+(`pgColumnName`). An unaliased property lookup is named `?column?`, an unaliased count
 `count`. The same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases
 differ only in case, so that declines (`orderByNameMisresolved`, below). v1.0 quotes such an alias
 and its `ORDER BY` reference, so the query is not ambiguous there, but BloodTrail declines it under
@@ -2399,6 +2443,36 @@ names `count`. If the names cannot be read, the query declines (`column_names`).
 `ORDER BY` whose result depends on it is declined ([§2.6](#26-cypher-and-how-dawgs-translates-it)).
 DAWGS v1.0's `<`, `<=`, `>` and `>=` compare text under the `"C"` collation, byte by byte, which
 Go's own string order reproduces, so under the `v1` dialect they are served.
+
+**Case mapping.** `toLower()` and `toUpper()` map with Go's tables only where the database's own
+`lower()` and `upper()` are known to agree ([§2.6](#26-cypher-and-how-dawgs-translates-it)). Once,
+with the startup self-check, the engine reads the database's locale provider, ctype, encoding and C
+library version, and asks PostgreSQL to map the ASCII alphabet, a sample of letters from a dozen
+scripts, and to match ASCII letters with `(?i)` (`checkCaseMapping`). The verdict
+(`interpret.CaseMapping`) is one of three:
+
+- **unicode**: a libc UTF-8 ctype for English (`en_US.utf8` and the like) on glibc 2.35 to 2.41,
+  which maps the sample as Go does. A mapping is served when its argument holds only characters
+  Unicode 14.0 assigned, none of them one of the four whose mapping changed since, and Go's result
+  holds only characters 14.0 assigned (`caseMappingServed`). Every table involved -- glibc 2.35 to
+  2.41 (Unicode 14.0 to 16.0) and the Go release that built the engine (Unicode 15.0 in Go 1.26,
+  17.0 in Go 1.27) -- maps every other 14.0 character the same way: from Unicode 14.0 to 17.0,
+  upper and lower alike, only U+019B, U+0264, U+A7D3 and U+A7D5 changed, each gaining an uppercase
+  assigned later. Compared with PostgreSQL 18 on glibc 2.41 over every code point, Go 1.26 maps 54
+  characters differently and Go 1.27 56, all of them refused this way. A Go release with tables
+  older than Unicode 14.0 would serve ASCII only.
+- **ascii**: any other database whose ASCII letters map as in Go: the `C` ctype, ICU, the builtin
+  provider, other locales, and any C library the check cannot vet, which includes one it cannot
+  read a version for -- PostgreSQL 14 (`pg_database_collation_actual_version` arrived in 15), the
+  `C.UTF-8` ctype (which PostgreSQL gives no version) and the alpine images (musl). A mapping is
+  served only when its argument is ASCII.
+- **none**: a database whose ASCII letters map or match differently (a Turkic locale), or the check
+  could not run (it logs a warning): a query that maps case anywhere, `(?i)` included, declines
+  before it runs, for the life of the process.
+
+A mapping outside the verdict fails the query with `ErrCaseMapping`, a collation refusal, and the
+query declines with reason `collation`. Only values the interpreter actually maps are checked, so
+ASCII data is served under the first two verdicts whatever else the graph holds.
 
 Some shapes are refused at plan time only because DAWGS's translation behaves in a way that cannot
 be reproduced exactly:
@@ -2424,6 +2498,7 @@ be reproduced exactly:
 | `x IS NULL`/`IS NOT NULL` where `x` is not a plain property | DAWGS v0.x drops the test (every row passes); v1.0 keeps it, but BloodTrail declines the shape under both versions |
 | `XOR` | DAWGS writes it as `!=` |
 | `STARTS WITH`, `ENDS WITH`, `CONTAINS` or `=~` on an expression whose SQL type is not text: arithmetic, `id()`, `size()`, `labels()`, `split()` (`(n.v + 1) STARTS WITH 'a'`) | PostgreSQL has no such operator for numbers or arrays |
+| `toLower()`, `toUpper()` or either argument of `split()` with a SQL type other than text: a number, a boolean, a node, a list, `id()`, a numeric `coalesce()` or `WITH` alias (`toLower(id(n))`, `toUpper(true)`, `split(n.p, 1)`) | DAWGS calls `lower()`, `upper()` and `string_to_array()`, which PostgreSQL has for text only: it rejects the statement while analysing it (`42883`), whatever the data |
 | A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash (DAWGS v0.x; v1.0 escapes every literal) | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
 | A `null` or boolean `WITH` constant | PostgreSQL types the column by the literal; nulls and boolean comparisons would differ |
 | A `WITH` that carries only constants after a `MATCH` (`MATCH (n) WITH 60 AS d RETURN d`) | DAWGS computes it once, not once per matched row |
@@ -2460,9 +2535,12 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `REMOVE`) declines: the interpreter is read-only. `UNWIND` declines.
 - **Patterns.** Node kinds; inline literal property maps (`{name: 'x'}` becomes `n.name = 'x'`);
   edge kinds and alternations; directions; fixed and variable-length relationships; named paths
-  (`p = …`). An inbound arrow is normalized to an outbound step with a "reversed" flag, so returned
-  paths are flipped back to the written order. Undirected *variable-length* patterns decline (DAWGS
-  rejects them). An undirected *fixed* step is served only as the first step of a pattern and
+  (`p = …`). A path name may be bound once: a second pattern that assigns the same name, in the
+  same `MATCH`, a later one or an `OPTIONAL MATCH`, declines, because DAWGS builds the path from the
+  pattern that assigns it last and never joins the two. An inbound arrow is normalized to an
+  outbound step with a "reversed" flag, so returned paths are flipped back to the written order.
+  Undirected *variable-length* patterns decline (DAWGS rejects them).
+  An undirected *fixed* step is served only as the first step of a pattern and
   between two different variables (`(a)--(b)`). DAWGS v0.x requires its two ends to differ, so a
   self-loop never matches it; v1.0 requires only that the edge join them in either direction, so a
   self-loop on `x` matches once, as (`x`, `x`), and BloodTrail follows the dialect (`adjacency`).
@@ -2534,7 +2612,8 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
 - **Functions.** `id`, `labels`, `type`, `toLower`, `toUpper`, `coalesce` (property and literal
   arguments), `size` (of a property), `split`, and `datetime().epochseconds` / `.epochmillis`
   (inside conditions; returned as a column they decline). A compared function result must have the
-  SQL type PostgreSQL gives the other side, and `labels()` and `split()` are never compared with `=`
+  SQL type PostgreSQL gives the other side, the arguments of `toLower`, `toUpper` and `split` must
+  be text, and `labels()` and `split()` are never compared with `=`
   ([§11.2](#112-matching-dawgss-semantics)). Everything else declines.
 
 ### 11.4 Components and anchors
@@ -2957,10 +3036,21 @@ kind-only scan with `ORDER BY` whose kind exceeds the row budget declines before
 it is refused as soon as its first carried row shows the product cannot fit the work budget, and
 the rows it holds while it runs are charged to the live-row budget — the carried row's match
 first, before it is cloned into one merged row per match, since the two are the same size and one
-seed holds both. So are the rows the early-termination driver keeps across its batches, and the
-extra rows a step between two already bound nodes fans out into. (Before these were charged, a
-cross join after `WITH` held its whole product, 2.25 million rows for 1,500 × 1,500, to keep
-1,500.)
+seed holds both. So are the rows the early-termination driver keeps across its batches, the
+extra rows a step between two already bound nodes fans out into, and the rows an anchor scan
+collects (`scanAnchorHinted`), together with the rows already matched while the next pattern of the
+same stage is matched: `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both scans before it
+joins them. (Before these were charged, a cross join after `WITH` held its whole product, 2.25
+million rows for 1,500 × 1,500, to keep 1,500, and two scans were held whole whatever their size.)
+A scan keeps only the candidates its pushed-down conditions admit, so BloodHound's "Tier Zero AD
+principals synchronized with Entra ID" holds the synced Entra principals and the Tier Zero AD
+principals, not every node. The same correlation without those conditions,
+`MATCH (E:AZBase) MATCH (A:Base) WHERE E.onpremid = A.objectid`, holds every node of both kinds:
+components are matched in the order of their variables' names, so the `Base` scan (`A`) runs first
+and is held, counted once, while the `AZBase` scan runs, and the query declines once the two
+together pass two million rows (about 784,000 on the one-million-node benchmark graph, so it is
+served there; about five million on a graph of 4.76 million nodes). A scan that streams instead,
+as `RETURN DISTINCT`'s does, keeps nothing per candidate and is not charged for it.
 
 ### 11.10 The translate gate
 
@@ -4784,7 +4874,9 @@ in the [README](README.md).
   answer on a fixture; where it does, the same cast fails and it declines. A statement PostgreSQL
   rejects while analysing it fails whatever the data holds, so it is DAWGS's translation that fails,
   and BloodTrail declines it under that release (the bound-suffix paths and shadowed aliases of
-  [§11.2](#112-matching-dawgss-semantics)); the empty list below is the one exception.
+  [§11.2](#112-matching-dawgss-semantics), and a condition or a text function's argument whose type
+  PostgreSQL refuses), even where no candidate would reach it; the empty list below is the one
+  exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
   `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
@@ -4856,6 +4948,8 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when neither the build information nor a DAWGS function's source path names one) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not reach PostgreSQL, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
+| `the database's ctype is not vetted for case mapping beyond ASCII` | Info | The startup case-mapping check (`checkCaseMapping`) found a provider, ctype, encoding or C library (`library_version`) other than a vetted libc UTF-8 one: `toLower()`/`toUpper()` over non-ASCII text, or with `case_mapping` `none` every case mapping and `(?i)`, go to PostgreSQL ([§11.2](#112-matching-dawgss-semantics)) |
+| `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`): every query that maps case goes to PostgreSQL for the life of the process |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
@@ -4913,6 +5007,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
 | [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information (or, in a Go 1.26 test binary, from a DAWGS function's source path), and the expansion depth cap per dialect |
 | [`internal/engine/dialect_check.go`](internal/engine/dialect_check.go) | The startup self-check (`CheckDialect`), decided once per process (`confirmDialect`), and the engine-off state a rejection leaves |
+| [`internal/engine/case_mapping_check.go`](internal/engine/case_mapping_check.go) | The startup check of the database's ctype that settles how far `toLower()`/`toUpper()` are computed locally (`checkCaseMapping`) |
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
@@ -4925,7 +5020,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
 | [`internal/engine/traverse/`](internal/engine/traverse) | The shortest-path engine |
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
-| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`) |
+| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`), case mapping by the database's verdict (`casemap.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
 | `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch, ending the watermark lineage and the installer's record of an unfinished migration, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |

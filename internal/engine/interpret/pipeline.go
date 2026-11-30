@@ -486,14 +486,14 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 // would double-count against that single canonical charge.
 //
 // The match's own SIZE is observed before the clone loop runs, though. The
-// clone set is the same size as the match, so one seed holds both at once,
-// and matchPart does not itself observe every shape it can return (a single
-// node pattern with no steps comes straight out of scanAnchorHinted, which
-// collects without observing). crossJoinCarried's own observeRows call, on
-// the slice this function returns, therefore ran only after a match already
-// past the cap had been doubled in memory -- the exact allocation
-// MaxLiveRows exists to refuse while it is still small enough to refuse
-// (see workMeter.observeRows).
+// clone set is the same size as the match, so one seed holds both at once.
+// crossJoinCarried's own observeRows call, on the slice this function
+// returns, runs only after the match has been doubled in memory, and a match
+// already past the cap must be refused before that allocation -- what
+// MaxLiveRows exists to do while a set is still small enough to refuse (see
+// workMeter.observeRows). matchPart observes the sets it builds itself, the
+// anchor scan's included (scanAnchorHinted); this check keeps the guarantee
+// here rather than relying on that.
 func runCarriedPart(env *Env, part *Part, meter *workMeter, seed *Row) ([]*Row, error) {
 	if len(part.Nodes) == 0 {
 		return []*Row{cloneRow(seed)}, nil
@@ -1304,6 +1304,17 @@ func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
 // dedupes by node/edge database id ("pg counts distinct composites, which
 // equals distinct ids" -- CountAgg's own doc comment) or by the same
 // ScalarEq-consistent encoding grouping uses, skipping NULLs the same way.
+//
+// "A scalar bound to nil is NULL" holds only for the scalars Plan lets a
+// COUNT argument name today: a carried COUNT alias (a number) or a text or
+// number WITH constant (classifyAggregate, planWith). It would be wrong for
+// a property value carried through a WITH, which dawgs carries as jsonb: a
+// stored JSON null is 'null'::jsonb there, not SQL NULL, and pg's count()
+// counts it, while the Row holds nil for it just as for an absent property.
+// Before Plan admits such a shape (`WITH n.x AS v RETURN count(v)`), the
+// stored-null/absent distinction must reach this function -- as
+// OutVal.ScalarAbsent keeps it for grouping -- and be counted the way pg
+// does.
 func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
 	if agg.Star {
 		// COUNT(*) counts ROWS, with no value to test for null and no

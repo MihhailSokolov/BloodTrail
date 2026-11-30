@@ -172,6 +172,8 @@ func v1ValuesEngine(t *testing.T, view *snapshot.View, d dialect.Dialect) (*Engi
 		Log:     slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	e.snap.Store(view)
+	// As if the startup check had found a vetted libc UTF-8 ctype.
+	e.caseMapping.Store(uint32(interpret.CaseMappingUnicode))
 	return e, logs
 }
 

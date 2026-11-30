@@ -209,6 +209,13 @@ type workMeter struct {
 	// together: trailRows + liveRows may not exceed MaxLiveRows.
 	trailRows int64
 	liveRows  int
+
+	// heldRows is the rows an operator keeps alive while another row set
+	// is built: matchPart's merged rows while it runs the next component
+	// (holdRows). Bounded with the others: liveRows + trailRows + heldRows
+	// may not exceed MaxLiveRows. Held rows are never also in liveRows:
+	// holdRows moves them out of it.
+	heldRows int64
 }
 
 // observeRows reports the current size of a materialized intermediate row
@@ -232,13 +239,29 @@ func (m *workMeter) observeRows(n int) error {
 	return m.checkLive()
 }
 
-// checkLive fails with ErrBudget once the row set last observed and the deep
-// trail state together exceed MaxLiveRows.
+// checkLive fails with ErrBudget once the row set last observed, the deep
+// trail state and the rows held around them together exceed MaxLiveRows.
 func (m *workMeter) checkLive() error {
-	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows > int64(m.budget.MaxLiveRows) {
+	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows+m.heldRows > int64(m.budget.MaxLiveRows) {
 		return ErrBudget
 	}
 	return nil
+}
+
+// holdRows sets aside the n rows of the set last observed, which a caller
+// keeps alive while it builds another row set, so that set's observeRows is
+// bounded together with them. They move from liveRows to heldRows rather
+// than being counted twice: the set about to be built starts empty. It fails
+// with ErrBudget once the rows held already exceed MaxLiveRows. The returned
+// release gives them back, and must be called whether or not holdRows
+// failed; the caller observes what it holds afterwards.
+func (m *workMeter) holdRows(n int) (release func(), err error) {
+	m.heldRows += int64(n)
+	m.liveRows -= n
+	if m.liveRows < 0 {
+		m.liveRows = 0
+	}
+	return func() { m.heldRows -= int64(n) }, m.checkLive()
 }
 
 // holdTrail accounts units more live rows of deep trail state (see expand.go's
@@ -362,6 +385,11 @@ func Execute(env *Env, q *Query, b Budgets) (*ResultSet, error) {
 	if env == nil || env.Snap == nil || q == nil {
 		return nil, errUnsupportedStep
 	}
+	// No case mapping can be vouched for (see CaseMapping): one the query
+	// would compute at plan time or run time is not computed at all.
+	if q.CaseMapped && env.CaseMapping == CaseMappingNone {
+		return nil, ErrCaseMapping
+	}
 	meter := &workMeter{budget: b, ctx: env.Ctx}
 	env.meter = meter
 	if err := meter.contextErr(); err != nil {
@@ -418,8 +446,15 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 	scopeAware := env.Dialect == dialect.V1
 	var mergedScopes map[int]bool
 	for _, comp := range comps {
-		rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
+		// The rows merged so far stay alive while the next component is
+		// matched, and both are held at once going into the join, so the
+		// component's own row sets are bounded together with them.
+		held := len(merged)
+		rows, err := runComponentHolding(env, meter, part, comp, held)
 		if err != nil {
+			return nil, err
+		}
+		if err := meter.observeRows(held + len(rows)); err != nil {
 			return nil, err
 		}
 		if first {
@@ -451,6 +486,18 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		mergedSyms = append(mergedSyms, comp.syms...)
 	}
 	return merged, nil
+}
+
+// runComponentHolding runs one component of matchPart while the held rows
+// merged so far are charged beside the component's own row sets
+// (workMeter.holdRows), and returns them to the meter however it ends.
+func runComponentHolding(env *Env, meter *workMeter, part *Part, comp component, held int) ([]*Row, error) {
+	release, err := meter.holdRows(held)
+	defer release()
+	if err != nil {
+		return nil, err
+	}
+	return runComponent(env, meter, part, comp.syms, comp.stepIdxs)
 }
 
 // addStepScopes adds the EdgeScope of every step in stepIdxs to scopes,
@@ -2069,13 +2116,22 @@ func scanAnchorVisitReusing(env *Env, meter *workMeter, sym string, nc *NodeCons
 // scanAnchor produces sym's initial row set (see scanAnchorVisit's doc for
 // the exact candidate-source/work-accounting contract). A thin
 // append-collecting wrapper over scanAnchorVisit: its own visit callback
-// never returns errStopScan, so scanAnchorVisit's return value here is
-// always either nil or a genuine evaluator error, never the sentinel.
+// returns errStopScan never, and ErrBudget once the rows it has collected
+// exceed MaxLiveRows (observeRows, as each row is kept), so scanAnchorVisit's
+// return value here is nil, a budget refusal or a genuine evaluator error,
+// never the sentinel.
+//
+// The collected set is a materialized intermediate row set like any other:
+// `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both kinds' rows
+// whole before it joins them. The streaming scanAnchorVisit callers (the
+// chunked LIMIT driver, the DISTINCT streamer, a reusing scan) do not keep
+// a row per candidate scanned, and charge what they do keep themselves (the
+// LIMIT driver its batches).
 func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint) ([]*Row, error) {
 	var rows []*Row
 	if err := scanAnchorVisitHinted(env, meter, sym, nc, hint, func(r *Row) error {
 		rows = append(rows, r)
-		return nil
+		return meter.observeRows(len(rows))
 	}); err != nil {
 		return nil, err
 	}
@@ -2083,14 +2139,7 @@ func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint
 }
 
 func scanAnchor(env *Env, meter *workMeter, sym string, nc *NodeConstraint) ([]*Row, error) {
-	var rows []*Row
-	if err := scanAnchorVisit(env, meter, sym, nc, func(r *Row) error {
-		rows = append(rows, r)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return scanAnchorHinted(env, meter, sym, nc, nil)
 }
 
 // predicatesAdmit evaluates nc's pushed single-symbol predicates against r,

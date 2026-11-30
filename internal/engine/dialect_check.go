@@ -235,6 +235,7 @@ func (e *Engine) confirmDialect(ctx context.Context) bool {
 	mismatches, failures := judgeDialect(observeDialect(ctx, e.pgDriver, e.cfg.Dialect), e.cfg.Dialect)
 	switch {
 	case len(mismatches) == 0 && len(failures) == 0:
+		e.checkCaseMapping(ctx)
 		e.dialectState.Store(dialectConfirmed)
 		return true
 	case ctx.Err() != nil:

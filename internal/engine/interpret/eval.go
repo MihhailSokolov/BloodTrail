@@ -383,6 +383,11 @@ type Env struct {
 	Now     time.Time
 	Dialect dialect.Dialect
 
+	// CaseMapping is the database ctype's verdict on toLower()/toUpper()
+	// and `(?i)` (see CaseMapping). The zero value computes nothing
+	// case-mapped.
+	CaseMapping CaseMapping
+
 	AllShortestPerPair bool
 
 	// Ctx, when set, is the context of the request the query serves: Execute
@@ -1680,15 +1685,25 @@ func inTextElements(lit *cypher.Literal, list []any) (Tri, error) {
 }
 
 // evalKindMatcher implements `n:Kind` (and edge kind matchers, `r:TYPE`,
-// which the frontend parses the same way): the referenced variable's kind
-// list is compared against km.Kinds per km.IsExclusive -- true (the shape
-// the frontend always produces for a source-level `:A:B` matcher, see
-// dawgs@v0.8.0 cypher/frontend/expression.go's KindMatcher construction)
-// means "has ALL of these kinds" (Cypher's (n:A:B) semantics), false means
-// "has ANY of these kinds" (the KindMatcher type's general PG @>-vs-&&
-// contract, for a matcher this package might synthesize itself later). A
-// kind name absent from Snap.Kinds is documented as unreachable post-plan
-// (the future gate rejects an unknown label at plan time); reached anyway,
+// which the frontend parses the same way).
+//
+// On a node, the node's kind list is compared against km.Kinds per
+// km.IsExclusive -- true (the shape the frontend always produces for a
+// source-level `:A:B` matcher, see dawgs@v0.8.0
+// cypher/frontend/expression.go's KindMatcher construction) means "has ALL
+// of these kinds" (Cypher's (n:A:B) semantics, dawgs' `kind_ids @>
+// array[A, B]`), false means "has ANY of these kinds" (the KindMatcher
+// type's general PG @>-vs-&& contract, for a matcher this package might
+// synthesize itself later).
+//
+// On an edge it is always "ANY of these kinds", whatever IsExclusive says:
+// an edge has exactly one kind, and every dawgs release lowers `r:A:B` to
+// `e.kind_id = any(array[A, B])`, true for an edge of either kind. Read as
+// "all of", the matcher could only ever hold for a single distinct kind, so
+// `r:A:B` matched nothing and `NOT r:A:B` everything.
+//
+// A kind name absent from Snap.Kinds is documented as unreachable post-plan
+// (checkKindMatcher rejects an unknown name at plan time); reached anyway,
 // it is simply treated as "this node/edge does not have that kind" rather
 // than erroring, since KindMatcher's job is total over any well-formed node.
 func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
@@ -1701,7 +1716,7 @@ func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
 		return matchKinds(env, env.Snap.KindIDsOf(nodeID), km.Kinds, km.IsExclusive), nil
 	}
 	if edgeRef, ok := row.Edge(v.Symbol); ok {
-		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, km.IsExclusive), nil
+		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, false), nil
 	}
 	return TriNull, ErrUnsupported
 }
@@ -2435,6 +2450,14 @@ func evalTypeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, b
 // declines to do for the same reason value.go's StringPredicate declines to
 // (see its doc comment) -- so the caller bails to delegation instead of
 // risking a silently-wrong answer.
+//
+// A string is mapped by Go's tables, which are PostgreSQL's only so far as
+// env.CaseMapping vouches for them (caseMappingServed); a mapping it does
+// not cover -- any, under CaseMappingNone; a non-ASCII one under
+// CaseMappingASCII; one with a character Unicode 14.0 had not assigned under
+// CaseMappingUnicode -- is ErrCaseMapping, and the query declines. Only the
+// values the evaluator actually maps are checked, which is enough: a value
+// it never computes cannot be in its answer.
 func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper bool) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported
@@ -2450,10 +2473,14 @@ func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper b
 	if !isString {
 		return nil, false, ErrRuntimeCast
 	}
+	mapped := strings.ToLower(s)
 	if upper {
-		return strings.ToUpper(s), true, nil
+		mapped = strings.ToUpper(s)
 	}
-	return strings.ToLower(s), true, nil
+	if !caseMappingServed(env.CaseMapping, s, mapped) {
+		return nil, false, ErrCaseMapping
+	}
+	return mapped, true, nil
 }
 
 // evalCoalesce implements coalesce() as dawgs translates it, which is NOT a

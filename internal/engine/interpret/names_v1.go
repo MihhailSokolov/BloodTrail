@@ -14,6 +14,20 @@ import (
 // NAMEDATALEN - 1. Its lexer truncates a longer one, quoted or not.
 const pgMaxIdentifierBytes = 63
 
+// truncatePGIdentifier cuts name to the identifier PostgreSQL's lexer keeps:
+// its first pgMaxIdentifierBytes bytes, backed off to a character boundary,
+// as pg_mbcliplen does in a UTF-8 database. name must be valid UTF-8.
+func truncatePGIdentifier(name string) string {
+	if len(name) <= pgMaxIdentifierBytes {
+		return name
+	}
+	cut := pgMaxIdentifierBytes
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut]
+}
+
 // v1RawColumnName returns the output alias dawgs v1.0 writes for a RETURN
 // item, before formatting: the explicit alias, as the parser left it (a
 // backticked alias keeps its backticks), or else the item's expression as
@@ -70,14 +84,7 @@ func PGColumnNameV1(alias string) (string, bool) {
 	if value == "" || (!escaped && value == "*") || !utf8.ValidString(value) {
 		return "", false
 	}
-	if len(value) > pgMaxIdentifierBytes {
-		cut := pgMaxIdentifierBytes
-		for cut > 0 && !utf8.RuneStart(value[cut]) {
-			cut--
-		}
-		value = value[:cut]
-	}
-	return value, true
+	return truncatePGIdentifier(value), true
 }
 
 // shadowedBindingReferencedV1 reports whether a RETURN or WITH projection
