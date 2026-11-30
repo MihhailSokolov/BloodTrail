@@ -2242,14 +2242,24 @@ casts (`WHERE n.enabled`, `WHERE NOT n.enabled`), a boolean or `null` literal, o
 with a boolean default (`boolTypedPredicateTerm`). PostgreSQL rejects anything else while it
 analyses the statement (`42804`), so `WHERE (n.enabled)` (the parentheses keep the property text),
 `WHERE 1`, `WHERE n`, `WHERE id(n)` and `WHERE toLower(n.name)` decline, even where no candidate
-would reach the condition. DAWGS v1.0 casts every plain property standing as a condition; v0.x
-casts one only as a whole top-level condition (an operand of the `WHERE`'s own `AND`, which it
-splits), directly under `NOT`, or inside an `AND` or `OR` it keeps whole when the operand beside it
-is already boolean: a comparison other than `=~`, a `NOT`, a kind test, a boolean literal or
-`coalesce()`, or another `AND`/`OR`. It nests a longer chain to the right and pairs each operand
-with the rest, so in `n.a OR n.b OR n.c` only `n.a` is cast, and `n.a OR n.b`,
-`(n.a AND n.b)`, `n.a OR n.p =~ 'x'` and `n.a OR null` leave the property text. Under the `legacy`
-dialect those decline (`legacyPropertiesCast`).
+would reach the condition. DAWGS v1.0 casts every plain property standing as a condition. v0.x
+casts one in three places only. The first is a condition of its own: the whole `WHERE`, or one
+operand of the `WHERE`'s own `AND` outside parentheses, which v0.x splits into separate conditions
+-- but only until a `WHERE` whose whole condition is an `OR` outside parentheses has been
+translated (`WHERE n.v = 1 OR n.w = 2`, `WHERE NOT n.a OR n.b`). Its translator keeps one count of
+open `OR`s for the whole query and does not count that `OR` back down, so every later `WHERE` --
+in a later `MATCH`, an `OPTIONAL MATCH` or after a `WITH` -- has its top-level `AND` kept whole,
+as in the third case (`legacyWhereOpensOr`). The second is directly under `NOT`. The third is
+inside an `AND` or `OR` kept whole, where a property is cast only when the operand paired with it
+is boolean to DAWGS: another `AND`/`OR`, a `NOT`, a kind test, a boolean literal or `coalesce()`,
+or a comparison by `=`, `<`, `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` or
+`IS [NOT] NULL`. `=~` is not, and neither is `<>`, except a property against a text literal
+(`n.p <> 'x'`), which DAWGS rewrites into an `OR`. A longer chain is nested to the right and each
+operand paired with the rest, so in `n.a OR n.b OR n.c` only `n.a` is cast. `n.a OR n.b`,
+`(n.a AND n.b)`, `n.a OR n.p =~ 'x'`, `n.a OR n.p <> n.q`, `n.a OR null`, and
+`MATCH (n) WHERE n.v = 1 OR n.w = 2 MATCH (m) WHERE m.a AND m.b` leave a property text, and under
+the `legacy` dialect they decline (`legacyPropertiesCast`). An `OR` after an earlier top-level
+`AND` does not raise the count; BloodTrail treats it as if it did, which only declines more.
 
 **Kind tests.** On a node, `n:A:B` means "has every one of these kinds", as DAWGS writes it
 (`kind_ids @> array[A, B]`). On a relationship, which has exactly one kind, every DAWGS release

@@ -583,10 +583,11 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	numericScalars := map[string]bool{}
 	textScalars := map[string]bool{}
 	patternSeq := 0
+	legacyOrOpen := false
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap(), d)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
@@ -895,6 +896,12 @@ type partBuilder struct {
 	// every partBuilder of one Plan call shares it.
 	patternSeq *int
 
+	// legacyOrOpen records, across the whole Query in clause order, that an
+	// earlier WHERE may have left dawgs v0.x's translator with its OR depth
+	// raised, so that it no longer splits a later WHERE's top-level AND
+	// (legacyWhereOpensOr). Shared like patternSeq.
+	legacyOrOpen *bool
+
 	// depthCap is the hop bound a variable-length pattern with no upper
 	// bound resolves to: the plan's dialect.Dialect.ExpansionDepthCap. See
 	// buildStep.
@@ -949,7 +956,7 @@ type partBuilder struct {
 // symbol table (carried forward as-is unless the caller applies a WITH on
 // top of it). d is the plan's dialect, for the relationship-uniqueness scope
 // (Step.EdgeScope).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -958,6 +965,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     patternSeq,
+		legacyOrOpen:   legacyOrOpen,
 		depthCap:       depthCap,
 		dialect:        d,
 	}
@@ -990,7 +998,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		}
 		if m.Where != nil {
 			for _, top := range m.Where.GetAll() {
-				if d == dialect.Legacy && !legacyPropertiesCast(top) {
+				if d == dialect.Legacy && !pb.legacyWhereCasts(top) {
 					return Part{}, nil, false
 				}
 				whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
@@ -1094,6 +1102,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     outer.patternSeq,
+		legacyOrOpen:   outer.legacyOrOpen,
 		depthCap:       outer.depthCap,
 		dialect:        outer.dialect,
 		multiClause:    true,
@@ -1166,7 +1175,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	var whereConjuncts []cypher.Expression
 	if rc.Match.Where != nil {
 		for _, top := range rc.Match.Where.GetAll() {
-			if pb.dialect == dialect.Legacy && !legacyPropertiesCast(top) {
+			if pb.dialect == dialect.Legacy && !pb.legacyWhereCasts(top) {
 				return Part{}, nil, false
 			}
 			whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
@@ -3250,31 +3259,68 @@ func boolTypedPredicateTerm(expr cypher.Expression) bool {
 	}
 }
 
-// legacyPropertiesCast reports whether dawgs v0.x gives every plain property
-// that stands as a condition in where -- one WHERE expression, as written --
-// the boolean cast boolTypedPredicateTerm assumes. v1.0 casts every one; v0.x
-// casts a property only in these places (dumped from dawgs v0.8.0 and v0.9.3):
+// legacyWhereCasts reports whether dawgs v0.x casts every plain property
+// that stands as a condition in where -- one WHERE expression, as written,
+// met in clause order -- to boolean, as boolTypedPredicateTerm assumes, and
+// records whether this WHERE leaves dawgs' OR depth raised for the WHEREs
+// after it (legacyWhereOpensOr).
+func (pb *partBuilder) legacyWhereCasts(where cypher.Expression) bool {
+	split := pb.legacyOrOpen == nil || !*pb.legacyOrOpen
+	if pb.legacyOrOpen != nil && legacyWhereOpensOr(where) {
+		*pb.legacyOrOpen = true
+	}
+	return legacyPropertiesCast(where, split)
+}
+
+// legacyWhereOpensOr reports whether dawgs v0.x may leave its OR depth raised
+// once it has translated where. Its ExpressionTreeTranslator, one per query,
+// counts the AND and OR operators it enters (conjunctionDepth,
+// disjunctionDepth) and counts them back down as it completes each one --
+// except where it takes one apart into separate conditions:
+// CompleteBinaryExpression returns early for an AND outside parentheses and
+// any OR, and for an OR outside parentheses and any AND, without the
+// decrement (v0.8.0 expression.go:1371-1386; v0.9.3 the same around 1466).
+// The first leaves conjunctionDepth raised, which no later WHERE's casts
+// notice. The second -- a WHERE whose whole condition is an OR, outside
+// parentheses (`WHERE n.v = 1 OR n.w = 2`, `WHERE NOT n.a OR n.b`) --
+// leaves disjunctionDepth raised for the rest of the query: every later
+// WHERE's top-level AND, in a later MATCH, an OPTIONAL MATCH or after a
+// WITH, is then kept whole as a chain instead of split (`MATCH (m) WHERE
+// m.a AND m.b` becomes `(m ->> 'a') and (m ->> 'b')`, neither cast). That
+// OR keeps its count only while conjunctionDepth is zero, so one after an
+// earlier split AND does not; this ignores that and treats every such OR as
+// raising it, which only declines more.
+func legacyWhereOpensOr(where cypher.Expression) bool {
+	d, ok := where.(*cypher.Disjunction)
+	return ok && d != nil
+}
+
+// legacyPropertiesCast reports whether dawgs v0.x casts every plain property
+// that stands as a condition in where. v1.0 casts every one; v0.x casts a
+// property only in these places (dumped from dawgs v0.8.0 and v0.9.3):
 //
-//   - as a whole top-level condition: one of the operands of the WHERE's own
-//     unparenthesised AND, which dawgs splits into separate conditions and
-//     casts one by one (`WHERE n.a AND n.b`), or the whole WHERE;
+//   - as a whole condition: the whole WHERE, or, when split (see
+//     legacyWhereOpensOr for when it is not), an operand of the WHERE's own
+//     AND outside parentheses, which dawgs takes apart into separate
+//     conditions and casts one by one (`WHERE n.a AND n.b`);
 //   - directly under NOT, wherever the NOT stands (`n.a OR NOT n.b`);
-//   - as an operand of an OR, or of an AND it does not split (one in
-//     parentheses or below an OR or NOT), only when the operand beside it is
-//     itself boolean-typed (legacyBooleanTyped). dawgs nests an N-operand
-//     chain to the right, `a OR (b OR (c OR d))`, and casts a property by the
-//     type of what it is paired with: every operand but the last two is
-//     paired with the rest of the chain, which is boolean, and the last two
-//     with each other. So in `n.a OR n.b OR n.c OR n.d` only a and b are
-//     cast, and `n.a OR n.b` casts neither.
+//   - as an operand of an OR, or of an AND it keeps whole (one in
+//     parentheses, below an OR or NOT, or a top-level one it does not
+//     split), only when the operand paired with it is itself
+//     boolean-typed (legacyBooleanTyped). dawgs nests an N-operand chain to
+//     the right, `a OR (b OR (c OR d))`, and casts a property by the type of
+//     what it is paired with: every operand but the last two is paired with
+//     the rest of the chain, which is boolean, and the last two with each
+//     other. So in `n.a OR n.b OR n.c OR n.d` only a and b are cast, and
+//     `n.a OR n.b` casts neither.
 //
 // An uncast property is `->>` text, which PostgreSQL refuses as an operand
 // of AND, OR or NOT while it analyses the statement (42804), whatever the
 // data. A null literal in those operand positions declines too: next to a
 // property it leaves it uncast, and declining it everywhere costs nothing a
 // query needs.
-func legacyPropertiesCast(where cypher.Expression) bool {
-	if c, ok := where.(*cypher.Conjunction); ok && c != nil {
+func legacyPropertiesCast(where cypher.Expression, split bool) bool {
+	if c, ok := where.(*cypher.Conjunction); ok && c != nil && split {
 		for _, conjunct := range c.GetAll() {
 			if !legacyCastsWithin(conjunct) {
 				return false
@@ -3338,12 +3384,20 @@ func legacyChainCasts(operands []cypher.Expression) bool {
 }
 
 // legacyBooleanTyped reports whether dawgs v0.x infers boolean for expr as
-// the operand a property is paired with, so that it casts the property:
+// the operand a property is paired with, so that it casts the property.
+// dawgs' InferExpressionType (hinting.go) types as boolean an AND, an OR, a
+// NOT and the SQL operators =, <, <=, >, >=, IN (`= any`), LIKE and ILIKE;
+// a regular-expression match (`~`), `<>`, a null and a property are not, and
+// a pattern predicate's subquery is not trusted to be. In Cypher that is
 // another AND or OR, a NOT, a kind matcher, a boolean literal, a boolean
-// coalesce(), or a comparison other than a regular-expression match, in
-// parentheses or not (each dumped from dawgs v0.8.0 and v0.9.3). `=~` is
-// not: `n.a OR n.p =~ 'x'` leaves n.a text. A pattern predicate, a property,
-// a null and anything else are not trusted to be.
+// coalesce(), and these comparisons (each dumped from dawgs v0.8.0 and
+// v0.9.3, in parentheses or not): `=`, `<`, `<=`, `>`, `>=`, `IN`,
+// `STARTS WITH`, `ENDS WITH` and `CONTAINS` (LIKE), and `IS [NOT] NULL`
+// (a parenthesised OR or AND). `<>` is boolean only where dawgs rewrites it
+// into such an expression: a plain property against a string literal,
+// `n.p <> 'x'`, becomes `(... <> 'x' or jsonb_typeof(...) <> 'string' and
+// ...)`; `n.p <> n.q` and `n.p <> null` stay a bare `<>`, which leaves the
+// paired property text. `=~` never is: `n.a OR n.p =~ 'x'` leaves n.a text.
 func legacyBooleanTyped(expr cypher.Expression) bool {
 	switch e := unwrapParens(expr).(type) {
 	case *cypher.Conjunction, *cypher.Disjunction, *cypher.Negation, *cypher.KindMatcher:
@@ -3364,10 +3418,31 @@ func legacyBooleanTyped(expr cypher.Expression) bool {
 		if e == nil || len(e.Partials) != 1 || e.Partials[0] == nil {
 			return false
 		}
-		return e.Partials[0].Operator != cypher.OperatorRegexMatch
+		switch right := e.Partials[0].Right; e.Partials[0].Operator {
+		case cypher.OperatorEquals, cypher.OperatorLessThan, cypher.OperatorLessThanOrEqualTo,
+			cypher.OperatorGreaterThan, cypher.OperatorGreaterThanOrEqualTo, cypher.OperatorIn,
+			cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains,
+			cypher.OperatorIs, cypher.OperatorIsNot:
+			return true
+		case cypher.OperatorNotEquals:
+			return (isPlainPropertyLookup(e.Left) && isStringLiteral(right)) ||
+				(isStringLiteral(e.Left) && isPlainPropertyLookup(right))
+		default:
+			return false
+		}
 	default:
 		return false
 	}
+}
+
+// isStringLiteral reports whether expr, as written, is a string literal.
+func isStringLiteral(expr cypher.Expression) bool {
+	lit, ok := expr.(*cypher.Literal)
+	if !ok || lit == nil || lit.Null {
+		return false
+	}
+	_, isString := lit.Value.(string)
+	return isString
 }
 
 // isNullLiteral reports whether expr, parentheses aside, is the null literal.

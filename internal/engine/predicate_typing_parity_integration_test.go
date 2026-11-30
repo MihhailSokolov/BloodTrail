@@ -91,7 +91,7 @@ func TestTryCypherLegacyPropertyCastMatchesOracle(t *testing.T) {
 		{"BpUser", map[string]any{"name": "a", "enabled": true, "hasspn": false, "x": true}},
 		{"BpUser", map[string]any{"name": "b", "enabled": false, "hasspn": true, "x": false}},
 		{"BpUser", map[string]any{"name": "c"}},
-		{"BpGroup", map[string]any{"name": "g", "x": true}},
+		{"BpGroup", map[string]any{"name": "g", "x": true, "y": true}},
 	})
 	v1 := graphtest.TestDialect() == dialect.V1
 	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
@@ -114,5 +114,24 @@ func TestTryCypherLegacyPropertyCastMatchesOracle(t *testing.T) {
 		{`MATCH (n:BpUser) WHERE n.name = 'a' AND (n.enabled AND n.hasspn) RETURN n`, v1},
 		{`MATCH (n:BpUser) WHERE n.enabled OR n.name =~ 'a.*' RETURN n`, false},
 		{`MATCH (n:BpUser) MATCH (m:BpGroup) WHERE n.enabled OR m.x RETURN n`, false},
+
+		// `<>` types its partner only where dawgs rewrites a property
+		// against a string literal.
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.name <> 'zz' RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.hasspn <> n.x RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.hasspn <> n.x OR n.enabled RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.x <> null RETURN n`, false},
+
+		// A WHERE that is an OR outside parentheses leaves dawgs v0.x's OR
+		// depth raised, and a later WHERE's top-level AND stays whole.
+		{`MATCH (n:BpUser) WHERE n.name = 'a' OR n.name = 'b' MATCH (m:BpGroup) WHERE m.x AND m.y RETURN n, m`, v1},
+		{`MATCH (n:BpUser) WHERE NOT n.enabled OR n.name = 'a' MATCH (m:BpGroup) WHERE m.x AND m.y RETURN n, m`, v1},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' OR n.name = 'b' MATCH (m:BpGroup) WHERE m.name = 'g' AND m.x AND m.y RETURN n, m`, v1},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' OR n.name = 'b' MATCH (m:BpGroup) WHERE m.x AND m.name = 'g' RETURN n, m`, true},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' OR n.name = 'b' WITH n MATCH (m:BpGroup) WHERE m.x AND m.y RETURN n, m`, false},
+		{`MATCH (n:BpGroup) WHERE n.name = 'g' OR n.name = 'h' OPTIONAL MATCH (n)-[:BpEdge]->(m:BpUser) WHERE m.enabled AND m.hasspn RETURN n, m`, false},
+		// No leak: an OR in parentheses, or no OR.
+		{`MATCH (n:BpUser) WHERE (n.name = 'a' OR n.name = 'b') MATCH (m:BpGroup) WHERE m.x AND m.y RETURN n, m`, true},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' AND n.enabled MATCH (m:BpGroup) WHERE m.x AND m.y RETURN n, m`, true},
 	})
 }

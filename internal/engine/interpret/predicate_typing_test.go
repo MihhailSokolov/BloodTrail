@@ -179,6 +179,38 @@ func TestLegacyPropertyCastsInsideAndOr(t *testing.T) {
 		{`MATCH (n:User) WHERE n.a OR (n)-[:X]->() RETURN n`, false, true},
 		{`MATCH (n:User) MATCH (m:Group) WHERE n.a OR m.b RETURN n`, false, true},
 		{`MATCH (n:User) OPTIONAL MATCH (n)-[:X]->(m:Group) WHERE m.a OR m.b RETURN n, m`, false, true},
+
+		// `<>`: boolean to dawgs only where it rewrites a property against
+		// a string literal into an OR.
+		{`MATCH (n:User) WHERE n.a OR n.name <> 'x' RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR 'x' <> n.name RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.v <> n.w RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.v <> n.w OR n.a RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR n.x <> null RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR (n.name) <> 'x' RETURN n`, false, false},
+		{`MATCH (n:User) WHERE n.a OR n.v <= 5 RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.v >= 5 RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.v IN [1, 2] RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.name ENDS WITH 'x' RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.x IS NOT NULL RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.name =~ 'x' OR n.v = 1 RETURN n`, true, true},
+
+		// A WHERE whose whole condition is an OR outside parentheses leaves
+		// dawgs v0.x's OR depth raised, and it then keeps every later
+		// top-level AND whole, as a chain.
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.a AND m.b RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE NOT n.a OR n.v = 1 MATCH (m:Group) WHERE m.a AND m.b RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.v = 1 AND m.a AND m.b RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.a AND m.b AND m.c RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.a AND m.v = 1 RETURN n, m`, true, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.a RETURN n, m`, true, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 OPTIONAL MATCH (n)-[:X]->(m:Group) WHERE m.a AND m.b RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 WITH n MATCH (m:Group) WHERE m.a AND m.b RETURN n, m`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR n.w = 2 MATCH (m:Group) WHERE m.a AND m.b MATCH (k:Computer) WHERE k.c AND k.d RETURN n`, false, true},
+		// No leak: the OR in parentheses, or no OR at all.
+		{`MATCH (n:User) WHERE (n.v = 1 OR n.w = 2) MATCH (m:Group) WHERE m.a AND m.b RETURN n, m`, true, true},
+		{`MATCH (n:User) WHERE n.v = 1 AND n.w = 2 MATCH (m:Group) WHERE m.a AND m.b RETURN n, m`, true, true},
+		{`MATCH (n:User) MATCH (m:Group) WHERE m.a AND m.b MATCH (k:Computer) WHERE k.v = 1 OR k.w = 2 RETURN n`, true, true},
 	}
 	for _, tc := range cases {
 		if got := plansUnder(t, snap, dialect.Legacy, tc.query); got != tc.legacy {
