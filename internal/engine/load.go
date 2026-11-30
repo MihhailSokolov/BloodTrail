@@ -462,16 +462,30 @@ func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.
 	return nil
 }
 
+// multiGraphProbeSQL is probeMultiGraph's statement: for each graph, in a
+// LATERAL subquery, at most one of its nodes, and at most two such graphs.
+//
+// The LATERAL LIMIT 1 is what bounds it. Written as a semi-join (WHERE
+// EXISTS (SELECT 1 FROM node ...)), PostgreSQL planned a hash join that read
+// every node of every graph to build its hash table: the whole node table,
+// about 0.1 s per million nodes, on every load. The LATERAL form runs the
+// subquery once per graph row as a nested loop, and each run stops at the
+// first node of that graph. graph is still the first relation the statement
+// names, so it is still the first one it locks (probeMultiGraph).
+const multiGraphProbeSQL = "SELECT g.id FROM graph g CROSS JOIN LATERAL (SELECT 1 FROM node n WHERE n.graph_id = g.id LIMIT 1) AS has_node LIMIT 2"
+
 // probeMultiGraph reports whether the database holds two or more distinct
-// graphs that each have at least one node, for Snapshot.MultiGraph. The
-// LIMIT 2 keeps this O(1) regardless of how many graphs or nodes exist: the
-// query stops as soon as a second qualifying graph is found, so it never
-// scans the full `graph` or `node` tables on a large, single-graph database.
+// graphs that each have at least one node, for Snapshot.MultiGraph. It reads
+// at most one node row per graph, and stops at the second graph with one
+// (multiGraphProbeSQL), so its cost does not grow with the graph.
 //
 // It is also how the load locks `graph` before anything else, so it has to
-// keep reading `graph`; loadSnapshot says why.
+// keep reading `graph`, and name it first: PostgreSQL locks a statement's
+// relations as it analyses them, FROM list first and left to right, so the
+// subquery's node is locked after graph. loadSnapshot says why the order
+// matters.
 func probeMultiGraph(ctx context.Context, tx pgx.Tx) (bool, error) {
-	rows, err := tx.Query(ctx, "SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2")
+	rows, err := tx.Query(ctx, multiGraphProbeSQL)
 	if err != nil {
 		return false, fmt.Errorf("engine: LoadSnapshot: query multi-graph probe: %w", err)
 	}

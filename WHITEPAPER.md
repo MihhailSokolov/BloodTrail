@@ -1454,10 +1454,19 @@ The load (`loadSnapshot` in [`load.go`](internal/engine/load.go)) reads everythi
 `REPEATABLE READ, READ ONLY` transaction, so the kinds, nodes and edges all come from the same
 instant of the database:
 
-1. a probe
-   (`SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2`)
-   that sets `MultiGraph` when more than one graph holds nodes. It comes first because it reads
-   `graph`, which the load must lock before `node` and `edge` (the lock order below);
+1. a probe that sets `MultiGraph` when more than one graph holds nodes:
+
+   ```sql
+   SELECT g.id FROM graph g
+          CROSS JOIN LATERAL (SELECT 1 FROM node n WHERE n.graph_id = g.id LIMIT 1) AS has_node
+    LIMIT 2
+   ```
+
+   It reads at most one node row per graph. Written as `WHERE EXISTS (...)`, PostgreSQL planned a
+   hash join that read every node, about 0.1 s per million on every load. It comes first because it
+   reads `graph`, which the load must lock before `node` and `edge` (the lock order below), and it
+   names `graph` first, so it locks `graph` before the subquery's `node`
+   (`TestMultiGraphProbeLocksGraphBeforeNode`);
 2. `SELECT id, name FROM kind`, the global kind table;
 3. `SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id`; the ascending order
    is what makes dense ids follow database ids;
