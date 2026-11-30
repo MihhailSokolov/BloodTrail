@@ -43,8 +43,10 @@ import (
 const kindResolutionMainPoolConns = 2
 
 // kindResolutionApplyTimeout bounds the Apply under test, so the hazard
-// shows up as a failing assertion rather than a test that never returns (a
-// daemon's context has no deadline at all).
+// shows up as a failing assertion rather than a wait for the engine's own
+// two-minute read-back bound (applyReadBackTimeout). It bounds the
+// read-back through the engine's override (readBackTimeout), since Apply's
+// read-back does not run on its caller's context.
 const kindResolutionApplyTimeout = 3 * time.Second
 
 // kindResolutionSeedKind is asserted -- through the pg driver, before the
@@ -118,6 +120,7 @@ func openKindResolutionEngine(t *testing.T, ctx context.Context, laterKinds ...s
 	}
 
 	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	eng.readBackTimeout = kindResolutionApplyTimeout
 	t.Cleanup(eng.CloseWritePool)
 	t.Cleanup(eng.Stop)
 	resetWatermarkTable(t, ctx, eng)
@@ -205,9 +208,7 @@ func TestReadBackResolvesAnUnknownKindIDOnASaturatedMainPool(t *testing.T) {
 	scope := NewWriteScope()
 	scope.Changes().RecordNodeID(nodeID)
 
-	applyCtx, cancel := context.WithTimeout(ctx, kindResolutionApplyTimeout)
-	defer cancel()
-	eng.Apply(applyCtx, scope)
+	eng.Apply(ctx, scope)
 
 	view, serving := eng.serveState()
 	if !serving {
@@ -250,9 +251,7 @@ func TestReadBackResolvesAnUnknownCriteriaKindOnASaturatedMainPool(t *testing.T)
 		graph.Kinds{graph.StringKind(kindName)},
 	)
 
-	applyCtx, cancel := context.WithTimeout(ctx, kindResolutionApplyTimeout)
-	defer cancel()
-	eng.Apply(applyCtx, scope)
+	eng.Apply(ctx, scope)
 
 	view, serving := eng.serveState()
 	if !serving {

@@ -3141,7 +3141,12 @@ the engine to FALLBACK.
 7. If already in FALLBACK, make sure a recovery load is running, and return.
 8. Return if there is no view yet: the startup load will read the post-write state anyway.
 9. **Read back** the touched keys and the view's candidates ([§12.3](#123-reading-back)); an error
-   enters FALLBACK.
+   enters FALLBACK. The read-back keeps the caller's context values but not its cancellation or
+   deadline, and runs under a bound of two minutes of its own (`applyReadBackTimeout`): the write
+   has committed by now, so its effect is known whatever became of its caller, and a read-back
+   failed by a caller that went away (an aborted analysis sink, a disconnected client, a shutdown)
+   would otherwise cost a full reload. Past two minutes, the reload the fallback starts is the
+   cheaper way to the same state, and every other write is waiting on `applyMu` meanwhile.
 10. **Build the segment** (`buildApplySegment`) from read-back's answers alone. The order matters,
     because the segment builder keeps the last state written for each id:
     1. newly seen kinds, including any kind a delete's criteria name that the view did not know;
@@ -3312,9 +3317,14 @@ back, or a crash at the wrong moment could leave a change in the database with n
 counter. It runs on the write path's own small pool ([§5.2](#52-registration-and-open)), because
 the write usually holds a connection from BloodHound's pool already: drawing a second one from that
 pool made writers wait on each other once it was saturated, failing every write that had a
-deadline (and losing trust in the counter) and hanging those that had none. Each bump returns a
-unique, strictly increasing number that belongs to that write. A write that turns out to have had
-no effect is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
+deadline (and losing trust in the counter) and hanging those that had none. It does not run on the
+write's own context either, but on one that keeps the context's values and drops its cancellation
+and deadline, under a bound of 5 s of its own (`bumpWatermarkTimeout`): a write whose caller has
+gone away, such as an API client that disconnected or an analysis sink that was aborted, cannot
+land, and failing its bump on that context counted as a real failure
+([§13.3](#133-when-a-bump-fails)) for a write that did nothing. Each bump returns a unique,
+strictly increasing number that belongs to that write. A write that turns out to have had no effect
+is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
 
 The engine tracks two things in memory:
 
@@ -3365,9 +3375,9 @@ also reads PostgreSQL's kind table and merges it into the file's ([§14.3](#143-
 
 ### 13.3 When a bump fails
 
-If the increment itself fails (for example, the database briefly refuses the `UPDATE`), the write
-still goes ahead: a failed bump never blocks BloodHound. But that write will reach PostgreSQL
-uncounted, so the engine:
+If the increment itself fails (for example, the database briefly refuses the `UPDATE`, or does not
+answer it within its 5 s bound), the write still goes ahead: a failed bump never blocks BloodHound.
+But that write will reach PostgreSQL uncounted, so the engine:
 
 1. logs `bloodtrail: watermark bump failed`;
 2. **deletes the snapshot file** (`snapshot file invalidated`), since its stamp would otherwise

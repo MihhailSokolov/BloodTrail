@@ -277,6 +277,10 @@ type Engine struct {
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
 
+	// readBackTimeout overrides applyReadBackTimeout (apply.go), the bound
+	// on Apply's read-back, when positive. Only a test sets it.
+	readBackTimeout time.Duration
+
 	// watermarkRebaseMu makes a rebuild's adoption and the ledger rebase
 	// that goes with it one step to a convergence read
 	// (readWatermarkConvergence): held for writing across adoptRebuiltView

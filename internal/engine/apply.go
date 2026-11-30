@@ -42,6 +42,40 @@ const (
 // for that one).
 const triggerFallback = "fallback"
 
+// applyReadBackTimeout bounds Apply's read-back, which runs on a context of
+// the engine's own rather than on the caller's: context.WithoutCancel of
+// it, under this bound.
+//
+// Apply is only ever called once its write's outcome is known -- committed,
+// or for a failed batch, durable as far as it flushed -- so what the
+// read-back has to find out does not depend on the caller still waiting.
+// A caller whose context ends after the write is the ordinary case:
+// BloodHound's analysis cancels a sink's context to abort it after earlier
+// chunks have flushed (FilteredRelationshipSink.Abort), a client disconnects
+// from an API request, and SIGTERM cancels everything mid-ingest. On that
+// context the read-back's first query failed, and a failed read-back is a
+// fallback: a full rebuild, about 50 s at five million nodes with every
+// query declined meanwhile, for a write whose effect could simply have been
+// read. Values of ctx, such as a trace, still reach the read-back.
+//
+// A read-back that fails for a reason of its own still falls back. The bound
+// is what replaces the caller's deadline as the limit on how long the
+// read-back may hold applyMu, which every other write waits on: two
+// minutes, more than twice the longest full load measured (43 to 51 s on
+// five million nodes and 49 million edges), so a read-back still running
+// then is better replaced by the fallback's rebuild, and far beyond what the
+// read-back of any one write needs, a delete's candidates being bounded
+// (candidateStagingBound).
+const applyReadBackTimeout = 2 * time.Minute
+
+// applyReadBackBound is applyReadBackTimeout, or the engine's test override.
+func (e *Engine) applyReadBackBound() time.Duration {
+	if e.readBackTimeout > 0 {
+		return e.readBackTimeout
+	}
+	return applyReadBackTimeout
+}
+
 // fallbackRetryInterval and fallbackRetryMax bound the fallback recovery
 // goroutine's retry cadence (shared with Start's boot-load goroutine,
 // boot.go): the first retry after a failed (or not-adopted) rebuild waits
@@ -109,9 +143,10 @@ const (
 //     grown past cfg.CompactEntries/CompactBytes (maintainAfterPublish).
 //
 // Safe for concurrent use. A caller that has no ctx of its own may pass
-// context.Background(); ctx bounds the read-back queries only. A panic
-// anywhere in the sequence enters fallback instead of reaching the caller
-// (fallBackOnApplyPanic).
+// context.Background(). ctx's values reach the read-back, its cancellation
+// and deadline do not: the read-back runs under a bound of the engine's own
+// (applyReadBackTimeout). A panic anywhere in the sequence enters fallback
+// instead of reaching the caller (fallBackOnApplyPanic).
 //
 // Watermark bookkeeping (watermark.go) is folded into this same sequence,
 // deliberately unconditional on everything below: both of its steps run on
@@ -228,7 +263,10 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		return
 	}
 
-	rb, err := e.readBack(ctx, current, cs)
+	// Not on ctx: see applyReadBackTimeout.
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), e.applyReadBackBound())
+	rb, err := e.readBack(readCtx, current, cs)
+	cancelRead()
 	if err != nil {
 		e.enterFallback(ctx, fmt.Sprintf("read-back failed: %v", err))
 		return
