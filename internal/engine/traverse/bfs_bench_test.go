@@ -88,7 +88,7 @@ func BenchmarkBackwardBFSHub(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if got := bfsFrom(s, 0, false, nil, MaxDepth, sc); got != 2 {
+		if got := bfsFrom(s, 0, false, nil, MaxDepth, sc, nil); got != 2 {
 			b.Fatalf("deepest = %d, want 2", got)
 		}
 	}

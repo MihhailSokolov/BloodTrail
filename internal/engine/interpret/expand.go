@@ -1440,6 +1440,13 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		if rowCap <= 0 {
 			return nil, ErrBudget
 		}
+		// The search's own traversal is work like any other walk's, so it
+		// runs within what the query has left and is charged below. Before,
+		// nothing reached the meter but the rows: PairBudget and SideBudget
+		// decide only whether a strategy is tried, and strategy A at its
+		// default of 4096 pairs walked hundreds of times MaxWork on a large
+		// graph, served, with the meter none the wiser.
+		q.WorkLimit = meter.budget.MaxWork - meter.work
 		q.Limit = int(shortestPathLimit(int64(rowCap)+1, meter, part, step, enforcedConjuncts{
 			fromPredicates: rootsEnforced,
 			toPredicates:   terminalsEnforced,
@@ -1450,11 +1457,16 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		q.MemoryLimit = memLimit
 	}
 
-	dense, err := traverse.AllShortestPaths(env.Snap, q)
+	dense, work, err := traverse.AllShortestPathsCounted(env.Snap, q)
 	if err != nil {
-		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrMemoryLimit) {
+		// ErrWorkLimit wraps ErrTooLarge; it is named for the reader.
+		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrWorkLimit) ||
+			errors.Is(err, traverse.ErrMemoryLimit) {
 			return nil, ErrBudget
 		}
+		return nil, err
+	}
+	if err := meter.spend(work); err != nil {
 		return nil, err
 	}
 	if !unbounded && len(dense) > rowCap {
@@ -1761,28 +1773,30 @@ func shortestPathLimit(rowCapPlusOne int64, meter *workMeter, part *Part, step *
 //
 // The per-run cost estimate is snap.NodeCount()+snap.EdgeCount() work
 // units: a single strategySmallSide BFS run visits at most every node and
-// every directed edge once (bfsFrom's own worst case), the same
-// adjacency-slot-inspection unit meter.spend already charges elsewhere in
-// this package, so remaining MaxWork divided by that estimate is a
-// unit-correct bound on how many such runs the query's own budget can
-// afford.
+// every directed edge once (bfsFrom's own worst case), in the unit traverse
+// counts its work in and meter.spend charges everywhere else in this
+// package, so remaining MaxWork divided by that estimate is how many such
+// runs the query's own budget can afford. strategyPairs' per-pair cost is
+// estimated the same way, which is looser than it looks: pairShortest
+// (bfs.go) runs a bidirectional meet-in-the-middle search (phase 1, worst
+// case comparable to one full BFS) and then, once the distance is known, two
+// more depth-capped BFS runs (phase 2) -- up to about three full-graph BFS
+// runs a pair.
 //
-// strategyPairs' own per-pair cost is reused for PairBudget from the exact
-// same estimate, but that reuse is looser than a literal reading of "one
-// full-graph BFS" would suggest -- pairShortest (bfs.go) runs a bounded
-// bidirectional meet-in-the-middle search (phase 1, worst case comparable
-// to one full BFS) and then, once the distance is known, TWO more full,
-// depth-capped bfsFrom calls to populate both distance buffers for
-// enumeration (phase 2) -- roughly 2-4x one full-graph BFS worst case
-// overall, not the <=1x this comment previously (incorrectly) claimed. The
-// arithmetic below is unchanged by this correction: PairBudget is still
-// only ever widened past traverse's own package default, never narrowed,
-// so nothing here regresses today's behavior -- but "safely bounds" is too
-// strong a claim for what is actually a same-order-of-magnitude estimate,
-// not a tight one; a query whose real per-pair cost sits at the upper end
-// of that 2-4x range can still spend a small multiple of the override this
-// function computes before meter.spend's own accounting (the actual
-// enforcement mechanism) catches up.
+// Neither override bounds anything; they only decide which strategy is
+// tried. What bounds the search is traverse.Query.WorkLimit, which
+// expandShortestPathComponent sets to the same remaining MaxWork: traverse
+// counts every node it expands and every adjacency slot it inspects, stops
+// at its next check once past the limit (ErrWorkLimit, so ErrBudget here),
+// and reports what it did, which the meter is then charged. Before that
+// limit existed, nothing the search did reached the meter, and the floors
+// below let strategy A search its default of 4096 pairs over any graph --
+// hundreds of times MaxWork on a large one, served. That is also why the
+// floors stay: narrowing PairBudget to the whole-graph runs MaxWork affords
+// (about 80 on a graph of a million nodes) would decline every multi-pair
+// query whose searches are local and cheap, which the work limit serves, in
+// exchange only for declining an expensive one before its work rather than
+// at the limit.
 func strategyBudgetOverrides(meter *workMeter, snap *snapshot.View) (sideBudget, pairBudget int) {
 	if meter.budget.MaxWork <= 0 {
 		return 0, 0

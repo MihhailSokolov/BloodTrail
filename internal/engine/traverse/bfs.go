@@ -18,7 +18,12 @@ import "github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 // sized to some ceiling: a ceiling sized off the base snapshot alone cannot
 // represent a kind a delta segment introduces after the base was built (see
 // AllShortestPaths' own doc for the bug this used to cause).
-func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int, sc *scratch) int {
+//
+// Each level is charged to work once it is expanded: one unit per node
+// expanded and one per adjacency slot inspected. A charge past the limit
+// stops the search there, so sc then holds a partial BFS, and the caller
+// must check work.err() before reading it.
+func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int, sc *scratch, work *searchWork) int {
 	sc.reset()
 	sc.set(seed, 0)
 
@@ -30,6 +35,7 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 
 	for d := 0; d < maxDepth && len(frontier) > 0; d++ {
 		var next []snapshot.NodeID
+		spent := int64(len(frontier))
 		for _, u := range frontier {
 			visit := func(w snapshot.NodeID, k snapshot.KindID) {
 				if kinds != nil && !kinds.Has(k) {
@@ -42,17 +48,21 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 				next = append(next, w)
 			}
 			if ns, ks, ok := cleanAdjacency(s, u, forward); ok {
+				spent += int64(len(ns))
 				for i, w := range ns {
 					visit(w, ks[i])
 				}
 			} else {
-				walkAdjacency(s, u, forward, visit)
+				spent += int64(walkAdjacency(s, u, forward, visit))
 			}
 		}
 		if len(next) > 0 {
 			deepest = d + 1
 		}
 		frontier = next
+		if work.charge(spent) != nil {
+			break
+		}
 	}
 
 	return deepest
@@ -90,12 +100,20 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 // kind that reached it, its depth -- rather than a copy of the partial path
 // it ends: walk/walkKinds hold that path, truncated back to the popped
 // frame's depth (see frame).
-func enumerate(s *snapshot.View, from snapshot.NodeID, distBuf *scratch, kinds *snapshot.KindMask, cap int, budget *memBudget, sink *pathSink, forward bool) error {
+//
+// Each popped frame is charged to work, one unit plus one per adjacency slot
+// inspected from it, in workTally's batches; past the limit the walk stops
+// with ErrWorkLimit.
+func enumerate(s *snapshot.View, from snapshot.NodeID, distBuf *scratch, kinds *snapshot.KindMask, cap int, budget *memBudget, sink *pathSink, forward bool, work *searchWork) error {
 	stack := append(sink.stack[:0], frame{node: from})
 	walk, walkKinds := sink.walk[:0], sink.walkKinds[:0]
+	tally := workTally{w: work}
 	var err error
 
 	for len(stack) > 0 {
+		if err = tally.add(1); err != nil {
+			break
+		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
@@ -138,13 +156,21 @@ func enumerate(s *snapshot.View, from snapshot.NodeID, distBuf *scratch, kinds *
 			}
 			stack = append(stack, frame{node: w, kind: k, depth: uint16(d + 1)})
 		}
+		var slots int
 		if ns, ks, ok := cleanAdjacency(s, u, forward); ok {
+			slots = len(ns)
 			for i, w := range ns {
 				visit(w, ks[i])
 			}
 		} else {
-			walkAdjacency(s, u, forward, visit)
+			slots = walkAdjacency(s, u, forward, visit)
 		}
+		if err = tally.add(int64(slots)); err != nil {
+			break
+		}
+	}
+	if ferr := tally.flush(); err == nil {
+		err = ferr
 	}
 
 	sink.stack, sink.walk, sink.walkKinds = stack, walk, walkKinds
@@ -198,7 +224,12 @@ func reverseKinds(ks []snapshot.KindID) {
 // distance data on both sides, "lies on a shortest path" reduces to a
 // local two-buffer check at each hop, rather than having to reconstruct
 // which of phase 1's partially-explored nodes actually mattered.
-func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth int, scF, scT, scTmp *scratch) (D int, cut bool) {
+//
+// Both phases are charged to work, per level, as bfsFrom charges: one unit
+// per node expanded and one per adjacency slot inspected. A charge past the
+// limit ends the search with D = -1, and the caller must check work.err()
+// before trusting that or the buffers.
+func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth int, scF, scT, scTmp *scratch, work *searchWork) (D int, cut bool) {
 	if r == t {
 		return -1, false
 	}
@@ -226,7 +257,9 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 			break
 		}
 
+		spent := int64(0)
 		if len(frontF) <= len(frontB) {
+			spent += int64(len(frontF))
 			var next []snapshot.NodeID
 			visit := func(w snapshot.NodeID, k snapshot.KindID) {
 				if kinds != nil && !kinds.Has(k) {
@@ -246,16 +279,18 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 			}
 			for _, u := range frontF {
 				if ns, ks, ok := cleanAdjacency(s, u, true); ok {
+					spent += int64(len(ns))
 					for i, w := range ns {
 						visit(w, ks[i])
 					}
 				} else {
-					walkAdjacency(s, u, true, visit)
+					spent += int64(walkAdjacency(s, u, true, visit))
 				}
 			}
 			levelsF++
 			frontF = next
 		} else {
+			spent += int64(len(frontB))
 			var next []snapshot.NodeID
 			visit := func(w snapshot.NodeID, k snapshot.KindID) {
 				if kinds != nil && !kinds.Has(k) {
@@ -275,15 +310,19 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 			}
 			for _, u := range frontB {
 				if ns, ks, ok := cleanAdjacency(s, u, false); ok {
+					spent += int64(len(ns))
 					for i, w := range ns {
 						visit(w, ks[i])
 					}
 				} else {
-					walkAdjacency(s, u, false, visit)
+					spent += int64(walkAdjacency(s, u, false, visit))
 				}
 			}
 			levelsB++
 			frontB = next
+		}
+		if work.charge(spent) != nil {
+			return -1, false
 		}
 	}
 
@@ -294,8 +333,14 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 		return -1, bound > maxDepth && len(frontF) > 0 && len(frontB) > 0
 	}
 
-	bfsFrom(s, r, true, kinds, D, scF)
-	bfsFrom(s, t, false, kinds, D, scT)
+	bfsFrom(s, r, true, kinds, D, scF, work)
+	if work.err() != nil {
+		return -1, false
+	}
+	bfsFrom(s, t, false, kinds, D, scT, work)
+	if work.err() != nil {
+		return -1, false
+	}
 
 	return D, false
 }
@@ -308,9 +353,13 @@ func pairShortest(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMa
 // populate scF/scT, then hands off to pairEnumerate; if no path exists
 // within maxDepth, the sink is left unchanged and no error is produced
 // (absence of a path is not a failure); a search pairShortest cut short at
-// MaxRepresentableDepth is ErrTooLarge.
-func pairPaths(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth, cap int, budget *memBudget, scF, scT, scTmp *scratch, sink *pathSink) error {
-	D, cut := pairShortest(s, r, t, kinds, maxDepth, scF, scT, scTmp)
+// MaxRepresentableDepth is ErrTooLarge, and one the work limit stopped is
+// ErrWorkLimit.
+func pairPaths(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask, maxDepth, cap int, budget *memBudget, scF, scT, scTmp *scratch, sink *pathSink, work *searchWork) error {
+	D, cut := pairShortest(s, r, t, kinds, maxDepth, scF, scT, scTmp, work)
+	if err := work.err(); err != nil {
+		return err
+	}
 	if cut {
 		return ErrTooLarge
 	}
@@ -318,7 +367,7 @@ func pairPaths(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask,
 		return nil
 	}
 
-	return pairEnumerate(s, r, t, D, kinds, cap, budget, scF, scT, sink)
+	return pairEnumerate(s, r, t, D, kinds, cap, budget, scF, scT, sink, work)
 }
 
 // pairEnumerate collects every shortest r->t path of length D, using the
@@ -337,12 +386,18 @@ func pairPaths(s *snapshot.View, r, t snapshot.NodeID, kinds *snapshot.KindMask,
 // sits on some shortest r->t path, so this DFS enumerates each such path
 // exactly once (per distinct edge-kind choice, as with enumerate) and
 // completes as soon as it reaches w == t rather than continuing past it.
-func pairEnumerate(s *snapshot.View, r, t snapshot.NodeID, D int, kinds *snapshot.KindMask, cap int, budget *memBudget, scF, scT *scratch, sink *pathSink) error {
+//
+// Its work is charged as enumerate's is.
+func pairEnumerate(s *snapshot.View, r, t snapshot.NodeID, D int, kinds *snapshot.KindMask, cap int, budget *memBudget, scF, scT *scratch, sink *pathSink, work *searchWork) error {
 	stack := append(sink.stack[:0], frame{node: r})
 	walk, walkKinds := sink.walk[:0], sink.walkKinds[:0]
+	tally := workTally{w: work}
 	var err error
 
 	for len(stack) > 0 {
+		if err = tally.add(1); err != nil {
+			break
+		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
@@ -386,13 +441,21 @@ func pairEnumerate(s *snapshot.View, r, t snapshot.NodeID, D int, kinds *snapsho
 
 			stack = append(stack, frame{node: w, kind: k, depth: uint16(d + 1)})
 		}
+		var slots int
 		if ns, ks, ok := cleanAdjacency(s, u, true); ok {
+			slots = len(ns)
 			for i, w := range ns {
 				visit(w, ks[i])
 			}
 		} else {
-			walkAdjacency(s, u, true, visit)
+			slots = walkAdjacency(s, u, true, visit)
 		}
+		if err = tally.add(int64(slots)); err != nil {
+			break
+		}
+	}
+	if ferr := tally.flush(); err == nil {
+		err = ferr
 	}
 
 	sink.stack, sink.walk, sink.walkKinds = stack, walk, walkKinds
@@ -427,16 +490,23 @@ func cleanAdjacency(s *snapshot.View, u snapshot.NodeID, forward bool) ([]snapsh
 }
 
 // walkAdjacency is cleanAdjacency's fallback for a node the delta touches.
-func walkAdjacency(s *snapshot.View, u snapshot.NodeID, forward bool, visit func(snapshot.NodeID, snapshot.KindID)) {
+// It returns how many adjacency slots it visited, the count cleanAdjacency's
+// callers read off the slice length, so the work charged for a node is the
+// same whichever source served it.
+func walkAdjacency(s *snapshot.View, u snapshot.NodeID, forward bool, visit func(snapshot.NodeID, snapshot.KindID)) int {
+	n := 0
 	if forward {
 		s.OutEdges(u, func(w snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+			n++
 			visit(w, k)
 			return true
 		})
-		return
+		return n
 	}
 	s.InEdges(u, func(w snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+		n++
 		visit(w, k)
 		return true
 	})
+	return n
 }

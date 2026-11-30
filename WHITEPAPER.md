@@ -1740,7 +1740,9 @@ three strategies:
 
 BloodHound's pathfinding asks about one start and one end, so it always uses strategy A. The Cypher
 interpreter may raise both budgets for a single query when its own remaining work budget
-([§11.9](#119-budgets)) comfortably covers the extra searches; this matters on small graphs.
+([§11.9](#119-budgets)) comfortably covers the extra searches; this matters on small graphs. The
+two budgets only choose a strategy; what bounds the strategy that runs is the work limit
+([§9.4](#94-limits-and-engineering-details)).
 
 **Strategy A, phase 1: find the distance.** A forward search from the start and a backward search
 from the end alternate; each step expands whichever frontier is currently smaller, by one whole
@@ -1885,6 +1887,18 @@ reported as a path to itself, matching BloodHound's own filter.
   `InSlices`, [§6.5](#65-the-view-a-base-plus-deltas)) rather than through a callback. A comment in
   the code records that routing the loop through a helper that took a callback made the common path
   40% slower (37 ms → 52 ms on the same pre-built query).
+- **Work limit.** `Query.WorkLimit` bounds the work a search does, in the unit of the Cypher
+  interpreter's work budget ([§11.9](#119-budgets)): one per node expanded plus one per adjacency
+  slot inspected there, one per node an enumeration pops, one per pair strategy A considers and one
+  per distance lookup a merge makes. A search past it stops at its next check (the end of a BFS
+  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails
+  (`ErrWorkLimit`); `AllShortestPathsCounted` reports the work done either way. The interpreter
+  passes the work its query has left and charges what the search reports. Builder pathfinding
+  passes no limit, as it has no work budget. The pair and side budgets do not bound work, only
+  which strategy runs: a pair costs up to three whole-graph searches (the bidirectional search,
+  then a search from each end capped at the distance). Before the limit, nothing a search did
+  reached the interpreter's budget, and strategy A at its default of 4,096 pairs could walk
+  hundreds of times that budget on a large graph and still answer.
 - **Cancellation inside the search.** `Query.Ctx` carries the request's context into the search:
   `AllShortestPaths` refuses to start once it is done, and a search already running stops at its
   next check — once per (root, terminal) pair in strategy A, once per small-side BFS run in strategy
@@ -1892,10 +1906,11 @@ reported as a path to itself, matching BloodHound's own filter.
   check per node or per edge: that is the steady-state overlay read path, so the granularity bounds
   a cancelled search at one full BFS instead.
 
-**Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`, `Query`, `Mode`
-(`ModeOne`, `ModeAllPerPair`, `ModeAll`), `shortestLevel`, `Endpoint`, `MaxDepth`,
-`MaxRepresentableDepth`, `PairBudget`, `SideBudget`, `strategyPairs`, `strategySmallSide`,
-`cancelCheck`, `memBudget`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
+**Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`,
+`AllShortestPathsCounted`, `Query`, `Mode` (`ModeOne`, `ModeAllPerPair`, `ModeAll`),
+`shortestLevel`, `Endpoint`, `MaxDepth`, `MaxRepresentableDepth`, `PairBudget`, `SideBudget`,
+`strategyPairs`, `strategySmallSide`, `cancelCheck`, `memBudget`, `searchWork`, `workTally`,
+`ErrWorkLimit`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
 [`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `pairShortest`, `pairEnumerate`,
 `enumerate`, `frame`. [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
 [`engine.go`](internal/engine/engine.go):
@@ -2670,8 +2685,10 @@ broad rule stands. Declining is always safe.
 
 The search's row and memory limits are derived from the remaining work budget, capped by the
 live-row budget ([§11.9](#119-budgets)); finding more paths than affordable declines the query
-rather than truncating it. When the search itself enforces every remaining condition, the query's
-own `LIMIT` is also passed into it (below).
+rather than truncating it. The remaining work budget is also the search's work limit, and the work
+the search reports is charged to the query ([§9.4](#94-limits-and-engineering-details)), so a
+search that walks more of the graph than the query can afford declines (`budget`). When the search
+itself enforces every remaining condition, the query's own `LIMIT` is also passed into it (below).
 
 The live-row cap is what keeps those two limits honest. The set of paths the search returns is
 converted row by row, and that conversion refuses any set larger than `maxCypherLiveRows`, so a
@@ -2764,7 +2781,7 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 | Budget | Value | What it bounds |
 |---|---|---|
 | Result rows (`maxCypherRows`) | 100,000 | Rows in the final answer |
-| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced; checked every 1,024 units, a check that also stops a request whose context was cancelled |
+| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced, inside the shortest-path search too ([§9.4](#94-limits-and-engineering-details)); checked every 1,024 units, a check that also stops a request whose context was cancelled |
 | Live rows (`maxCypherLiveRows`) | 2,000,000 | The largest intermediate row set held at once; this is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
 
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well

@@ -795,8 +795,26 @@ func TestExpandShortestPathKindsOnlySideNotMaterialized(t *testing.T) {
 		t.Fatalf("path set mismatch\ngot:  %v\nwant: %v", got, want)
 	}
 
-	if meter.work >= materializedCost/2 {
-		t.Fatalf("meter.work = %d, want far below the %d-unit cost of materializing the wide Base side (kinds-only side was materialized despite the fix)", meter.work, materializedCost)
+	// The search's own traversal is charged too, and it visits each of the
+	// 200 roots once whatever form the side takes, so it is measured the same
+	// way -- the search alone, handed the side as the bitmap -- and set
+	// aside.
+	target, _ := snap.Dense(300)
+	_, searchWork, err := traverse.AllShortestPathsCounted(snap, traverse.Query{
+		Roots:       traverse.Endpoint{Bits: snap.NodesOfKind(kindBase)},
+		Terminals:   traverse.Endpoint{IDs: []snapshot.NodeID{target}},
+		Kinds:       kindMaskFor(&Env{Dialect: dialect.Legacy, Snap: snap}, []snapshot.KindID{kindE}),
+		Mode:        traverse.ModeOne,
+		ExcludeSelf: true,
+		MaxDepth:    traverse.MaxDepth,
+	})
+	if err != nil {
+		t.Fatalf("calibration search: %v", err)
+	}
+
+	if rest := meter.work - searchWork; rest >= materializedCost/2 {
+		t.Fatalf("meter.work = %d, %d of it beyond the search's own %d: want far below the %d-unit cost of materializing the wide Base side (kinds-only side was materialized despite the fix)",
+			meter.work, rest, searchWork, materializedCost)
 	}
 }
 
@@ -805,12 +823,15 @@ func TestExpandShortestPathKindsOnlySideNotMaterialized(t *testing.T) {
 // one target joined by many (fanOut) distinct co-equal shortest paths -- but
 // runs it through the full runQuery pipeline with a `LIMIT 3` appended, no
 // ORDER BY/DISTINCT and no residual WHERE beyond the endpoint inequality.
-// Under the same tiny MaxWork the un-limited query legitimately declines
-// ErrBudget with (more true paths exist than the remaining work budget could
-// ever admit -- confirmed directly below as a baseline), reaching traverse's
-// own Query.Limit with the user's LIMIT instead of the full rowCap+1 lets
-// enumeration stop the moment 3 dense paths exist, comfortably inside
-// budget, so the query must SERVE exactly 3 rows rather than decline.
+// Reaching traverse's own Query.Limit with the user's LIMIT instead of the
+// full rowCap+1 lets enumeration stop the moment 3 dense paths exist, so the
+// limited query costs less than the unlimited one. At a MaxWork of exactly
+// what the limited query costs, the unlimited query legitimately declines
+// ErrBudget (it enumerates every path, and the search's traversal is charged
+// with it), while the limited one must SERVE exactly 3 rows. Both costs are
+// measured rather than hard-coded: the search's own traversal (two
+// bidirectional levels and two BFS runs over the fan-out) dominates either
+// figure, and its exact count belongs to traverse.
 func TestExpandShortestPathLimitPushdownServesWithinBudget(t *testing.T) {
 	const (
 		kindRoot   snapshot.KindID = 1
@@ -836,21 +857,38 @@ func TestExpandShortestPathLimitPushdownServesWithinBudget(t *testing.T) {
 	}
 	snap := buildExecSnapshot(t, kinds, nodes, edges)
 
-	budget := Budgets{MaxRows: 1_000_000, MaxWork: 10}
+	const (
+		unlimited = `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`
+		limited   = unlimited + ` LIMIT 3`
+	)
+	limitedCost, unlimitedCost := queryWork(t, snap, limited), queryWork(t, snap, unlimited)
+	if limitedCost >= unlimitedCost {
+		t.Fatalf("LIMIT 3 cost %d work units, the unlimited query %d: the LIMIT bought nothing", limitedCost, unlimitedCost)
+	}
+	budget := Budgets{MaxRows: 1_000_000, MaxWork: limitedCost}
 
-	// Baseline: the identical query with no LIMIT still declines ErrBudget
-	// under this tiny MaxWork -- proof the budget really is the binding
-	// constraint this test's own LIMIT must overcome, not something already
-	// fixed elsewhere (or too generous a budget to exercise anything).
-	baseErr := execExpectErr(t, snap, `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`, budget)
+	// Baseline: the identical query with no LIMIT declines ErrBudget under
+	// this MaxWork -- proof the budget really is the binding constraint this
+	// test's own LIMIT must overcome.
+	baseErr := execExpectErr(t, snap, unlimited, budget)
 	if !errors.Is(baseErr, ErrBudget) {
 		t.Fatalf("no-LIMIT baseline: error = %v, want ErrBudget", baseErr)
 	}
 
-	rs := mustExec(t, snap, `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p LIMIT 3`, budget)
+	rs := mustExec(t, snap, limited, budget)
 	if len(rs.Rows) != 3 {
 		t.Fatalf("got %d rows, want 3", len(rs.Rows))
 	}
+}
+
+// queryWork is what query costs the work meter when nothing stops it.
+func queryWork(t *testing.T, snap *snapshot.View, query string) int64 {
+	t.Helper()
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: 1 << 28}}
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return meter.work
 }
 
 // TestExpandShortestPathLimitPushdownStillDeclinesOnResidualWhere: the same
@@ -862,7 +900,9 @@ func TestExpandShortestPathLimitPushdownServesWithinBudget(t *testing.T) {
 // prefix here could silently drop paths Part.Where's own post-executor pass
 // would have kept while enumeration never even reached them -- so this must
 // still decline ErrBudget exactly like the no-LIMIT case, not silently
-// under-serve fewer than 3 correct rows.
+// under-serve fewer than 3 correct rows. The budget is what the same query
+// costs WITHOUT the residual conjunct, where the pushdown does apply, plus
+// half the fan-out to spare: a pushdown left on would fit it.
 func TestExpandShortestPathLimitPushdownStillDeclinesOnResidualWhere(t *testing.T) {
 	const (
 		kindRoot   snapshot.KindID = 1
@@ -888,20 +928,23 @@ func TestExpandShortestPathLimitPushdownStillDeclinesOnResidualWhere(t *testing.
 	}
 	snap := buildExecSnapshot(t, kinds, nodes, edges)
 
+	pushed := queryWork(t, snap, `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p LIMIT 3`)
 	err := execExpectErr(t, snap,
 		`MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s.group = t.group AND s<>t RETURN p LIMIT 3`,
-		Budgets{MaxRows: 1_000_000, MaxWork: 10})
+		Budgets{MaxRows: 1_000_000, MaxWork: pushed + fanOut/2})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("error = %v, want ErrBudget (residual WHERE must block the LIMIT pushdown)", err)
 	}
 }
 
 // TestExpandShortestPathLimitPushdownStillDeclinesWhenLimitExceedsBudget:
-// same fixture again, but with a LIMIT larger than the tiny MaxWork budget
-// could ever admit -- min(target, rowCap+1) must still floor at rowCap+1, so
-// this declines ErrBudget exactly as the un-limited query does: the BUDGET,
-// not the user's LIMIT, is the binding constraint here, and the pushdown
-// must never treat a large LIMIT as license to widen the budget's own cap.
+// same fixture again, but with a LIMIT larger than the MaxWork budget could
+// ever admit -- min(target, rowCap+1) must still floor at rowCap+1, so this
+// declines ErrBudget exactly as the un-limited query does: the BUDGET, not
+// the user's LIMIT, is the binding constraint here, and the pushdown must
+// never treat a large LIMIT as license to widen the budget's own cap. The
+// budget affords a LIMIT 3 of the same query, so it is the size of the LIMIT
+// that declines, not the search's traversal alone.
 func TestExpandShortestPathLimitPushdownStillDeclinesWhenLimitExceedsBudget(t *testing.T) {
 	const (
 		kindRoot   snapshot.KindID = 1
@@ -927,9 +970,10 @@ func TestExpandShortestPathLimitPushdownStillDeclinesWhenLimitExceedsBudget(t *t
 	}
 	snap := buildExecSnapshot(t, kinds, nodes, edges)
 
+	small := queryWork(t, snap, `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p LIMIT 3`)
 	err := execExpectErr(t, snap,
 		`MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p LIMIT 1000`,
-		Budgets{MaxRows: 1_000_000, MaxWork: 10})
+		Budgets{MaxRows: 1_000_000, MaxWork: small})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("error = %v, want ErrBudget (a LIMIT the budget cannot afford must still decline)", err)
 	}
@@ -1637,6 +1681,96 @@ func TestStrategyBudgetOverrides(t *testing.T) {
 				t.Errorf("pairBudget = %d, want %d", pairBudget, c.wantPairBudget)
 			}
 		})
+	}
+}
+
+// buildUnreachablePairsSnapshot: 64 Root nodes all point at hubR, which
+// points at a_1..a_k, each of which points at one sink; 64 Term nodes are all
+// fed by hubT, which b_1..b_k point at, all fed by one source. No Root reaches
+// any Term, so every one of the 64 x 64 = 4096 pairs strategy A searches
+// explores both closures -- about 3k adjacency slots a pair -- before it can
+// conclude there is no path. It returns the snapshot and its node plus edge
+// count.
+func buildUnreachablePairsSnapshot(t *testing.T, k int) (*snapshot.View, int) {
+	t.Helper()
+	const (
+		kRoot snapshot.KindID = 1
+		kTerm snapshot.KindID = 2
+		kMid  snapshot.KindID = 3
+		kE    snapshot.KindID = 10
+	)
+	kinds := map[snapshot.KindID]string{kRoot: "Root", kTerm: "Term", kMid: "Mid", kE: "E"}
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	id := uint64(1)
+	eid := uint64(1_000_000_000)
+	node := func(kind snapshot.KindID) uint64 {
+		id++
+		nodes = append(nodes, execNodeSpec{id, []snapshot.KindID{kind}, map[string]any{"name": fmt.Sprintf("n%d", id)}})
+		return id
+	}
+	edge := func(a, b uint64) {
+		eid++
+		edges = append(edges, execEdgeSpec{eid, a, b, kE})
+	}
+	hubR, hubT, sink, src := node(kMid), node(kMid), node(kMid), node(kMid)
+	for i := 0; i < 64; i++ {
+		edge(node(kRoot), hubR)
+	}
+	for i := 0; i < 64; i++ {
+		edge(hubT, node(kTerm))
+	}
+	for i := 0; i < k; i++ {
+		a := node(kMid)
+		edge(hubR, a)
+		edge(a, sink)
+		b := node(kMid)
+		edge(b, hubT)
+		edge(src, b)
+	}
+	return buildExecSnapshot(t, kinds, nodes, edges), len(nodes) + len(edges)
+}
+
+// TestExpandShortestPathChargesTraversalWork pins that the shortest-path
+// search's own traversal is charged to the work budget, so MaxWork bounds it.
+//
+// A budget affording ten whole-graph searches was not a bound before: the
+// 4096-pair search below walks about two thousand whole graphs' worth of
+// adjacency, and was served with nothing charged for it but the anchor
+// scans, because traverse's per-pair searches never reached the meter and
+// the override only ever widens PairBudget past its package default of 4096.
+// It must decline. One pair of the same graph still serves, and is charged
+// for the slots its search inspected.
+func TestExpandShortestPathChargesTraversalWork(t *testing.T) {
+	const k = 20_000
+	snap, size := buildUnreachablePairsSnapshot(t, k)
+	budget := Budgets{MaxRows: 100_000, MaxWork: int64(10 * size), MaxLiveRows: 2_000_000}
+
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		q := planUnder(t, snap, d, `MATCH p = shortestPath((r:Root)-[:E*1..]->(t:Term)) RETURN p`)
+		meter := &workMeter{budget: budget}
+		rs, err := runQuery(&Env{Dialect: d, Snap: snap}, q, meter)
+		if !errors.Is(err, ErrBudget) {
+			rows := -1
+			if rs != nil {
+				rows = len(rs.Rows)
+			}
+			t.Errorf("%s: 4096 unreachable pairs under MaxWork=%d: got %d rows, err %v, meter.work=%d; want ErrBudget",
+				d, budget.MaxWork, rows, err, meter.work)
+		}
+
+		one := planUnder(t, snap, d, fmt.Sprintf(
+			`MATCH p = shortestPath((r:Root)-[:E*1..]->(t:Term)) WHERE r.name = 'n%d' AND t.name = 'n%d' RETURN p`, 6, 6+64))
+		meter = &workMeter{budget: budget}
+		if _, err := runQuery(&Env{Dialect: d, Snap: snap}, one, meter); err != nil {
+			t.Fatalf("%s: single pair: %v", d, err)
+		}
+		// hubR's k out-slots, the k a_i's one each, and hubT's k in-slots are
+		// all inspected before the search can conclude there is no path.
+		if meter.work < 3*k {
+			t.Errorf("%s: single pair charged %d work units, want at least the %d adjacency slots its search inspects",
+				d, meter.work, 3*k)
+		}
 	}
 }
 
