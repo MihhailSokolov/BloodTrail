@@ -46,8 +46,9 @@ curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download
 - [Quick start](#quick-start)
 - [Why](#why)
 - [How it works](#how-it-works)
-- [Installing](#installing) -- [operating notes](#operating-notes),
-  [memory target](#set-a-memory-target), [fast restarts](#fast-restarts-the-snapshot-directory)
+- [Installing](#installing) -- [upgrading](#upgrading-bloodtrail),
+  [operating notes](#operating-notes), [memory target](#set-a-memory-target),
+  [fast restarts](#fast-restarts-the-snapshot-directory)
 - [Configuration](#configuration)
 - [Log markers](#log-markers)
 - [What is accelerated, and what is not](#what-is-accelerated-and-what-is-not) --
@@ -165,6 +166,55 @@ A stalled connection then ends with a message saying what to try, not a hang.
   a warning, not a pass, and not a failure (exit status 0). Delete the `TESTLAB.LOCAL`
   domain first to get a result.
 
+### Upgrading BloodTrail
+
+`install` refuses to run over an existing installation, and the override file pins the
+installed release's image, so moving to a newer BloodTrail release -- or to a BloodHound
+release the installed one publishes no image for, such as v9.10.x under v0.2.x -- is a
+rollback followed by an install. Roll back with `--keep-postgres`, so that BloodHound
+comes back on the PostgreSQL graph BloodTrail has kept, with everything ingested while
+it ran:
+
+1. Roll back, keeping the PostgreSQL graph:
+
+   ```sh
+   curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download/install.sh | sh -s -- rollback --keep-postgres
+   ```
+
+   This restores the original image and compose files like a plain rollback, but writes
+   the `database_switch` row as `pg`, so the original image starts on the PostgreSQL
+   graph instead of the graph the deployment had before the install. `--keep-postgres`
+   needs a CLI newer than v0.2.2, which the one-liner is: it runs the latest release.
+2. To upgrade BloodHound as well, do it the usual way now: set `BLOODHOUND_TAG` in
+   `.env` (or the image in your compose file) to the new release, run
+   `docker compose pull` and `docker compose up -d`, and wait for BloodHound to answer.
+   It stays on PostgreSQL. Ingestion can go on meanwhile; it lands in PostgreSQL.
+3. Install the new release:
+
+   ```sh
+   curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download/install.sh | sh -s -- install
+   ```
+
+   It finds the deployment on PostgreSQL and needs no migration.
+
+- **After the upgrade, rollback returns to PostgreSQL.** The new install started from
+  PostgreSQL, so its own plain rollback brings the original image back on the
+  PostgreSQL graph, not on the Neo4j graph from before the first install, which stays
+  as it was then.
+- **`--keep-postgres` refuses, before changing anything,** when the PostgreSQL graph
+  may not be one BloodTrail kept: an install that never switched the deployment to
+  BloodTrail (one that stopped during or after its migration) may have left part of a
+  migration there. Roll back without it then.
+- **If you already rolled back the plain way**, the deployment is back on its Neo4j
+  graph from before the install, and the reinstall refuses the PostgreSQL graph. It
+  recognises a graph BloodTrail kept by BloodTrail's watermark table and says so: run
+  `rollback --keep-postgres` then, which undoes the refused install (it has changed
+  nothing but take a backup) and brings BloodHound back on the PostgreSQL graph, and
+  install again. Anything ingested since the plain rollback went into Neo4j and stays
+  there. `--replace-postgres-graph` would discard the PostgreSQL graph instead.
+- A deployment that was on PostgreSQL before its first install comes back on it with a
+  plain rollback too, so either kind of rollback works for it.
+
 ### Operating notes
 
 - **Pause ingestion for the install window** on a deployment migrating from Neo4j.
@@ -267,7 +317,9 @@ A stalled connection then ends with a message saying what to try, not a hang.
   deployment that was running Neo4j, that is the Neo4j graph as it was: anything
   ingested while BloodTrail was active went into PostgreSQL and stays there, invisible
   to the restored deployment. Re-ingest it, or reinstall with
-  `--replace-postgres-graph` to migrate the current Neo4j graph again.
+  `--replace-postgres-graph` to migrate the current Neo4j graph again. To stay on the
+  PostgreSQL graph instead, roll back with `--keep-postgres`
+  ([Upgrading BloodTrail](#upgrading-bloodtrail)).
 - **Rollback restarts the `bloodhound` service when `docker compose up -d` leaves its
   container running.** BloodHound reads the driver setting only when it starts, and its
   migrator's last step switches the running server to PostgreSQL in memory as well as
@@ -278,7 +330,10 @@ A stalled connection then ends with a message saying what to try, not a hang.
 - A second install after a rollback is refused while the earlier migration's graph is
   still in PostgreSQL, because BloodHound's migrator would layer the new graph on top of
   the old one instead of replacing it. `--replace-postgres-graph` clears it first; the
-  backup taken at the start of that install holds the state it replaced.
+  backup taken at the start of that install holds the state it replaced. When
+  BloodTrail's watermark table shows that BloodTrail ran against that graph, the refusal
+  says it is very likely the graph BloodTrail kept and points to `--keep-postgres`
+  ([Upgrading BloodTrail](#upgrading-bloodtrail)).
 - `status` prints both the image the compose files name and the image the container is
   actually running, which differ while an install or rollback is half done.
 - **Expect ingest to take longer.** Keeping the replica current adds roughly a quarter

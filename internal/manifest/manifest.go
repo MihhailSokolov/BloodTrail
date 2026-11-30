@@ -49,6 +49,29 @@ type Manifest struct {
 	// BackupDir -- whether it had an entry -- and by what the line lists
 	// (restoreLegacyComposeFileEntry in internal/installer).
 	EnvComposeFileWritten []string `json:"env_compose_file_written,omitempty"`
+	// PostgresGraphChanged records whether the install has changed the
+	// PostgreSQL graph: false when the manifest is first saved, and set to
+	// true, and saved again, right before the install clears that graph
+	// (--replace-postgres-graph) or starts BloodHound's migration into it.
+	// `rollback --keep-postgres` keeps a graph the install never touched
+	// when BloodTrail ran against it before -- the graph an earlier install
+	// kept, left behind by a plain rollback -- and refuses one a migration
+	// that did not finish may have left half filled. Absent (nil) in
+	// manifests written before this was recorded.
+	PostgresGraphChanged *bool `json:"postgres_graph_changed,omitempty"`
+	// Switched records that the install wrote the database_switch row as
+	// the BloodTrail driver: any migration it ran had passed every check by
+	// then, and BloodTrail writes the PostgreSQL graph from that boot on.
+	// `rollback --keep-postgres` keeps the graph of an install that switched
+	// even when the row has been changed since. Absent (false) in manifests
+	// written before this was recorded, where the row itself is the record.
+	Switched bool `json:"switched,omitempty"`
+	// KeepPostgres records that a `rollback --keep-postgres` has started:
+	// it is saved before that rollback changes anything, and the rollback
+	// then writes the driver row as pg. A rerun after a failure finds pg
+	// there -- which is also what BloodHound's migrator leaves after an
+	// install that stopped -- and goes by this instead.
+	KeepPostgres bool `json:"keep_postgres,omitempty"`
 }
 
 // Path returns the manifest location for a compose project directory.

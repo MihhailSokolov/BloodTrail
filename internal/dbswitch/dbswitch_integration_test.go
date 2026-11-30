@@ -176,3 +176,19 @@ func TestClearGraphEndsTheLineageAgainstPostgreSQL(t *testing.T) {
 		t.Fatalf("ClearGraph left the watermark lineage unchanged: %x", after)
 	}
 }
+
+// TestHasWatermarkAgainstPostgreSQL pins the statement install uses to tell a
+// PostgreSQL graph BloodTrail has run against from any other.
+func TestHasWatermarkAgainstPostgreSQL(t *testing.T) {
+	ctx := context.Background()
+	store, pool := pgStore(t)
+
+	resetWatermarkTable(t, pool, "")
+	if has, err := store.HasWatermark(ctx); err != nil || has {
+		t.Fatalf("HasWatermark with no table = %v, %v; want false", has, err)
+	}
+	resetWatermarkTable(t, pool, lineageColumns)
+	if has, err := store.HasWatermark(ctx); err != nil || !has {
+		t.Fatalf("HasWatermark with the table = %v, %v; want true", has, err)
+	}
+}

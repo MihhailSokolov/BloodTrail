@@ -163,6 +163,30 @@ func (s Store) ClearGraph(ctx context.Context) error {
 	return err
 }
 
+// watermarkSQL asks whether BloodTrail's watermark table is there, by the
+// same name endLineageSQL resolves it by.
+const watermarkSQL = "select to_regclass('bloodtrail_watermark') is not null"
+
+// HasWatermark reports whether BloodTrail's watermark table is in the
+// database: the engine creates it the first time it starts against it, and
+// neither BloodHound nor the installer removes it (a truncate of the graph
+// keeps it), so it says that a BloodTrail server has run against this
+// database at some point -- unless the database was since restored from a
+// dump taken before that.
+func (s Store) HasWatermark(ctx context.Context) (bool, error) {
+	out, err := s.psql(ctx, watermarkSQL)
+	if err != nil {
+		return false, err
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "t":
+		return true, nil
+	case "f":
+		return false, nil
+	}
+	return false, fmt.Errorf("unexpected answer %q to whether bloodtrail_watermark exists", out)
+}
+
 // EndWatermarkLineage ends BloodTrail's watermark lineage (endLineageSQL), so
 // that no snapshot file saved so far can be adopted by a later BloodTrail
 // boot. The installer calls it wherever the graph changes hands with a

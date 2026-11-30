@@ -4320,8 +4320,30 @@ is running (it prints the `psql` statement) or delete the snapshot file before s
 any way other than `bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the
 database dump or delete the migrated PostgreSQL graph: a deployment that started on Neo4j returns to
 its untouched Neo4j graph, and anything imported while BloodTrail was active stays in PostgreSQL.
-That is why a second install refuses until `--replace-postgres-graph` is given. `bloodtrail status`
-shows the configured and the running image, which differ while an install or rollback is half done.
+That is why a second install from Neo4j refuses until `--replace-postgres-graph` is given; when
+BloodTrail's watermark table is in the database (`dbswitch.Store.HasWatermark`), the refusal says
+the graph is very likely the one BloodTrail kept and points to `rollback --keep-postgres` instead
+(`checkPostgresGraphEmpty`). `bloodtrail status` shows the configured and the running image, which
+differ while an install or rollback is half done.
+
+**Upgrading.** `install` refuses while an install manifest exists, and the override pins the
+installed release's image, so moving to another BloodTrail release is a rollback followed by an
+install. `bloodtrail rollback --keep-postgres` is that rollback: it restores the original image and
+the Compose files and deletes the manifest like a plain one, but writes the `database_switch` row as
+`pg`, so the original image comes back on the PostgreSQL graph BloodTrail kept rather than on the
+graph the deployment had before the install. The operator then upgrades BloodHound the usual way, if
+at all, and runs `install`, which finds the deployment on `pg` and migrates nothing; its manifest
+records `pg` as the original driver, so its own rollback returns to PostgreSQL. `--keep-postgres`
+keeps only a graph BloodTrail kept (`checkKeepPostgres`), and refuses before changing anything
+otherwise: the install must have switched the deployment to BloodTrail (the row names it, or the
+manifest records the switch, `Switched`), by which time any migration had passed every check; or it
+must never have touched the PostgreSQL graph (`PostgresGraphChanged`, which an install saves as
+true before it clears the graph or starts the migration) while BloodTrail's watermark table shows a
+BloodTrail server ran against that graph and it holds one, which is the reinstall after a plain
+rollback that the refusal above points here. A manifest from before `PostgresGraphChanged` was
+recorded has only the row to go by. A `--keep-postgres` rollback records itself in the manifest
+(`KeepPostgres`) before it writes the row, so that a rerun after a failure is not refused over the
+`pg` row it wrote, which is also what BloodHound's migrator leaves.
 
 The operator guidance (pausing ingest during a migration, the memory limit, the snapshot directory
 and ending the lineage after writing the graph without BloodTrail, Compose commands that name files

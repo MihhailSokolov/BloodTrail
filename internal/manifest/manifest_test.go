@@ -3,6 +3,7 @@
 package manifest
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -28,6 +29,9 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 
 		EnvComposeFileCreated: true,
 		EnvComposeFileWritten: []string{"docker-compose.yml", "docker-compose.bloodtrail.yml"},
+		PostgresGraphChanged:  new(bool),
+		Switched:              true,
+		KeepPostgres:          true,
 	}
 	if Exists(dir) {
 		t.Fatal("manifest should not exist yet")
@@ -50,5 +54,26 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 func TestLoadMissing(t *testing.T) {
 	if _, err := Load(t.TempDir()); err == nil {
 		t.Fatal("expected error for missing manifest")
+	}
+}
+
+// TestLoadAManifestFromBeforeTheGraphRecords pins how a manifest written
+// before the PostgreSQL graph records existed decodes: "not recorded" (nil),
+// which rollback --keep-postgres must not read as "untouched".
+func TestLoadAManifestFromBeforeTheGraphRecords(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, DirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"installer_version": "v0.2.2", "project_dir": "/srv/bh", "original_driver_row": null}`
+	if err := os.WriteFile(Path(dir), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PostgresGraphChanged != nil || m.Switched || m.KeepPostgres {
+		t.Fatalf("an old manifest decoded with graph records: %+v", m)
 	}
 }

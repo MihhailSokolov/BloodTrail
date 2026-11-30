@@ -172,3 +172,21 @@ func TestCountGraphOtherErrorsPropagate(t *testing.T) {
 		t.Fatal("role not found should propagate error")
 	}
 }
+
+func TestHasWatermark(t *testing.T) {
+	for out, want := range map[string]bool{"t\n": true, "f\n": false} {
+		fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + watermarkSQL: []byte(out)}}
+		got, err := newStore(fake).HasWatermark(context.Background())
+		if err != nil || got != want {
+			t.Fatalf("HasWatermark on %q = %v, %v; want %v", out, got, err, want)
+		}
+	}
+	fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + watermarkSQL: []byte("maybe\n")}}
+	if _, err := newStore(fake).HasWatermark(context.Background()); err == nil {
+		t.Fatal("an answer that is neither t nor f must be an error, not a guess")
+	}
+	fake = &dockerx.FakeRunner{Errors: map[string]error{prefix + watermarkSQL: errors.New("connection refused")}}
+	if _, err := newStore(fake).HasWatermark(context.Background()); err == nil {
+		t.Fatal("a failed query must be an error")
+	}
+}
