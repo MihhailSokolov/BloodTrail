@@ -2112,8 +2112,9 @@ func scanAnchorVisitReusing(env *Env, meter *workMeter, sym string, nc *NodeCons
 // The collected set is a materialized intermediate row set like any other:
 // `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both kinds' rows
 // whole before it joins them. The streaming scanAnchorVisit callers (the
-// chunked LIMIT driver, the DISTINCT streamer, a reusing scan) retain
-// nothing per candidate and are not charged.
+// chunked LIMIT driver, the DISTINCT streamer, a reusing scan) do not keep
+// a row per candidate scanned, and charge what they do keep themselves (the
+// LIMIT driver its batches).
 func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint) ([]*Row, error) {
 	var rows []*Row
 	if err := scanAnchorVisitHinted(env, meter, sym, nc, hint, func(r *Row) error {

@@ -486,8 +486,8 @@ database.
 **Case mapping.** The same locale configuration decides what `toLower()` and `toUpper()` return:
 DAWGS writes them as PostgreSQL's `lower()` and `upper()`, which map by the database's *ctype* and
 locale provider. The `C` ctype maps only the ASCII letters. A Turkic locale lowers `I` to `ı` and
-raises `i` to `İ`, even in otherwise ASCII text, and its case-insensitive regular expressions
-(`(?i)`) match `i` with `İ` rather than with `I`. ICU, and PostgreSQL 18's builtin
+raises `i` to `İ`, even in otherwise ASCII text, and under libc its case-insensitive regular
+expressions (`(?i)`) match `i` with `İ` rather than with `I`. ICU, and PostgreSQL 18's builtin
 `PG_UNICODE_FAST`, apply full case mapping (`upper('ß')` is `SS`). A libc UTF-8 ctype such as
 `en_US.utf8`, the default of the `postgres` images BloodHound uses, maps character by character
 from the C library's Unicode tables, which differ by version: glibc 2.36 (Debian bookworm, under
@@ -2362,8 +2362,9 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   (`p = …`). A path name may be bound once: a second pattern that assigns the same name, in the
   same `MATCH`, a later one or an `OPTIONAL MATCH`, declines, because DAWGS builds the path from the
   pattern that assigns it last and never joins the two. An inbound arrow is normalized to an
-  outbound step with a "reversed" flag, so returned paths are flipped back to the written order. Undirected *variable-length* patterns decline (DAWGS
-  rejects them). An undirected *fixed* step is served only as the first step of a pattern and
+  outbound step with a "reversed" flag, so returned paths are flipped back to the written order.
+  Undirected *variable-length* patterns decline (DAWGS rejects them).
+  An undirected *fixed* step is served only as the first step of a pattern and
   between two different variables (`(a)--(b)`). DAWGS v0.x requires its two ends to differ, so a
   self-loop never matches it; v1.0 requires only that the edge join them in either direction, so a
   self-loop on `x` matches once, as (`x`, `x`), and BloodTrail follows the dialect (`adjacency`).
