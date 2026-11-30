@@ -23,8 +23,12 @@ import (
 // and so seconds at the 49M edges of the largest graph measured. Done under
 // applyMu, every
 // write's Apply waited for it; out here only the adoption that follows
-// waits, and nothing else is reading this base yet. A rebuild or fold the
-// adoption then discards has warmed for nothing, which costs CPU and no
+// waits, and nothing else is reading this base yet. The cost is a wider
+// window for the adoption's own checks to fail in: a write that lands during
+// the warm discards a rebuild, and a rebuild adopted during it discards a
+// fold, both after the work. Each caller checks those conditions first,
+// with an atomic read, and skips the warm when its adoption is already
+// bound to fail; what can still slip into the warm itself costs CPU, and no
 // write any time.
 //
 // A variable only so that a test can see where it runs.
@@ -643,8 +647,13 @@ func (e *Engine) foldAndAdoptCompaction(capturedBase *snapshot.Snapshot, capture
 		return nil, 0, false
 	}
 
-	// Outside applyMu: see warmNewBase.
-	warmNewBase(folded)
+	// Outside applyMu: see warmNewBase. Skipped for a fold adoptCompaction
+	// is already bound to discard -- its base replaced by a rebuild, or the
+	// engine in fallback -- which one atomic read each tells; adoptCompaction
+	// checks both again, and the segment stack, under the lock.
+	if current := e.snap.Load(); current != nil && current.Base() == capturedBase && e.state.Load() == stateServing {
+		warmNewBase(folded)
+	}
 
 	if !e.adoptCompaction(capturedBase, capturedSegs, folded, pending) {
 		e.cfg.Log.InfoContext(e.bgCtx, "bloodtrail: compaction discarded",

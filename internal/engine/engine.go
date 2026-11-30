@@ -664,17 +664,30 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	}
 	e.overBudget.Store(false)
 
-	// Outside applyMu: see warmNewBase.
-	warmNewBase(snap)
-
-	// An adopted snapshot also rebases the watermark ledger to the counter
-	// its load read (adoptRebuiltViewAndRebase, watermark.go).
-	if !e.adoptRebuiltViewAndRebase(ctx, snapshot.NewView(snap), epoch, settledGen, loaded) {
+	notAdopted := func() (bool, error) {
 		e.cfg.Log.DebugContext(ctx, "bloodtrail: snapshot rebuild not adopted: a write was applied while it loaded",
 			slog.String("trigger", trigger),
 			slog.Duration("duration", time.Since(start)),
 		)
 		return false, nil
+	}
+
+	// The warm below runs outside applyMu (warmNewBase), so a write can land
+	// during it and make the adoption discard the load anyway -- the same
+	// window a long load already has. Checking the epoch first, one atomic
+	// read, keeps that window from also covering a load an Apply has
+	// overtaken already: warming one would be seconds of work the adoption
+	// throws away. adoptRebuiltView still checks under the lock, which is
+	// what makes the adoption sound.
+	if e.applyEpoch.Load() != epoch {
+		return notAdopted()
+	}
+	warmNewBase(snap)
+
+	// An adopted snapshot also rebases the watermark ledger to the counter
+	// its load read (adoptRebuiltViewAndRebase, watermark.go).
+	if !e.adoptRebuiltViewAndRebase(ctx, snapshot.NewView(snap), epoch, settledGen, loaded) {
+		return notAdopted()
 	}
 
 	e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot rebuilt",

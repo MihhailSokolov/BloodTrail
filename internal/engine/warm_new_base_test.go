@@ -87,3 +87,53 @@ func TestCompactionWarmsItsFoldOutsideApplyMu(t *testing.T) {
 		t.Fatal("the compaction adopted some other base")
 	}
 }
+
+// TestRebuildSkipsTheWarmWhenAWriteLandedDuringItsLoad: a load an Apply
+// overtook is discarded by the adoption's epoch check, so warming it first
+// -- seconds on a large graph -- would be work thrown away. The epoch is
+// re-checked before the warm, and neither the warm nor the adoption happens.
+func TestRebuildSkipsTheWarmWhenAWriteLandedDuringItsLoad(t *testing.T) {
+	eng := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
+	eng.dialectState.Store(dialectConfirmed)
+	loaded := buildApplyView(t).Base()
+
+	previousLoad := loadSnapshotFn
+	t.Cleanup(func() { loadSnapshotFn = previousLoad })
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+		eng.applyEpoch.Add(1) // an Apply ran while this loaded
+		return loaded, loadedWatermark{}, nil
+	}
+	warmed := watchWarmNewBase(t, eng)
+
+	adopted, err := eng.rebuildOnce(context.Background(), "manual")
+	if err != nil || adopted {
+		t.Fatalf("rebuildOnce = (%v, %v), want a load that is not adopted", adopted, err)
+	}
+	if warmed.Load() != nil {
+		t.Fatal("the rebuild warmed a base its adoption was bound to discard")
+	}
+	if eng.snap.Load() != nil {
+		t.Fatal("the overtaken load was adopted")
+	}
+}
+
+// TestCompactionSkipsTheWarmWhenItsBaseWasReplaced: likewise for a fold whose
+// base a rebuild replaced while it folded.
+func TestCompactionSkipsTheWarmWhenItsBaseWasReplaced(t *testing.T) {
+	eng := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
+	base := buildApplyView(t)
+	var b snapshot.SegmentBuilder
+	if err := b.AddNodeState(4, []snapshot.KindID{applyKindUser}, nil); err != nil {
+		t.Fatalf("AddNodeState: %v", err)
+	}
+	captured := base.WithSegment(b.Build())
+	eng.snap.Store(buildApplyView(t)) // a rebuild adopted another base meanwhile
+	warmed := watchWarmNewBase(t, eng)
+
+	if _, _, adopted := eng.foldAndAdoptCompaction(base.Base(), captured.Segments(), time.Now()); adopted {
+		t.Fatal("a fold of a replaced base was adopted")
+	}
+	if warmed.Load() != nil {
+		t.Fatal("the compaction warmed a fold its adoption was bound to discard")
+	}
+}
