@@ -279,23 +279,27 @@ echo "==> Querying the Cypher interpreter directly"
 # (internal/engine.TryCypher), reached through POST /api/v2/graphs/cypher
 # exactly as the path phase above already exercised once (with a
 # hand-written shortestPath text). This phase instead sends two queries
-# copied verbatim from BloodHound's own pre-built query corpus
+# from BloodHound's own pre-built query corpus
 # (testdata/prebuilt/{selectors,agt}.json), one of each required shape:
 #
 #   - a plain property MATCH (no path, no traversal): selectors.json's
-#     "Domain Admins" selector query, matching the fixture's Domain Admins
-#     group (RID 512) by its objectid suffix.
+#     "Domain Admins" selector query, copied verbatim, matching the
+#     fixture's Domain Admins group (RID 512) by its objectid suffix.
 #   - a shortestPath: agt.json's "Shortest paths to Domain Admins" query,
 #     BloodHound's own richest pre-built shortestPath search -- an
-#     unconstrained root alternated over its full ~64-member Active
-#     Directory pathfinding edge-kind list (see bench/cypherbench's
-#     identical shape4Text for the same text and why every one of those 64
-#     kinds must already be registered in the `kind` table before the query
-#     can run at all: upstream BloodHound's own migration
+#     unconstrained root alternated over the Active Directory pathfinding
+#     edge kinds. It is the 64-kind text the corpus held before it was
+#     refreshed at v9.10.1: agt.json now has 67 kinds, adding ADCSESC16,
+#     CoerceAndRelayNTLMToADCSRPC and ServerIs, which v9.6.0's schema does
+#     not register, and the query has to run on v9.6.0, the oldest release
+#     this test covers. Every kind a query names must already be registered
+#     in the `kind` table before it can run at all (bench/cypherbench's
+#     shape4Text, which holds the 67-kind text, explains why): upstream
+#     BloodHound's own migration
 #     (database/migration/extensions/ad_graph_schema.sql) bulk-inserts the
-#     complete AD kind vocabulary at schema-creation time, unlike
+#     AD kind vocabulary of its release at schema-creation time, unlike
 #     bench/adgen's synthetic graph, which only defines the handful of kinds
-#     it actually writes edges for).
+#     it actually writes edges for.
 #
 # The fixture's built-in Administrator (RID 500) is a direct MemberOf member
 # of Domain Admins (RID 512, see the path phase's own comment above), so the
@@ -627,16 +631,26 @@ api_ready
 
 # A rollback leaves the migrated graph in PostgreSQL: BloodHound's migrator
 # only inserts, so a second install would silently switch onto that stale copy
-# instead of migrating whatever Neo4j holds now.
+# instead of migrating whatever Neo4j holds now. BloodTrail ran against that
+# graph (its watermark table is there) and the first install's migration
+# completed (no migration marker is left), so the refusal names both ways
+# out: `rollback --keep-postgres` to keep the graph, --replace-postgres-graph
+# to migrate Neo4j again, which is the one taken below. The patterns are fixed
+# strings, and internal/installer's TestE2EChecksTheRefusalTheInstallerPrints
+# checks them against the refusal the installer prints in this state.
 echo "==> Refusing a second install onto the graph the first one left in PostgreSQL"
 if (cd "$ROOT" && go run ./cmd/bloodtrail install --compose-file "$WORK/docker-compose.yml" --image "$IMAGE" --migration-timeout 30m --yes) > "$WORK/second-install.log" 2>&1; then
   echo "the second install should have refused to migrate onto the existing PostgreSQL graph" >&2
   cat "$WORK/second-install.log" >&2
   exit 1
 fi
-grep -q "refusing to migrate on top of them" "$WORK/second-install.log"
+grep -qF "refusing to migrate on top of it" "$WORK/second-install.log"
+grep -qF "rollback --keep-postgres" "$WORK/second-install.log"
+grep -qF -e "--replace-postgres-graph" "$WORK/second-install.log"
 # The refused install took a backup and wrote its manifest before finding the
-# stale graph; rollback clears both without touching the deployment.
+# graph; rollback clears both without changing the deployment's driver or
+# image (it restarts the bloodhound service, whose container `up -d` leaves
+# running).
 (cd "$ROOT" && go run ./cmd/bloodtrail rollback --compose-file "$WORK/docker-compose.yml" --yes)
 
 echo "==> Reinstalling with --replace-postgres-graph"

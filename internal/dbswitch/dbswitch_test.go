@@ -172,3 +172,72 @@ func TestCountGraphOtherErrorsPropagate(t *testing.T) {
 		t.Fatal("role not found should propagate error")
 	}
 }
+
+func TestHasWatermark(t *testing.T) {
+	for out, want := range map[string]bool{"t\n": true, "f\n": false} {
+		fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + watermarkSQL: []byte(out)}}
+		got, err := newStore(fake).HasWatermark(context.Background())
+		if err != nil || got != want {
+			t.Fatalf("HasWatermark on %q = %v, %v; want %v", out, got, err, want)
+		}
+	}
+	fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + watermarkSQL: []byte("maybe\n")}}
+	if _, err := newStore(fake).HasWatermark(context.Background()); err == nil {
+		t.Fatal("an answer that is neither t nor f must be an error, not a guess")
+	}
+	fake = &dockerx.FakeRunner{Errors: map[string]error{prefix + watermarkSQL: errors.New("connection refused")}}
+	if _, err := newStore(fake).HasWatermark(context.Background()); err == nil {
+		t.Fatal("a failed query must be an error")
+	}
+}
+
+func TestMarkMigrationStarted(t *testing.T) {
+	fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + markMigrationSQL: []byte("INSERT 0 1\n")}}
+	if err := newStore(fake).MarkMigrationStarted(context.Background()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(markMigrationSQL, "create table if not exists bloodtrail_migration") {
+		t.Fatalf("the marker statement must create its table: %s", markMigrationSQL)
+	}
+}
+
+func TestMigrationPending(t *testing.T) {
+	for out, want := range map[string]bool{"1\n": true, "0\n": false} {
+		fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + migrationPendingSQL: []byte(out)}}
+		got, err := newStore(fake).MigrationPending(context.Background())
+		if err != nil || got != want {
+			t.Fatalf("MigrationPending on %q = %v, %v; want %v", out, got, err, want)
+		}
+	}
+	// No table: no install from this release has started a migration here.
+	fake := &dockerx.FakeRunner{Errors: map[string]error{prefix + migrationPendingSQL: errors.New(`ERROR:  relation "bloodtrail_migration" does not exist`)}}
+	if got, err := newStore(fake).MigrationPending(context.Background()); err != nil || got {
+		t.Fatalf("a missing table = %v, %v; want false", got, err)
+	}
+	fake = &dockerx.FakeRunner{Errors: map[string]error{prefix + migrationPendingSQL: errors.New("connection refused")}}
+	if _, err := newStore(fake).MigrationPending(context.Background()); err == nil {
+		t.Fatal("a failed query must be an error, not \"no migration\"")
+	}
+	fake = &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + migrationPendingSQL: []byte("lots\n")}}
+	if _, err := newStore(fake).MigrationPending(context.Background()); err == nil {
+		t.Fatal("an answer that is not a count must be an error")
+	}
+}
+
+// TestSetEndingMigrationIsOneStatement pins that the driver row and the
+// marker change in one psql -c string, which PostgreSQL runs as one
+// transaction: the row never names BloodTrail while the marker still says
+// the migration is unfinished, nor the other way round.
+func TestSetEndingMigrationIsOneStatement(t *testing.T) {
+	want := setSQL("bloodtrail") + "; " + endMigrationSQL
+	fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + want: []byte("DELETE 1\n")}}
+	if err := newStore(fake).SetEndingMigration(context.Background(), "bloodtrail"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(fake.Calls) != 1 {
+		t.Fatalf("expected one statement, got %v", fake.Calls)
+	}
+	if err := newStore(fake).SetEndingMigration(context.Background(), "x'; drop table node; --"); err == nil {
+		t.Fatal("an unsafe driver name must be refused")
+	}
+}

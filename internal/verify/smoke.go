@@ -21,8 +21,12 @@ import (
 //go:embed fixture/*.json
 var Fixture embed.FS
 
+// BloodHound's ingest job statuses (upstream's model.JobStatus) that end a
+// job.
 const (
 	jobStatusComplete          = 2
+	jobStatusCanceled          = 3
+	jobStatusTimedOut          = 4
 	jobStatusFailed            = 5
 	jobStatusPartiallyComplete = 8
 	fixtureDomain              = "TESTLAB.LOCAL"
@@ -176,7 +180,9 @@ func (s *Smoke) uploadFixture(ctx context.Context, jobID int64) error {
 	return nil
 }
 
-// waitForJob polls the ingest job status until it reaches a terminal state.
+// waitForJob polls the ingest job status until it reaches a terminal state:
+// complete or partially complete (a pass unless files failed), failed,
+// canceled or timed out.
 // A transient error from s.call (e.g. the server briefly returning 5xx) does
 // not fail the wait immediately; polling continues until timeout, at which
 // point the last such error is returned wrapped with context. Login, start,
@@ -213,6 +219,10 @@ func (s *Smoke) waitForJob(ctx context.Context, jobID int64, timeout time.Durati
 					return nil
 				case jobStatusFailed:
 					return fmt.Errorf("ingest job %d failed: %s", jobID, job.StatusMessage)
+				case jobStatusCanceled:
+					return fmt.Errorf("ingest job %d was canceled: %s", jobID, job.StatusMessage)
+				case jobStatusTimedOut:
+					return fmt.Errorf("ingest job %d timed out on the server: %s", jobID, job.StatusMessage)
 				}
 			}
 		}

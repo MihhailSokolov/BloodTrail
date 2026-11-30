@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,8 +33,9 @@ const (
 	DefaultImageRepo  = "ghcr.io/mihhailsokolov/bloodtrail"
 	DefaultAPIURL     = "http://127.0.0.1:8080"
 	DefaultAdminUser  = "admin"
-	toolAPIBaseURL    = "http://bloodhound:2112"
+	toolAPIPort       = "2112" // BloodHound's default metrics_port, where its tool API listens
 	driverName        = "bloodtrail"
+	pgDriverName      = "pg" // BloodHound's own PostgreSQL driver
 	migrationPoll     = 5 * time.Second
 	logMarkerAttempts = 24 // x logMarkerPoll = 2 minutes
 )
@@ -54,9 +56,13 @@ type Options struct {
 	AdminPassword        string
 	Yes                  bool
 	ReplacePostgresGraph bool
-	MigrationTimeout     time.Duration
-	VerifyTimeout        time.Duration
-	Now                  func() time.Time
+	// KeepPostgres makes rollback bring the original image back on the
+	// PostgreSQL graph BloodTrail has kept (the database_switch row written
+	// as pg) instead of the graph the deployment had before the install.
+	KeepPostgres     bool
+	MigrationTimeout time.Duration
+	VerifyTimeout    time.Duration
+	Now              func() time.Time
 }
 
 // Deps are the side-effecting collaborators, replaceable in tests.
@@ -497,6 +503,20 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	if inv.ActiveDriver == "neo4j" && inv.CountErr != nil {
 		return fmt.Errorf("counting the Neo4j graph: %w; the install checks the migrated graph against this count, so it needs cypher-shell and NEO4J_AUTH (as <user>/<password>) in the %s service; it stopped before changing anything", inv.CountErr, graphDBService)
 	}
+	// The migration reaches BloodHound's tool API from a throwaway container
+	// on one of the bloodhound service's networks; a service that has none
+	// such, or a tool API that only listens on loopback, is known from the
+	// configuration alone.
+	var tool toolapi.Client
+	var toolNetwork string
+	if inv.ActiveDriver == "neo4j" {
+		network, baseURL, err := toolAPIEndpoint(inv.Config)
+		if err != nil {
+			return fmt.Errorf("%w; nothing has been changed", err)
+		}
+		toolNetwork = network
+		tool = toolapi.Client{BaseURL: baseURL, Transport: deps.NewToolAPITransport(network)}
+	}
 	// alias is the moving tag for this upstream release, named only in the
 	// error for a derived target that is missing (resolveImage's doc): an
 	// explicit --image is taken literally.
@@ -530,6 +550,12 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	}
 	if inv.ActiveDriver == "neo4j" {
 		if err := ensureCurlImage(ctx, deps.Runner); err != nil {
+			return err
+		}
+		// Asked before the backup: a tool API the curl container cannot
+		// reach, or a migrator already busy, used to show only once the
+		// migration was due, with the backup and the manifest in place.
+		if err := checkToolAPI(ctx, tool, toolNetwork); err != nil {
 			return err
 		}
 	}
@@ -579,6 +605,7 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		OverrideFile: overridePath, TargetImage: target, UpstreamTag: inv.UpstreamTag,
 		PGUser: inv.PGUser, PGDatabase: inv.PGDB,
 		EnvComposeFileCreated: envComposeFileCreated, EnvComposeFileWritten: envComposeFileWritten,
+		PostgresGraphChanged: new(bool),
 	}
 	if err := m.Save(opts.ProjectDir); err != nil {
 		return fmt.Errorf("saving manifest: %w", err)
@@ -594,8 +621,31 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		// so without this check the installer would happily switch the
 		// deployment onto a stale graph and lose everything ingested into
 		// Neo4j since.
-		if err := checkPostgresGraphEmpty(ctx, deps, opts, store, backupDir, rollbackHint); err != nil {
+		replace, err := checkPostgresGraphEmpty(ctx, opts, store, backupDir, rollbackHint)
+		if err != nil {
 			return err
+		}
+		// Recorded before the graph is touched, for `rollback
+		// --keep-postgres`: from here on PostgreSQL may hold part of a
+		// migration (manifest.Manifest.PostgresGraphChanged).
+		changed := true
+		m.PostgresGraphChanged = &changed
+		if err := m.Save(opts.ProjectDir); err != nil {
+			return fmt.Errorf("saving manifest: %w; %s", err, rollbackHint)
+		}
+		// And in PostgreSQL itself, where it outlives this manifest: a
+		// rollback deletes the manifest, and a later `rollback
+		// --keep-postgres` must still find that a migration into this graph
+		// never completed (dbswitch.Store.MarkMigrationStarted). Cleared with
+		// the switch to BloodTrail below, once every check has passed.
+		if err := store.MarkMigrationStarted(ctx); err != nil {
+			return fmt.Errorf("recording the migration in PostgreSQL: %w; %s", err, rollbackHint)
+		}
+		if replace.nodes > 0 {
+			say("    clearing %d nodes and %d edges left in PostgreSQL by an earlier migration", replace.nodes, replace.edges)
+			if err := store.ClearGraph(ctx); err != nil {
+				return fmt.Errorf("clearing the PostgreSQL graph: %w; %s", err, rollbackHint)
+			}
 		}
 		say("==> Migrating graph from Neo4j to PostgreSQL")
 		// The bloodhound service is not recreated by a failed install followed
@@ -616,8 +666,7 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("reading the %s container's identity before the migration: %w; %s", bloodhoundService, err, rollbackHint)
 		}
-		client := toolapi.Client{BaseURL: toolAPIBaseURL, Transport: deps.NewToolAPITransport(inv.Config.DefaultNetworkName())}
-		if err := client.MigrateNeoToPG(ctx, migrationPoll, opts.MigrationTimeout); err != nil {
+		if err := tool.MigrateNeoToPG(ctx, migrationPoll, opts.MigrationTimeout); err != nil {
 			return fmt.Errorf("the migration reported an error: %w; BloodHound's migrator may already have switched the active driver to pg; %s", err, rollbackHint)
 		}
 		epochAfter, err := bloodhoundContainerEpoch(ctx, c)
@@ -660,7 +709,8 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	}
 
 	say("==> Switching to the BloodTrail image and driver")
-	override := compose.Override{Service: bloodhoundService, Image: target, Environment: map[string]string{"bhe_graph_driver": driverName}}
+	override := compose.Override{Service: bloodhoundService, Image: target, Environment: map[string]string{"bhe_graph_driver": driverName},
+		StopGracePeriod: overrideStopGracePeriod(inv.Config.Services[bloodhoundService])}
 	if err := os.WriteFile(overridePath, []byte(override.Render()), 0o644); err != nil {
 		return fmt.Errorf("writing override: %w; %s", err, rollbackHint)
 	}
@@ -676,8 +726,23 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 			return fmt.Errorf("writing .env: %w; %s", err, rollbackHint)
 		}
 	}
-	if err := store.Set(ctx, driverName); err != nil {
+	// An install that migrated ends the migration marker in the same
+	// transaction as it switches the row: every check of the migrated graph
+	// has passed by now.
+	setDriver := store.Set
+	if inv.ActiveDriver == "neo4j" {
+		setDriver = store.SetEndingMigration
+	}
+	if err := setDriver(ctx, driverName); err != nil {
 		return fmt.Errorf("setting database_switch: %w; %s", err, rollbackHint)
+	}
+	// For `rollback --keep-postgres`, which keeps the graph of an install
+	// that switched even if the row is changed later
+	// (manifest.Manifest.Switched). The row already names BloodTrail, which
+	// is the record for a failure here.
+	m.Switched = true
+	if err := m.Save(opts.ProjectDir); err != nil {
+		return fmt.Errorf("saving manifest: %w; %s", err, rollbackHint)
 	}
 	// BloodTrail's first boot may adopt a snapshot file an earlier install
 	// saved, and every writer the graph has had since -- the stock image
@@ -700,6 +765,107 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		return fmt.Errorf("the image and driver switch completed, but verification failed: %w; run `bloodtrail rollback` to revert if needed", err)
 	}
 	return nil
+}
+
+// toolAPIEndpoint works out how the migration reaches BloodHound's tool API,
+// which is not published on the host: the Docker network a throwaway curl
+// container joins, and the URL it asks. The bloodhound service's name is a
+// DNS alias on every network it is attached to, so any of them does; the
+// project's default network is preferred when the service is on it (which a
+// service that lists no networks is), else the first of its networks by key.
+// A service with a network_mode is on no such network -- host shares the
+// host's network, none has none, and service: and container: share another
+// container's, where the service's name resolves to nothing -- and is
+// refused. The port is toolAPIPortOf's.
+func toolAPIEndpoint(cfg compose.Config) (network, baseURL string, err error) {
+	svc := cfg.Services[bloodhoundService]
+	if svc.NetworkMode != "" {
+		return "", "", fmt.Errorf("the %s service sets network_mode %q, so it is on no Compose network: the migration reaches BloodHound's tool API from a throwaway container that joins one of the service's networks and asks for it by name, "+
+			"which host (the host's own network), none (no network) and service:/container: (another container's) all rule out; run the install with the service on its Compose networks, "+
+			"or move the deployment to PostgreSQL with BloodHound's own migration first, after which the install migrates nothing", bloodhoundService, svc.NetworkMode)
+	}
+	port, err := toolAPIPortOf(svc)
+	if err != nil {
+		return "", "", err
+	}
+	key := compose.DefaultNetworkKey
+	if len(svc.Networks) > 0 && !slices.Contains(svc.Networks, compose.DefaultNetworkKey) {
+		key = slices.Min(svc.Networks)
+	}
+	return cfg.NetworkName(key), "http://" + bloodhoundService + ":" + port, nil
+}
+
+// toolAPIPortOf is the port BloodHound's tool API listens on: that of the
+// service's bhe_metrics_port setting, host:port like upstream's default
+// ":2112" (BloodHound reads its bhe_ settings without regard to case), or
+// toolAPIPort without one. One that listens on loopback only cannot be
+// reached from another container, and is refused, as is one that is not
+// host:port (BloodHound would then fail to listen at all). A metrics_port set
+// in BloodHound's configuration file instead is not seen here; the check of
+// the tool API before the backup (checkToolAPI) is what finds it.
+func toolAPIPortOf(svc compose.Service) (string, error) {
+	var values []string
+	for key, value := range svc.Environment {
+		if strings.EqualFold(strings.TrimSpace(key), "bhe_metrics_port") {
+			values = append(values, strings.TrimSpace(value))
+		}
+	}
+	slices.Sort(values)
+	switch values = slices.Compact(values); len(values) {
+	case 0:
+		return toolAPIPort, nil
+	case 1:
+	default:
+		return "", fmt.Errorf("the %s service sets bhe_metrics_port more than once, to %q, under spellings that differ only in case, and which one BloodHound takes depends on the order of its environment; keep one", bloodhoundService, values)
+	}
+	host, port, err := net.SplitHostPort(values[0])
+	if n, convErr := strconv.Atoi(port); err != nil || convErr != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("the %s service's bhe_metrics_port is %q, which is not host:port with a port number (BloodHound's default is \":2112\"); BloodHound's tool API, which the migration uses, cannot listen on it", bloodhoundService, values[0])
+	}
+	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return "", fmt.Errorf("the %s service's bhe_metrics_port is %q, so BloodHound's tool API listens on loopback only, where the container the migration reaches it from cannot; set it to \":%s\" for the install", bloodhoundService, values[0], port)
+	}
+	return port, nil
+}
+
+// checkToolAPI asks BloodHound's tool API for the migrator's state, before
+// the install changes anything: an install that cannot reach it, or finds
+// a migration under way, could not run its own.
+func checkToolAPI(ctx context.Context, tool toolapi.Client, network string) error {
+	state, err := tool.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("BloodHound's tool API, which runs the migration, does not answer at %s from a container on the %s network: %w; "+
+			"check that the %s service is running and attached to that network, and that the tool API listens on that port (BloodHound's metrics_port, bhe_metrics_port in the service's environment); nothing has been changed",
+			tool.BaseURL, network, err, bloodhoundService)
+	}
+	if state != toolapi.StateIdle {
+		return fmt.Errorf("BloodHound's migrator is %q, not %q: a migration is under way or being cancelled, and the install cannot start its own; wait for it to end and rerun; nothing has been changed", state, toolapi.StateIdle)
+	}
+	return nil
+}
+
+// stopGracePeriod is how long the override lets Docker wait for the
+// bloodhound container to stop before it kills it. Docker's default is 10 s,
+// and BloodTrail saves its snapshot file as it shuts down (with
+// BLOODTRAIL_SNAPSHOT_DIR set): about 30 s at 4.9 million nodes and 49 million
+// edges (27-30 s measured), and only once BloodHound has given its daemons
+// up to a minute (DefaultServerShutdownTimeout upstream) to stop. 120 s
+// covers that minute plus twice the measured save. A save cut short by the
+// kill writes no file -- it goes through a temporary file and a rename -- so
+// it costs only the next boot a load from PostgreSQL; and a container that
+// stops sooner is not held for the rest.
+const stopGracePeriod = 120 * time.Second
+
+// overrideStopGracePeriod is the stop_grace_period the override sets on the
+// bloodhound service: stopGracePeriod, unless the operator's own
+// configuration already gives the service at least that, or a value the
+// installer cannot read -- the override is merged last, so writing one would
+// replace theirs.
+func overrideStopGracePeriod(svc compose.Service) string {
+	if own, set, ok := svc.GracePeriod(); set && (!ok || own >= stopGracePeriod) {
+		return ""
+	}
+	return fmt.Sprintf("%ds", int(stopGracePeriod/time.Second))
 }
 
 // installEnv reads the project's .env (none is the same as an empty one) and
@@ -769,30 +935,59 @@ func migratorFailureInLogs(ctx context.Context, c dockerx.Compose, preLen int) (
 	return "", nil
 }
 
+// graphCount is the size of a PostgreSQL graph.
+type graphCount struct{ nodes, edges int64 }
+
 // checkPostgresGraphEmpty refuses to start a migration when PostgreSQL already
-// holds a graph, unless the caller asked for that graph to be replaced. Install
-// refuses to run at all while a manifest from this install already sits in
-// opts.ProjectDir, so an operator who hits the refusal below cannot simply
-// rerun with --replace-postgres-graph: they have to roll back the install
-// that saved it first.
-func checkPostgresGraphEmpty(ctx context.Context, deps Deps, opts Options, store dbswitch.Store, backupDir, rollbackHint string) error {
+// holds a graph, unless the caller asked for that graph to be replaced, in
+// which case it returns the size of the graph to clear (zero for none). It
+// changes nothing itself. Install refuses to run at all while a manifest from
+// this install already sits in opts.ProjectDir, so an operator who hits the
+// refusal below cannot simply rerun with --replace-postgres-graph: they have
+// to roll back the install that saved it first.
+//
+// The usual way to get here is the operator who rolled back the plain way to
+// upgrade BloodTrail: the deployment went back to its Neo4j graph from before
+// that install, and PostgreSQL holds the graph BloodTrail kept, with
+// everything ingested while it ran. When BloodTrail's watermark table is
+// there and no migration into the graph is recorded as unfinished, the
+// refusal points to `rollback --keep-postgres`, which keeps it, as well as to
+// --replace-postgres-graph, which discards it -- saying what that check
+// cannot rule out. A recorded unfinished migration points only to the
+// replacement; a check that could not be made names both.
+func checkPostgresGraphEmpty(ctx context.Context, opts Options, store dbswitch.Store, backupDir, rollbackHint string) (graphCount, error) {
 	nodes, edges, err := store.CountGraph(ctx)
 	if err != nil {
-		return fmt.Errorf("counting the PostgreSQL graph before migrating: %w; %s", err, rollbackHint)
+		return graphCount{}, fmt.Errorf("counting the PostgreSQL graph before migrating: %w; %s", err, rollbackHint)
 	}
 	if nodes == 0 {
-		return nil
+		return graphCount{}, nil
 	}
-	if !opts.ReplacePostgresGraph {
-		return fmt.Errorf("PostgreSQL already holds %d nodes and %d edges from an earlier migration or install; "+
-			"refusing to migrate on top of them; run `bloodtrail rollback` first, then rerun with --replace-postgres-graph "+
-			"to clear them (the backup in %s holds the current state)", nodes, edges, backupDir)
+	if opts.ReplacePostgresGraph {
+		return graphCount{nodes, edges}, nil
 	}
-	_, _ = fmt.Fprintf(deps.Out, "    clearing %d nodes and %d edges left in PostgreSQL by an earlier migration\n", nodes, edges)
-	if err := store.ClearGraph(ctx); err != nil {
-		return fmt.Errorf("clearing the PostgreSQL graph: %w; %s", err, rollbackHint)
+	kept, err := store.HasWatermark(ctx)
+	pending := false
+	if err == nil && kept {
+		pending, err = store.MigrationPending(ctx)
 	}
-	return nil
+	replaceIt := fmt.Sprintf("to replace it with the Neo4j graph, which discards what it holds, run `bloodtrail rollback`, then rerun with --replace-postgres-graph (the backup in %s holds the current state)", backupDir)
+	switch {
+	case err != nil:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges; refusing to migrate on top of them. Whether BloodTrail kept that graph could not be checked (%v). "+
+			"If it is the graph an earlier BloodTrail install kept and you rolled back to upgrade, run `bloodtrail rollback --keep-postgres` to keep it, which checks again (see \"Upgrading BloodTrail\" in the README); %s", nodes, edges, err, replaceIt)
+	case kept && pending:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges, and a migration into it was started and did not complete (an install that stopped during or after its migration, then rolled back), so it may hold only part of a graph; "+
+			"refusing to migrate on top of it; %s", nodes, edges, replaceIt)
+	case kept:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges, and BloodTrail's watermark table: a BloodTrail server has run against this database, and no migration into it is recorded as unfinished. "+
+			"If you rolled back the plain way to upgrade BloodTrail, this is the graph that install kept, with everything ingested while it ran, and --replace-postgres-graph would discard it; refusing to migrate on top of it. "+
+			"The check cannot tell that graph from one changed since without BloodTrail, or from one a failed migration by a release before this one left. "+
+			"To keep it, run `bloodtrail rollback --keep-postgres`, which undoes this install (it has changed nothing yet but take the backup in %s) and brings BloodHound back on this PostgreSQL graph, then run `bloodtrail install` again (see \"Upgrading BloodTrail\" in the README); %s", nodes, edges, backupDir, replaceIt)
+	}
+	return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges from an earlier migration or install; "+
+		"refusing to migrate on top of them; run `bloodtrail rollback` first, then rerun with --replace-postgres-graph "+
+		"to clear them (the backup in %s holds the current state)", nodes, edges, backupDir)
 }
 
 // runVerification checks the cheap and decisive things first: the driver
@@ -815,6 +1010,10 @@ func runVerification(ctx context.Context, deps Deps, opts Options, c dockerx.Com
 		return err
 	}
 	say("    API answers at %s", opts.APIURL)
+	if line := engineOffLine(ctx, c); line != "" {
+		say("    WARNING: BloodTrail runs with its engine off, so every query goes to PostgreSQL and none is answered from memory: %s", line)
+		say("    BLOODTRAIL_ENGINE=off, a dawgs version the engine has no rules for, or a failed startup self-check does that; the bloodhound logs say which (README: Log markers).")
+	}
 	if opts.AdminPassword != "" {
 		smoke := verify.Smoke{Client: deps.HTTP, BaseURL: opts.APIURL, User: opts.AdminUser, Password: opts.AdminPassword}
 		switch err := smoke.Run(ctx, opts.VerifyTimeout); {
@@ -866,6 +1065,32 @@ func checkDriverSetting(ctx context.Context, c dockerx.Compose) error {
 	return nil
 }
 
+// engineOffLine returns the line in what the bloodhound container has logged
+// since its current run started that says BloodTrail's engine is off -- the
+// driver's own marker reporting engine false, or one of the engine's
+// "engine disabled" errors -- or "" when there is none, or the log cannot be
+// read (this is a warning, after checks that passed). Asked once the API
+// answers, by which time the startup self-check has usually run. BloodHound
+// logs JSON by default and logfmt text with bhe_enable_text_logger, so both
+// spellings of the attribute are looked for.
+func engineOffLine(ctx context.Context, c dockerx.Compose) string {
+	container, err := c.RunningContainer(ctx, bloodhoundService)
+	if err != nil {
+		return ""
+	}
+	logs, err := c.LogsSince(ctx, bloodhoundService, container.StartedAt)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(logs), "\n") {
+		off := strings.Contains(line, verify.DriverActiveMarker) && (strings.Contains(line, `"engine":false`) || strings.Contains(line, "engine=false"))
+		if off || strings.Contains(line, "engine disabled") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
 // waitForDriverLogLine waits for the driver's marker in what the bloodhound
 // container has logged since its current run started (verify.LogsContain). A
 // service that has no running container yet, right after `up`, is waited for
@@ -900,6 +1125,13 @@ func waitForDriverLogLine(ctx context.Context, c dockerx.Compose) error {
 // It trusts the manifest (not opts) for the compose file, project directory
 // and PostgreSQL credentials, so a rollback invoked from elsewhere still
 // targets the recorded installation.
+//
+// With opts.KeepPostgres it restores everything but the driver: the row is
+// written as pg, so the original image comes back on the PostgreSQL graph
+// BloodTrail has kept rather than on the graph the deployment had before the
+// install -- the first step of moving to another BloodTrail release, which an
+// install onto that pg deployment then finishes with no migration. It keeps
+// only a graph BloodTrail kept (checkKeepPostgres).
 func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	if err := opts.defaults(); err != nil {
 		return err
@@ -919,9 +1151,12 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	// asks the same way, and --yes skips the question the same way.
 	say("    project:        %s (%s)", m.ProjectName, m.ProjectDir)
 	say("    restore image:  %s", m.OriginalImage)
-	if m.OriginalDriverRow != nil {
+	switch {
+	case opts.KeepPostgres:
+		say("    restore driver: %s (--keep-postgres: the original image comes back on the PostgreSQL graph BloodTrail has kept)", pgDriverName)
+	case m.OriginalDriverRow != nil:
 		say("    restore driver: %s", *m.OriginalDriverRow)
-	} else {
+	default:
 		say("    restore driver: none (the row is deleted)")
 	}
 	if !opts.Yes && !deps.Confirm("Proceed with the rollback?") {
@@ -960,13 +1195,30 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	// the restart to the operator.
 	first, restoreDir, elsewhere := restoredProjectDirectory(planned, m)
 
-	say("==> Restoring the graph driver setting")
-	if m.OriginalDriverRow != nil {
-		if err := store.Set(ctx, *m.OriginalDriverRow); err != nil {
-			return fmt.Errorf("restoring database_switch: %w (the override file is still in place; fix the database and rerun rollback)", err)
+	if opts.KeepPostgres && !m.KeepPostgres {
+		if err := checkKeepPostgres(ctx, store, m); err != nil {
+			return err
 		}
-	} else if err := store.Delete(ctx); err != nil {
-		return fmt.Errorf("restoring database_switch: %w (the override file is still in place; fix the database and rerun rollback)", err)
+		// Saved before the row is written: a rerun finds pg there, which
+		// is what the migrator leaves after a failed install too.
+		m.KeepPostgres = true
+		if err := m.Save(opts.ProjectDir); err != nil {
+			return fmt.Errorf("recording the --keep-postgres rollback in the install manifest: %w; nothing has been changed", err)
+		}
+	}
+
+	say("==> Restoring the graph driver setting")
+	var restoreErr error
+	switch {
+	case opts.KeepPostgres:
+		restoreErr = store.Set(ctx, pgDriverName)
+	case m.OriginalDriverRow != nil:
+		restoreErr = store.Set(ctx, *m.OriginalDriverRow)
+	default:
+		restoreErr = store.Delete(ctx)
+	}
+	if restoreErr != nil {
+		return fmt.Errorf("restoring database_switch: %w (the override file is still in place; fix the database and rerun rollback)", restoreErr)
 	}
 
 	say("==> Restoring compose configuration")
@@ -1033,7 +1285,7 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 		for _, line := range restartLeftToTheOperator(first, restoreDir, m.ProjectDir) {
 			say("    %s", line)
 		}
-	} else if err := restarted.Up(ctx); err != nil {
+	} else if err := upRestored(ctx, restarted, say); err != nil {
 		// A failed up can still have started the stock image -- compose
 		// reports the first service that failed, not the ones it already
 		// started -- and nothing says the operator reruns rollback before
@@ -1069,6 +1321,118 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	} else {
 		say("    rolled back; backups kept in %s", m.BackupDir)
 	}
+	switch {
+	case opts.KeepPostgres && elsewhere:
+		say("    once you have restarted it as above, the original image runs on the PostgreSQL graph; upgrade BloodHound if that is the plan, then run `bloodtrail install`, which installs onto it with no migration")
+	case opts.KeepPostgres:
+		say("    the original image runs on the PostgreSQL graph; upgrade BloodHound if that is the plan, then run `bloodtrail install`, which installs onto it with no migration")
+	}
+	return nil
+}
+
+// checkKeepPostgres refuses `rollback --keep-postgres` of the installation m
+// records unless the PostgreSQL graph is one BloodTrail has kept, and so
+// complete: the stock image brought back on part of a migration is the
+// half-migrated deployment rollback exists to undo. That is so when
+//
+//   - the install switched the deployment to BloodTrail -- the driver row
+//     names it, or the manifest records the switch (manifest.Switched): any
+//     migration it ran had passed every check by then, and BloodTrail has
+//     written the graph since; or
+//   - the install never touched the graph (manifest.PostgresGraphChanged
+//     false), no migration into it is recorded as unfinished
+//     (dbswitch.Store.MigrationPending, a marker in PostgreSQL that outlives
+//     the manifest of the install that left it), BloodTrail's watermark
+//     table shows a BloodTrail server ran against it, and it holds a graph:
+//     that is the operator who rolled back the plain way to upgrade, whose
+//     reinstall then refused the graph BloodTrail had kept
+//     (checkPostgresGraphEmpty).
+//
+// The second is the weaker: the watermark table only proves a BloodTrail
+// server ran there once (a truncate keeps it), and the marker covers only
+// migrations by installers that write it, so a graph a failed migration by
+// an earlier release left, or one written since without BloodTrail, passes.
+// A manifest from before PostgresGraphChanged was recorded cannot say the
+// install did not migrate, so for it the row is the only record. store
+// addresses the project as installed; nothing is changed.
+func checkKeepPostgres(ctx context.Context, store dbswitch.Store, m manifest.Manifest) error {
+	row, present, err := store.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("reading database_switch: %w; nothing has been changed", err)
+	}
+	if (present && row == driverName) || m.Switched {
+		return nil
+	}
+	setting := "there is no database_switch row"
+	if present {
+		setting = fmt.Sprintf("the database_switch row reads %q", row)
+	}
+	plain := "run `bloodtrail rollback` without --keep-postgres, which returns the deployment to the graph it had before the install; nothing has been changed"
+	if m.PostgresGraphChanged == nil || *m.PostgresGraphChanged {
+		why := "it migrated into PostgreSQL, or cleared it"
+		if m.PostgresGraphChanged == nil {
+			why = "its manifest, from before installs recorded whether they changed the PostgreSQL graph, cannot say it did not migrate into it"
+		}
+		return fmt.Errorf("--keep-postgres keeps the PostgreSQL graph BloodTrail has been running on, but %s, not %q, so this install never switched the deployment to BloodTrail, and %s: PostgreSQL may hold only part of a migration; %s", setting, driverName, why, plain)
+	}
+	pending, err := store.MigrationPending(ctx)
+	if err != nil {
+		return fmt.Errorf("checking for an unfinished migration into the PostgreSQL graph: %w; nothing has been changed", err)
+	}
+	if pending {
+		return fmt.Errorf("--keep-postgres keeps the PostgreSQL graph BloodTrail has kept, but this install never switched the deployment to BloodTrail (%s), and a migration into the PostgreSQL graph was started and did not complete -- an earlier install that stopped during or after its migration and was rolled back -- so it may hold only part of a graph; %s", setting, plain)
+	}
+	kept, err := store.HasWatermark(ctx)
+	if err != nil {
+		return fmt.Errorf("checking for BloodTrail's watermark table: %w; nothing has been changed", err)
+	}
+	nodes, _, err := store.CountGraph(ctx)
+	if err != nil {
+		return fmt.Errorf("counting the PostgreSQL graph: %w; nothing has been changed", err)
+	}
+	if kept && nodes > 0 {
+		return nil
+	}
+	what := "no BloodTrail server has run against it (it has no watermark table)"
+	if kept {
+		what = "it holds no graph"
+	}
+	return fmt.Errorf("--keep-postgres keeps the PostgreSQL graph BloodTrail has kept, but this install never switched the deployment to BloodTrail (%s) and %s, so there is no such graph to keep; %s", setting, what, plain)
+}
+
+// upRestored brings the project rollback restored up (c), and makes sure the
+// bloodhound service's process starts afresh, since BloodHound reads the
+// driver setting rollback restored only when it boots. `up -d` recreates the
+// container when its configuration changed, which is the ordinary case: the
+// override named the BloodTrail image. It leaves an unchanged one running,
+// though, and that is what an install that failed after BloodHound's
+// migrator had run leaves -- the migrator's last step, PUT
+// /graph-db/switch/pg, also switches the running server onto PostgreSQL in
+// memory, and the install stops before it writes its override, or before
+// its own `up -d`. That server would go on serving, and ingesting into, the
+// half-migrated PostgreSQL graph, and boot on the restored setting only at
+// its next restart, taking what came in between with it.
+//
+// So the container is compared (bloodhoundContainerEpoch) before and after
+// `up -d`, and restarted unless it was replaced, or there was none to begin
+// with, which `up -d` then started. A container whose identity cannot be
+// read on either side is restarted too: it may be the switched one, and a
+// restart of the original image costs only a boot.
+func upRestored(ctx context.Context, c dockerx.Compose, say func(string, ...any)) error {
+	before, beforeErr := bloodhoundContainerEpoch(ctx, c)
+	if err := c.Up(ctx); err != nil {
+		return err
+	}
+	if errors.Is(beforeErr, dockerx.ErrNoRunningContainer) {
+		return nil
+	}
+	if after, afterErr := bloodhoundContainerEpoch(ctx, c); beforeErr == nil && afterErr == nil && after != before {
+		return nil
+	}
+	say("    restarting the %s service: `up -d` may have left its container running (as it does after an install that stopped once BloodHound's migrator had switched the running server to PostgreSQL), and only a fresh start reads the restored driver setting", bloodhoundService)
+	if err := c.Restart(ctx, bloodhoundService); err != nil {
+		return fmt.Errorf("restarting the %s service: %w", bloodhoundService, err)
+	}
 	return nil
 }
 
@@ -1098,13 +1462,16 @@ func restoredProjectDirectory(env string, m manifest.Manifest) (first, dir strin
 
 // restartLeftToTheOperator is what rollback tells the operator when it does
 // not restart the project it restored (restoredProjectDirectory): why, and
-// what to do.
+// what to do. The restart is upRestored's two steps: `up -d` alone leaves a
+// container whose configuration has not changed running, on whatever driver
+// it booted with or was switched to.
 func restartLeftToTheOperator(first, dir, projectDir string) []string {
 	return []string{
 		fmt.Sprintf("docker compose takes %s as the project directory for the restored project (its first file is %s) and resolves relative paths in the compose files -- bind mounts such as ./pgdata among them -- against it,", dir, first),
 		fmt.Sprintf("but rollback runs compose with --project-directory %s, where the .env is: a restart from here could recreate services with their data on different host paths (a database on an empty directory, say).", projectDir),
 		"Rollback has done everything else and leaves the restart to you.",
-		"BloodTrail is still running: restart the deployment now with your own `docker compose up -d`, from the directory you usually run it in.",
+		"The deployment is still running as it was -- BloodTrail, or, after an install that stopped once BloodHound's migrator had run, the original image switched to PostgreSQL in memory -- and BloodHound reads the restored driver setting only when it starts.",
+		fmt.Sprintf("Restart it now, from the directory you usually run it in: your own `docker compose up -d`, then `docker compose restart %s` (`up -d` leaves a container whose configuration has not changed running).", bloodhoundService),
 	}
 }
 

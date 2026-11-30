@@ -90,6 +90,7 @@ func (l legacyRollback) run(t *testing.T) legacyRollbackResult {
 		psql := project + "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
 		fake.Outputs[psql+restoreRow] = []byte("INSERT 0 1\n")
 		fake.Outputs[project+"up -d"] = nil
+		scriptRecreatedBloodhound(fake, project)
 		scriptLineageEnd(fake, psql)
 	}
 	var out bytes.Buffer

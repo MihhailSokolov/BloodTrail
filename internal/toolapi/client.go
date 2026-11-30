@@ -7,6 +7,7 @@ package toolapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,7 +110,7 @@ func (c Client) WaitUntilIdle(ctx context.Context, poll, timeout time.Duration) 
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("migration still %q after %s", state, timeout)
+			return stillMigratingError{state: state, timeout: timeout}
 		}
 		select {
 		case <-ctx.Done():
@@ -119,15 +120,47 @@ func (c Client) WaitUntilIdle(ctx context.Context, poll, timeout time.Duration) 
 	}
 }
 
+// stillMigratingError is WaitUntilIdle's error for a migrator that did not
+// return to idle within the timeout.
+type stillMigratingError struct {
+	state   string
+	timeout time.Duration
+}
+
+func (e stillMigratingError) Error() string {
+	return fmt.Sprintf("migration still %q after %s", e.state, e.timeout)
+}
+
+// cancelTimeout bounds the cancel request MigrateNeoToPG sends once it has
+// stopped waiting; the tool API answers it at once.
+const cancelTimeout = time.Minute
+
 // MigrateNeoToPG runs the whole flow: start, wait for idle, switch driver to pg.
 // The migrator reports errors only through the server log, so after it returns
 // to idle the caller must verify the graph is populated (the installer counts nodes).
+//
+// A wait that ends without the migrator idle -- past the timeout, or with ctx
+// done (an interrupt) -- cancels the migration on the server
+// (PUT /pg-migration/cancel), which would otherwise go on inserting into
+// PostgreSQL behind an install that has already given up on it. The cancel
+// runs on a context detached from ctx, which is done in the second case,
+// with a bound of its own. A failed status request is returned as it is: the
+// migrator's state is then unknown, and a cancel of one that is idle fails.
 func (c Client) MigrateNeoToPG(ctx context.Context, poll, timeout time.Duration) error {
 	if err := c.StartNeoToPG(ctx); err != nil {
 		return err
 	}
 	if err := c.WaitUntilIdle(ctx, poll, timeout); err != nil {
-		return err
+		var still stillMigratingError
+		if ctx.Err() == nil && !errors.As(err, &still) {
+			return err
+		}
+		cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
+		defer stop()
+		if cancelErr := c.put(cancelCtx, "/pg-migration/cancel"); cancelErr != nil {
+			return fmt.Errorf("%w (cancelling the migration on the server failed too, so it may still be running: %v)", err, cancelErr)
+		}
+		return fmt.Errorf("%w (the migration was cancelled on the server)", err)
 	}
 	return c.SwitchToPG(ctx)
 }

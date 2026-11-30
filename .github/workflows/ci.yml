@@ -7,6 +7,8 @@ on:
   merge_group:
 permissions:
   contents: read
+# Third-party actions are pinned to a full commit SHA, with the release it
+# belongs to noted beside it; build/test-workflows.sh checks every one.
 jobs:
   # Without timeout-minutes a hung step runs for GitHub's default 360 minutes,
   # and ci-ok, which waits for every other job, cannot report until it ends.
@@ -28,14 +30,14 @@ jobs:
         ports: ["55432:5432"]
         options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
       # The integration tag is the repository's only build tag and it only
       # ever adds files, so this one run lints the untagged code as well as the
       # integration tests and fixtures the tag brings in. Without it those
       # files were never linted. Keep in step with `make lint`.
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with: { version: v2.13.2, args: --build-tags integration }
       - run: go test -race ./...
       - run: go test -race -tags integration -count=1 -p 1 ./...
@@ -50,7 +52,8 @@ jobs:
       # The Python benchmark harnesses have tests of their own (standard library only).
       - name: benchmark harness tests
         run: make test-bench-scripts
-      # build/build-image.sh's dawgs check and build/dawgs-suites.sh, against stand-ins for git, go and docker.
+      # build/build-image.sh's dawgs check and build/dawgs-suites.sh, against stand-ins for git, go and docker,
+      # and these workflows' key shell steps and action pins (build/test-workflows.sh).
       - name: build script tests
         run: make test-build-scripts
   upstreams:
@@ -59,7 +62,7 @@ jobs:
     outputs:
       tags: ${{ steps.list.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Every supported upstream release, derived from upstream's own release
       # list (build/upstream-tags.sh), so a new BloodHound release is guarded
       # from the next CI run on rather than whenever someone edits a list.
@@ -83,7 +86,7 @@ jobs:
         # at least this apply-check per change (see README "Upstream versions").
         upstream: ${{ fromJson(needs.upstreams.outputs.tags) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Apply the patch to ${{ matrix.upstream }}
         run: |
           git clone --depth 1 --branch ${{ matrix.upstream }} https://github.com/SpecterOps/BloodHound.git /tmp/upstream
@@ -106,8 +109,8 @@ jobs:
     outputs:
       versions: ${{ steps.list.outputs.versions }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
       - id: list
         env:
@@ -135,8 +138,8 @@ jobs:
         ports: ["55432:5432"]
         options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
       - run: ./build/dawgs-suites.sh --dawgs "${{ matrix.dawgs }}"
         env:

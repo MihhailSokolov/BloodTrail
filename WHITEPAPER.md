@@ -3700,7 +3700,12 @@ until the whole file has been read, so the boot uses the header only to refuse a
 ([§14.3](#143-boot)), never to trust one.
 
 At about 4.9 million nodes and 49 million edges the file is about 3.9 GiB; saving takes 27–30 s,
-reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load.
+reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load. The
+shutdown save starts only once BloodHound has stopped its daemons, which it allows up to a minute,
+and Docker kills a stopping container 10 s after asking by default, so the installer's override
+gives the `bloodhound` service a 120 s `stop_grace_period` (`stopGracePeriod`,
+[§18.3](#183-the-installer)). A save the kill cuts short leaves no file behind, since the file is
+written to a temporary name and renamed, and costs the next boot a full load.
 
 ### 14.3 Boot
 
@@ -3991,14 +3996,14 @@ analysis run, and then checks, through BloodHound's HTTP API and the container l
    are derived from the fixtures and pinned in the script; their sizes are what stock BloodHound
    v9.6.0 returns on PostgreSQL, with one exception: the whole-graph count after the sourceless
    delete, a pinned 131, came from BloodTrail's own answer in an earlier CI run (it agrees with the
-   fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and is
-   specific to v9.6.0's ingest and analysis). Every checked answer must carry its
-   `cypher engine served` or `path engine served` marker, and the phase must log no
-   `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query whose answer
-   differs between DAWGS v0.x (the overall shortest paths) and v1.0 (each reachable user's own
-   shortest path, per pair) is expected per the DAWGS version the release under test resolves, and
-   a version the test does not list fails it. With `CHECK_SERVED=0` the script checks the same
-   expectations against BloodHound on the PostgreSQL driver;
+   fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and holds for
+   the ingest and analysis of both releases the test runs against, v9.6.0 and v9.10.1). Every
+   checked answer must carry its `cypher engine served` or `path engine served` marker, and the
+   phase must log no `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query
+   whose answer differs between DAWGS v0.x (the overall shortest paths) and v1.0 (each reachable
+   user's own shortest path, per pair) is expected per the DAWGS version the release under test
+   resolves, and a version the test does not list fails it. With `CHECK_SERVED=0` the script checks
+   the same expectations against BloodHound on the PostgreSQL driver;
 5. a restart with a snapshot directory saves the file on shutdown and then either uses it (no
    reload, matching stamp) or rejects it for one of two legitimate reasons: a counter gap the
    buffered writes could not cover, with PostgreSQL ahead of the file, or a fallback-shaped write
@@ -4250,11 +4255,17 @@ supported release with `build-image.sh --dawgs-only` (`build/dawgs-suites.sh --l
 job runs the unit and integration suites against each DAWGS version they resolve to other than the
 one in `go.mod`, one matrix leg per version (`build/dawgs-suites.sh --dawgs`; v0.8.1 for v9.7.1,
 v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1, today).
-The releases in between otherwise get only
-the patch guard on each change; their images are compiled, patch applied, by the release and weekly
-workflows, and no end-to-end run covers them. The two workflows that run on pull requests, `ci.yml`
-and `e2e.yml`, each end in one aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job
-before it succeeded, so that a branch rule can require those two checks by name.
+The releases in between otherwise get only the patch guard on each change; their images are
+compiled, patch applied, by the release and weekly workflows, and no end-to-end run covers them. The
+two workflows that run on pull requests, `ci.yml` and `e2e.yml`, each end in one aggregate job,
+`ci-ok` and `e2e-ok`, that fails unless every job before it succeeded, so that a branch rule can
+require those two checks by name. Every third-party action the workflows use is pinned to a full
+commit SHA, and goreleaser to an exact version, since a tag runs whatever it points to when the job
+runs, with that job's token. The release workflow stamps its images with the tag it was triggered by
+(image.yml's `driver_version` input, which a hand-run rebuild of a release's images can set too),
+not with what `git describe` makes of the commit, which names a release candidate's annotated tag
+when one sits on the same commit. `build/test-workflows.sh` (`make test-build-scripts`) checks the
+pins and runs the workflows' key shell steps against stand-ins.
 
 ### 18.3 The installer
 
@@ -4293,47 +4304,59 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
    records whether the install is about to create the `COMPOSE_FILE` entry and, if so, the list it
    will write, which rollback needs.
 3. **Migrate Neo4j → PostgreSQL**, if the deployment uses Neo4j, with BloodHound's own migrator on
-   its internal tool API (port 2112). The port is not published and the BloodHound image has no
-   shell, so the installer reaches it through a throwaway `curl` container on the Compose network.
-   It refuses to migrate onto an existing PostgreSQL graph unless `--replace-postgres-graph` is
-   given, which empties the graph tables and ends the watermark lineage in one transaction
-   ([§13.5](#135-the-lineage)), and aborts if BloodHound restarted during the migration, if the
-   Neo4j recount afterwards fails, if PostgreSQL ends up with fewer nodes or edges than Neo4j, or if
-   the logs show import errors. The Neo4j password is passed through the process environment, never
-   on a command line.
-4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image and `bhe_graph_driver=bloodtrail`)
-   and add it to `COMPOSE_FILE` in `.env`, so that a plain `docker compose up -d` keeps loading it.
-   An existing entry is extended in place, keeping its spelling; the override is added by its
-   absolute path when every name in the list is absolute (so the list still loads from any directory
-   Compose is run from), and by its relative name otherwise. Where there is no entry, writing one
-   switches off Compose's own file discovery, so the new entry names exactly the files discovery had
-   found and the installer has been addressing: the base file and, when there is one, the override
-   Compose loads beside it (the first of `compose.override.yml`, `compose.override.yaml`,
-   `docker-compose.override.yml` and `docker-compose.override.yaml`, whatever the base file is
-   called), then the installer's own file, by relative names. (Compose resolves a relative name in
-   `COMPOSE_FILE` against the directory it is run from, even under `--project-directory`, so the new
-   entry ties the project to that directory. An operator who ran Compose with `--project-directory`
-   from elsewhere against a project with no entry must run it from the project directory afterwards:
-   from anywhere else Compose looks for the names there, stops with an error if they are missing,
-   and loads files of the same names if it finds some. Writing the names as absolute paths by hand
-   lifts the restriction, and rollback finds its override under either spelling.) Every other line
-   of `.env` is kept as it was, so adding the entry and removing it again gives the file back as it
-   was, except that a missing final line break is added, and a `.env` the install had to create
-   stays behind, empty. `.env` is written only when it changes, and replaced atomically: a new file
-   beside it, given the old file's mode and owner, flushed and renamed over it, and the directory
-   synced. It keeps a symbolic link, but not extended attributes or ACLs; a hard link to it is lost,
-   because the new file takes the name and the other name keeps the old contents; and a `.env` that
-   is itself a mount point cannot be replaced. Then set the `database_switch` row, **end the
-   watermark lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's
-   own Compose file is never edited.
+   its internal tool API (the port of the service's `bhe_metrics_port`, 2112 by default). The port
+   is not published and the BloodHound image has no shell, so the installer reaches it through a
+   throwaway `curl` container on one of the `bloodhound` service's Compose networks, the default one
+   when the service is on it (`toolAPIEndpoint`). A service with a `network_mode`, or a
+   `bhe_metrics_port` on loopback, cannot be reached that way and stops the install before it
+   changes anything, and so does a tool API that does not answer, or whose migrator is not idle,
+   when the installer asks it before the backup (`checkToolAPI`). It refuses to migrate onto an
+   existing PostgreSQL graph unless `--replace-postgres-graph` is given, which empties the graph
+   tables and ends the watermark lineage in one transaction ([§13.5](#135-the-lineage)), and aborts
+   if BloodHound restarted during the migration, if the Neo4j recount afterwards fails, if
+   PostgreSQL ends up with fewer nodes or edges than Neo4j, or if the logs show import errors. A
+   migration the installer stops waiting for, past `--migration-timeout` or on an interrupt, is
+   cancelled on the server (`PUT /pg-migration/cancel`), which would otherwise go on inserting into
+   PostgreSQL. The Neo4j password is passed through the process environment, never on a command
+   line.
+4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image, `bhe_graph_driver=bloodtrail` and a
+   `stop_grace_period` of 120 s, for the shutdown save of [§14.2](#142-the-snapshot-file), unless
+   the operator's own configuration gives the service at least that or a value the installer cannot
+   read, which the override, merged last, would replace) and add it to `COMPOSE_FILE` in `.env`, so
+   that a plain `docker compose up -d` keeps loading it. An existing entry is extended in place,
+   keeping its spelling; the override is added by its absolute path when every name in the list is
+   absolute (so the list still loads from any directory Compose is run from), and by its relative
+   name otherwise. Where there is no entry, writing one switches off Compose's own file discovery,
+   so the new entry names exactly the files discovery had found and the installer has been
+   addressing: the base file and, when there is one, the override Compose loads beside it (the first
+   of `compose.override.yml`, `compose.override.yaml`, `docker-compose.override.yml` and
+   `docker-compose.override.yaml`, whatever the base file is called), then the installer's own file,
+   by relative names. (Compose resolves a relative name in `COMPOSE_FILE` against the directory it
+   is run from, even under `--project-directory`, so the new entry ties the project to that
+   directory. An operator who ran Compose with `--project-directory` from elsewhere against a
+   project with no entry must run it from the project directory afterwards: from anywhere else
+   Compose looks for the names there, stops with an error if they are missing, and loads files of
+   the same names if it finds some. Writing the names as absolute paths by hand lifts the
+   restriction, and rollback finds its override under either spelling.) Every other line of `.env`
+   is kept as it was, so adding the entry and removing it again gives the file back as it was,
+   except that a missing final line break is added, and a `.env` the install had to create stays
+   behind, empty. `.env` is written only when it changes, and replaced atomically: a new file beside
+   it, given the old file's mode and owner, flushed and renamed over it, and the directory synced.
+   It keeps a symbolic link, but not extended attributes or ACLs; a hard link to it is lost, because
+   the new file takes the name and the other name keeps the old contents; and a `.env` that is
+   itself a mount point cannot be replaced. Then set the `database_switch` row, **end the watermark
+   lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's own Compose
+   file is never edited.
 5. **Verify.** Check that the driver setting BloodHound will read (the `database_switch` row, else
    the service's `bhe_graph_driver`) names `bloodtrail`, wait for the container's *current* run to
    log `BloodTrail driver active` (an earlier run's line does not count), and wait for
-   `/api/version` to answer. With `--admin-password` (for test systems only: it permanently adds a
-   fictional domain), also upload a small domain and search for it. If the domain was already
-   there before the upload, the search cannot show that this run's ingest reached the graph, so the
-   smoke test is reported as **inconclusive**, a warning that does not fail the verification, never
-   as a pass.
+   `/api/version` to answer. A current run whose log says the engine is off (that line with `engine`
+   false, or an `engine disabled` error) gets a warning that quotes the line, not a failure
+   (`engineOffLine`). With `--admin-password` (for test systems only: it permanently adds a
+   fictional domain), also upload a small domain and search for it. If the domain was already there
+   before the upload, the search cannot show that this run's ingest reached the graph, so the smoke
+   test is reported as **inconclusive**, a warning that does not fail the verification, never as a
+   pass.
 
 **Reading the project the way Compose does.** Every installer command names its files with `-f`,
 which makes Compose ignore both `COMPOSE_FILE` and its own file discovery, so the installer has to
@@ -4388,21 +4411,64 @@ anything, when it cannot tell which line is the install's. (Installs that took a
 spelled, with a warning that Compose fails on it.) A restored entry that still lists a file that
 does not exist gets a note, since Compose cannot load the project until it is put back or taken out.
 
-Rollback then brings the deployment back up on the original image and ends the watermark lineage
-([§13.5](#135-the-lineage)), also when that restart fails, since a failed `up` can still have
-started the stock image. One case is left to the operator: when the restored project's first
-`COMPOSE_FILE` file (or, with no entry left, the compose file the install was given) is not in the
-directory of `.env`, Compose takes another project directory than rollback would address, and a
-restart from rollback could recreate a service with its data on a different host path. Rollback then
-does everything else, ending the lineage included, and tells the operator that BloodTrail is still
-running and to restart with their own `docker compose up -d`, and, because the lineage ended while
-BloodTrail still ran, to end it again once the original image is running (it prints the `psql`
-statement) or delete the snapshot file before starting BloodTrail any way other than
-`bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the database dump or delete
-the migrated PostgreSQL graph: a deployment that started on Neo4j returns to its untouched Neo4j
-graph, and anything imported while BloodTrail was active stays in PostgreSQL. That is why a second
-install refuses until `--replace-postgres-graph` is given. `bloodtrail status` shows the configured
-and the running image, which differ while an install or rollback is half done.
+Rollback then brings the deployment back up on the original image (`upRestored`):
+`docker compose up -d`, then a restart of the `bloodhound` service unless `up -d` replaced its
+container (it compares the container's id and start time before and after, and restarts when it
+cannot read them). BloodHound reads the driver setting only when it starts, and `up -d` leaves a
+container whose configuration has not changed running. That is what an install leaves that stopped
+after BloodHound's migrator had run but before its own `up -d`: the migrator's last step,
+`PUT /graph-db/switch/pg`, writes the row and also switches the running server onto PostgreSQL in
+memory, so without the restart the original image would go on serving, and ingesting into, the
+half-migrated PostgreSQL graph, and return to Neo4j only at its next restart, losing what arrived in
+between. Rollback then ends the watermark lineage ([§13.5](#135-the-lineage)), also when that
+restart fails, since a failed `up` can still have started the stock image. One case is left to the
+operator: when the restored project's first `COMPOSE_FILE` file (or, with no entry left, the compose
+file the install was given) is not in the directory of `.env`, Compose takes another project
+directory than rollback would address, and a restart from rollback could recreate a service with its
+data on a different host path. Rollback then does everything else, ending the lineage included, and
+tells the operator that the deployment is still running as it was and to restart it with their own
+`docker compose up -d` followed by `docker compose restart bloodhound` (`restartLeftToTheOperator`),
+and, because the lineage ended while BloodTrail still ran, to end it again once the original image
+is running (it prints the `psql` statement) or delete the snapshot file before starting BloodTrail
+any way other than `bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the
+database dump or delete the migrated PostgreSQL graph: a deployment that started on Neo4j returns to
+its untouched Neo4j graph, and anything imported while BloodTrail was active stays in PostgreSQL.
+That is why a second install from Neo4j refuses until `--replace-postgres-graph` is given. When
+BloodTrail's watermark table is in the database (`dbswitch.Store.HasWatermark`) and no migration
+into it is recorded as unfinished (below), the refusal also points to `rollback --keep-postgres`,
+saying what that check cannot rule out; when the check cannot be made, it names both
+(`checkPostgresGraphEmpty`). `bloodtrail status` shows the configured and the running image, which
+differ while an install or rollback is half done.
+
+**Upgrading.** `install` refuses while an install manifest exists, and the override pins the
+installed release's image, so moving to another BloodTrail release is a rollback followed by an
+install. `bloodtrail rollback --keep-postgres` is that rollback: it restores the original image and
+the Compose files and deletes the manifest like a plain one, but writes the `database_switch` row as
+`pg`, so the original image comes back on the PostgreSQL graph BloodTrail kept rather than on the
+graph the deployment had before the install. The operator then upgrades BloodHound the usual way, if
+at all, and runs `install`, which finds the deployment on `pg` and migrates nothing; its manifest
+records `pg` as the original driver, so its own rollback returns to PostgreSQL. `--keep-postgres`
+keeps only a graph BloodTrail kept (`checkKeepPostgres`), and refuses before changing anything
+otherwise: the install must have switched the deployment to BloodTrail (the row names it, or the
+manifest records the switch, `Switched`), by which time any migration had passed every check; or it
+must never have touched the PostgreSQL graph (`PostgresGraphChanged`, which an install saves as true
+before it clears the graph or starts the migration), with no migration into that graph recorded as
+unfinished, BloodTrail's watermark table showing that a BloodTrail server ran against it, and a
+graph there, which is the reinstall after a plain rollback that the refusal above points here. The
+record of an unfinished migration is kept in PostgreSQL itself, since a rollback deletes the
+manifest: a row in the installer's own `bloodtrail_migration` table, written right after the
+manifest records the change and before the graph is cleared or the migration starts
+(`dbswitch.Store.MarkMigrationStarted`), and removed only in the statement that switches the row to
+BloodTrail once every check has passed (`SetEndingMigration`); a truncate and a rollback leave it.
+Without it, the sequence install, plain rollback, a reinstall with `--replace-postgres-graph` whose
+migration fails, plain rollback, would leave a half-filled graph that the watermark table alone
+cannot tell apart. The second way in remains the weaker: the watermark table only shows that a
+BloodTrail server ran there once, and the marker covers only migrations by installers that write it,
+so a graph a failed migration by an earlier release left, or one written since without BloodTrail,
+passes. A manifest from before `PostgresGraphChanged` was recorded has only the row to go by. A
+`--keep-postgres` rollback records itself in the manifest (`KeepPostgres`) before it writes the row,
+so that a rerun after a failure is not refused over the `pg` row it wrote, which is also what
+BloodHound's migrator leaves.
 
 The operator guidance (pausing ingest during a migration, the memory limit, the snapshot directory
 and ending the lineage after writing the graph without BloodTrail, Compose commands that name files
@@ -4673,7 +4739,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
 | [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
-| `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
+| `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch, ending the watermark lineage and the installer's record of an unfinished migration, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |
 | [`bench/`](bench) | Benchmarks (`csrbench`, `pathbench`, `builderbench`, `cypherbench`, `applybench`) and graph generators (`adgen`, `shgen`, and `oggen`, an OpenGraph organization generator with its own benchmark script) |
 | [`build/`](build) | Image build, end-to-end test and its OpenGraph phase (`e2e-opengraph.sh`), the script that derives the supported-version list |

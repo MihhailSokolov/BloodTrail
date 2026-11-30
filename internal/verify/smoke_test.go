@@ -296,3 +296,28 @@ func TestSmokeFailsRatherThanInconclusiveWhenTheFixtureIsAlreadyThereAndTheJobFa
 }
 
 func itoa(i int) string { return string(rune('0' + i)) }
+
+// TestSmokeStopsOnATimedOutOrCanceledJob pins that BloodHound's job statuses
+// 3 (Canceled) and 4 (TimedOut) end the wait at once, with the job's message:
+// both are terminal (upstream's model/jobs.go; the job service times an
+// ingest job out after 20 minutes without activity), and the wait used to
+// treat them as still running, polling until --verify-timeout and then
+// reporting "not complete" without saying why.
+func TestSmokeStopsOnATimedOutOrCanceledJob(t *testing.T) {
+	for status, word := range map[string]string{"3": "canceled", "4": "timed out"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"data":[{"id":7,"status":` + status + `,"status_message":"no activity","failed_files":0}]}`))
+		}))
+		s := &Smoke{Client: srv.Client(), BaseURL: srv.URL, Poll: 10 * time.Millisecond}
+		start := time.Now()
+		err := s.waitForJob(context.Background(), 7, 2*time.Second)
+		srv.Close()
+		if err == nil || strings.Contains(err.Error(), "not complete after") || time.Since(start) >= time.Second {
+			t.Errorf("status %s: waitForJob waited %s and said %v; the job had already ended", status, time.Since(start).Round(time.Millisecond), err)
+			continue
+		}
+		if !strings.Contains(err.Error(), word) || !strings.Contains(err.Error(), "no activity") {
+			t.Errorf("status %s: the error should say the job was %s, with its message: %v", status, word, err)
+		}
+	}
+}

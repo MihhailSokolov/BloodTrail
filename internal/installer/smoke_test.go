@@ -131,3 +131,39 @@ func TestVerifyFailsOnAFailedIngestJobEvenWhereTheFixtureIsAlreadyThere(t *testi
 		t.Errorf("verification called a failed smoke test inconclusive:\n%s", out.String())
 	}
 }
+
+// TestVerifyWarnsWhenTheEngineIsOff covers a BloodTrail driver that runs with
+// its engine off -- BLOODTRAIL_ENGINE=off, a dawgs version the engine has no
+// rules for, or a failed startup self-check -- which serves nothing from
+// memory and sends every query to PostgreSQL. Verification used to pass on
+// the driver's log line alone and say nothing; it still passes (the
+// deployment works, and the setting may be deliberate), with a warning that
+// quotes the line saying so.
+func TestVerifyWarnsWhenTheEngineIsOff(t *testing.T) {
+	for _, c := range []struct {
+		name, logs string
+		warn       bool
+	}{
+		{"the engine on, JSON logs", `{"level":"INFO","msg":"BloodTrail driver active","version":"0.3.0","mode":"engine","backend":"pg","engine":true}` + "\n", false},
+		{"the engine off, JSON logs", `{"level":"INFO","msg":"BloodTrail driver active","version":"0.3.0","mode":"delegate","backend":"pg","engine":false}` + "\n", true},
+		{"the engine off, text logs", "level=INFO msg=\"BloodTrail driver active\" version=0.3.0 mode=delegate backend=pg engine=false\n", true},
+		{"a failed self-check", "msg=\"BloodTrail driver active\" mode=engine engine=true\nlevel=ERROR msg=\"bloodtrail: dawgs behaviour does not match the expected rules, engine disabled\"\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir, composeFile := setupProject(t)
+			base := "docker compose --project-directory " + dir + " -f " + composeFile + " "
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+			defer api.Close()
+			fake := &dockerx.FakeRunner{}
+			scriptRunningBloodhound(fake, base, c.logs, "bloodtrail")
+			var out bytes.Buffer
+			if err := Verify(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &out},
+				Options{ComposeFile: composeFile, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
+				t.Fatalf("verify failed: %v\n%s", err, out.String())
+			}
+			if got := strings.Contains(out.String(), "engine off"); got != c.warn {
+				t.Fatalf("warned about the engine: %v, want %v:\n%s", got, c.warn, out.String())
+			}
+		})
+	}
+}

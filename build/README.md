@@ -135,9 +135,9 @@ run against that same fixture, still installed, before rollback:
    it was pinned (run 36621234497), not from stock PostgreSQL. It agrees with the
    118 nodes that BloodHound v9.6.0's ingest and analysis of the SharpHound fixture leave
    before the OpenGraph phase, plus the 13 that `graph.json` adds, but that is a
-   cross-check, not a measurement on stock PostgreSQL. It is specific to v9.6.0's ingest
-   and analysis and must be re-derived when the BloodHound version the e2e validates
-   changes. Where dawgs v0.x and v1.0 answer differently, the expectation follows the
+   cross-check, not a measurement on stock PostgreSQL. A run against v9.10.1, the other
+   release the e2e workflow runs, answers 131 as well; it must be re-derived when either
+   release changes. Where dawgs v0.x and v1.0 answer differently, the expectation follows the
    release under test: `e2e.sh` resolves the release's dawgs version with
    `build-image.sh <tag> --dawgs-only` and passes it as `DAWGS_VERSION`, and
    `build/e2e-dialect.sh` maps it to `legacy` (v0.x) or `v1` (v1.0), failing on a version

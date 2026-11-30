@@ -193,3 +193,16 @@ func TestLogsSinceAsksForTheServiceFromThatTimeOn(t *testing.T) {
 		t.Fatalf("LogsSince = %q, %v", out, err)
 	}
 }
+
+func TestComposeRestartNamesTheService(t *testing.T) {
+	fake := &FakeRunner{Outputs: map[string][]byte{
+		"docker compose --project-directory /srv/bh -f /srv/bh/docker-compose.yml restart bloodhound": nil,
+	}}
+	c := Compose{Runner: fake, File: "/srv/bh/docker-compose.yml", ProjectDir: "/srv/bh"}
+	if err := c.Restart(context.Background(), "bloodhound"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(fake.Calls) != 1 {
+		t.Fatalf("expected one call, got %v", fake.Calls)
+	}
+}

@@ -65,6 +65,15 @@ func (s Compose) Up(ctx context.Context) error {
 	return err
 }
 
+// Restart restarts the service's containers in place: the same containers,
+// with the configuration they were created with, stopped and started again.
+// Up leaves a container whose configuration has not changed running, and
+// this is how to give its process a fresh start anyway.
+func (s Compose) Restart(ctx context.Context, service string) error {
+	_, err := s.run(ctx, nil, "restart", service)
+	return err
+}
+
 // Exec runs a command inside a running service container without a TTY.
 func (s Compose) Exec(ctx context.Context, service string, stdin io.Reader, args ...string) ([]byte, error) {
 	return s.ExecEnv(ctx, service, nil, stdin, args...)
