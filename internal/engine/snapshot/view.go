@@ -915,8 +915,8 @@ var noNodes = NewBitset(0)
 // against one View.
 //
 // A kind that no base node and no live delta node carries answers with
-// noNodes instead, and is not memoized -- as the base snapshot already
-// answers it. Any name in the kind table is a valid label, relationship
+// noNodes instead, an empty set sized to nothing, and is not memoized -- as
+// the base snapshot already answers it. Any name in the kind table is a valid label, relationship
 // kinds included, and memoizing a full-width bitmap for each one asked
 // about let a client pin 131 KB per kind per View at a million nodes, for
 // every entry of a table OpenGraph lets grow to 32,767 kinds. What remains
