@@ -6,13 +6,14 @@ package engine
 
 import "testing"
 
-// redeclaredPathFixture is a small membership graph with a second edge kind:
+// twoEdgeKindFixture is a small membership graph with a second edge kind,
+// shared by the parity tests of path names and edge kind matchers:
 //
 //	u0(RU) -RM-> g0(RG) -RM-> g1(RG)
 //	u1(RU) -RM-> g0
 //	u2(RU) -RA-> c0(RC)
 //	u0 -RA-> c0
-func redeclaredPathFixture() pathParityFixture {
+func twoEdgeKindFixture() pathParityFixture {
 	return pathParityFixture{
 		nodes: []pathParityNode{
 			{name: "u0", kinds: []string{"RU"}},
@@ -39,7 +40,7 @@ func redeclaredPathFixture() pathParityFixture {
 // pattern's path, or both spliced into one when they shared a node. Two
 // different path names over disjoint patterns stay served.
 func TestPathVariableDeclaredTwiceMatchesOracle(t *testing.T) {
-	g := seedPathParityGraph(t, redeclaredPathFixture())
+	g := seedPathParityGraph(t, twoEdgeKindFixture())
 	for _, q := range []string{
 		`MATCH p = (a:RU)-[:RM]->(b), p = (c:RG)-[:RM]->(d) RETURN p`,
 		`MATCH p = (a:RU)-[:RM]->(b) MATCH p = (c:RG)-[:RM]->(d) RETURN p`,

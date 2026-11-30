@@ -1680,15 +1680,25 @@ func inTextElements(lit *cypher.Literal, list []any) (Tri, error) {
 }
 
 // evalKindMatcher implements `n:Kind` (and edge kind matchers, `r:TYPE`,
-// which the frontend parses the same way): the referenced variable's kind
-// list is compared against km.Kinds per km.IsExclusive -- true (the shape
-// the frontend always produces for a source-level `:A:B` matcher, see
-// dawgs@v0.8.0 cypher/frontend/expression.go's KindMatcher construction)
-// means "has ALL of these kinds" (Cypher's (n:A:B) semantics), false means
-// "has ANY of these kinds" (the KindMatcher type's general PG @>-vs-&&
-// contract, for a matcher this package might synthesize itself later). A
-// kind name absent from Snap.Kinds is documented as unreachable post-plan
-// (the future gate rejects an unknown label at plan time); reached anyway,
+// which the frontend parses the same way).
+//
+// On a node, the node's kind list is compared against km.Kinds per
+// km.IsExclusive -- true (the shape the frontend always produces for a
+// source-level `:A:B` matcher, see dawgs@v0.8.0
+// cypher/frontend/expression.go's KindMatcher construction) means "has ALL
+// of these kinds" (Cypher's (n:A:B) semantics, dawgs' `kind_ids @>
+// array[A, B]`), false means "has ANY of these kinds" (the KindMatcher
+// type's general PG @>-vs-&& contract, for a matcher this package might
+// synthesize itself later).
+//
+// On an edge it is always "ANY of these kinds", whatever IsExclusive says:
+// an edge has exactly one kind, and every dawgs release lowers `r:A:B` to
+// `e.kind_id = any(array[A, B])`, true for an edge of either kind. Read as
+// "all of", the matcher could only ever hold for a single distinct kind, so
+// `r:A:B` matched nothing and `NOT r:A:B` everything.
+//
+// A kind name absent from Snap.Kinds is documented as unreachable post-plan
+// (checkKindMatcher rejects an unknown name at plan time); reached anyway,
 // it is simply treated as "this node/edge does not have that kind" rather
 // than erroring, since KindMatcher's job is total over any well-formed node.
 func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
@@ -1701,7 +1711,7 @@ func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
 		return matchKinds(env, env.Snap.KindIDsOf(nodeID), km.Kinds, km.IsExclusive), nil
 	}
 	if edgeRef, ok := row.Edge(v.Symbol); ok {
-		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, km.IsExclusive), nil
+		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, false), nil
 	}
 	return TriNull, ErrUnsupported
 }

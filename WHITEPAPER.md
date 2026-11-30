@@ -2223,6 +2223,11 @@ properties compare as `jsonb` values, which counts a JSON null as a value. v1.0 
 parentheses but compares two properties by their `->>` text, so `'1'` differs from `'true'`, and a
 property beside a boolean literal compares text with a boolean, which PostgreSQL rejects.
 
+**Kind tests.** On a node, `n:A:B` means "has every one of these kinds", as DAWGS writes it
+(`kind_ids @> array[A, B]`). On a relationship, which has exactly one kind, every DAWGS release
+writes `r:A:B` as `kind_id = any(array[A, B])`, "has either kind", and BloodTrail follows it
+(`evalKindMatcher`).
+
 **Names.** Output columns are named the way PostgreSQL reports them: DAWGS v0.x writes aliases
 without quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS Total`
 yields a column `total`. An unaliased property lookup is named `?column?`, an unaliased count
