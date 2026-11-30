@@ -997,10 +997,8 @@ func (r *cypherRowsResult) Close() {}
 // mapCypherNodeValue is cypherRowsResult's MapFunc for a *graph.Node target.
 // A cypherRowsResult row's raw node value is always an already-typed
 // *graph.Node (materializeNode's own return type), never a raw driver
-// scalar -- so, exactly like rowResult's mapRowIDValue/mapRowKindsValue/
-// mapRowKindValue (rowresult.go's own doc comments explain the same root
-// cause in more depth), dawgs' own defaultMapValue cannot be relied on
-// alone: graph/mapper.go's defaultMapValue has no case at all for a *graph.
+// scalar -- so dawgs' own defaultMapValue cannot be relied on alone:
+// graph/mapper.go's defaultMapValue has no case at all for a *graph.
 // Node target, so without this MapFunc every node-valued row would fall
 // through every mapper and reach ops.FetchByQuery's final literal branch,
 // silently misclassifying a node as a Literal instead of adding it to

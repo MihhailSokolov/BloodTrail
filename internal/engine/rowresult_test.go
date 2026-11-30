@@ -3,77 +3,74 @@
 package engine
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/specterops/dawgs/graph"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 )
 
-// TestDefaultValueMapperDoesNotHandleEngineNativeTypes pins down the exact
-// failure mode mapRowIDValue/mapRowKindsValue/mapRowKindValue (rowresult.go)
-// exist to work around: dawgs' own graph.NewValueMapper() -- with no
-// MapFuncs of our own added, i.e. relying purely on its built-in
-// defaultMapValue -- cannot map a graph.ID, graph.Kinds, or graph.Kind raw
-// value (exactly what rowResult.Values() produces) into its matching
-// pointer target.
-//
-// The root cause is the same for all three: defaultMapValue is written to
-// unmarshal a live driver's raw, not-yet-typed scalar values (a bare
-// uint64/int64/string for an id, a []any for a label list, a bare string
-// for a kind name) into a caller's typed Go target. A rowResult row instead
-// already holds fully-typed engine-native values -- there is no driver round
-// trip in between to produce a raw scalar from -- so defaultMapValue's type
-// switches (AsNumeric[ID], AsKinds via SliceOf[string], and the bare-string
-// check for *Kind) never match rawValue's actual dynamic type here, and the
-// mapper silently declines every one.
-//
-// If a future dawgs upgrade changes this, this test starts failing loudly,
-// which is the point: rowResult's own explicit MapFuncs (mapRowIDValue/
-// mapRowKindsValue/mapRowKindValue, appended ahead of the same
-// defaultMapValue in rowResult.Mapper()) would then be redundant, not
-// silently relied upon.
-func TestDefaultValueMapperDoesNotHandleEngineNativeTypes(t *testing.T) {
-	mapper := graph.NewValueMapper()
+// TestRowResultMapperMapsPostgreSQLValueTypes pins that rowResult's Mapper
+// -- dawgs' default value mapper -- maps the raw value types rowResult.Values
+// produces, which are PostgreSQL's (int64 ids, a []any of kind names, a
+// kind-name string), into every target dawgs' consumers scan into
+// (*graph.ID, *graph.Kinds, *graph.Kind) and into the plain integers
+// PostgreSQL's ids also map to.
+func TestRowResultMapperMapsPostgreSQLValueTypes(t *testing.T) {
+	mapper := (&rowResult{}).Mapper()
 
 	var id graph.ID
-	if mapper.Map(graph.ID(42), &id) {
-		t.Fatalf("default ValueMapper unexpectedly mapped a graph.ID raw value into *graph.ID (id = %d) -- mapRowIDValue may no longer be needed", id)
+	if ok := mapper.Map(int64(42), &id); !ok || id != 42 {
+		t.Fatalf("Map(int64(42), *graph.ID) = (%v, %d), want (true, 42)", ok, id)
+	}
+	var i64 int64
+	if ok := mapper.Map(int64(42), &i64); !ok || i64 != 42 {
+		t.Fatalf("Map(int64(42), *int64) = (%v, %d), want (true, 42)", ok, i64)
 	}
 
 	var kinds graph.Kinds
-	if mapper.Map(graph.Kinds{graph.StringKind("User")}, &kinds) {
-		t.Fatalf("default ValueMapper unexpectedly mapped a graph.Kinds raw value into *graph.Kinds (kinds = %v) -- mapRowKindsValue may no longer be needed", kinds)
+	if ok := mapper.Map([]any{"User", "Computer"}, &kinds); !ok || !reflect.DeepEqual(kinds.Strings(), []string{"User", "Computer"}) {
+		t.Fatalf("Map([User Computer], *graph.Kinds) = (%v, %v), want (true, [User Computer])", ok, kinds)
+	}
+	kinds = nil
+	if ok := mapper.Map([]any{}, &kinds); !ok || kinds == nil || len(kinds) != 0 {
+		t.Fatalf("Map([], *graph.Kinds) = (%v, %#v), want (true, empty)", ok, kinds)
 	}
 
 	var kind graph.Kind
-	if mapper.Map(graph.Kind(graph.StringKind("User")), &kind) {
-		t.Fatalf("default ValueMapper unexpectedly mapped a graph.Kind raw value into *graph.Kind (kind = %v) -- mapRowKindValue may no longer be needed", kind)
+	if ok := mapper.Map("AdminTo", &kind); !ok || kind == nil || kind.String() != "AdminTo" {
+		t.Fatalf("Map(AdminTo, *graph.Kind) = (%v, %v), want (true, AdminTo)", ok, kind)
 	}
 }
 
-// TestRowResultMapperHandlesEngineNativeTypes is the positive counterpart to
-// TestDefaultValueMapperDoesNotHandleEngineNativeTypes: rowResult's own
-// Mapper() -- mapRowIDValue/mapRowKindsValue/mapRowKindValue, appended ahead
-// of the same defaultMapValue the sibling test shows can't do this alone --
-// must actually map all three raw value types graph.ScanNextResult ever
-// hands it (see rowResult.Values()' doc for exactly which projections
-// produce which types).
-func TestRowResultMapperHandlesEngineNativeTypes(t *testing.T) {
-	r := &rowResult{}
-	mapper := r.Mapper()
-
-	var id graph.ID
-	if ok := mapper.Map(graph.ID(42), &id); !ok || id != 42 {
-		t.Fatalf("rowResult Mapper(): Map(graph.ID(42), &id) = %v, id = %d, want (true, 42)", ok, id)
+// TestRowResultKeysArePostgreSQLs pins every projection's column names to
+// PostgreSQL's on both dialects, and their lifecycle to PostgreSQL's result:
+// none until a row has been read, then kept past the last row.
+func TestRowResultKeysArePostgreSQLs(t *testing.T) {
+	for _, tc := range []struct {
+		proj recognize.RowProjection
+		d    dialect.Dialect
+		want []string
+	}{
+		{recognize.ProjectionStartEnd, dialect.Legacy, []string{"id", "id"}},
+		{recognize.ProjectionStepOutbound, dialect.Legacy, []string{"id", "array", "id", "kind_name"}},
+		{recognize.ProjectionStepInbound, dialect.Legacy, []string{"id", "array", "id", "kind_name"}},
+		{recognize.ProjectionStartEnd, dialect.V1, []string{"id(s)", "id(e)"}},
+		{recognize.ProjectionStepOutbound, dialect.V1, []string{"id(e)", "labels(e)", "id(r)", "type(r)"}},
+		{recognize.ProjectionStepInbound, dialect.V1, []string{"id(s)", "labels(s)", "id(r)", "type(r)"}},
+	} {
+		if got := rowKeys(tc.proj, tc.d); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("rowKeys(%d, %s) = %q, want %q", tc.proj, tc.d, got, tc.want)
+		}
 	}
 
-	var kinds graph.Kinds
-	want := graph.Kinds{graph.StringKind("User"), graph.StringKind("Computer")}
-	if ok := mapper.Map(want, &kinds); !ok || len(kinds) != 2 || kinds[0].String() != "User" || kinds[1].String() != "Computer" {
-		t.Fatalf("rowResult Mapper(): Map(%v, &kinds) = %v, kinds = %v, want (true, %v)", want, ok, kinds, want)
+	empty := newRowResult(nil, nil, &sliceRelIter{}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
+	if empty.Keys() != nil {
+		t.Fatalf("Keys() before Next = %q, want nil", empty.Keys())
 	}
-
-	var kind graph.Kind
-	if ok := mapper.Map(graph.Kind(graph.StringKind("AdminTo")), &kind); !ok || kind == nil || kind.String() != "AdminTo" {
-		t.Fatalf("rowResult Mapper(): Map(AdminTo, &kind) = %v, kind = %v, want (true, AdminTo)", ok, kind)
+	if empty.Next() || empty.Keys() != nil {
+		t.Fatalf("an empty result's Keys() = %q after Next, want nil", empty.Keys())
 	}
 }

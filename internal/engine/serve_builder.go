@@ -1316,7 +1316,7 @@ func (e *Engine) TryRelQueryRows(ctx context.Context, spec recognize.RelSpec, pr
 		it = &sliceRelIter{edges: edges}
 	}
 
-	result := newRowResult(ctx, plan.snap, it, proj, kindNames)
+	result := newRowResult(ctx, plan.snap, it, proj, kindNames, e.cfg.Dialect)
 
 	e.servedOp(ctx, opRelRows, start)
 	return result, true
