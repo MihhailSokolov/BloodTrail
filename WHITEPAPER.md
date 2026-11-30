@@ -788,7 +788,12 @@ and turns the engine off for the rest of the process: it never loads, every quer
 `dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted; a
 recovery loop that finds the dialect rejected stops. The probes are not retried. `Config.Dialect`
 keeps its value; the engine only adds its verdict (`dialectState`, read through `confirmDialect`
-and `dialectOff`). A wrong table entry therefore costs speed, never a wrong answer.
+and `dialectOff`). The probes tell the two rule sets apart, so a table row that names the wrong one
+of the two (`legacy` for a v1.0 release, or `v1` for a v0.x one) costs speed, never a wrong answer.
+They look at only a few behaviours, though: that a version mapped to a rule set, a future one
+included, behaves as that rule set says everywhere else is backed by the suites, which run against
+every listed version ([§18.1](#181-the-image), [`build/README.md`](build/README.md)), not by this
+check.
 
 ### 5.3 The wrapper
 

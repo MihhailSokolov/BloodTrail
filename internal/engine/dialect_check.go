@@ -5,8 +5,11 @@
 // these probes look at the behaviour itself, through PostgreSQL and dawgs'
 // own translator, and report every place it disagrees with the dialect the
 // table picked. Every load runs it first, once (confirmDialect), and any
-// disagreement turns the engine off for good (rejectDialect), so a wrong
-// table entry costs speed, never a wrong answer.
+// disagreement turns the engine off for good (rejectDialect). The probes
+// tell the two rule sets apart, so a table entry that names the wrong one
+// of the two costs speed, never a wrong answer. They do not check every
+// rule: that a version behaves as its rule set says in everything else is
+// what the suites, run against every listed version, back.
 
 package engine
 
