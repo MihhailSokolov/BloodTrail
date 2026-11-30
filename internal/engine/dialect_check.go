@@ -19,12 +19,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
@@ -39,11 +42,11 @@ import (
 const dialectCheckTimeout = 30 * time.Second
 
 // dialectCheckAttempts is how many runs of the self-check may end without a
-// verdict, because a probe could not run, before the dialect is rejected
-// anyway. A probe that cannot run says nothing about the dialect -- a reset
+// verdict, because a probe could not reach PostgreSQL, before the dialect is
+// rejected anyway. Such a probe says nothing about the dialect -- a reset
 // connection, a pool BloodHound saturated during startup, a PostgreSQL
-// restarting -- so rejecting on the first such run turned the engine off
-// until the next restart for a moment's outage. The boot load retries on the
+// restarting (transientProbeError) -- so rejecting on the first such run
+// turned the engine off until the next restart for a moment's outage. The boot load retries on the
 // same doubling backoff its loads use (fallbackRetryInterval up to
 // fallbackRetryMax), so ten runs wait about 50 s between them in all, plus
 // each run's own time: long enough for a connection to come back or a
@@ -90,9 +93,43 @@ type dialectObservation struct {
 	observed string
 	verdict  dialect.Dialect
 
-	// failed records that the probe could not run, so it observed nothing:
-	// observed then describes the error.
+	// failed records that the probe could not run for a reason a later run
+	// can get past (transientProbeError), so it observed nothing: observed
+	// then describes the error. A probe error that cannot clear is not
+	// failed: it has no verdict, so it is a mismatch.
 	failed bool
+}
+
+// probeErrorObservation is what probe observed when err stopped it: no
+// verdict, and failed -- retried rather than rejected -- only when err can
+// clear (transientProbeError).
+func probeErrorObservation(probe string, err error) dialectObservation {
+	return dialectObservation{probe: probe, observed: fmt.Sprintf("an error (%v)", err), failed: transientProbeError(err)}
+}
+
+// transientProbeError reports whether err is one a later run of a probe can
+// get past: PostgreSQL answering with an error (one starting up, out of
+// connections, shutting down), a connection refused, reset or cut off, or a
+// deadline -- the check's own, which a saturated pool runs into. Every other
+// error a probe can return is deterministic: a value probe's result of the
+// wrong shape ("no row", the wrong number of columns), a translation that
+// fails to parse or translate, a pool that has been closed. No later run gets
+// past those, so they are mismatches, and reject at once.
+func transientProbeError(err error) bool {
+	var (
+		pgErr      *pgconn.PgError
+		connectErr *pgconn.ConnectError
+		netErr     net.Error
+	)
+	switch {
+	case errors.As(err, &pgErr), errors.As(err, &connectErr), errors.As(err, &netErr):
+		return true
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return true
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, pgconn.ErrConnClosed):
+		return true
+	}
+	return pgconn.SafeToRetry(err) || pgconn.Timeout(err)
 }
 
 // mismatch describes o for a check that expected want.
@@ -168,11 +205,13 @@ var (
 //     probe that ran and saw another rule set's behaviour, or neither's,
 //     rejects (rejectDialect) -- unless ctx was cancelled, in which case the
 //     check decided nothing and a later load runs it again;
-//   - a probe that could not run, with no mismatch beside it, is no verdict
+//   - a probe that could not run for a reason that can clear
+//     (transientProbeError), with no mismatch beside it, is no verdict
 //     either: it says nothing about the dialect. It is logged at Warn and
 //     counted, and the caller retries -- the boot load on its backoff
 //     (runBootLoad), the fallback recovery on its own -- until a verdict or
-//     dialectCheckAttempts such runs, and the last of those rejects.
+//     dialectCheckAttempts such runs, and the last of those rejects. A probe
+//     error that cannot clear is a mismatch, and rejects at once.
 //
 // Each call holds dialectMu for one run of the probes at most, which
 // dialectCheckTimeout bounds; the retries wait outside it.
@@ -273,11 +312,7 @@ func observeDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect)
 
 	observations := make([]dialectObservation, 0, 4)
 	if integer, text, err := probeJSONValues(ctx, pgDriver); err != nil {
-		failed := fmt.Sprintf("an error (%v)", err)
-		observations = append(observations,
-			dialectObservation{probe: probeJSONInteger, observed: failed, failed: true},
-			dialectObservation{probe: probeJSONText, observed: failed, failed: true},
-		)
+		observations = append(observations, probeErrorObservation(probeJSONInteger, err), probeErrorObservation(probeJSONText, err))
 	} else {
 		observations = append(observations, classifyJSONInteger(integer), classifyJSONText(text))
 	}
@@ -337,7 +372,7 @@ func observeCompare(ctx context.Context, d dialect.Dialect) dialectObservation {
 	names, err := translatedFunctionNames(ctx, dialectCompareCypher, d)
 	switch {
 	case err != nil:
-		o.observed, o.failed = fmt.Sprintf("an error (%v)", err), true
+		o = probeErrorObservation(probeCompare, err)
 	case slices.Contains(names, "cypher_compare"):
 		o.observed, o.verdict = "a cypher_compare call", dialect.V1
 	default:
@@ -357,8 +392,7 @@ func observeAllShortest(ctx context.Context, d dialect.Dialect) dialectObservati
 	o := dialectObservation{probe: probeAllShortest}
 	names, err := translatedFunctionNames(ctx, dialectAllShortestCypher, d)
 	if err != nil {
-		o.observed, o.failed = fmt.Sprintf("an error (%v)", err), true
-		return o
+		return probeErrorObservation(probeAllShortest, err)
 	}
 
 	var called []string

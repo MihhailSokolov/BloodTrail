@@ -791,20 +791,23 @@ Any mismatch -- a probe that ran and saw the other rule set's behaviour, or neit
 as `dawgs behaviour does not match the expected rules, engine disabled` at Error, with every
 mismatch, and turns the engine off for the rest of the process: it never loads, every query declines
 with `dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted;
-a recovery loop that finds the dialect rejected stops. A probe that cannot run says nothing about
-the dialect (a connection reset, a pool BloodHound saturated at startup, a restarting PostgreSQL),
-so a run of the check with only such failures is no verdict: it logs
-`dawgs self-check could not run, will retry` at Warn, and the boot goroutine runs the check again on
-the doubling backoff its loads use, 100 ms up to 30 s (the fallback recovery retries on its own).
-The tenth such run rejects the dialect as a mismatch would (`dialectCheckAttempts`): about 50 s of
-waiting in all, plus the runs themselves, each bounded at 30 s (`dialectCheckTimeout`), which also
-bounds how long another caller waits for a running check. `Config.Dialect` keeps its value; the
-engine only adds its verdict (`dialectState`, read through `confirmDialect` and `dialectOff`). The
-probes tell the two rule sets apart, so a table row that names the wrong one of the two (`legacy`
-for a v1.0 release, or `v1` for a v0.x one) costs speed, never a wrong answer. They look at only a
-few behaviours, though: that a version mapped to a rule set, a future one included, behaves as that
-rule set says everywhere else is backed by the suites, which run against every listed version
-([§18.1](#181-the-image), [`build/README.md`](build/README.md)), not by this check.
+a recovery loop that finds the dialect rejected stops. So does a probe error no later run can get
+past: a value probe's result of the wrong shape, a translation that fails, a closed pool. A probe
+that cannot reach PostgreSQL, or that PostgreSQL answers with an error, says nothing about the
+dialect (a connection refused or reset, a pool BloodHound saturated at startup, a restarting
+PostgreSQL; `transientProbeError`), so a run of the check whose only failures are of that kind is no
+verdict: it logs `dawgs self-check could not run, will retry` at Warn, and the boot goroutine runs
+the check again on the doubling backoff its loads use, 100 ms up to 30 s (the fallback recovery
+retries on its own). The tenth such run rejects the dialect as a mismatch would
+(`dialectCheckAttempts`): about 50 s of waiting in all, plus the runs themselves, each bounded at 30
+s (`dialectCheckTimeout`), which also bounds how long another caller waits for a running check.
+`Config.Dialect` keeps its value; the engine only adds its verdict (`dialectState`, read through
+`confirmDialect` and `dialectOff`). The probes tell the two rule sets apart, so a table row that
+names the wrong one of the two (`legacy` for a v1.0 release, or `v1` for a v0.x one) costs speed,
+never a wrong answer. They look at only a few behaviours, though: that a version mapped to a rule
+set, a future one included, behaves as that rule set says everywhere else is backed by the suites,
+which run against every listed version ([§18.1](#181-the-image),
+[`build/README.md`](build/README.md)), not by this check.
 
 ### 5.3 The wrapper
 
@@ -4595,7 +4598,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `BloodTrail driver active` (no prefix) | Info | The driver opened; its `mode` is logged before the startup self-check, so a later rejection shows only as the Error below ([§5.2](#52-registration-and-open)) |
 | `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when the build information names none) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
-| `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not run, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
+| `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not reach PostgreSQL, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
