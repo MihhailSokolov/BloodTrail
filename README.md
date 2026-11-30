@@ -181,8 +181,12 @@ A stalled connection then ends with a message saying what to try, not a hang.
   unpatched server) is invisible to the replica. A second BloodTrail server is detected:
   each one then logs `snapshot file not written` (Warn) and saves no snapshot file until a
   rebuild loads the other's writes.
-- **Connections.** BloodTrail uses BloodHound's own connection pool, plus a pool of two
-  connections of its own for its write path, opened on the first write.
+- **Connections.** BloodTrail uses BloodHound's own connection pool, plus two small pools
+  of its own: two connections for its write path, opened on the first write, and four for
+  the reads that complete a served answer (edge properties, pathfinding's nodes and
+  edges), opened on the first such read. Allow for up to six connections beyond
+  BloodHound's pool when sizing PostgreSQL's `max_connections`
+  ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
   not in `docker-compose.bloodtrail.yml`: install rewrites that file and rollback
@@ -364,6 +368,7 @@ set or BloodHound's own log level is debug.
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup check found dawgs behaving unlike the rules picked for its version (`mismatches`); the engine stays off for the rest of the process and every query goes to PostgreSQL |
 | `path engine served` | Info | A shortest-path request was answered from memory |
 | `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |
@@ -390,7 +395,12 @@ set or BloodHound's own log level is debug.
 
 ## What is accelerated, and what is not
 
-Served from memory whenever the engine is up to date:
+Served from memory whenever the engine is up to date, except that an answer which
+contains edges -- a pathfinding answer that finds a path, and a Cypher answer that
+returns an edge or a path -- is completed with rows read from PostgreSQL, and goes to
+PostgreSQL altogether while any write is in flight, which in practice is all of an upload
+and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
+[§19](WHITEPAPER.md#19-limitations)):
 
 - `GET /api/v2/graphs/shortest-path` (BloodHound's pathfinding).
 - The structural builder queries behind entity panels, analysis and tagging: counts, id
