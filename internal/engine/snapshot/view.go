@@ -92,6 +92,12 @@ type View struct {
 	deltaPropMu sync.Mutex
 	deltaProp   map[string]*deltaPropPostings
 
+	// deltaPropNamesOnce guards deltaPropNames, every property name a live
+	// node of the merged delta carries -- see deltaCarries, which keeps names
+	// no delta node carries out of deltaProp.
+	deltaPropNamesOnce sync.Once
+	deltaPropNames     map[string]struct{}
+
 	// deadOnce guards deadBits, the set of dense node ids the merged delta
 	// has tombstoned -- see ensureDead and Alive.
 	deadOnce sync.Once
