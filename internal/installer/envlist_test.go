@@ -160,6 +160,7 @@ func TestRollbackTakesOutTheOverrideWhicheverWayTheEntryNamesIt(t *testing.T) {
 				psql := project(files...) + "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
 				fake.Outputs[psql+restoreRow] = []byte("INSERT 0 1\n")
 				fake.Outputs[project(files...)+"up -d"] = nil
+				scriptRecreatedBloodhound(fake, project(files...))
 				scriptLineageEnd(fake, psql)
 			}
 			var out bytes.Buffer
@@ -207,6 +208,7 @@ func TestInstallThenRollbackGivesAnAbsoluteListBack(t *testing.T) {
 		base + "up -d": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, opts); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}

@@ -4298,21 +4298,30 @@ anything, when it cannot tell which line is the install's. (Installs that took a
 spelled, with a warning that Compose fails on it.) A restored entry that still lists a file that
 does not exist gets a note, since Compose cannot load the project until it is put back or taken out.
 
-Rollback then brings the deployment back up on the original image and ends the watermark lineage
-([§13.5](#135-the-lineage)), also when that restart fails, since a failed `up` can still have
-started the stock image. One case is left to the operator: when the restored project's first
-`COMPOSE_FILE` file (or, with no entry left, the compose file the install was given) is not in the
-directory of `.env`, Compose takes another project directory than rollback would address, and a
-restart from rollback could recreate a service with its data on a different host path. Rollback then
-does everything else, ending the lineage included, and tells the operator that BloodTrail is still
-running and to restart with their own `docker compose up -d`, and, because the lineage ended while
-BloodTrail still ran, to end it again once the original image is running (it prints the `psql`
-statement) or delete the snapshot file before starting BloodTrail any way other than
-`bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the database dump or delete
-the migrated PostgreSQL graph: a deployment that started on Neo4j returns to its untouched Neo4j
-graph, and anything imported while BloodTrail was active stays in PostgreSQL. That is why a second
-install refuses until `--replace-postgres-graph` is given. `bloodtrail status` shows the configured
-and the running image, which differ while an install or rollback is half done.
+Rollback then brings the deployment back up on the original image (`upRestored`):
+`docker compose up -d`, then a restart of the `bloodhound` service unless `up -d` replaced its
+container (it compares the container's id and start time before and after, and restarts when it
+cannot read them). BloodHound reads the driver setting only when it starts, and `up -d` leaves a
+container whose configuration has not changed running. That is what an install leaves that stopped
+after BloodHound's migrator had run but before its own `up -d`: the migrator's last step,
+`PUT /graph-db/switch/pg`, writes the row and also switches the running server onto PostgreSQL in
+memory, so without the restart the original image would go on serving, and ingesting into, the
+half-migrated PostgreSQL graph, and return to Neo4j only at its next restart, losing what arrived in
+between. Rollback then ends the watermark lineage ([§13.5](#135-the-lineage)), also when that
+restart fails, since a failed `up` can still have started the stock image. One case is left to the
+operator: when the restored project's first `COMPOSE_FILE` file (or, with no entry left, the compose
+file the install was given) is not in the directory of `.env`, Compose takes another project
+directory than rollback would address, and a restart from rollback could recreate a service with its
+data on a different host path. Rollback then does everything else, ending the lineage included, and
+tells the operator that the deployment is still running as it was and to restart it with their own
+`docker compose up -d` followed by `docker compose restart bloodhound` (`restartLeftToTheOperator`),
+and, because the lineage ended while BloodTrail still ran, to end it again once the original image
+is running (it prints the `psql` statement) or delete the snapshot file before starting BloodTrail
+any way other than `bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the
+database dump or delete the migrated PostgreSQL graph: a deployment that started on Neo4j returns to
+its untouched Neo4j graph, and anything imported while BloodTrail was active stays in PostgreSQL.
+That is why a second install refuses until `--replace-postgres-graph` is given. `bloodtrail status`
+shows the configured and the running image, which differ while an install or rollback is half done.
 
 The operator guidance (pausing ingest during a migration, the memory limit, the snapshot directory
 and ending the lineage after writing the graph without BloodTrail, Compose commands that name files

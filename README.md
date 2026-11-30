@@ -252,12 +252,14 @@ A stalled connection then ends with a message saying what to try, not a hang.
   `COMPOSE_FILE` file (or, with no entry, the compose file the install was given) is not
   in the directory of `.env`, a restart from rollback could recreate a service with its
   data on a different host path. Rollback then does everything else, ending the watermark
-  lineage among it, and tells you that BloodTrail is still running: restart with your own
-  `docker compose up -d` from the directory you usually run it in. Because the lineage
-  ended while BloodTrail still ran, a snapshot file it saves after reloading in that
-  window names the new lineage and would stay adoptable after the stock image writes the
-  graph. So once the original image is running, end the lineage again (rollback prints
-  the `psql` command; see the
+  lineage among it, and tells you that the deployment is still running as it was: restart
+  it with your own `docker compose up -d` and then `docker compose restart bloodhound`,
+  from the directory you usually run it in (`up -d` leaves a container whose
+  configuration has not changed running, as it is after an install that stopped once the
+  migration had run; see below). Because the lineage ended while BloodTrail still ran, a
+  snapshot file it saves after reloading in that window names the new lineage and would
+  stay adoptable after the stock image writes the graph. So once the original image is
+  running, end the lineage again (rollback prints the `psql` command; see the
   [snapshot directory](#fast-restarts-the-snapshot-directory)), or delete the snapshot
   file before starting BloodTrail any way other than `bloodtrail install`, which ends it
   itself.
@@ -266,6 +268,13 @@ A stalled connection then ends with a message saying what to try, not a hang.
   ingested while BloodTrail was active went into PostgreSQL and stays there, invisible
   to the restored deployment. Re-ingest it, or reinstall with
   `--replace-postgres-graph` to migrate the current Neo4j graph again.
+- **Rollback restarts the `bloodhound` service when `docker compose up -d` leaves its
+  container running.** BloodHound reads the driver setting only when it starts, and its
+  migrator's last step switches the running server to PostgreSQL in memory as well as
+  writing the setting. An install that stops after the migration but before it switches
+  the image (a count that came up short, say) therefore leaves a container that the
+  restored configuration does not change, still serving the half-migrated PostgreSQL
+  graph; the restart is what puts it back on Neo4j.
 - A second install after a rollback is refused while the earlier migration's graph is
   still in PostgreSQL, because BloodHound's migrator would layer the new graph on top of
   the old one instead of replacing it. `--replace-postgres-graph` clears it first; the

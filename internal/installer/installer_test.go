@@ -988,6 +988,7 @@ func TestRollbackRestoresEverything(t *testing.T) {
 		},
 	}
 	scriptLineageEnd(fake, restoredPSQL)
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -1032,6 +1033,7 @@ func TestRollbackDeletesRowWhenOriginalAbsent(t *testing.T) {
 		},
 	}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -1464,6 +1466,7 @@ func TestRollbackRemovesAnEnvEntryItCreated(t *testing.T) {
 	}
 	scriptLineageEnd(fake, "docker compose --project-directory "+dir+" -f "+composeFile+" -f "+discovered+
 		" exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, "docker compose --project-directory "+dir+" -f "+composeFile+" -f "+discovered+" ")
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
 		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
@@ -1519,7 +1522,9 @@ func TestRollbackKeepsFilesAddedToTheEntryItCreated(t *testing.T) {
 				base + "-f " + tls + " up -d": nil,
 			}}
 			scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, base)
 			scriptLineageEnd(fake, base+"-f "+tls+" exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, base+"-f "+tls+" ")
 			if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, opts); err != nil {
 				t.Fatalf("rollback: %v", err)
 			}
@@ -1599,6 +1604,7 @@ func TestRollbackWorksOnWhatEarlierInstallsLeft(t *testing.T) {
 				project(c.restart) + "up -d": nil,
 			}}
 			scriptLineageEnd(fake, project(c.restart)+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, project(c.restart))
 			var out bytes.Buffer
 			if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &out},
 				Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
@@ -1639,6 +1645,7 @@ func TestRollbackOfAnInstallThatNeverWroteTheEntry(t *testing.T) {
 		base + "up -d": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	var out bytes.Buffer
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &out},
 		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
@@ -2050,6 +2057,7 @@ func TestInstallStopsOnAnEmptyComposeFileEntry(t *testing.T) {
 				discoveredProject + "up -d": nil,
 			}}
 			scriptLineageEnd(fake, discoveredProject+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, discoveredProject)
 			err = Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
 				Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second})
 			env, _ = os.ReadFile(envPath)
@@ -2103,6 +2111,7 @@ func rollbackFixture(t *testing.T) (dir, composeFile string, fake *dockerx.FakeR
 		installed + "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc delete from database_switch": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	return dir, composeFile, fake, api
 }
 

@@ -496,6 +496,7 @@ func TestRollbackDoesNotRewriteAnEnvThatNeedsNoChange(t *testing.T) {
 		base + "up -d": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
 		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatalf("rollback: %v", err)

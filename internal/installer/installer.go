@@ -1033,7 +1033,7 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 		for _, line := range restartLeftToTheOperator(first, restoreDir, m.ProjectDir) {
 			say("    %s", line)
 		}
-	} else if err := restarted.Up(ctx); err != nil {
+	} else if err := upRestored(ctx, restarted, say); err != nil {
 		// A failed up can still have started the stock image -- compose
 		// reports the first service that failed, not the ones it already
 		// started -- and nothing says the operator reruns rollback before
@@ -1072,6 +1072,42 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	return nil
 }
 
+// upRestored brings the project rollback restored up (c), and makes sure the
+// bloodhound service's process starts afresh, since BloodHound reads the
+// driver setting rollback restored only when it boots. `up -d` recreates the
+// container when its configuration changed, which is the ordinary case: the
+// override named the BloodTrail image. It leaves an unchanged one running,
+// though, and that is what an install that failed after BloodHound's
+// migrator had run leaves -- the migrator's last step, PUT
+// /graph-db/switch/pg, also switches the running server onto PostgreSQL in
+// memory, and the install stops before it writes its override, or before
+// its own `up -d`. That server would go on serving, and ingesting into, the
+// half-migrated PostgreSQL graph, and boot on the restored setting only at
+// its next restart, taking what came in between with it.
+//
+// So the container is compared (bloodhoundContainerEpoch) before and after
+// `up -d`, and restarted unless it was replaced, or there was none to begin
+// with, which `up -d` then started. A container whose identity cannot be
+// read on either side is restarted too: it may be the switched one, and a
+// restart of the original image costs only a boot.
+func upRestored(ctx context.Context, c dockerx.Compose, say func(string, ...any)) error {
+	before, beforeErr := bloodhoundContainerEpoch(ctx, c)
+	if err := c.Up(ctx); err != nil {
+		return err
+	}
+	if errors.Is(beforeErr, dockerx.ErrNoRunningContainer) {
+		return nil
+	}
+	if after, afterErr := bloodhoundContainerEpoch(ctx, c); beforeErr == nil && afterErr == nil && after != before {
+		return nil
+	}
+	say("    restarting the %s service: `up -d` may have left its container running (as it does after an install that stopped once BloodHound's migrator had switched the running server to PostgreSQL), and only a fresh start reads the restored driver setting", bloodhoundService)
+	if err := c.Restart(ctx, bloodhoundService); err != nil {
+		return fmt.Errorf("restarting the %s service: %w", bloodhoundService, err)
+	}
+	return nil
+}
+
 // restoredProjectDirectory says where docker compose takes the project
 // directory from for the project the .env env restores -- the .env of the
 // install m records, in m.ProjectDir: the directory of the first file its
@@ -1098,13 +1134,16 @@ func restoredProjectDirectory(env string, m manifest.Manifest) (first, dir strin
 
 // restartLeftToTheOperator is what rollback tells the operator when it does
 // not restart the project it restored (restoredProjectDirectory): why, and
-// what to do.
+// what to do. The restart is upRestored's two steps: `up -d` alone leaves a
+// container whose configuration has not changed running, on whatever driver
+// it booted with or was switched to.
 func restartLeftToTheOperator(first, dir, projectDir string) []string {
 	return []string{
 		fmt.Sprintf("docker compose takes %s as the project directory for the restored project (its first file is %s) and resolves relative paths in the compose files -- bind mounts such as ./pgdata among them -- against it,", dir, first),
 		fmt.Sprintf("but rollback runs compose with --project-directory %s, where the .env is: a restart from here could recreate services with their data on different host paths (a database on an empty directory, say).", projectDir),
 		"Rollback has done everything else and leaves the restart to you.",
-		"BloodTrail is still running: restart the deployment now with your own `docker compose up -d`, from the directory you usually run it in.",
+		"The deployment is still running as it was -- BloodTrail, or, after an install that stopped once BloodHound's migrator had run, the original image switched to PostgreSQL in memory -- and BloodHound reads the restored driver setting only when it starts.",
+		fmt.Sprintf("Restart it now, from the directory you usually run it in: your own `docker compose up -d`, then `docker compose restart %s` (`up -d` leaves a container whose configuration has not changed running).", bloodhoundService),
 	}
 }
 
