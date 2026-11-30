@@ -1569,10 +1569,13 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   under both versions. A standard BloodHound deployment has nodes in one graph only.
 - **Otherwise** the query runs from start to finish against **that** view. Views are immutable, so a
   write that lands while the query runs publishes a *new* view for later queries and cannot change
-  what this query sees. The query never takes the publishing lock, and nothing is re-checked
-  afterwards: the same guarantee a single SQL statement gets from PostgreSQL. (Indexes built on
-  first use are built under their own small locks, so two queries needing the same new index may
-  briefly wait for each other.)
+  what this query sees: the same guarantee a single SQL statement gets from PostgreSQL. (Indexes
+  built on first use are built under their own small locks, so two queries needing the same new
+  index may briefly wait for each other.) The one exception is an answer that is completed with
+  rows read from PostgreSQL after the query has run, edge properties and pathfinding's nodes and
+  edges: those rows reflect PostgreSQL when they are read, not the view, so such an answer is served
+  only if no write can have landed in PostgreSQL outside the view meanwhile, and is otherwise
+  declined ([§8.4](#84-completing-the-answer)).
 
 `BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`, and so does an
 unrecognised DAWGS version, for which `Open` turns the engine off
@@ -1581,7 +1584,9 @@ whose dialect the startup self-check rejected, short-circuits every entry point 
 check, with `dialect`.
 
 Every publication of a new view (by a write, a rebuild, a compaction, or the startup file load)
-happens under one mutex, `applyMu`, so publications are strictly ordered; readers never take it.
+happens under one mutex, `applyMu`, so publications are strictly ordered. Readers never wait for
+it; the check above takes it for an instant only if it is free (`TryLock`), and declines if it is
+not.
 
 ### 8.2 The three serving paths
 
@@ -1605,7 +1610,7 @@ A decline is logged at Debug level with a `reason`:
 | `self_endpoint` | Start and end overlap in a way PostgreSQL would reject (SQLSTATE 22023), or in a way that decides PostgreSQL's answer and the engine does not reproduce ([§11.7](#117-executing-the-pattern)) |
 | `too_large` | The shortest-path search strategy's budget was exceeded |
 | `memory_limit` | The shortest-path output exceeded the request's memory limit |
-| `hydration` | Fetching properties from PostgreSQL failed, or a row had disappeared |
+| `hydration` | Fetching properties from PostgreSQL failed, a row had disappeared, or a write may have landed in PostgreSQL outside the view the answer came from ([§8.4](#84-completing-the-answer)) |
 | `params` | The Cypher came with bound `$parameters` |
 | `unsupported` | The query shape, or a value met during execution, is outside what the engine reproduces exactly |
 | `multi_graph` | The database holds more than one populated graph (on every serving path) |
@@ -1652,6 +1657,28 @@ If any requested row has disappeared in the meantime (deleted since the view was
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
 so a cancelled request cancels them too.
 
+These rows are read from PostgreSQL as it stands when they are read, while the rest of the answer
+comes from the view the query captured: a Cypher row's nodes, a path's topology. A write that
+commits in between, before its `Apply` has published a view holding it, would pair the two
+states: a row with `a.v = 1` from the view and `r.v = 2` from PostgreSQL, a combination PostgreSQL
+never held. So the engine samples the write path's counters just before it captures the view
+(`sampleWriteQuiet`) and checks them again once the rows are read (`stillQuiet`), and declines with
+reason `hydration` unless no write can have committed outside the view. Every write the driver makes
+is counted from before its first statement until its `Apply` has run: a bumped write in the
+in-flight count ([§13.1](#131-the-counter)), one whose bump failed in the gap between the failure
+and settlement generations ([§13.3](#133-when-a-bump-fails)). `Apply` retires it, increments the
+apply epoch and publishes, all under `applyMu`. The answer is served only if no write was open when
+the view was captured, and, read under `applyMu` (taken only if free) after the rows: none has
+opened or failed its bump since, no `Apply` has run, the engine is still SERVING and the view is
+still the current one. A write open at capture may have committed already, or may commit before the
+rows are read; one opened later has either not been applied, and still counts, or has, and moved the
+epoch; and an `Apply` already under way at capture has finished by the second check, so it has
+published a new view or left SERVING. The cost is that while any write is in flight, which is most
+of the time during an upload or analysis, an answer that needs these rows goes to PostgreSQL; one
+that needs none, a Cypher answer holding no edge or a shortest-path search that finds no path, is
+still served. Writes made without BloodTrail are outside this check, as they are outside the replica
+([Section 19](#19-limitations)).
+
 Every one of these trips, the kind lookups included, runs on the serving path's own pool
 (`serveReadPool`, four connections), never on BloodHound's. The caller's read transaction may
 already hold a connection of BloodHound's pool (once a call in it has gone to PostgreSQL,
@@ -1669,6 +1696,7 @@ serving pool's four connections instead.
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
 `TryCypher`, `kindNamesByID`, `kindIDByName`.
+[`hydrate.go`](internal/engine/hydrate.go): `sampleWriteQuiet`, `stillQuiet`.
 [`servepool.go`](internal/engine/servepool.go): `serveReadPool`, `readKindTable`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
 [`serve_cypher.go`](internal/engine/serve_cypher.go), [`hydrate.go`](internal/engine/hydrate.go),
@@ -4475,7 +4503,9 @@ in the [README](README.md).
   by its number of rows.
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip runs on the engine's own
-  four-connection pool, so a burst of such reads queues for those connections
+  four-connection pool, so a burst of such reads queues for those connections. And because those
+  rows must agree with the view the rest of the answer came from, such an answer is declined while
+  any write is in flight, which during an upload or analysis is most of the time
   ([§8.4](#84-completing-the-answer)).
 - **Cancellation is checked in batches, not per row.** Every served read declines a request whose
   context is already done, and one cancelled while it runs stops at the next check of whatever was

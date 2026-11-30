@@ -364,6 +364,13 @@ type Engine struct {
 	// while its caller holds one (serveReadPool, servepool.go). Closed by
 	// CloseServeReadPool.
 	readPool serveReadPool
+
+	// quietCheckMu runs stillQuiet's (hydrate.go) look under applyMu one
+	// served read at a time, so that its TryLock on applyMu fails only while
+	// a publication holds it, never because another served read is taking the
+	// same look. Held for a handful of atomic loads; taken before applyMu,
+	// and never while anything else is held.
+	quietCheckMu sync.Mutex
 }
 
 // New constructs an Engine bound to pgDriver/pool. It does not load a
@@ -1032,12 +1039,13 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     here, after the gate rather than immediately after step 4, preserving
 //     the pipeline order the retired freshness check had: whether to even
 //     attempt planning and gating a query does not depend on the serving
-//     state, only whether to actually execute it against snap does. There is
-//     no re-check after this one: with write-through, snap is not a
-//     might-be-behind copy that a concurrent write invalidates mid-query --
-//     it is an immutable View that was current when this call captured it,
-//     and a write landing during execution publishes a NEW View for the next
-//     query rather than making this one wrong.
+//     state, only whether to actually execute it against snap does. With
+//     write-through, snap is not a might-be-behind copy that a concurrent
+//     write invalidates mid-query -- it is an immutable View that was current
+//     when this call captured it, and a write landing during execution
+//     publishes a NEW View for the next query rather than making this one
+//     wrong. The one re-check is step 10's, for the part of the answer read
+//     from PostgreSQL rather than from snap.
 //
 //  9. interpret.Execute, run via safeExecuteCypher (serve_cypher.go) rather
 //     than called directly -- its sentinel errors map to specific reasons
@@ -1051,7 +1059,12 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     result references (collectEdgeIDs); if any exist, hydrate their
 //     properties (hydrateEdgePropsByID) -- decline reasonHydration on
 //     failure. Edge properties are the one thing the replica does not hold,
-//     so this round trip reads them straight from PostgreSQL.
+//     so this round trip reads them straight from PostgreSQL, on the serving
+//     path's own pool (servePool). The rows must describe the state of the
+//     graph snap does, so this also declines reasonHydration when a write
+//     may have committed in PostgreSQL without being in snap: one open when
+//     snap was captured (writeQuiet, sampled just before step 4), or one
+//     opened or applied since (stillQuiet, after the round trip).
 //
 //  11. Build the served result via buildCypherRowsResult (serve_cypher.go),
 //     which -- the same recovered-panic fail-safe as step 9 -- eagerly materializes
@@ -1090,6 +1103,8 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	// Sampled before the View is captured: see writeQuiet.
+	quiet := e.sampleWriteQuiet()
 	snap, serving := e.serveState()
 	if snap == nil {
 		e.decline(ctx, reasonNoSnapshot, nil)
@@ -1156,14 +1171,22 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	var edgeProps map[uint64]*graph.Properties
 	if edgeIDs := collectEdgeIDs(snap, rs); len(edgeIDs) > 0 {
 		// Edge properties are the one part of an edge the replica does not
-		// hold, so they are read from PostgreSQL directly. No post-I/O
-		// re-check follows: snap is an immutable View that was current when
-		// this call captured it, and a write landing during this round trip
-		// publishes a new View for the next query rather than invalidating
-		// this one -- the write-through model's whole point (apply.go).
+		// hold, so they are read from PostgreSQL directly. The rest of the
+		// row comes from snap, so the two must describe one state of the
+		// graph: a write that committed in PostgreSQL without being in snap
+		// would pair its edge properties with snap's older nodes. Declined
+		// unless no write can have done so (writeQuiet, stillQuiet).
+		if !quiet.quiet {
+			e.decline(ctx, reasonHydration, errWriteDuringHydration)
+			return nil, false
+		}
 		edgeProps, err = hydrateEdgePropsByID(ctx, e.servePool(), snap.Base().GraphID, edgeIDs)
 		if err != nil {
 			e.decline(ctx, reasonHydration, err)
+			return nil, false
+		}
+		if !e.stillQuiet(quiet, snap) {
+			e.decline(ctx, reasonHydration, errWriteDuringHydration)
 			return nil, false
 		}
 	}
@@ -1266,11 +1289,15 @@ func mentionsShortestPath(text string) bool {
 //     e.mapKindNames, View first (kindNamesByID) (decline "hydration" on
 //     error).
 //
-// There is no post-execution re-check: snap is an immutable View that was
-// current the moment step 1 captured it, and every committed write publishes
-// a new View of its own (apply.go) rather than invalidating an in-flight
-// query's. The retired generation re-check existed because a snapshot could
-// silently fall behind PostgreSQL mid-query; with write-through it cannot.
+// snap is an immutable View that was current the moment step 1 captured it,
+// and every committed write publishes a new View of its own (apply.go)
+// rather than invalidating an in-flight query's, so the traversal itself
+// needs no re-check. Step 6's rows are another matter: they are read from
+// PostgreSQL after the traversal, and must describe the state of the graph
+// snap does. So a non-empty answer declines "hydration" when a write may
+// have committed in PostgreSQL without being in snap: one open when snap was
+// captured (writeQuiet, sampled just before it), or one opened or applied
+// since (stillQuiet, after the hydration).
 func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq recognize.PathQuery) (graph.PathSet, bool) {
 	if err := ctx.Err(); err != nil {
 		e.decline(ctx, reasonError, err)
@@ -1286,6 +1313,8 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
+	// Sampled before the View is captured: see writeQuiet.
+	quiet := e.sampleWriteQuiet()
 	snap, serving := e.serveState()
 	if !serving {
 		reason := reasonFallback
@@ -1376,9 +1405,20 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
+	// The paths come from snap, their nodes and edges from PostgreSQL, so the
+	// two must describe one state of the graph (writeQuiet). No path means no
+	// PostgreSQL read, and nothing to disagree with.
+	if len(dense) > 0 && !quiet.quiet {
+		e.decline(ctx, reasonHydration, errWriteDuringHydration)
+		return nil, false
+	}
 	hydrated, err := hydratePaths(ctx, e.servePool(), e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
+		return nil, false
+	}
+	if len(dense) > 0 && !e.stillQuiet(quiet, snap) {
+		e.decline(ctx, reasonHydration, errWriteDuringHydration)
 		return nil, false
 	}
 

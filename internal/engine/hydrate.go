@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -32,6 +33,97 @@ type edgeKey struct {
 // (e.kindNamesByID in production), which answers from the View's kind table
 // before it reads PostgreSQL's.
 type kindNameResolver func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)
+
+// errWriteDuringHydration is the hydration decline a served read gets when a
+// write may have reached PostgreSQL without being in the View the read
+// captured (writeQuiet, stillQuiet): rows read from PostgreSQL then might
+// hold that write while the View's part of the answer does not.
+var errWriteDuringHydration = errors.New("engine: a write may have committed outside the captured view; rows read from PostgreSQL now could disagree with it")
+
+// writeQuiet is what a served read samples, just before it captures its
+// View, so that once it has read rows from PostgreSQL to complete its answer
+// it can tell whether those rows can belong to a different state of the
+// graph than the View does (stillQuiet). The replica holds no edge
+// properties and pathfinding hydrates whole nodes, so a served answer that
+// needs them is part View, part PostgreSQL; it is one PostgreSQL could have
+// given only if no write landed in PostgreSQL without being in the View
+// while those rows were read.
+//
+// It needs no hook of its own in the write path, only the order the write
+// path already keeps. Every write this driver makes is counted before its
+// first statement and until its Apply has run: a bumped write in
+// inflightBumps (BumpWatermark adds it before the UPDATE is sent,
+// AdvanceWatermark retires it inside Apply), a write whose bump failed in
+// dirtyGen ahead of settledDirtyGen (NoteWatermarkBumpFailure, before the
+// write's first statement; settleWatermarkFailure, inside Apply or once the
+// write is known to have left nothing). Apply bumps applyEpoch and publishes
+// its View under applyMu, after retiring the write.
+type writeQuiet struct {
+	// quiet is whether no write was open when sampled: none bumped and
+	// unresolved, none whose bump failed still unsettled.
+	quiet bool
+	epoch uint64
+	dirty uint64
+}
+
+// sampleWriteQuiet takes a writeQuiet. It must run before the View is
+// captured. dirtyGen is read before settledDirtyGen, so equal values mean
+// every failure counted up to that read had settled.
+func (e *Engine) sampleWriteQuiet() writeQuiet {
+	q := writeQuiet{epoch: e.applyEpoch.Load(), dirty: e.dirtyGen.Load()}
+	q.quiet = e.inflightBumps.Load() == 0 && e.settledDirtyGen.Load() == q.dirty
+	return q
+}
+
+// stillQuiet reports whether rows read from PostgreSQL since q was sampled
+// (before view was captured) agree with view: whether no write can have
+// committed in PostgreSQL that view does not hold. It must run after the
+// last such row has been read, and is false, a decline, when:
+//
+//   - a write was open when q was sampled (q.quiet). It may have committed
+//     already, its Apply not yet published, or commit before the rows are
+//     read;
+//   - an Apply, or another publication, holds applyMu now (TryLock; it is
+//     never waited for, and quietCheckMu keeps two served reads' looks from
+//     failing each other's);
+//   - under applyMu, so no Apply is part-way through: a write has opened
+//     and not been applied (inflightBumps), a write's bump has failed
+//     (dirtyGen), an Apply has run (applyEpoch), the engine has left
+//     SERVING, or a different View has been published.
+//
+// Soundness, for a write W through this driver whose rows a hydration
+// query read, so W committed before stillQuiet runs, and which view lacks.
+// W was counted open before its first statement, so before it committed.
+// If it was open when q was sampled, q.quiet is false. If it opened later,
+// then either its Apply has not run yet, so it still counts as open
+// (inflightBumps or dirtyGen differs), or its Apply has run, and ran after
+// q's applyEpoch read -- had it run before, it would have published W before
+// view was captured -- so applyEpoch differs; an Apply cannot be part-way
+// through, since applyMu is held. One more way to lack W: W's Apply was
+// already running when q was sampled, past retiring W. That Apply cannot
+// still be running (TryLock), so it has published a different View, or
+// left SERVING, or found nothing to apply. Writes from outside this driver
+// are outside the replica's model altogether ("One writer", WHITEPAPER).
+//
+// The price is declining an answer that needs PostgreSQL's rows whenever a
+// write is in flight; one that needs none -- most Cypher answers holding no
+// edge -- is served from the View alone and never asks.
+func (e *Engine) stillQuiet(q writeQuiet, view *snapshot.View) bool {
+	if !q.quiet {
+		return false
+	}
+	e.quietCheckMu.Lock()
+	defer e.quietCheckMu.Unlock()
+	if !e.applyMu.TryLock() {
+		return false
+	}
+	defer e.applyMu.Unlock()
+	return e.inflightBumps.Load() == 0 &&
+		e.dirtyGen.Load() == q.dirty &&
+		e.applyEpoch.Load() == q.epoch &&
+		e.state.Load() == stateServing &&
+		e.snap.Load() == view
+}
 
 // hydratedNode is one node row as hydrateNodes read it, its kinds still ids.
 type hydratedNode struct {
