@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // edgeKindIndex answers "which nodes have at least one edge of kind k, in
@@ -38,27 +37,45 @@ type edgeKindIndex struct {
 	// unions memoizes the endpoint set of a kind ALTERNATION, which is what
 	// the corpus actually asks for: `[:MemberOf|AdminTo*1..3]` names two
 	// kinds and the shipped shortest-path prebuilts name upwards of sixty.
-	// Recomputing that union per call meant a map insert and a sort over
-	// every endpoint of every named kind, on a hot path the planner and the
-	// router both hit several times per query -- hundreds of thousands of
-	// nodes' worth of work to answer a question whose answer never changes
-	// for an immutable snapshot.
-	unionMu sync.Mutex
-	unions  map[string][]NodeID
+	// Recomputing that union per call meant a pass over every endpoint of
+	// every named kind, on a hot path the planner and the router both hit
+	// several times per query -- hundreds of thousands of nodes' worth of
+	// work to answer a question whose answer never changes for an immutable
+	// snapshot. The memo is bounded in bytes (see endpointCacheBytes), and
+	// it also holds every View's merged base-plus-delta results, so one
+	// bound covers both. nil on a View's delta-side index, which memoizes
+	// nothing.
+	unions *endpointCache
 }
 
-// unionKey identifies one alternation-and-direction for the union memo. Kind
-// ids are sorted so two spellings of the same alternation share an entry.
+// kindSet returns kinds sorted and without repeats, so every spelling of one
+// alternation -- reordered, or naming a kind twice -- shares one memo entry
+// and one union. The result is read-only; it may be kinds itself.
+func kindSet(kinds []KindID) []KindID {
+	if len(kinds) == 1 {
+		return kinds
+	}
+	set := append([]KindID(nil), kinds...)
+	sort.Slice(set, func(a, b int) bool { return set[a] < set[b] })
+	out := set[:1]
+	for _, k := range set[1:] {
+		if k != out[len(out)-1] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// unionKey identifies one alternation-and-direction for the union memo.
+// kinds must already be a kindSet.
 func unionKey(kinds []KindID, outgoing bool) string {
-	sorted := append([]KindID(nil), kinds...)
-	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
 	var b strings.Builder
 	if outgoing {
 		b.WriteByte('o')
 	} else {
 		b.WriteByte('i')
 	}
-	for _, k := range sorted {
+	for _, k := range kinds {
 		b.WriteByte(':')
 		b.WriteString(strconv.Itoa(int(k)))
 	}
@@ -84,8 +101,9 @@ func (s *Snapshot) ensureEdgeKindIndex() *edgeKindIndex {
 	}
 
 	idx := &edgeKindIndex{
-		out: make(map[KindID][]NodeID),
-		in:  make(map[KindID][]NodeID),
+		out:    make(map[KindID][]NodeID),
+		in:     make(map[KindID][]NodeID),
+		unions: newEndpointCache(endpointCacheBytes),
 	}
 	n := s.NodeCount()
 	for node := 0; node < n; node++ {
@@ -162,10 +180,16 @@ func dedupeSorted(ids []NodeID) []NodeID {
 // is allowed to be loose and is never allowed to be short, and the caller
 // re-verifies every candidate anyway.
 //
-// The merged result is memoized per View. A variable-length walk asks for it
-// once per SEED, and on a graph with an overlay that meant rebuilding a map
-// of the delta and a fresh slice of the whole base set tens of thousands of
-// times for one query.
+// Unions and merged results are memoized, in one byte-bounded memo per base
+// snapshot (endpointCache) that every View of that base shares, its merged
+// results keyed by the View they belong to. A variable-length walk once
+// asked for the merged set once per SEED, and on a graph with an overlay
+// that meant rebuilding a map of the delta and a fresh slice of the whole
+// base set tens of thousands of times for one query. The bound is what makes
+// memoizing safe at all: which alternations get asked is up to the query's
+// author, and an unbounded memo let one author pin a node-count-sized slice
+// per query. A set the memo has evicted is rebuilt on its next request, at
+// the cost of one pass over the endpoints involved.
 func (v *View) EdgeKindEndpoints(kinds []KindID, outgoing bool) ([]NodeID, bool) {
 	if len(kinds) == 0 {
 		return nil, false
@@ -176,35 +200,44 @@ func (v *View) EdgeKindEndpoints(kinds []KindID, outgoing bool) ([]NodeID, bool)
 		side = idx.in
 	}
 
-	var merged []NodeID
-	if len(kinds) == 1 {
-		merged = side[kinds[0]]
+	set := kindSet(kinds)
+	var setKey string
+	var base []NodeID
+	if len(set) == 1 {
+		base = side[set[0]]
 	} else {
-		merged = idx.unionFor(side, kinds, outgoing)
+		setKey = unionKey(set, outgoing)
+		base = idx.unionFor(side, set, setKey)
 	}
 
 	if !v.Overlay() {
-		return merged, true
+		return base, true
 	}
 
-	key := unionKey(kinds, outgoing)
-	v.edgeEndpointMu.Lock()
-	defer v.edgeEndpointMu.Unlock()
-	if got, ok := v.edgeEndpoints[key]; ok {
+	if setKey == "" {
+		setKey = unionKey(set, outgoing)
+	}
+	key := endpointCacheKey{view: v.id, set: setKey}
+	if got, ok := idx.unions.get(key); ok {
 		return got, true
 	}
-	out := mergeSortedIDs(merged, v.deltaEdgeEndpointsFor(kinds, outgoing))
-	if v.edgeEndpoints == nil {
-		v.edgeEndpoints = make(map[string][]NodeID)
+	delta := v.deltaEdgeEndpointsFor(set, outgoing)
+	if len(delta) == 0 {
+		// The base set, already memoized (or an index list): nothing new to
+		// keep.
+		return base, true
 	}
-	v.edgeEndpoints[key] = out
-	return out, true
+	if len(base) == 0 && len(set) == 1 {
+		// The delta index's own list for the one kind, likewise.
+		return delta, true
+	}
+	return idx.unions.put(key, mergeSortedIDs(base, delta)), true
 }
 
 // mergeSortedIDs unions two ASCENDING id slices into one, dropping
 // duplicates. Both inputs come from index structures that sort and dedupe
 // their own postings, so the union is a linear merge rather than a
-// concatenate-and-sort.
+// concatenate-and-sort. With one input empty it returns the other itself.
 func mergeSortedIDs(a, b []NodeID) []NodeID {
 	if len(b) == 0 {
 		return a
@@ -232,33 +265,26 @@ func mergeSortedIDs(a, b []NodeID) []NodeID {
 	return append(out, b[j:]...)
 }
 
-// unionFor returns the memoized endpoint union for a kind alternation,
-// computing it at most once per alternation per direction.
-func (idx *edgeKindIndex) unionFor(side map[KindID][]NodeID, kinds []KindID, outgoing bool) []NodeID {
-	key := unionKey(kinds, outgoing)
-
-	idx.unionMu.Lock()
-	defer idx.unionMu.Unlock()
-	if idx.unions == nil {
-		idx.unions = make(map[string][]NodeID)
-	}
-	if got, ok := idx.unions[key]; ok {
+// unionFor returns the endpoint union for a kind alternation of at least two
+// kinds, from the memo when it holds one. kinds must be a kindSet, and
+// setKey its unionKey for side's direction.
+func (idx *edgeKindIndex) unionFor(side map[KindID][]NodeID, kinds []KindID, setKey string) []NodeID {
+	key := endpointCacheKey{set: setKey}
+	if got, ok := idx.unions.get(key); ok {
 		return got
 	}
-
-	seen := make(map[NodeID]struct{})
-	var merged []NodeID
+	lists := make([][]NodeID, 0, len(kinds))
 	for _, k := range kinds {
-		for _, id := range side[k] {
-			if _, dup := seen[id]; !dup {
-				seen[id] = struct{}{}
-				merged = append(merged, id)
-			}
+		if ids := side[k]; len(ids) > 0 {
+			lists = append(lists, ids)
 		}
 	}
-	sort.Slice(merged, func(a, b int) bool { return merged[a] < merged[b] })
-	idx.unions[key] = merged
-	return merged
+	merged := unionSortedIDs(lists)
+	if len(lists) < 2 {
+		// nil, or one kind's own index list: nothing new to keep.
+		return merged
+	}
+	return idx.unions.put(key, merged)
 }
 
 // EdgeKindEndpointCount is EdgeKindEndpoints' size without materializing the
@@ -296,11 +322,11 @@ func (v *View) deltaEdgeEndpointsFor(kinds []KindID, outgoing bool) []NodeID {
 	}
 	// Ascending, like the single-kind case: EdgeKindEndpoints merges this
 	// against the base set linearly, and its callers binary-search the result.
-	var merged []NodeID
+	lists := make([][]NodeID, 0, len(kinds))
 	for _, k := range kinds {
-		merged = mergeSortedIDs(merged, side[k])
+		lists = append(lists, side[k])
 	}
-	return merged
+	return unionSortedIDs(lists)
 }
 
 // ensureDeltaEdgeKindIndex builds this View's delta-side edge-kind endpoint

@@ -24,6 +24,13 @@ import (
 type View struct {
 	base *Snapshot
 
+	// id identifies this View among every View of its base, never zero: it
+	// keys this View's merged base-plus-delta edge-kind endpoint sets in the
+	// base's shared, byte-bounded memo -- see EdgeKindEndpoints. A counter
+	// rather than the View's address, so the memo never keeps a dropped View
+	// reachable.
+	id uint64
+
 	// segments holds every delta Segment layered onto base, oldest first;
 	// empty (nil) exactly when Overlay() is false.
 	segments []*Segment
@@ -79,13 +86,6 @@ type View struct {
 	deltaEdgeIdxOnce sync.Once
 	deltaEdgeIdx     *edgeKindIndex
 
-	// edgeEndpointMu guards edgeEndpoints, the merged base+delta endpoint set
-	// per alternation-and-direction -- see EdgeKindEndpoints. Memoized because
-	// the merge is asked for once per SEED of a variable-length walk, and a
-	// View is immutable once published so the answer never changes.
-	edgeEndpointMu sync.Mutex
-	edgeEndpoints  map[string][]NodeID
-
 	// deltaPropMu guards deltaProp, this View's per-property-NAME delta
 	// postings -- see deltaPropFor, which documents what asking a property
 	// question without them used to cost.
@@ -134,7 +134,7 @@ type View struct {
 // NewView wraps base in a View with no segments layered on top (Overlay()
 // is false).
 func NewView(base *Snapshot) *View {
-	return &View{base: base}
+	return &View{base: base, id: viewSeq.Add(1)}
 }
 
 // Base returns the underlying base Snapshot this View wraps.
@@ -150,7 +150,7 @@ func (v *View) WithSegment(seg *Segment) *View {
 	segments := make([]*Segment, len(v.segments)+1)
 	copy(segments, v.segments)
 	segments[len(v.segments)] = seg
-	return &View{base: v.base, segments: segments}
+	return &View{base: v.base, id: viewSeq.Add(1), segments: segments}
 }
 
 // Overlay reports whether this View has any delta segments layered over its

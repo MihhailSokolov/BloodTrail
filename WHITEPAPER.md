@@ -1295,6 +1295,16 @@ it with one index lookup on `edge.kind_id`. With the edge-kind index, BloodTrail
 node that actually has such an edge. It is built eagerly because building it on the first query that
 needed it cost more than 200 ms.
 
+A pattern usually names several relationship kinds (`[:MemberOf|AdminTo]`, or upwards of sixty in
+the shipped shortest-path queries), and its candidates are then the union of those kinds' lists. The
+planner asks for the same union several times per query, so unions are memoized
+(`edgeKindIndex.unions`), together with each view's union of the base and delta lists. The memo is
+bounded at 64 MiB per base snapshot (`endpointCacheBytes`) and evicts the least recently used union
+first. It once had no bound: which kinds a query names is up to whoever writes it, and each new
+combination kept a list about the size of the graph's node count until the base was replaced. A few
+hundred queries from any user allowed to run Cypher could exhaust the process's memory. An evicted
+union is rebuilt when next asked for, in one pass over the lists it combines.
+
 ### 6.4 Segments: the write-through deltas
 
 A write never modifies a snapshot. Each applied write becomes one immutable `Segment`
@@ -3780,12 +3790,14 @@ realistic property bags, the whole estimate came to about **3.76 GiB**.
 ### 15.2 What the estimate leaves out
 
 `ApproxBytes` is computed from fixed constants, not measured. It does not include the eagerly built
-edge-kind index, the lazily built property indexes and value-shape memos, several of the view's
-overlay helper structures (the liveness and override bitsets, and the dirty and merged adjacency),
-or Go's own heap overhead; for a view with segments it does count the merged kind bitsets, the edge
-tombstones and the delta adjacency. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared against:
-for a full load, the new base; for each applied write, the base plus its segments. Adopting a
-compaction and merging the segment stack are not checked against the limit.
+edge-kind index and its memo of relationship-kind unions (at most 64 MiB per base,
+[§6.3](#63-read-indexes-that-postgresql-does-not-have)), the lazily built property indexes and
+value-shape memos, several of the view's overlay helper structures (the liveness and override
+bitsets, and the dirty and merged adjacency), or Go's own heap overhead; for a view with segments it
+does count the merged kind bitsets, the edge tombstones and the delta adjacency. It is the figure
+`BLOODTRAIL_MEMORY_LIMIT` is compared against: for a full load, the new base; for each applied
+write, the base plus its segments. Adopting a compaction and merging the segment stack are not
+checked against the limit.
 
 ### 15.3 Sizing a container
 
