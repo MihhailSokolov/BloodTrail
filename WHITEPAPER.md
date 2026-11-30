@@ -3906,14 +3906,14 @@ analysis run, and then checks, through BloodHound's HTTP API and the container l
    are derived from the fixtures and pinned in the script; their sizes are what stock BloodHound
    v9.6.0 returns on PostgreSQL, with one exception: the whole-graph count after the sourceless
    delete, a pinned 131, came from BloodTrail's own answer in an earlier CI run (it agrees with the
-   fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and is
-   specific to v9.6.0's ingest and analysis). Every checked answer must carry its
-   `cypher engine served` or `path engine served` marker, and the phase must log no
-   `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query whose answer
-   differs between DAWGS v0.x (the overall shortest paths) and v1.0 (each reachable user's own
-   shortest path, per pair) is expected per the DAWGS version the release under test resolves, and
-   a version the test does not list fails it. With `CHECK_SERVED=0` the script checks the same
-   expectations against BloodHound on the PostgreSQL driver;
+   fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and holds for
+   the ingest and analysis of both releases the test runs against, v9.6.0 and v9.10.1). Every
+   checked answer must carry its `cypher engine served` or `path engine served` marker, and the
+   phase must log no `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query
+   whose answer differs between DAWGS v0.x (the overall shortest paths) and v1.0 (each reachable
+   user's own shortest path, per pair) is expected per the DAWGS version the release under test
+   resolves, and a version the test does not list fails it. With `CHECK_SERVED=0` the script checks
+   the same expectations against BloodHound on the PostgreSQL driver;
 5. a restart with a snapshot directory saves the file on shutdown and then either uses it (no
    reload, matching stamp) or rejects it for one of two legitimate reasons: a counter gap the
    buffered writes could not cover, with PostgreSQL ahead of the file, or a fallback-shaped write

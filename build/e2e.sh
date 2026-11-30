@@ -279,23 +279,27 @@ echo "==> Querying the Cypher interpreter directly"
 # (internal/engine.TryCypher), reached through POST /api/v2/graphs/cypher
 # exactly as the path phase above already exercised once (with a
 # hand-written shortestPath text). This phase instead sends two queries
-# copied verbatim from BloodHound's own pre-built query corpus
+# from BloodHound's own pre-built query corpus
 # (testdata/prebuilt/{selectors,agt}.json), one of each required shape:
 #
 #   - a plain property MATCH (no path, no traversal): selectors.json's
-#     "Domain Admins" selector query, matching the fixture's Domain Admins
-#     group (RID 512) by its objectid suffix.
+#     "Domain Admins" selector query, copied verbatim, matching the
+#     fixture's Domain Admins group (RID 512) by its objectid suffix.
 #   - a shortestPath: agt.json's "Shortest paths to Domain Admins" query,
 #     BloodHound's own richest pre-built shortestPath search -- an
-#     unconstrained root alternated over its full ~64-member Active
-#     Directory pathfinding edge-kind list (see bench/cypherbench's
-#     identical shape4Text for the same text and why every one of those 64
-#     kinds must already be registered in the `kind` table before the query
-#     can run at all: upstream BloodHound's own migration
+#     unconstrained root alternated over the Active Directory pathfinding
+#     edge kinds. It is the 64-kind text the corpus held before it was
+#     refreshed at v9.10.1: agt.json now has 67 kinds, adding ADCSESC16,
+#     CoerceAndRelayNTLMToADCSRPC and ServerIs, which v9.6.0's schema does
+#     not register, and the query has to run on v9.6.0, the oldest release
+#     this test covers. Every kind a query names must already be registered
+#     in the `kind` table before it can run at all (bench/cypherbench's
+#     shape4Text, which holds the 67-kind text, explains why): upstream
+#     BloodHound's own migration
 #     (database/migration/extensions/ad_graph_schema.sql) bulk-inserts the
-#     complete AD kind vocabulary at schema-creation time, unlike
+#     AD kind vocabulary of its release at schema-creation time, unlike
 #     bench/adgen's synthetic graph, which only defines the handful of kinds
-#     it actually writes edges for).
+#     it actually writes edges for.
 #
 # The fixture's built-in Administrator (RID 500) is a direct MemberOf member
 # of Domain Admins (RID 512, see the path phase's own comment above), so the

@@ -12,9 +12,9 @@
 # Their sizes are what stock BloodHound v9.6.0 on PostgreSQL returns for the
 # same uploads, with one exception: the whole-graph count after the sourceless
 # delete (131, below) came from BloodTrail's own answer in an earlier CI e2e
-# run, not from stock PostgreSQL, and is specific to v9.6.0. It also checks
-# that BloodTrail served each answer from memory, with no fallback and no
-# rebuild.
+# run, not from stock PostgreSQL, and holds for the ingest and analysis of the
+# releases the e2e workflow runs, v9.6.0 and v9.10.1. It also checks that
+# BloodTrail served each answer from memory, with no fallback and no rebuild.
 #
 # It runs against any BloodHound using the BloodTrail driver:
 #
@@ -342,9 +342,9 @@ clear_database '{"deleteSourceKinds":[0]}'
 # stub GHX_USER_9.
 # That sum agrees with the 131 BloodTrail answered in the CI e2e run on main
 # before this count was pinned (run 36621234497), which is where the number came
-# from: it is not a measurement on stock PostgreSQL, and it holds for v9.6.0's
-# ingest and analysis only, so re-derive it when the BloodHound version this
-# validates changes.
+# from: it is not a measurement on stock PostgreSQL. A run against v9.10.1, the
+# other release the e2e workflow runs, answers 131 as well; re-derive the count
+# when either release changes.
 cypher "sourceless delete keeps every node with a source kind" "MATCH (n) RETURN count(n) AS nodes" '.data.literals[0].value' "131"
 [ "$(req GET /api/v2/graphs/source-kinds)" = "200" ] || fail "graphs/source-kinds: HTTP error"
 ghx_id="$(jq -r '.data.kinds[] | select(.name == "ghx_Base") | .id' "$RESPONSE")"
