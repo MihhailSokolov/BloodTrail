@@ -1304,6 +1304,17 @@ func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
 // dedupes by node/edge database id ("pg counts distinct composites, which
 // equals distinct ids" -- CountAgg's own doc comment) or by the same
 // ScalarEq-consistent encoding grouping uses, skipping NULLs the same way.
+//
+// "A scalar bound to nil is NULL" holds only for the scalars Plan lets a
+// COUNT argument name today: a carried COUNT alias (a number) or a text or
+// number WITH constant (classifyAggregate, planWith). It would be wrong for
+// a property value carried through a WITH, which dawgs carries as jsonb: a
+// stored JSON null is 'null'::jsonb there, not SQL NULL, and pg's count()
+// counts it, while the Row holds nil for it just as for an absent property.
+// Before Plan admits such a shape (`WITH n.x AS v RETURN count(v)`), the
+// stored-null/absent distinction must reach this function -- as
+// OutVal.ScalarAbsent keeps it for grouping -- and be counted the way pg
+// does.
 func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
 	if agg.Star {
 		// COUNT(*) counts ROWS, with no value to test for null and no
