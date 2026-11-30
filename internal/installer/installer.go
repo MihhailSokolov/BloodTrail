@@ -980,6 +980,10 @@ func runVerification(ctx context.Context, deps Deps, opts Options, c dockerx.Com
 		return err
 	}
 	say("    API answers at %s", opts.APIURL)
+	if line := engineOffLine(ctx, c); line != "" {
+		say("    WARNING: BloodTrail runs with its engine off, so every query goes to PostgreSQL and none is answered from memory: %s", line)
+		say("    BLOODTRAIL_ENGINE=off, a dawgs version the engine has no rules for, or a failed startup self-check does that; the bloodhound logs say which (README: Log markers).")
+	}
 	if opts.AdminPassword != "" {
 		smoke := verify.Smoke{Client: deps.HTTP, BaseURL: opts.APIURL, User: opts.AdminUser, Password: opts.AdminPassword}
 		switch err := smoke.Run(ctx, opts.VerifyTimeout); {
@@ -1029,6 +1033,32 @@ func checkDriverSetting(ctx context.Context, c dockerx.Compose) error {
 			"switch the driver back to %s and restart the %s service, or run `bloodtrail rollback`", active, driverName, source, driverName, bloodhoundService)
 	}
 	return nil
+}
+
+// engineOffLine returns the line in what the bloodhound container has logged
+// since its current run started that says BloodTrail's engine is off -- the
+// driver's own marker reporting engine false, or one of the engine's
+// "engine disabled" errors -- or "" when there is none, or the log cannot be
+// read (this is a warning, after checks that passed). Asked once the API
+// answers, by which time the startup self-check has usually run. BloodHound
+// logs JSON by default and logfmt text with bhe_enable_text_logger, so both
+// spellings of the attribute are looked for.
+func engineOffLine(ctx context.Context, c dockerx.Compose) string {
+	container, err := c.RunningContainer(ctx, bloodhoundService)
+	if err != nil {
+		return ""
+	}
+	logs, err := c.LogsSince(ctx, bloodhoundService, container.StartedAt)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(logs), "\n") {
+		off := strings.Contains(line, verify.DriverActiveMarker) && (strings.Contains(line, `"engine":false`) || strings.Contains(line, "engine=false"))
+		if off || strings.Contains(line, "engine disabled") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
 }
 
 // waitForDriverLogLine waits for the driver's marker in what the bloodhound

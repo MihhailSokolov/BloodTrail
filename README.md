@@ -155,7 +155,9 @@ A stalled connection then ends with a message saying what to try, not a hang.
   setting BloodHound reads (the `database_switch` row, else `bhe_graph_driver`) names
   `bloodtrail`, that the container's *current* run logged `BloodTrail driver active`, and
   that the API answers. It reads the setting from the `app-db` service, so that service
-  must be reachable.
+  must be reachable. When the current run's log says the engine is off (the driver line
+  reports `engine` false, or an `engine disabled` error), it warns, quoting the line,
+  without failing: every query then goes to PostgreSQL.
 - **The smoke test.** Passing `--admin-password` (or setting `BLOODTRAIL_ADMIN_PASSWORD`)
   adds an ingest-and-search smoke test to that verification. **It is for test and staging
   deployments only**: it permanently ingests a fictional `TESTLAB.LOCAL` domain into the

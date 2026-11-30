@@ -4260,11 +4260,13 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
 5. **Verify.** Check that the driver setting BloodHound will read (the `database_switch` row, else
    the service's `bhe_graph_driver`) names `bloodtrail`, wait for the container's *current* run to
    log `BloodTrail driver active` (an earlier run's line does not count), and wait for
-   `/api/version` to answer. With `--admin-password` (for test systems only: it permanently adds a
-   fictional domain), also upload a small domain and search for it. If the domain was already
-   there before the upload, the search cannot show that this run's ingest reached the graph, so the
-   smoke test is reported as **inconclusive**, a warning that does not fail the verification, never
-   as a pass.
+   `/api/version` to answer. A current run whose log says the engine is off (that line with `engine`
+   false, or an `engine disabled` error) gets a warning that quotes the line, not a failure
+   (`engineOffLine`). With `--admin-password` (for test systems only: it permanently adds a
+   fictional domain), also upload a small domain and search for it. If the domain was already there
+   before the upload, the search cannot show that this run's ingest reached the graph, so the smoke
+   test is reported as **inconclusive**, a warning that does not fail the verification, never as a
+   pass.
 
 **Reading the project the way Compose does.** Every installer command names its files with `-f`,
 which makes Compose ignore both `COMPOSE_FILE` and its own file discovery, so the installer has to
