@@ -1945,21 +1945,18 @@ var errStopScan = errors.New("interpret: stop anchor scan")
 // the caller can tell a deliberate stop apart from a genuine evaluator
 // error (any other non-nil return from visit aborts the scan the same way
 // and is likewise returned unchanged).
-func scanAnchorVisit(env *Env, meter *workMeter, sym string, nc *NodeConstraint, visit func(*Row) error) error {
-	return scanAnchorVisitHinted(env, meter, sym, nc, nil, visit)
-}
-
-// scanAnchorVisitHinted is scanAnchorVisit with a step's edge-kind endpoint
-// set offered as an additional candidate source (see edgeHint). The hint is
-// used only when it is strictly cheaper than what nc would otherwise
-// enumerate, and admit re-verifies every candidate against the COMPLETE nc
-// either way -- so a hint can only change how many candidates are inspected,
-// never which rows come out.
-func scanAnchorVisitHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint, visit func(*Row) error) error {
+//
+// hint, when not nil, offers a step's edge-kind endpoint set as an
+// additional candidate source (see edgeHint). It is used only when it is
+// strictly cheaper than what nc would otherwise enumerate, and admit
+// re-verifies every candidate against the COMPLETE nc either way -- so a
+// hint can only change how many candidates are inspected, never which rows
+// come out.
+func scanAnchorVisit(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint, visit func(*Row) error) error {
 	return scanAnchorVisitReusing(env, meter, sym, nc, hint, nil, visit)
 }
 
-// scanAnchorVisitReusing is scanAnchorVisitHinted with one addition: when
+// scanAnchorVisitReusing is scanAnchorVisit with one addition: when
 // reuse is non-nil, every candidate is bound into THAT row instead of a fresh
 // one.
 //
@@ -2129,7 +2126,7 @@ func scanAnchorVisitReusing(env *Env, meter *workMeter, sym string, nc *NodeCons
 // LIMIT driver its batches).
 func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint) ([]*Row, error) {
 	var rows []*Row
-	if err := scanAnchorVisitHinted(env, meter, sym, nc, hint, func(r *Row) error {
+	if err := scanAnchorVisit(env, meter, sym, nc, hint, func(r *Row) error {
 		rows = append(rows, r)
 		return meter.observeRows(len(rows))
 	}); err != nil {

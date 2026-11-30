@@ -1074,7 +1074,7 @@ func runComponentLimited(env *Env, meter *workMeter, part *Part, comp component,
 	// enumerates the same candidates and charges the same work as the
 	// unchunked one it stands in for.
 	hint := hintForAnchor(env, part, comp.stepIdxs, anchor)
-	scanErr := scanAnchorVisitHinted(env, meter, anchor, part.Nodes[anchor], hint, func(r *Row) error {
+	scanErr := scanAnchorVisit(env, meter, anchor, part.Nodes[anchor], hint, func(r *Row) error {
 		chunk = append(chunk, r)
 		if len(chunk) < limitChunk {
 			return nil
