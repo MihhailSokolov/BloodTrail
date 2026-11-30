@@ -1448,7 +1448,7 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		// default of 4096 pairs walked hundreds of times MaxWork on a large
 		// graph, served, with the meter none the wiser.
 		q.WorkLimit = meter.budget.MaxWork - meter.work
-		q.Limit = int(shortestPathLimit(int64(rowCap)+1, meter, part, step, enforcedConjuncts{
+		q.Limit = int(shortestPathLimit(rowCapPlusOne(rowCap), meter, part, step, enforcedConjuncts{
 			fromPredicates: rootsEnforced,
 			toPredicates:   terminalsEnforced,
 			// traverse drops the self-pair itself (ExcludeSelf, above)
@@ -1456,20 +1456,7 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			endpointInequality: step.HasExplicitEndpointInequality,
 		}))
 		q.MemoryLimit = memLimit
-		// Strategy B's distance buffers are 5 bytes per node of the whole
-		// snapshot per small-side node, however long the paths, so their
-		// reservation gets the room of a path no longer than an unbounded
-		// pattern's under dawgs v0.x. memLimit is sized for output, by the
-		// deepest path the query can return, and reckons an unbounded
-		// pattern under v1.0 at the 127-hop clamp: 6.6 times the room the
-		// same query has under v0.x, so on a sparse graph the reservation
-		// refused nothing. A pattern carrying its own bound keeps that
-		// bound's room under either dialect, as before.
-		scratchDepth := maxDepth
-		if maxDepth == env.Dialect.ExpansionDepthCap() {
-			scratchDepth = traverse.MaxDepth
-		}
-		q.ScratchLimit = shortestPathBytes(rowCap, scratchDepth)
+		q.ScratchLimit = shortestPathScratchLimit(env.Dialect, rowCap, maxDepth)
 	}
 
 	dense, work, err := traverse.AllShortestPathsCounted(env.Snap, q)
@@ -1665,6 +1652,43 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 	}
 
 	return rowCap, shortestPathBytes(rowCap, maxDepth), false
+}
+
+// shortestPathScratchLimit is the traverse.Query.ScratchLimit for a component
+// whose shortestPathBudget is rowCap and whose hop bound is maxDepth: the room
+// strategy B's distance buffers may reserve.
+//
+// The buffers are 5 bytes per node of the whole snapshot per small-side
+// node, however long the paths, while memLimit is sized for output, by the
+// deepest path the query can return. Under dawgs v1.0 that depth is the
+// 127-hop clamp for an unbounded pattern, and an explicit `*1..N` can ask
+// for as much: 6.6 times the room the same budgets give a path of 15 hops,
+// so on a sparse graph the reservation refused nothing -- at the production
+// budgets, up to about 1.3 GB of buffers. So under dialect.V1 the buffers
+// get the room of a path of at most traverse.MaxDepth hops, the bound an
+// unbounded pattern has under dawgs v0.x, or of the pattern's own bound when
+// that is shallower. Path output keeps the bound's own room (memLimit).
+//
+// Under dialect.Legacy this is exactly memLimit, as it has always been: the
+// reservation is taken before any output exists, so a scratch cap equal to
+// the memory limit refuses precisely what the memory limit alone did.
+func shortestPathScratchLimit(d dialect.Dialect, rowCap, maxDepth int) uint64 {
+	if d == dialect.V1 && maxDepth > traverse.MaxDepth {
+		maxDepth = traverse.MaxDepth
+	}
+	return shortestPathBytes(rowCap, maxDepth)
+}
+
+// rowCapPlusOne is rowCap+1, the enumeration cutoff shortestPathLimit narrows
+// from, saturating at math.MaxInt64: with no live-row cap rowCap is the whole
+// remaining work, and at math.MaxInt64 the plain sum wrapped negative, which
+// traverse reads as no Limit and shortestPathLimit as no room for the query's
+// own LIMIT -- so that LIMIT stopped being pushed into the search.
+func rowCapPlusOne(rowCap int) int64 {
+	if int64(rowCap) == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(rowCap) + 1
 }
 
 // shortestPathBytes is what rowCap+1 paths of at most maxDepth hops are

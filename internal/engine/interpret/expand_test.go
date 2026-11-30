@@ -1790,6 +1790,39 @@ func TestShortestPathBudgetSaturatesInsteadOfWrapping(t *testing.T) {
 	}
 }
 
+const (
+	sparseTermsNodes = 50_000
+	sparseTerms      = 100
+)
+
+// buildSparseTermsSnapshot: 50,000 nodes, the first 100 of them Term, each
+// Term fed by one edge from a node of its own. A shortestPath to t:Term with
+// an unconstrained start runs strategy B over the 100 terminals, whose
+// distance buffers cost 5 bytes per node of the whole snapshot each (25 MB
+// in all) while the paths are 100 single hops.
+func buildSparseTermsSnapshot(t *testing.T) *snapshot.View {
+	t.Helper()
+	const (
+		kTerm snapshot.KindID = 1
+		kMid  snapshot.KindID = 2
+		kE    snapshot.KindID = 10
+	)
+	kinds := map[snapshot.KindID]string{kTerm: "Term", kMid: "Mid", kE: "E"}
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	for i := 0; i < sparseTermsNodes; i++ {
+		k := kMid
+		if i < sparseTerms {
+			k = kTerm
+		}
+		nodes = append(nodes, execNodeSpec{uint64(i + 1), []snapshot.KindID{k}, nil})
+	}
+	for i := 0; i < sparseTerms; i++ {
+		edges = append(edges, execEdgeSpec{uint64(1_000_000 + i), uint64(sparseTerms + i + 1), uint64(i + 1), kE})
+	}
+	return buildExecSnapshot(t, kinds, nodes, edges)
+}
+
 // TestExpandShortestPathScratchReservationIgnoresTheDepthClamp: strategy B
 // reserves its distance buffers (5 bytes per node of the whole snapshot, per
 // small-side node) against the query's memory limit before allocating them.
@@ -1800,26 +1833,8 @@ func TestShortestPathBudgetSaturatesInsteadOfWrapping(t *testing.T) {
 // Legacy and allocated it under V1. The buffers do not grow with path
 // length, so their reservation must not either: both dialects decline.
 func TestExpandShortestPathScratchReservationIgnoresTheDepthClamp(t *testing.T) {
-	const (
-		kTerm snapshot.KindID = 1
-		kMid  snapshot.KindID = 2
-		kE    snapshot.KindID = 10
-	)
-	kinds := map[snapshot.KindID]string{kTerm: "Term", kMid: "Mid", kE: "E"}
-	var nodes []execNodeSpec
-	var edges []execEdgeSpec
-	const n, terms = 50_000, 100
-	for i := 0; i < n; i++ {
-		k := kMid
-		if i < terms {
-			k = kTerm
-		}
-		nodes = append(nodes, execNodeSpec{uint64(i + 1), []snapshot.KindID{k}, nil})
-	}
-	for i := 0; i < terms; i++ {
-		edges = append(edges, execEdgeSpec{uint64(1_000_000 + i), uint64(terms + i + 1), uint64(i + 1), kE})
-	}
-	snap := buildExecSnapshot(t, kinds, nodes, edges)
+	const n, terms = sparseTermsNodes, sparseTerms
+	snap := buildSparseTermsSnapshot(t)
 	budget := Budgets{MaxRows: 100_000, MaxWork: 10_000_000, MaxLiveRows: 20_000}
 
 	// The buffers alone outgrow what the budgets give a path of 15 hops,
@@ -1854,6 +1869,107 @@ func TestExpandShortestPathScratchReservationIgnoresTheDepthClamp(t *testing.T) 
 		if len(rs.Rows) != terms {
 			t.Errorf("%s: got %d rows, want %d", d, len(rs.Rows), terms)
 		}
+	}
+}
+
+// TestShortestPathScratchLimitFollowsTheDialect pins the scratch room per
+// dialect. Under dialect.Legacy it is the memory limit itself, at every bound,
+// so the reservation refuses exactly what it always did. Under dialect.V1 it
+// is the room of a path of at most traverse.MaxDepth hops, or of the
+// pattern's own bound when shallower: neither the 127-hop clamp of an
+// unbounded pattern nor an explicit deep bound buys the buffers more.
+func TestShortestPathScratchLimitFollowsTheDialect(t *testing.T) {
+	meter := &workMeter{budget: Budgets{MaxWork: 1 << 28, MaxLiveRows: 2_000_000}}
+	for _, depth := range []int{1, 3, traverse.MaxDepth, 16, 50, traverse.MaxRepresentableDepth, 200, math.MaxInt32} {
+		rowCap, memLimit, _ := shortestPathBudget(meter, depth)
+		if got := shortestPathScratchLimit(dialect.Legacy, rowCap, depth); got != memLimit {
+			t.Errorf("Legacy, bound %d: scratch limit %d, want the memory limit %d", depth, got, memLimit)
+		}
+		want := shortestPathBytes(rowCap, min(depth, traverse.MaxDepth))
+		if got := shortestPathScratchLimit(dialect.V1, rowCap, depth); got != want {
+			t.Errorf("V1, bound %d: scratch limit %d, want %d (a path of %d hops)", depth, got, want, min(depth, traverse.MaxDepth))
+		}
+	}
+}
+
+// TestExpandShortestPathExplicitDeepBoundBuysNoScratchUnderV1: an explicit
+// `*1..50` keeps its proportional room for path output under both dialects,
+// but under dialect.V1 its strategy-B buffers get only a 15-hop path's: the
+// 25 MB set fits the depth-50 room and not the depth-15 one, so Legacy
+// serves it, unchanged, and V1 declines.
+func TestExpandShortestPathExplicitDeepBoundBuysNoScratchUnderV1(t *testing.T) {
+	snap := buildSparseTermsSnapshot(t)
+	budget := Budgets{MaxRows: 100_000, MaxWork: 10_000_000, MaxLiveRows: 60_000}
+
+	scratch := uint64(5 * sparseTermsNodes * sparseTerms)
+	_, limit15, _ := shortestPathBudget(&workMeter{budget: budget}, traverse.MaxDepth)
+	_, limit50, _ := shortestPathBudget(&workMeter{budget: budget}, 50)
+	if scratch <= limit15 || scratch >= limit50 {
+		t.Fatalf("fixture: scratch %d must lie between the depth-15 limit %d and the depth-50 limit %d", scratch, limit15, limit50)
+	}
+
+	const query = `MATCH p = shortestPath((s)-[:E*1..50]->(t:Term)) WHERE s <> t RETURN p`
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, planUnder(t, snap, dialect.Legacy, query), budget)
+	if err != nil {
+		t.Fatalf("Legacy: %v", err)
+	}
+	if len(rs.Rows) != sparseTerms {
+		t.Errorf("Legacy: got %d rows, want %d", len(rs.Rows), sparseTerms)
+	}
+	rs, err = Execute(&Env{Dialect: dialect.V1, Snap: snap}, planUnder(t, snap, dialect.V1, query), budget)
+	if !errors.Is(err, ErrBudget) {
+		rows := -1
+		if rs != nil {
+			rows = len(rs.Rows)
+		}
+		t.Errorf("V1: got %d rows, err %v; want ErrBudget for %d bytes of buffers against a 15-hop room of %d",
+			rows, err, scratch, limit15)
+	}
+}
+
+// TestShortestPathRowCapPlusOneSaturates: the enumeration cutoff is rowCap+1,
+// and with no live-row cap rowCap is the whole remaining work. At
+// math.MaxInt64 the sum wrapped negative, traverse read that as no Limit and
+// shortestPathLimit as no room for the query's own LIMIT, so the LIMIT stopped
+// being pushed into the search: the same LIMIT 3 cost the full enumeration.
+func TestShortestPathRowCapPlusOneSaturates(t *testing.T) {
+	if got := rowCapPlusOne(math.MaxInt64); got != math.MaxInt64 {
+		t.Errorf("rowCapPlusOne(MaxInt64) = %d, want MaxInt64", got)
+	}
+	if got := rowCapPlusOne(41); got != 42 {
+		t.Errorf("rowCapPlusOne(41) = %d, want 42", got)
+	}
+
+	const (
+		kindRoot   snapshot.KindID = 1
+		kindTarget snapshot.KindID = 2
+		kindE      snapshot.KindID = 10
+	)
+	nodes := []execNodeSpec{
+		{id: 1, kinds: []snapshot.KindID{kindRoot}},
+		{id: 2, kinds: []snapshot.KindID{kindTarget}},
+	}
+	var edges []execEdgeSpec
+	for i := uint64(0); i < 200; i++ {
+		nodes = append(nodes, execNodeSpec{id: 100 + i})
+		edges = append(edges,
+			execEdgeSpec{id: 2*i + 1, start: 1, end: 100 + i, kind: kindE},
+			execEdgeSpec{id: 2*i + 2, start: 100 + i, end: 2, kind: kindE})
+	}
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{kindRoot: "Root", kindTarget: "Target", kindE: "E"}, nodes, edges)
+
+	const query = `MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p LIMIT 3`
+	pushed := queryWork(t, snap, query)
+	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxWork: math.MaxInt64}}
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter)
+	if err != nil {
+		t.Fatalf("MaxWork = MaxInt64: %v", err)
+	}
+	if len(rs.Rows) != 3 {
+		t.Errorf("MaxWork = MaxInt64: got %d rows, want 3", len(rs.Rows))
+	}
+	if meter.work != pushed {
+		t.Errorf("MaxWork = MaxInt64 cost %d work units, MaxWork = 2^28 %d: the LIMIT was not pushed into the search", meter.work, pushed)
 	}
 }
 

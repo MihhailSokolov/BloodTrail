@@ -2718,12 +2718,15 @@ an explicit deep range keeps its proportional room — a flat ceiling tight enou
 (`MaxRepresentableDepth`), the longest path the search returns. That is also what an unbounded
 pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
 2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach. Strategy B's
-search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room, because they
-cost the same whatever the paths' length: their reservation is also capped (`Query.ScratchLimit`)
-at the byte limit for paths of 15 steps when the pattern carries no upper bound, which is the
-room the same query has under DAWGS v0.x, and at the pattern's own bound's limit when it carries
-one. Before, the same budgets on the same sparse graph declined 25 MB of buffers under v0.x and
-allocated them under v1.0, where the clamp's room meant the reservation refused nothing.
+search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room under DAWGS
+v1.0, because they cost the same whatever the paths' length: their reservation is also capped
+(`Query.ScratchLimit`, `shortestPathScratchLimit`) at the byte limit for paths of 15 steps, the
+room an unbounded pattern has under DAWGS v0.x, or of the pattern's own bound when that is
+shallower. Neither the clamp nor an explicit deep bound buys the buffers more; at the production
+budgets either used to admit up to about 1.3 GB of them. Under v0.x the cap is the byte limit
+itself, so nothing changed there. Before, the same budgets on the same sparse graph declined 25 MB
+of buffers under v0.x and allocated them under v1.0, where the clamp's room meant the reservation
+refused nothing.
 
 None of the pre-built queries in BloodHound v9.10.1 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two

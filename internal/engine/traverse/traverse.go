@@ -692,9 +692,10 @@ type Query struct {
 	// does -- and the scratch does not grow with path length: it is 5 bytes
 	// per node of the whole snapshot per small-side element, whatever the
 	// depth. Under dawgs v1.0 an unbounded pattern is reckoned at
-	// MaxRepresentableDepth, which gave the scratch 6.6 times the room the
-	// same query had under v0.x, enough that on a sparse graph the
-	// reservation refused nothing.
+	// MaxRepresentableDepth, and an explicit bound can ask for as much,
+	// which gave the scratch up to 6.6 times the room the same budgets give
+	// a 15-hop path, enough that on a sparse graph the reservation refused
+	// nothing.
 	ScratchLimit uint64
 }
 
