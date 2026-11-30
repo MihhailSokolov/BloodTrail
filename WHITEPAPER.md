@@ -1295,6 +1295,30 @@ it with one index lookup on `edge.kind_id`. With the edge-kind index, BloodTrail
 node that actually has such an edge. It is built eagerly because building it on the first query that
 needed it cost more than 200 ms.
 
+A pattern usually names several relationship kinds (`[:MemberOf|AdminTo]`, or upwards of sixty in
+the shipped shortest-path queries), and its candidates are then the union of those kinds' lists. The
+planner asks for the same union several times per query, so unions are memoized
+(`edgeKindIndex.unions`), together with each view's union of the base and delta lists. The memo once
+had no bound: which kinds a query names is up to whoever writes it, and each new combination kept a
+list about the size of the graph's node count until the base was replaced, so a few hundred queries
+from any user allowed to run Cypher could exhaust the process's memory. It is now bounded in
+proportion to the graph, never to the number of queries: room for eight unions of 4 bytes per node,
+with a floor of 64 MiB (`endpointCacheBytes`), split evenly between base unions and views' merged
+copies, each half evicting its least recently used entry first. That is about 145 MiB on the
+4.76-million-node benchmark graph. Eight is what keeps the shipped prebuilt queries' alternations
+resident however large their unions get: the 67-kind Active Directory and 42-kind Azure pathfinding
+lists, each asked in both directions, are four unions on the base and four merged copies on the
+current view. The split keeps a write from costing the base its unions: every write publishes a new
+view, and its merged copies evict only view entries, the previous view's first. On a view with
+segments, the view's own entry is looked up before the base union, which is fetched or built only
+when that misses; fetching it first, as the code once did, kept a near-full-size base union hot
+beside every merged copy, and the AD list alone could then need more than a fixed 64 MiB. A union
+too large for its half is never memoized and is rebuilt on every call. Any rebuild, after an
+eviction or of a set too large to keep, is plan-time work the work meter does not charge: one pass
+over the lists of the kinds it combines, asked for a number of times that grows with the query's
+size and not with the data, so its cost is bounded by the query's size times the endpoints in the
+graph.
+
 ### 6.4 Segments: the write-through deltas
 
 A write never modifies a snapshot. Each applied write becomes one immutable `Segment`
@@ -1348,7 +1372,10 @@ follows.
   edges-only delta.
 - **Kinds.** `NodesOfKind(k)` returns the base bitset when there are no segments, and otherwise a
   memoized merged bitset: base bits for nodes no segment overrides, plus live segment nodes that
-  carry `k`.
+  carry `k`. A kind that no base node and no live segment node carries gets one shared empty set and
+  is not memoized. Any name in the kind table is a valid label, relationship kinds included, and
+  memoizing a full-width bitset for each one asked about once let a client hold 131 KB per kind per
+  view on a million-node graph.
 - **Adjacency.** A node's edges are its base CSR slots, minus slots whose edge a segment touched
   (tracked in a bitset over forward slots) and minus edges to dead nodes, followed by the segments'
   own live edges. Walking that union through a callback for every node was the dominant cost of
@@ -3654,17 +3681,23 @@ A leftover temporary file is removed at the next startup. Loading checks every c
 against the bytes the file still holds before allocating anything for it, so a flipped bit in a
 count is refused without a large allocation (before this, one flipped high bit could ask for about a
 terabyte, before the checksum was even read). It then verifies the checksum, and **validates the
-structure** (array lengths, offsets that only increase, database ids in strictly ascending order,
-indexes and property ids in range, arena references in bounds, each property name registered exactly
-once, and each node's property entries in strictly ascending property-id order, which the property
-lookup binary-searches): a checksum proves the bytes are the ones written, not that they describe a
-valid graph. Any failure rejects the file. The validation does not cover everything a reader relies
-on: the order of the edge-id permutation, the agreement of the reverse adjacency with the forward
-one, and the JSON text of list and object values are taken as written (each check is a pass over a
-large array or the whole arena whose cost at boot has not been measured), so a file edited with its
-checksum recomputed could still mislead. The header can also be read on its own, without the rest of
-the file. The checksum does not vouch for it until the whole file has been read, so the boot uses
-the header only to refuse a file early ([§14.3](#143-boot)), never to trust one.
+structure** (`validateSnapshotStructure`): array lengths, offsets that only increase, database ids
+in strictly ascending order, indexes and property ids in range, arena references in bounds, each
+property name registered exactly once, and each node's property entries in strictly ascending
+property-id order, which the property lookup binary-searches; the reverse adjacency naming every
+forward edge exactly once, under that edge's target and with its source and kind; the edge-id
+permutation in strictly ascending edge-id order, which `EdgeByID` binary-searches; and each list or
+object value's text being JSON of that shape, which every read decodes. A checksum proves the bytes
+are the ones written, not that they describe a valid graph, so any failure rejects the file. Each
+check is one pass over the arrays or the arena it covers; list and object values whose text spans
+add up to more than the arena holds, which no writer produces, are refused as soon as their running
+total passes it, so the JSON pass stays linear even for a forged file. The last three checks were
+added once it was shown that a file edited with its checksum recomputed could otherwise still
+mislead. Measured on 5 million edges, they cost about 28 ns per edge and 1.7 ms per MiB of list and
+object text: roughly 1.4 s more boot time for the edges of the 49-million-edge graph below. The
+header can also be read on its own, without the rest of the file. The checksum does not vouch for it
+until the whole file has been read, so the boot uses the header only to refuse a file early
+([§14.3](#143-boot)), never to trust one.
 
 At about 4.9 million nodes and 49 million edges the file is about 3.9 GiB; saving takes 27–30 s,
 reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load.
@@ -3823,13 +3856,26 @@ realistic property bags, the whole estimate came to about **3.76 GiB**.
 
 ### 15.2 What the estimate leaves out
 
-`ApproxBytes` is computed from fixed constants, not measured. It does not include the eagerly built
-edge-kind index, the lazily built property indexes and value-shape memos, several of the view's
-overlay helper structures (the liveness and override bitsets, and the dirty and merged adjacency),
-or Go's own heap overhead; for a view with segments it does count the merged kind bitsets, the edge
-tombstones and the delta adjacency. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared against:
-for a full load, the new base; for each applied write, the base plus its segments. Adopting a
-compaction and merging the segment stack are not checked against the limit.
+`ApproxBytes` is computed from fixed constants and array lengths, not measured. For a base it does
+not include the eagerly built edge-kind index, its memo of relationship-kind unions
+([§6.3](#63-read-indexes-that-postgresql-does-not-have); it also holds every view's merged copies,
+and is bounded at eight unions of 4 bytes per node with a 64 MiB floor, about 145 MiB at 4.76
+million nodes), the lazily built property indexes and value-shape memos, or Go's own heap overhead.
+For a view with segments (`View.ApproxBytes`) it adds each segment, and then every helper structure
+`View.Warm` builds, building them first if nothing has: the merged segment and the virtual ids, the
+dead, overridden, touched-edge, dirty and delta-adjacency bitsets, the delta adjacency, and the
+merged adjacency of the touched nodes, plus the merged kind table and any merged kind bitsets
+queries have built. Several of these are sized by the base rather than the delta, a bit per node
+(per base edge for the touched-edge set) for each bitset and 4 bytes per node for each side of the
+merged adjacency, so on the 4.76-million-node graph a view with even a one-edge delta is estimated
+about 40 MB above its base. The estimate once left those out, charging 36 bytes for a one-edge delta
+whose helpers held 8.7 MB on a million nodes. The delta's own property postings and edge-kind index,
+built per query, are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared
+against: for a full load, the new base; for each applied write, the warmed view. Because the view's
+figure includes those helpers, about 8 bytes per node plus a few bits per node and per base edge
+above the base's, a limit should leave at least that margin above the base estimate BloodTrail logs,
+or the first write after a load will switch the engine to fallback. Adopting a compaction and
+merging the segment stack are not checked against the limit.
 
 ### 15.3 Sizing a container
 

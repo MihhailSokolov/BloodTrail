@@ -53,11 +53,28 @@ type deltaStringEntry struct {
 	s  string
 }
 
+// noDeltaPostings is the delta postings of a property no live delta node
+// carries: no values, no flags. Shared by every View and never written to.
+var noDeltaPostings = &deltaPropPostings{}
+
 // deltaPropFor builds and memoizes name's delta postings. nil when this View
-// has no overlay at all.
+// has no overlay at all, and noDeltaPostings when no live delta node carries
+// the property.
+//
+// Only a name some delta node carries is memoized. Which names get asked is
+// up to the query's author, and memoizing every one -- as this once did --
+// let a client naming a fresh property per query (`WHERE n.nosuch<i> STARTS
+// WITH 'x'`) leave an entry behind each time for the View's lifetime, each
+// after a walk of the whole merged delta. deltaCarries answers "does any
+// delta node carry it" from a set built once per View, so such a name now
+// costs one lookup and stores nothing, and the memo is bounded by the names
+// the delta itself holds.
 func (v *View) deltaPropFor(name string) *deltaPropPostings {
 	if !v.Overlay() {
 		return nil
+	}
+	if !v.deltaCarries(name) {
+		return noDeltaPostings
 	}
 	v.deltaPropMu.Lock()
 	defer v.deltaPropMu.Unlock()
@@ -135,11 +152,41 @@ func (v *View) deltaPropFor(name string) *deltaPropPostings {
 		idx.elements[k] = dedupeSorted(ids)
 	}
 
+	if idx.n == 0 {
+		// Unreachable past deltaCarries, which reads the same live nodes;
+		// kept so an absent name can never be what fills the memo.
+		return noDeltaPostings
+	}
 	if v.deltaProp == nil {
 		v.deltaProp = make(map[string]*deltaPropPostings)
 	}
 	v.deltaProp[name] = idx
 	return idx
+}
+
+// deltaCarries reports whether any live node in the merged delta carries
+// property name at all, from the set of such names, built once per View.
+// Tombstoned nodes carry no bag and are skipped, exactly as deltaPropFor
+// skips them.
+func (v *View) deltaCarries(name string) bool {
+	v.deltaPropNamesOnce.Do(func() {
+		v.ensureDelta()
+		names := make(map[string]struct{})
+		if v.merged != nil {
+			v.merged.IterNodes(func(_ uint64, st NodeSegState) bool {
+				if st.Tombstoned || st.seg == nil {
+					return true
+				}
+				for _, e := range st.entries {
+					names[st.seg.names[e.prop]] = struct{}{}
+				}
+				return true
+			})
+		}
+		v.deltaPropNames = names
+	})
+	_, ok := v.deltaPropNames[name]
+	return ok
 }
 
 // denseOf resolves a segment's database id to this View's dense id, whether

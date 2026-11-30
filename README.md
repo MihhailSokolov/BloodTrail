@@ -348,7 +348,7 @@ malformed value stops startup with an error naming the variable.
 | `BLOODTRAIL_SNAPSHOT_DIR` | unset | Directory for the snapshot file ([fast restarts](#fast-restarts-the-snapshot-directory)). Unset disables it: no file is read or written |
 | `BLOODTRAIL_COMPACT_ENTRIES` | `65536` | How many changed entries the write-through delta may hold before a background compaction folds it into a new base. `0` means no bound on this dimension |
 | `BLOODTRAIL_COMPACT_BYTES` | `512MiB` | The same bound in approximate bytes. `0` means no bound; `0` on both disables compaction |
-| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback |
+| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback. Each write's estimate includes the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge above the replica logged at load, so leave at least that margin |
 | `BLOODTRAIL_LOG_LEVEL` | unset | `debug`, `info`, `warn` or `error`. Only ever *widens* which BloodTrail lines are visible, on top of BloodHound's own logging; unset or empty is a no-op |
 
 ## Log markers

@@ -4,6 +4,7 @@ package snapshot
 import (
 	"sort"
 	"sync"
+	"unsafe"
 )
 
 // View is the read surface every query executor runs against: one immutable
@@ -23,6 +24,13 @@ import (
 // for the per-kind bitmaps) so concurrent readers of one View are safe.
 type View struct {
 	base *Snapshot
+
+	// id identifies this View among every View of its base, never zero: it
+	// keys this View's merged base-plus-delta edge-kind endpoint sets in the
+	// base's shared, byte-bounded memo -- see EdgeKindEndpoints. A counter
+	// rather than the View's address, so the memo never keeps a dropped View
+	// reachable.
+	id uint64
 
 	// segments holds every delta Segment layered onto base, oldest first;
 	// empty (nil) exactly when Overlay() is false.
@@ -48,13 +56,18 @@ type View struct {
 	kindBitmapMu sync.Mutex
 	kindBitmaps  map[KindID]*Bitset
 
+	// deltaKindsOnce guards deltaKinds, every node kind a live node of the
+	// merged delta carries -- see deltaCarriesKind, which keeps kinds no
+	// node carries out of kindBitmaps.
+	deltaKindsOnce sync.Once
+	deltaKinds     map[KindID]struct{}
+
 	// kindsOnce guards kindTable, the merged base+AddedKinds table -- see
 	// Kinds.
 	kindsOnce sync.Once
 	kindTable *KindTable
 
-	// edgeTombOnce guards edgeTombSlots and edgeTombCount -- see
-	// ensureEdgeTomb.
+	// edgeTombOnce guards edgeTombSlots -- see ensureEdgeTomb.
 	edgeTombOnce sync.Once
 
 	// edgeTombSlots marks the BASE forward-CSR slots the merged delta carries
@@ -64,10 +77,6 @@ type View struct {
 	// probe per edge, and once the bitset existed nothing probed it again.
 	// nil when the delta touches no base-resident edge at all.
 	edgeTombSlots *Bitset
-
-	// edgeTombCount is how many edge records the merged delta carries, kept
-	// only so ApproxBytes can account for this projection.
-	edgeTombCount int
 
 	// maxKindOnce guards maxKindCeil, the merged kind-id ceiling MaxKindID
 	// returns -- see its doc.
@@ -79,18 +88,17 @@ type View struct {
 	deltaEdgeIdxOnce sync.Once
 	deltaEdgeIdx     *edgeKindIndex
 
-	// edgeEndpointMu guards edgeEndpoints, the merged base+delta endpoint set
-	// per alternation-and-direction -- see EdgeKindEndpoints. Memoized because
-	// the merge is asked for once per SEED of a variable-length walk, and a
-	// View is immutable once published so the answer never changes.
-	edgeEndpointMu sync.Mutex
-	edgeEndpoints  map[string][]NodeID
-
 	// deltaPropMu guards deltaProp, this View's per-property-NAME delta
 	// postings -- see deltaPropFor, which documents what asking a property
 	// question without them used to cost.
 	deltaPropMu sync.Mutex
 	deltaProp   map[string]*deltaPropPostings
+
+	// deltaPropNamesOnce guards deltaPropNames, every property name a live
+	// node of the merged delta carries -- see deltaCarries, which keeps names
+	// no delta node carries out of deltaProp.
+	deltaPropNamesOnce sync.Once
+	deltaPropNames     map[string]struct{}
 
 	// deadOnce guards deadBits, the set of dense node ids the merged delta
 	// has tombstoned -- see ensureDead and Alive.
@@ -120,6 +128,10 @@ type View struct {
 	deltaOut     map[NodeID][]deltaEdge
 	deltaIn      map[NodeID][]deltaEdge
 
+	// deltaAdjEdges is how many edges deltaOut (and, symmetrically, deltaIn)
+	// holds, kept so ApproxBytes can size them without walking either map.
+	deltaAdjEdges int
+
 	// deltaOutBits/deltaInBits mark which dense nodes appear in deltaOut/
 	// deltaIn at all. OutEdges/InEdges consult the maps once per node they
 	// visit, and on a graph where a delta touches tens of thousands of edges
@@ -134,7 +146,7 @@ type View struct {
 // NewView wraps base in a View with no segments layered on top (Overlay()
 // is false).
 func NewView(base *Snapshot) *View {
-	return &View{base: base}
+	return &View{base: base, id: viewSeq.Add(1)}
 }
 
 // Base returns the underlying base Snapshot this View wraps.
@@ -150,7 +162,7 @@ func (v *View) WithSegment(seg *Segment) *View {
 	segments := make([]*Segment, len(v.segments)+1)
 	copy(segments, v.segments)
 	segments[len(v.segments)] = seg
-	return &View{base: v.base, segments: segments}
+	return &View{base: v.base, id: viewSeq.Add(1), segments: segments}
 }
 
 // Overlay reports whether this View has any delta segments layered over its
@@ -599,9 +611,7 @@ func (v *View) ensureEdgeTomb() {
 			return
 		}
 		var bits *Bitset
-		n := 0
 		v.merged.IterEdges(func(id uint64, _ EdgeSegState) bool {
-			n++
 			// Projected onto the base slot the edge occupies, when it occupies
 			// one, so the per-edge check in OutEdges/InEdges is a bit test
 			// against the index it is already iterating.
@@ -614,7 +624,6 @@ func (v *View) ensureEdgeTomb() {
 			return true
 		})
 		v.edgeTombSlots = bits
-		v.edgeTombCount = n
 	})
 }
 
@@ -637,6 +646,7 @@ func (v *View) ensureDeltaAdjacency() {
 		out := make(map[NodeID][]deltaEdge)
 		in := make(map[NodeID][]deltaEdge)
 		var outBits, inBits *Bitset
+		edges := 0
 		n := v.NodeCount()
 		v.merged.IterEdges(func(id uint64, st EdgeSegState) bool {
 			if st.Tombstoned {
@@ -649,6 +659,7 @@ func (v *View) ensureDeltaAdjacency() {
 			}
 			out[s] = append(out[s], deltaEdge{other: e, kind: st.Kind, edgeID: id})
 			in[e] = append(in[e], deltaEdge{other: s, kind: st.Kind, edgeID: id})
+			edges++
 			if outBits == nil {
 				outBits, inBits = NewBitset(n), NewBitset(n)
 			}
@@ -658,6 +669,7 @@ func (v *View) ensureDeltaAdjacency() {
 		})
 		v.deltaOut = out
 		v.deltaIn = in
+		v.deltaAdjEdges = edges
 		v.deltaOutBits = outBits
 		v.deltaInBits = inBits
 	})
@@ -892,14 +904,31 @@ func containsKindID(kinds []KindID, k KindID) bool {
 	return false
 }
 
-// NodesOfKind returns the merged bitset of dense NodeIDs carrying kind k,
-// sized to NodeCount(). Memoized lazily per (View, kind) under
+// noNodes is the bitset NodesOfKind answers for a kind no node carries. It
+// has no words, so Set is a no-op on it and sharing it is safe.
+var noNodes = NewBitset(0)
+
+// NodesOfKind returns the bitset of dense NodeIDs carrying kind k. With no
+// overlay that is the base snapshot's own bitset. On an overlay it is a
+// merged bitset sized to NodeCount(), memoized lazily per (View, kind) under
 // kindBitmapMu: Views are short-lived between commits, so this trades a
 // small map lookup for never recomputing the same kind's bitmap twice
 // against one View.
+//
+// The one exception is a kind that no base node and no live delta node
+// carries. It answers with noNodes, an empty set sized to nothing, and is
+// not memoized -- as the base snapshot already answers it. Any name in the
+// kind table is a valid label, relationship kinds included, and memoizing a
+// full-width bitmap for each one asked about let a client pin 131 KB per
+// kind per View at a million nodes, for every entry of a table OpenGraph
+// lets grow to 32,767 kinds. What remains memoized is bounded by the kinds
+// the data actually carries.
 func (v *View) NodesOfKind(k KindID) *Bitset {
 	if !v.Overlay() {
 		return v.base.NodesOfKind(k)
+	}
+	if _, inBase := v.base.kindBitmaps[k]; !inBase && !v.deltaCarriesKind(k) {
+		return noNodes
 	}
 
 	v.kindBitmapMu.Lock()
@@ -913,6 +942,29 @@ func (v *View) NodesOfKind(k KindID) *Bitset {
 	}
 	v.kindBitmaps[k] = bm
 	return bm
+}
+
+// deltaCarriesKind reports whether any live node of the merged delta
+// carries kind k, from the set of such kinds, built once per View.
+func (v *View) deltaCarriesKind(k KindID) bool {
+	v.deltaKindsOnce.Do(func() {
+		v.ensureDelta()
+		kinds := make(map[KindID]struct{})
+		if v.merged != nil {
+			v.merged.IterNodes(func(_ uint64, st NodeSegState) bool {
+				if st.Tombstoned {
+					return true
+				}
+				for _, kk := range st.KindIDs {
+					kinds[kk] = struct{}{}
+				}
+				return true
+			})
+		}
+		v.deltaKinds = kinds
+	})
+	_, ok := v.deltaKinds[k]
+	return ok
 }
 
 // buildKindBitmap computes NodesOfKind(k)'s merged result: copy the base
@@ -1060,19 +1112,36 @@ func (v *View) MultiGraph() bool {
 	return v.base.MultiGraph
 }
 
-// bytesPerDeltaEdge is deltaEdge's fixed in-memory size, used by
-// ApproxBytes for the delta adjacency index -- computed via a struct
-// literal's field sizes rather than guessed, in the same spirit as
-// bytesPerPropEntry in props.go.
-const bytesPerDeltaEdge = 4 + 2 + 8 // NodeID (uint32) + KindID (int16) + uint64, ignoring struct padding
+// bytesPerDeltaEdge is deltaEdge's in-memory size, padding included, used by
+// ApproxBytes for the delta adjacency index.
+const bytesPerDeltaEdge = uint64(unsafe.Sizeof(deltaEdge{}))
+
+// approxDeltaAdjEntryBytes estimates one deltaOut/deltaIn map entry beyond
+// its edges: the NodeID key, the slice header and bucket overhead.
+const approxDeltaAdjEntryBytes = 48
 
 // ApproxBytes estimates this View's resident memory footprint: the base
-// snapshot's own footprint, plus every layered segment's ApproxBytes, plus a
-// rough estimate of whatever overlay projections have been memoized so far
-// (kind bitmaps always; the merged kind table, edge-tombstone set, and delta
-// adjacency index are force-computed here if Overlay() so the estimate
-// doesn't depend on which accessors happen to have been called before this
-// one).
+// snapshot's own footprint (Snapshot.ApproxBytes), every layered segment's
+// ApproxBytes, and the overlay projections Warm builds, which it builds here
+// first if nothing has yet, so the figure does not depend on which accessors
+// happened to run before it. Those are: the merged delta segment and the
+// virtual id assignment; the liveness, override, edge-tombstone, dirty and
+// delta-adjacency bitsets; the delta adjacency index; and the merged
+// adjacency of the nodes the delta touches. Also counted are the merged kind
+// table, when the delta registers kinds, and whichever merged kind bitmaps
+// queries have memoized so far.
+//
+// Several of those projections are sized by the BASE rather than by the
+// delta -- a bit per node or per base edge for each bitset, and 4 bytes per
+// node for each side's merged-adjacency row array -- so a one-edge delta
+// over a million nodes still costs megabytes, and the estimate says so. Each
+// is counted from its length, not by walking it: this runs on every applied
+// write while a memory limit is set.
+//
+// Not counted: what queries build lazily beyond the kind bitmaps -- the
+// delta-side property postings and edge-kind index, the delta's name and kind
+// sets, and this View's entries in its base's endpoint-union memo, which
+// Snapshot.ApproxBytes leaves out as well.
 func (v *View) ApproxBytes() uint64 {
 	total := v.base.ApproxBytes()
 	for _, seg := range v.segments {
@@ -1082,8 +1151,15 @@ func (v *View) ApproxBytes() uint64 {
 		return total
 	}
 
-	v.ensureEdgeTomb()
-	v.ensureDeltaAdjacency()
+	v.Warm()
+
+	if v.merged != nil {
+		// MergeSegments always builds a new Segment, even from one input,
+		// so it is not among the segments counted above.
+		total += v.merged.ApproxBytes()
+	}
+	total += uint64(len(v.virtualPgIDs)) * bytesPerUint64
+	total += uint64(len(v.pgToVirtual)) * approxIdIndexEntryBytes
 
 	if kt := v.Kinds(); kt != v.base.Kinds {
 		total += kt.ApproxBytes()
@@ -1096,14 +1172,16 @@ func (v *View) ApproxBytes() uint64 {
 	}
 	v.kindBitmapMu.Unlock()
 
-	total += uint64(v.edgeTombCount) * bytesPerUint64 // one bit per base edge slot, plus what it was built from
-	for _, edges := range v.deltaOut {
-		total += uint64(len(edges)) * bytesPerDeltaEdge
-	}
-	for _, edges := range v.deltaIn {
-		total += uint64(len(edges)) * bytesPerDeltaEdge
+	for _, bits := range []*Bitset{v.deadBits, v.overBits, v.edgeTombSlots, v.dirtyOut, v.dirtyIn, v.deltaOutBits, v.deltaInBits} {
+		if bits != nil {
+			total += uint64(len(bits.words)) * bytesPerUint64
+		}
 	}
 
+	total += uint64(len(v.deltaOut)+len(v.deltaIn)) * approxDeltaAdjEntryBytes
+	total += 2 * uint64(v.deltaAdjEdges) * bytesPerDeltaEdge
+
+	total += v.mergedOut.approxBytes() + v.mergedIn.approxBytes()
 	return total
 }
 
@@ -1400,6 +1478,12 @@ type mergedAdjacency struct {
 	offsets []int
 	nodes   []NodeID
 	kinds   []KindID
+}
+
+// approxBytes is the memory m's arrays hold, from their capacities.
+func (m *mergedAdjacency) approxBytes() uint64 {
+	return uint64(cap(m.row))*4 + uint64(cap(m.offsets))*8 +
+		uint64(cap(m.nodes))*bytesPerNodeID + uint64(cap(m.kinds))*bytesPerKindID
 }
 
 func (m *mergedAdjacency) get(n NodeID) ([]NodeID, []KindID, bool) {
