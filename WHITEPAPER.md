@@ -2849,10 +2849,13 @@ joins them. (Before these were charged, a cross join after `WITH` held its whole
 million rows for 1,500 × 1,500, to keep 1,500, and two scans were held whole whatever their size.)
 A scan keeps only the candidates its pushed-down conditions admit, so BloodHound's "Tier Zero AD
 principals synchronized with Entra ID" holds the synced Entra principals and the Tier Zero AD
-principals, not every node; the same correlation without those conditions,
-`MATCH (E:AZBase) MATCH (A:Base) WHERE E.onpremid = A.objectid`, holds every `Base` node and
-declines once those and the `AZBase` nodes pass two million. A scan that streams instead, as
-`RETURN DISTINCT`'s does, keeps nothing per candidate and is not charged for it.
+principals, not every node. The same correlation without those conditions,
+`MATCH (E:AZBase) MATCH (A:Base) WHERE E.onpremid = A.objectid`, holds every node of both kinds:
+components are matched in the order of their variables' names, so the `Base` scan (`A`) runs first
+and is held, counted once, while the `AZBase` scan runs, and the query declines once the two
+together pass two million rows (about 784,000 on the one-million-node benchmark graph, so it is
+served there; about five million on a graph of 4.76 million nodes). A scan that streams instead,
+as `RETURN DISTINCT`'s does, keeps nothing per candidate and is not charged for it.
 
 ### 11.10 The translate gate
 

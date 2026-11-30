@@ -213,7 +213,8 @@ type workMeter struct {
 	// heldRows is the rows an operator keeps alive while another row set
 	// is built: matchPart's merged rows while it runs the next component
 	// (holdRows). Bounded with the others: liveRows + trailRows + heldRows
-	// may not exceed MaxLiveRows.
+	// may not exceed MaxLiveRows. Held rows are never also in liveRows:
+	// holdRows moves them out of it.
 	heldRows int64
 }
 
@@ -247,17 +248,20 @@ func (m *workMeter) checkLive() error {
 	return nil
 }
 
-// holdRows accounts n rows a caller keeps alive while it builds another row
-// set, so that set's observeRows is bounded together with them, and fails
-// with ErrBudget once they already exceed MaxLiveRows. releaseRows returns
-// them.
-func (m *workMeter) holdRows(n int) error {
+// holdRows sets aside the n rows of the set last observed, which a caller
+// keeps alive while it builds another row set, so that set's observeRows is
+// bounded together with them. They move from liveRows to heldRows rather
+// than being counted twice: the set about to be built starts empty. It fails
+// with ErrBudget once the rows held already exceed MaxLiveRows. The returned
+// release gives them back, and must be called whether or not holdRows
+// failed; the caller observes what it holds afterwards.
+func (m *workMeter) holdRows(n int) (release func(), err error) {
 	m.heldRows += int64(n)
-	return m.checkLive()
-}
-
-func (m *workMeter) releaseRows(n int) {
-	m.heldRows -= int64(n)
+	m.liveRows -= n
+	if m.liveRows < 0 {
+		m.liveRows = 0
+	}
+	return func() { m.heldRows -= int64(n) }, m.checkLive()
 }
 
 // holdTrail accounts units more live rows of deep trail state (see expand.go's
@@ -446,11 +450,7 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		// matched, and both are held at once going into the join, so the
 		// component's own row sets are bounded together with them.
 		held := len(merged)
-		if err := meter.holdRows(held); err != nil {
-			return nil, err
-		}
-		rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
-		meter.releaseRows(held)
+		rows, err := runComponentHolding(env, meter, part, comp, held)
 		if err != nil {
 			return nil, err
 		}
@@ -486,6 +486,18 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		mergedSyms = append(mergedSyms, comp.syms...)
 	}
 	return merged, nil
+}
+
+// runComponentHolding runs one component of matchPart while the held rows
+// merged so far are charged beside the component's own row sets
+// (workMeter.holdRows), and returns them to the meter however it ends.
+func runComponentHolding(env *Env, meter *workMeter, part *Part, comp component, held int) ([]*Row, error) {
+	release, err := meter.holdRows(held)
+	defer release()
+	if err != nil {
+		return nil, err
+	}
+	return runComponent(env, meter, part, comp.syms, comp.stepIdxs)
 }
 
 // addStepScopes adds the EdgeScope of every step in stepIdxs to scopes,

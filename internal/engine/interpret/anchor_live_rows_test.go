@@ -149,3 +149,43 @@ func liveRowsResultCount(rs *ResultSet) int {
 	}
 	return len(rs.Rows)
 }
+
+// TestHeldRowsAreCountedOnce pins matchPart's hold: the rows merged so far
+// are charged once while the next component runs. Components run in sorted
+// symbol order, so `a` (30 Users) is merged first and held while `b` (one
+// Group) is scanned: the peak is 31 rows. Counting the held rows a second
+// time, as the set last observed, refused the query at any cap below 60.
+func TestHeldRowsAreCountedOnce(t *testing.T) {
+	const (
+		kiUser  snapshot.KindID = 1
+		kiGroup snapshot.KindID = 2
+	)
+	var nodes []execNodeSpec
+	for i := 0; i < 30; i++ {
+		nodes = append(nodes, execNodeSpec{uint64(1 + i), []snapshot.KindID{kiUser}, map[string]any{"name": fmt.Sprintf("u%d", i)}})
+	}
+	nodes = append(nodes, execNodeSpec{uint64(10001), []snapshot.KindID{kiGroup}, map[string]any{"name": "u3"}})
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{kiUser: "User", kiGroup: "Group"}, nodes, nil)
+
+	for _, q := range []string{
+		`MATCH (a:User), (b:Group) WHERE a.name = b.name RETURN a.name`,
+		`MATCH (b:Group), (a:User) WHERE a.name = b.name RETURN a.name`,
+		`MATCH (a:User) MATCH (b:Group) WHERE a.name = b.name RETURN a.name`,
+	} {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			for _, tc := range []struct {
+				cap   int
+				serve bool
+			}{{31, true}, {45, true}, {30, false}} {
+				budget := Budgets{MaxRows: 100_000, MaxWork: 1 << 28, MaxLiveRows: tc.cap}
+				rs, err := executeUnder(t, snap, d, q, budget)
+				switch {
+				case tc.serve && (err != nil || liveRowsResultCount(rs) != 1):
+					t.Errorf("%s: MaxLiveRows=%d: %d rows, err %v; want the one row served\nquery: %s", d, tc.cap, liveRowsResultCount(rs), err, q)
+				case !tc.serve && !errors.Is(err, ErrBudget):
+					t.Errorf("%s: MaxLiveRows=%d: err %v, want ErrBudget (30 held + 1 scanned)\nquery: %s", d, tc.cap, err, q)
+				}
+			}
+		}
+	}
+}
