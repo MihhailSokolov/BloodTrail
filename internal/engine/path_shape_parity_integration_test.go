@@ -14,6 +14,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -695,5 +696,80 @@ func TestVarLengthReverseLimitWithSiblingPatternMatchesOracle(t *testing.T) {
 			query := fmt.Sprintf("%s LIMIT %d", base, limit)
 			t.Run(query, func(t *testing.T) { g.assertLimitWithinOracle(t, query, base, limit) })
 		}
+	}
+}
+
+// TestShortestPathWithoutInequalityServesTheV1Answer pins the answer the
+// engine serves for a shortestPath without `s <> t` whose end kind has an
+// outgoing edge of the pattern's kinds, where dawgs v0.x makes PostgreSQL
+// fail instead.
+//
+// v0.x's harness primer guards against a start that is also an end with a
+// test that reads only the seed edge (is its start an end node?), placed
+// beside the join to the starts. A plan that scans the pattern's edges
+// before that join -- the one PostgreSQL picks on these small tables, every
+// run -- evaluates the guard on g0 -> g1 and raises SQLSTATE 22023 naming
+// g0, which is no start at all. dawgs v1.0 also requires the edge's start to
+// be a seed, so it answers, and its answer is the engine's. That v1.0
+// answer, and the hand-computed rows below, are the independent reference
+// the engine's serving rests on: it keeps answering under v0.x, as WHITEPAPER
+// §19 records. So the engine must serve these rows under every dialect; on a
+// release whose PostgreSQL answers, the answers must agree, and one that
+// fails may fail only with 22023, and only under v0.x.
+func TestShortestPathWithoutInequalityServesTheV1Answer(t *testing.T) {
+	g := seedPathParityGraph(t, pathParityFixture{
+		nodes: []pathParityNode{
+			{name: "u0", kinds: []string{"ZRU"}},
+			{name: "u1", kinds: []string{"ZRU"}},
+			{name: "u2", kinds: []string{"ZRU"}},
+			{name: "g0", kinds: []string{"ZRG"}},
+			{name: "g1", kinds: []string{"ZRG"}},
+			{name: "c0", kinds: []string{"ZRC"}},
+		},
+		edges: []pathParityEdge{
+			{"u0", "g0", "ZRM"}, {"u1", "g0", "ZRM"}, {"g0", "g1", "ZRM"},
+			{"u2", "c0", "ZRA"}, {"u0", "c0", "ZRA"},
+		},
+	})
+	v1 := graphtest.TestDialect() == dialect.V1
+
+	allShortest := []string{"node:u0 | node:g0", "node:u1 | node:g0"}
+	if v1 {
+		// Every allShortestPaths the engine serves under v1.0 is per pair.
+		allShortest = []string{"node:u0 | node:g0", "node:u0 | node:g1", "node:u1 | node:g0", "node:u1 | node:g1"}
+	}
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN p`,
+			[]string{"path:u0-ZRM->g0", "path:u0-ZRM->g0-ZRM->g1", "path:u1-ZRM->g0", "path:u1-ZRM->g0-ZRM->g1"}},
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN a, b`,
+			[]string{"node:u0 | node:g0", "node:u0 | node:g1", "node:u1 | node:g0", "node:u1 | node:g1"}},
+		{`MATCH p = shortestPath((a:ZRU {name: 'u0'})-[:ZRM*1..]->(b:ZRG)) RETURN p`,
+			[]string{"path:u0-ZRM->g0", "path:u0-ZRM->g0-ZRM->g1"}},
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN count(b)`, []string{"int64:4"}},
+		{`MATCH p = allShortestPaths((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN a, b`, allShortest},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			served, got := g.engineRows(t, tc.query)
+			if !served {
+				t.Fatalf("engine declined; it must serve\nquery: %s", tc.query)
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("engine served %v, want %v\nquery: %s", got, tc.want, tc.query)
+			}
+			pgRows, oracleErr := g.oracleRows(t, tc.query)
+			switch {
+			case oracleErr == nil:
+				if strings.Join(pgRows, "\n") != strings.Join(got, "\n") {
+					t.Errorf("engine served %v, PostgreSQL returns %v\nquery: %s", got, pgRows, tc.query)
+				}
+			case v1 || !strings.Contains(oracleErr.Error(), "22023"):
+				t.Errorf("PostgreSQL raises %v; only dawgs v0.x's self-endpoint guard may fail here\nquery: %s", oracleErr, tc.query)
+			default:
+				t.Logf("PostgreSQL raises the v0.x guard's error: %v", oracleErr)
+			}
+		})
 	}
 }

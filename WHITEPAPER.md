@@ -2661,12 +2661,19 @@ order they were written, missed an overlap, and served a query PostgreSQL reject
 PostgreSQL may evaluate its check before the start's conditions have narrowed the starts
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), the engine also declines when a node that matches
 only the *kinds* of one side lies in the other side's set and has an edge the search would walk
-from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour, which depends
-on its plan: on small test graphs it has raised the error over edges the search never walks,
-naming nodes that were not starts at all. A sound rule would decline the pre-built "Shortest paths
-to Domain Admins from Kerberoastable users" on any real Active Directory graph, so it is not
-applied: where PostgreSQL answers such a query, BloodTrail's answer is the same, but on some plans
-PostgreSQL raises the error for a query BloodTrail answers.
+from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS
+v0.x (v0.8.0 through v0.9.3), whose check reads only the edge: does it leave an end node? A plan
+that scans the pattern's edges before joining the starts therefore raises the error for any edge
+of the pattern's kinds that leaves an end node, naming a node that is no start at all. Whether
+PostgreSQL picks that plan depends on the tables, so on a large graph the error can come and go
+with the plan; on small graphs it picks it every time, and there a query whose end kind has such an
+edge fails on every run, with no endpoint shared at all. DAWGS v1.0 also requires the edge to leave
+a start, so it answers those queries, and its answer is BloodTrail's; that answer, and hand-computed
+rows, are pinned by a test on every release (`TestShortestPathWithoutInequalityServesTheV1Answer`).
+A sound rule would decline the pre-built "Shortest paths to Domain Admins from Kerberoastable
+users" on any real Active Directory graph, where the end groups have outgoing edges, so it is not
+applied: BloodTrail answers such a query under DAWGS v0.x with the answer v1.0 gives, where
+PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
 
 With an explicit `s <> t`, overlapping sets still decline in two modes whose answer the shared nodes
 decide. In the overall-shortest `allShortestPaths` mode, PostgreSQL's search keeps no record of
@@ -4415,13 +4422,18 @@ in the [README](README.md).
   graphs, and a query naming a kind that no row carries yet and the replica has not learned (a
   failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
   these rules decline more than strictly necessary, by design.
-- **A plan-dependent PostgreSQL error.** For a `shortestPath` without `s <> t`, whether PostgreSQL
-  raises its shared-endpoint error can depend on its query plan, more widely than BloodTrail's
-  decline rule covers; where PostgreSQL answers, the answers agree, but on some plans PostgreSQL
-  fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)). The same holds for a
-  condition that fails on a row BloodTrail never examines, because no candidate source proposes it
-  (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
-  depending on its plan ([§11.4](#114-components-and-anchors)).
+- **Plan-dependent PostgreSQL errors.** For a `shortestPath` without `s <> t`, DAWGS v0.x (v0.8.0
+  through v0.9.3) checks for a start that is also an end with a test that reads only the edge, so
+  whether PostgreSQL raises the error (22023) depends on its query plan, and it raises it more
+  widely than BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where
+  it fails, BloodTrail still answers, with the answer DAWGS v1.0 gives, since v1.0 restricts the
+  check to edges leaving a start; a test pins that answer. On a small graph the failing plan is the
+  one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
+  whenever an end node has an outgoing edge of the pattern's kinds
+  ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
+  BloodTrail never examines, because no candidate source proposes it (a node of another kind, say):
+  PostgreSQL may evaluate the condition there and fail the query, depending on its plan
+  ([§11.4](#114-components-and-anchors)).
 - **Traversal budgets under DAWGS v1.0.** v1.0 has no depth cap; instead PostgreSQL refuses a query
   whose traversal admits more states, or more estimated bytes, than a budget allows (SQLSTATE
   `54000`, "DAWGS traversal resource limit exceeded"). A variable-length pattern with no upper bound
