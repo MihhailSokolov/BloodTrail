@@ -127,3 +127,65 @@ func TestTextFunctionArgumentsNeedTextType(t *testing.T) {
 		}
 	}
 }
+
+// TestLegacyPropertyCastsInsideAndOr pins where dawgs v0.x casts a plain
+// property that stands as a condition (legacyPropertiesCast): as a whole
+// top-level condition, under NOT, or beside an operand that is already
+// boolean-typed in an AND or OR it keeps whole, pairing an N-operand chain
+// from the right. Anywhere else the property stays `->>` text and
+// PostgreSQL refuses the statement, so the Legacy planner declines; v1.0
+// casts every one, and V1 serves them all.
+func TestLegacyPropertyCastsInsideAndOr(t *testing.T) {
+	snap := testSnapshot(t, nil)
+	cases := []struct {
+		query      string
+		legacy, v1 bool
+	}{
+		{`MATCH (n:User) WHERE n.a RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a AND n.b AND n.c RETURN n`, true, true},
+		{`MATCH (n:User) WHERE NOT n.a AND n.b RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.name = 'x' RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.name = 'x' OR n.a RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR (n.name = 'x') RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR NOT n.b RETURN n`, true, true},
+		{`MATCH (n:User) WHERE NOT n.a OR n.b RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR NOT n.name =~ 'x' RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR true RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n:Group RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR coalesce(n.b, false) RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.v < 5 RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.name STARTS WITH 'x' RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a OR n.x IS NULL RETURN n`, true, true},
+		{`MATCH (n:User) WHERE (n.a AND n.name = 'x') RETURN n`, true, true},
+		{`MATCH (n:User) WHERE NOT (n.a AND n.name = 'x') RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.x OR (n.a AND n.name = 'x') RETURN n`, true, true},
+		{`MATCH (n:User) WHERE (n.a AND n.name = 'x') OR n.x RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.x OR (n.a OR n.name = 'x') RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.a AND NOT n.b OR n.x RETURN n`, true, true},
+		{`MATCH (n:User) WHERE n.name = 'x' OR n.a OR n.v = 1 RETURN n`, true, true},
+
+		{`MATCH (n:User) WHERE n.a OR n.b RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR n.b OR n.c RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.name = 'x' OR n.a OR n.b RETURN n`, false, true},
+		{`MATCH (n:User) WHERE NOT (n.a OR n.b) RETURN n`, false, true},
+		{`MATCH (n:User) WHERE (n.a AND n.b) RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.name = 'x' AND (n.a AND n.b) RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 AND (n.a OR n.b) RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a AND n.b OR n.x RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.x OR (n.a OR n.b) RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR null RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.v = 1 OR null RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR n.name =~ 'x' RETURN n`, false, true},
+		{`MATCH (n:User) WHERE n.a OR (n)-[:X]->() RETURN n`, false, true},
+		{`MATCH (n:User) MATCH (m:Group) WHERE n.a OR m.b RETURN n`, false, true},
+		{`MATCH (n:User) OPTIONAL MATCH (n)-[:X]->(m:Group) WHERE m.a OR m.b RETURN n, m`, false, true},
+	}
+	for _, tc := range cases {
+		if got := plansUnder(t, snap, dialect.Legacy, tc.query); got != tc.legacy {
+			t.Errorf("legacy: Plan ok = %v, want %v\nquery: %s", got, tc.legacy, tc.query)
+		}
+		if got := plansUnder(t, snap, dialect.V1, tc.query); got != tc.v1 {
+			t.Errorf("v1: Plan ok = %v, want %v\nquery: %s", got, tc.v1, tc.query)
+		}
+	}
+}

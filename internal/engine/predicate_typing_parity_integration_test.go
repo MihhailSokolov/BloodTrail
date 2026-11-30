@@ -4,7 +4,12 @@
 
 package engine
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
+)
 
 // TestTryCypherPredicateTypingMatchesOracle compares value-shaped terms in a
 // condition with PostgreSQL. dawgs gives boolean type only to a plain
@@ -72,5 +77,42 @@ func TestTryCypherTextFunctionTypingMatchesOracle(t *testing.T) {
 		{`MATCH (n:AzUser) WHERE n.name = 'zz' AND 'x' IN split(n.label, 1) RETURN n`, false},
 		{`MATCH (n:AzUser) WHERE n.name = 'zz' AND toUpper(true) = 'A' RETURN n`, false},
 		{`MATCH (n:AzUser) WHERE n.name = 'zz' WITH n, count(n) AS c RETURN toLower(c) AS x`, false},
+	})
+}
+
+// TestTryCypherLegacyPropertyCastMatchesOracle compares a bare property
+// inside an OR, or inside an AND that dawgs does not split into the WHERE's
+// top-level conditions, with PostgreSQL. dawgs v0.x casts such a property to
+// boolean only when the operand beside it is already boolean-typed; next to
+// another property, a null or a regular expression match it stays `->>`
+// text, and PostgreSQL fails the statement (42804). v1.0 casts every one.
+func TestTryCypherLegacyPropertyCastMatchesOracle(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"BpUser", map[string]any{"name": "a", "enabled": true, "hasspn": false, "x": true}},
+		{"BpUser", map[string]any{"name": "b", "enabled": false, "hasspn": true, "x": false}},
+		{"BpUser", map[string]any{"name": "c"}},
+		{"BpGroup", map[string]any{"name": "g", "x": true}},
+	})
+	v1 := graphtest.TestDialect() == dialect.V1
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		// Served under both: the property is cast.
+		{`MATCH (n:BpUser) WHERE n.enabled AND n.hasspn RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.name = 'a' RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' OR n.enabled RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.enabled OR NOT n.hasspn RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE (n.enabled AND n.name = 'a') RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.enabled OR (n:BpGroup) RETURN n`, true},
+		{`MATCH (n:BpUser) WHERE n.enabled AND n.hasspn OR n.x RETURN n`, v1},
+
+		// Served under v1 only: dawgs v0.x leaves a property text.
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.hasspn RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.hasspn OR n.x RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE NOT (n.enabled OR n.hasspn) RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.enabled = true AND (n.hasspn OR n.x) RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.enabled OR null RETURN n`, false},
+		{`MATCH (n:BpUser) WHERE (n.enabled AND n.hasspn) RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.name = 'a' AND (n.enabled AND n.hasspn) RETURN n`, v1},
+		{`MATCH (n:BpUser) WHERE n.enabled OR n.name =~ 'a.*' RETURN n`, false},
+		{`MATCH (n:BpUser) MATCH (m:BpGroup) WHERE n.enabled OR m.x RETURN n`, false},
 	})
 }

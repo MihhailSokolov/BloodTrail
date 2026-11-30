@@ -2242,7 +2242,14 @@ casts (`WHERE n.enabled`, `WHERE NOT n.enabled`), a boolean or `null` literal, o
 with a boolean default (`boolTypedPredicateTerm`). PostgreSQL rejects anything else while it
 analyses the statement (`42804`), so `WHERE (n.enabled)` (the parentheses keep the property text),
 `WHERE 1`, `WHERE n`, `WHERE id(n)` and `WHERE toLower(n.name)` decline, even where no candidate
-would reach the condition.
+would reach the condition. DAWGS v1.0 casts every plain property standing as a condition; v0.x
+casts one only as a whole top-level condition (an operand of the `WHERE`'s own `AND`, which it
+splits), directly under `NOT`, or inside an `AND` or `OR` it keeps whole when the operand beside it
+is already boolean: a comparison other than `=~`, a `NOT`, a kind test, a boolean literal or
+`coalesce()`, or another `AND`/`OR`. It nests a longer chain to the right and pairs each operand
+with the rest, so in `n.a OR n.b OR n.c` only `n.a` is cast, and `n.a OR n.b`,
+`(n.a AND n.b)`, `n.a OR n.p =~ 'x'` and `n.a OR null` leave the property text. Under the `legacy`
+dialect those decline (`legacyPropertiesCast`).
 
 **Kind tests.** On a node, `n:A:B` means "has every one of these kinds", as DAWGS writes it
 (`kind_ids @> array[A, B]`). On a relationship, which has exactly one kind, every DAWGS release

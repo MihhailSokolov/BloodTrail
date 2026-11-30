@@ -990,6 +990,9 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		}
 		if m.Where != nil {
 			for _, top := range m.Where.GetAll() {
+				if d == dialect.Legacy && !legacyPropertiesCast(top) {
+					return Part{}, nil, false
+				}
 				whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 			}
 		}
@@ -1163,6 +1166,9 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	var whereConjuncts []cypher.Expression
 	if rc.Match.Where != nil {
 		for _, top := range rc.Match.Where.GetAll() {
+			if pb.dialect == dialect.Legacy && !legacyPropertiesCast(top) {
+				return Part{}, nil, false
+			}
 			whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 		}
 	}
@@ -3198,7 +3204,12 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 //
 //   - a plain property lookup, `n.enabled` and `NOT n.enabled`, which it
 //     casts: `((p ->> 'enabled'))::bool`. In parentheses, `(n.enabled)`,
-//     the cast is not applied and the property stays `->>` text;
+//     the cast is not applied and the property stays `->>` text. dawgs v0.x
+//     also leaves it text inside an AND or OR unless the operand beside it
+//     is boolean-typed (`n.a OR n.b`); planPart declines those under
+//     dialect.Legacy before this runs (legacyPropertiesCast), since the
+//     WHERE's own parentheses decide it and this sees conjuncts already
+//     flattened;
 //   - a boolean or null literal (`WHERE true`, `WHERE null`);
 //   - a coalesce() whose literal arguments are booleans, which dawgs casts
 //     to bool (`coalesce(n.enabled, false)`), parenthesised or not.
@@ -3237,6 +3248,132 @@ func boolTypedPredicateTerm(expr cypher.Expression) bool {
 	default:
 		return false
 	}
+}
+
+// legacyPropertiesCast reports whether dawgs v0.x gives every plain property
+// that stands as a condition in where -- one WHERE expression, as written --
+// the boolean cast boolTypedPredicateTerm assumes. v1.0 casts every one; v0.x
+// casts a property only in these places (dumped from dawgs v0.8.0 and v0.9.3):
+//
+//   - as a whole top-level condition: one of the operands of the WHERE's own
+//     unparenthesised AND, which dawgs splits into separate conditions and
+//     casts one by one (`WHERE n.a AND n.b`), or the whole WHERE;
+//   - directly under NOT, wherever the NOT stands (`n.a OR NOT n.b`);
+//   - as an operand of an OR, or of an AND it does not split (one in
+//     parentheses or below an OR or NOT), only when the operand beside it is
+//     itself boolean-typed (legacyBooleanTyped). dawgs nests an N-operand
+//     chain to the right, `a OR (b OR (c OR d))`, and casts a property by the
+//     type of what it is paired with: every operand but the last two is
+//     paired with the rest of the chain, which is boolean, and the last two
+//     with each other. So in `n.a OR n.b OR n.c OR n.d` only a and b are
+//     cast, and `n.a OR n.b` casts neither.
+//
+// An uncast property is `->>` text, which PostgreSQL refuses as an operand
+// of AND, OR or NOT while it analyses the statement (42804), whatever the
+// data. A null literal in those operand positions declines too: next to a
+// property it leaves it uncast, and declining it everywhere costs nothing a
+// query needs.
+func legacyPropertiesCast(where cypher.Expression) bool {
+	if c, ok := where.(*cypher.Conjunction); ok && c != nil {
+		for _, conjunct := range c.GetAll() {
+			if !legacyCastsWithin(conjunct) {
+				return false
+			}
+		}
+		return true
+	}
+	return legacyCastsWithin(where)
+}
+
+// legacyCastsWithin checks expr, which stands where dawgs casts a plain
+// property itself (a whole condition, or the operand of a NOT): a property
+// there is fine, and any AND or OR inside is checked operand by operand.
+func legacyCastsWithin(expr cypher.Expression) bool {
+	switch e := expr.(type) {
+	case *cypher.Parenthetical:
+		// A parenthesised property is never cast, and boolTypedPredicateTerm
+		// declines it; anything else in parentheses is read as it stands.
+		return e != nil && legacyCastsWithin(e.Expression)
+	case *cypher.Negation:
+		return e != nil && legacyCastsWithin(e.Expression)
+	case *cypher.Conjunction:
+		return e != nil && legacyChainCasts(e.GetAll())
+	case *cypher.Disjunction:
+		return e != nil && legacyChainCasts(e.GetAll())
+	default:
+		return true
+	}
+}
+
+// legacyChainCasts checks the operands of an AND or OR dawgs keeps whole: a
+// plain property is served only when the operand dawgs pairs it with is
+// boolean-typed (see legacyPropertiesCast), a null literal never, and every
+// other operand is checked in its own right.
+func legacyChainCasts(operands []cypher.Expression) bool {
+	n := len(operands)
+	for i, operand := range operands {
+		switch {
+		case isNullLiteral(operand):
+			return false
+		case isPlainPropertyLookup(operand):
+			var paired bool
+			switch {
+			case i < n-2:
+				paired = true // the rest of the chain, an AND or OR
+			case i == n-2:
+				paired = legacyBooleanTyped(operands[n-1])
+			case i == n-1 && n >= 2:
+				paired = legacyBooleanTyped(operands[n-2])
+			}
+			if !paired {
+				return false
+			}
+		default:
+			if !legacyCastsWithin(operand) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// legacyBooleanTyped reports whether dawgs v0.x infers boolean for expr as
+// the operand a property is paired with, so that it casts the property:
+// another AND or OR, a NOT, a kind matcher, a boolean literal, a boolean
+// coalesce(), or a comparison other than a regular-expression match, in
+// parentheses or not (each dumped from dawgs v0.8.0 and v0.9.3). `=~` is
+// not: `n.a OR n.p =~ 'x'` leaves n.a text. A pattern predicate, a property,
+// a null and anything else are not trusted to be.
+func legacyBooleanTyped(expr cypher.Expression) bool {
+	switch e := unwrapParens(expr).(type) {
+	case *cypher.Conjunction, *cypher.Disjunction, *cypher.Negation, *cypher.KindMatcher:
+		return e != nil
+	case *cypher.Literal:
+		if e == nil || e.Null {
+			return false
+		}
+		_, isBool := e.Value.(bool)
+		return isBool
+	case *cypher.FunctionInvocation:
+		if e == nil || strings.ToLower(e.Name) != cypher.CoalesceFunction {
+			return false
+		}
+		kind, ok := coalesceCastKind(e)
+		return ok && kind == coalesceBool
+	case *cypher.Comparison:
+		if e == nil || len(e.Partials) != 1 || e.Partials[0] == nil {
+			return false
+		}
+		return e.Partials[0].Operator != cypher.OperatorRegexMatch
+	default:
+		return false
+	}
+}
+
+// isNullLiteral reports whether expr, parentheses aside, is the null literal.
+func isNullLiteral(expr cypher.Expression) bool {
+	lit, ok := unwrapParens(expr).(*cypher.Literal)
+	return ok && lit != nil && lit.Null
 }
 
 func (pb *partBuilder) checkExprList(exprs []cypher.Expression, predicatePosition bool) bool {
