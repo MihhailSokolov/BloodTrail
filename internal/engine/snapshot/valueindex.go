@@ -112,17 +112,16 @@ func (s *Snapshot) valueIndexFor(prop PropID) *valueIndex {
 			// membership test, so repeats in the stored list would otherwise
 			// make the same node a repeated candidate, and a candidate
 			// source must be a set.
-			for k, key := range elems {
-				dup := false
-				for _, earlier := range elems[:k] {
-					if earlier == key {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					idx.element[key] = append(idx.element[key], NodeID(i))
-				}
+			//
+			// Nodes are visited in ascending order and each appends only
+			// itself, so an element this node already contributed is the
+			// one whose postings END with this node: one look at the tail
+			// per element. Comparing every element with every earlier one,
+			// as this once did, cost k(k-1)/2 comparisons for one k-element
+			// list -- 1.2 s for 40,000 elements -- under the mutex every
+			// value-index lookup on the snapshot waits behind.
+			for _, key := range elems {
+				idx.element[key] = appendDistinctTail(idx.element[key], NodeID(i))
 			}
 			continue
 		}
