@@ -381,6 +381,11 @@ func Execute(env *Env, q *Query, b Budgets) (*ResultSet, error) {
 	if env == nil || env.Snap == nil || q == nil {
 		return nil, errUnsupportedStep
 	}
+	// No case mapping can be vouched for (see CaseMapping): one the query
+	// would compute at plan time or run time is not computed at all.
+	if q.CaseMapped && env.CaseMapping == CaseMappingNone {
+		return nil, ErrCaseMapping
+	}
 	meter := &workMeter{budget: b, ctx: env.Ctx}
 	env.meter = meter
 	if err := meter.contextErr(); err != nil {

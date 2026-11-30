@@ -527,6 +527,11 @@ type Query struct {
 	// runWithStage the explicit WITH boundary uses -- one grouping
 	// implementation, not two.
 	ReturnGroup *WithClause
+
+	// CaseMapped is set when the query maps case anywhere -- toLower(),
+	// toUpper() or a `(?i)` regular expression (caseMappedQuery) -- so that
+	// Execute can decline it outright under CaseMappingNone.
+	CaseMapped bool
 }
 
 // --- Plan entry point ---------------------------------------------------
@@ -670,6 +675,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				Limit:       limit,
 				Regexes:     regexes,
 				ReturnGroup: returnGroup,
+				CaseMapped:  caseMappedQuery(q, regexes),
 			}, true
 		}
 	}

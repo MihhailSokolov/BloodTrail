@@ -177,7 +177,7 @@ func execIDsUnder(t *testing.T, snap *snapshot.View, d dialect.Dialect, q string
 	if !ok {
 		return nil, errors.New("declined")
 	}
-	rs, err := Execute(&Env{Dialect: d, Snap: snap}, pq, b)
+	rs, err := Execute(&Env{Dialect: d, Snap: snap, CaseMapping: CaseMappingUnicode}, pq, b)
 	if err != nil {
 		return nil, err
 	}

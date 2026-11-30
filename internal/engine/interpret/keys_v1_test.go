@@ -103,7 +103,7 @@ func TestProjectionKeysV1(t *testing.T) {
 				if got := projectionKeys(q.Returning, d); !reflect.DeepEqual(got, want) {
 					t.Fatalf("projectionKeys = %q, want %q", got, want)
 				}
-				rs, err := Execute(&Env{Dialect: d, Snap: snap}, q, generousBudget)
+				rs, err := Execute(&Env{Dialect: d, Snap: snap, CaseMapping: CaseMappingUnicode}, q, generousBudget)
 				if err != nil {
 					t.Fatalf("Execute: %v", err)
 				}

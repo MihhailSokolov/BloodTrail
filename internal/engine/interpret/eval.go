@@ -383,6 +383,11 @@ type Env struct {
 	Now     time.Time
 	Dialect dialect.Dialect
 
+	// CaseMapping is the database ctype's verdict on toLower()/toUpper()
+	// and `(?i)` (see CaseMapping). The zero value computes nothing
+	// case-mapped.
+	CaseMapping CaseMapping
+
 	AllShortestPerPair bool
 
 	// Ctx, when set, is the context of the request the query serves: Execute
@@ -2445,6 +2450,14 @@ func evalTypeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, b
 // declines to do for the same reason value.go's StringPredicate declines to
 // (see its doc comment) -- so the caller bails to delegation instead of
 // risking a silently-wrong answer.
+//
+// A string is mapped by Go's tables, which are PostgreSQL's only so far as
+// env.CaseMapping vouches for them (caseMappingServed); a mapping it does
+// not cover -- any, under CaseMappingNone; a non-ASCII one under
+// CaseMappingASCII; one with a character Unicode 14.0 had not assigned under
+// CaseMappingUnicode -- is ErrCaseMapping, and the query declines. Only the
+// values the evaluator actually maps are checked, which is enough: a value
+// it never computes cannot be in its answer.
 func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper bool) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported
@@ -2460,10 +2473,14 @@ func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper b
 	if !isString {
 		return nil, false, ErrRuntimeCast
 	}
+	mapped := strings.ToLower(s)
 	if upper {
-		return strings.ToUpper(s), true, nil
+		mapped = strings.ToUpper(s)
 	}
-	return strings.ToLower(s), true, nil
+	if !caseMappingServed(env.CaseMapping, s, mapped) {
+		return nil, false, ErrCaseMapping
+	}
+	return mapped, true, nil
 }
 
 // evalCoalesce implements coalesce() as dawgs translates it, which is NOT a

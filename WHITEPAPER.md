@@ -483,6 +483,19 @@ text *ordering* must therefore come from PostgreSQL. DAWGS v1.0's ordered compar
 exception: they name the `"C"` collation, which orders text by its bytes, the same in every
 database.
 
+**Case mapping.** The same locale configuration decides what `toLower()` and `toUpper()` return:
+DAWGS writes them as PostgreSQL's `lower()` and `upper()`, which map by the database's *ctype* and
+locale provider. The `C` ctype maps only the ASCII letters. A Turkic locale lowers `I` to `ı` and
+raises `i` to `İ`, even in otherwise ASCII text, and its case-insensitive regular expressions
+(`(?i)`) match `i` with `İ` rather than with `I`. ICU, and PostgreSQL 18's builtin
+`PG_UNICODE_FAST`, apply full case mapping (`upper('ß')` is `SS`). A libc UTF-8 ctype such as
+`en_US.utf8`, the default of the `postgres` images BloodHound uses, maps character by character
+from the C library's Unicode tables, which differ by version: glibc 2.36 (Debian bookworm, under
+`postgres:16`) has Unicode 14.0, glibc 2.41 (Debian trixie, under `postgres:18`) Unicode 16.0.
+Unicode adds case pairs in every version, some for characters that already existed (`ƛ` gained an
+uppercase in 16.0). So the database, not the Cypher, decides these answers, and BloodTrail reads
+which case it is in at startup ([§11.2](#112-matching-dawgss-semantics)).
+
 ### 2.7 Why path questions are slow in the database
 
 Putting the previous subsections together:
@@ -2260,6 +2273,30 @@ names `count`. If the names cannot be read, the query declines (`column_names`).
 `ORDER BY` whose result depends on it is declined ([§2.6](#26-cypher-and-how-dawgs-translates-it)).
 DAWGS v1.0's `<`, `<=`, `>` and `>=` compare text under the `"C"` collation, byte by byte, which
 Go's own string order reproduces, so under the `v1` dialect they are served.
+
+**Case mapping.** `toLower()` and `toUpper()` map with Go's tables only where the database's own
+`lower()` and `upper()` are known to agree ([§2.6](#26-cypher-and-how-dawgs-translates-it)). Once,
+with the startup self-check, the engine reads the database's locale provider, ctype, encoding and C
+library version, and asks PostgreSQL to map the ASCII alphabet, a sample of letters from a dozen
+scripts, and to match ASCII letters with `(?i)` (`checkCaseMapping`). The verdict
+(`interpret.CaseMapping`) is one of three:
+
+- **unicode**: a libc UTF-8 ctype for English (`en_US.utf8` and the like) on glibc 2.35 to 2.41,
+  which maps the sample as Go does. A mapping is served when every character of its argument and of
+  its result was assigned by Unicode 14.0 (`caseMappingServed`), the oldest tables among those
+  releases. Between Unicode 14.0 and 17.0, Go's version, no character of 14.0 changed its mapping to
+  another character of 14.0; the four that changed gained one to a newer character (U+019B, U+0264,
+  U+A7D3, U+A7D5), and checking the result refuses those. Compared with PostgreSQL 18 on glibc 2.41
+  over every code point, Go differs on 28 characters, all refused this way.
+- **ascii**: any other database whose ASCII letters map as in Go (the `C` ctype, ICU, the builtin
+  provider, other locales, other C library versions): a mapping is served only when its argument is
+  ASCII.
+- **none**: a database whose ASCII letters map or match differently (a Turkic locale), or the check
+  could not run: a query that maps case anywhere, `(?i)` included, declines before it runs.
+
+A mapping outside the verdict fails the query with `ErrCaseMapping`, a collation refusal, and the
+query declines with reason `collation`. Only values the interpreter actually maps are checked, so
+ASCII data is served under the first two verdicts whatever else the graph holds.
 
 Some shapes are refused at plan time only because DAWGS's translation behaves in a way that cannot
 be reproduced exactly:
@@ -4536,6 +4573,8 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `BloodTrail driver active` (no prefix) | Info | The driver opened; its `mode` is logged before the startup self-check, so a later rejection shows only as the Error below ([§5.2](#52-registration-and-open)) |
 | `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when the build information names none) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `the database's ctype is not vetted for case mapping beyond ASCII` | Info | The startup case-mapping check (`checkCaseMapping`) found a provider, ctype, encoding or C library (`library_version`) other than a vetted libc UTF-8 one: `toLower()`/`toUpper()` over non-ASCII text, or with `case_mapping` `none` every case mapping and `(?i)`, go to PostgreSQL ([§11.2](#112-matching-dawgss-semantics)) |
+| `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`): every query that maps case goes to PostgreSQL for the life of the process |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
@@ -4590,6 +4629,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
 | [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information, and the expansion depth cap per dialect |
 | [`internal/engine/dialect_check.go`](internal/engine/dialect_check.go) | The startup self-check (`CheckDialect`), decided once per process (`confirmDialect`), and the engine-off state a rejection leaves |
+| [`internal/engine/case_mapping_check.go`](internal/engine/case_mapping_check.go) | The startup check of the database's ctype that settles how far `toLower()`/`toUpper()` are computed locally (`checkCaseMapping`) |
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
@@ -4602,7 +4642,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
 | [`internal/engine/traverse/`](internal/engine/traverse) | The shortest-path engine |
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
-| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`) |
+| [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`), case mapping by the database's verdict (`casemap.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
 | `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |

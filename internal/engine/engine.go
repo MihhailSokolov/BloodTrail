@@ -122,6 +122,11 @@ type Engine struct {
 	// confirmDialect and dialectOff.
 	dialectState atomic.Int32
 
+	// caseMapping is the database ctype's interpret.CaseMapping, which every
+	// served query evaluates toLower()/toUpper() by: CaseMappingNone (zero)
+	// until checkCaseMapping (case_mapping_check.go) records the verdict.
+	caseMapping atomic.Uint32
+
 	// dialectMu runs confirmDialect's check one caller at a time: whoever
 	// finds the state pending probes under it, and a concurrent caller waits
 	// for that verdict instead of probing again. The wait is not
@@ -1110,7 +1115,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	env := &interpret.Env{Snap: snap, Now: time.Now(), Dialect: e.cfg.Dialect, AllShortestPerPair: perPair, Ctx: ctx}
+	env := &interpret.Env{Snap: snap, Now: time.Now(), Dialect: e.cfg.Dialect, CaseMapping: e.caseMappingVerdict(), AllShortestPerPair: perPair, Ctx: ctx}
 	rs, err := safeExecuteCypher(env, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork, MaxLiveRows: maxCypherLiveRows})
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)

@@ -76,7 +76,7 @@ func planQuery(t *testing.T, snap *snapshot.View, query string) *Query {
 func mustExec(t *testing.T, snap *snapshot.View, query string, b Budgets) *ResultSet {
 	t.Helper()
 	q := planQuery(t, snap, query)
-	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, b)
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, CaseMapping: CaseMappingUnicode}, q, b)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", query, err)
 	}

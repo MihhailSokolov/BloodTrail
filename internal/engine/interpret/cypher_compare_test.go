@@ -365,7 +365,7 @@ func servedIDsUnder(t *testing.T, snap *snapshot.View, d dialect.Dialect, q stri
 	if !ok {
 		return nil, false
 	}
-	rs, err := Execute(&Env{Dialect: d, Snap: snap}, pq, generousBudget)
+	rs, err := Execute(&Env{Dialect: d, Snap: snap, CaseMapping: CaseMappingUnicode}, pq, generousBudget)
 	if err != nil {
 		return nil, false
 	}
