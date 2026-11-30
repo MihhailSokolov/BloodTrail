@@ -209,6 +209,12 @@ type workMeter struct {
 	// together: trailRows + liveRows may not exceed MaxLiveRows.
 	trailRows int64
 	liveRows  int
+
+	// heldRows is the rows an operator keeps alive while another row set
+	// is built: matchPart's merged rows while it runs the next component
+	// (holdRows). Bounded with the others: liveRows + trailRows + heldRows
+	// may not exceed MaxLiveRows.
+	heldRows int64
 }
 
 // observeRows reports the current size of a materialized intermediate row
@@ -232,13 +238,26 @@ func (m *workMeter) observeRows(n int) error {
 	return m.checkLive()
 }
 
-// checkLive fails with ErrBudget once the row set last observed and the deep
-// trail state together exceed MaxLiveRows.
+// checkLive fails with ErrBudget once the row set last observed, the deep
+// trail state and the rows held around them together exceed MaxLiveRows.
 func (m *workMeter) checkLive() error {
-	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows > int64(m.budget.MaxLiveRows) {
+	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows+m.heldRows > int64(m.budget.MaxLiveRows) {
 		return ErrBudget
 	}
 	return nil
+}
+
+// holdRows accounts n rows a caller keeps alive while it builds another row
+// set, so that set's observeRows is bounded together with them, and fails
+// with ErrBudget once they already exceed MaxLiveRows. releaseRows returns
+// them.
+func (m *workMeter) holdRows(n int) error {
+	m.heldRows += int64(n)
+	return m.checkLive()
+}
+
+func (m *workMeter) releaseRows(n int) {
+	m.heldRows -= int64(n)
 }
 
 // holdTrail accounts units more live rows of deep trail state (see expand.go's
@@ -418,8 +437,19 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 	scopeAware := env.Dialect == dialect.V1
 	var mergedScopes map[int]bool
 	for _, comp := range comps {
+		// The rows merged so far stay alive while the next component is
+		// matched, and both are held at once going into the join, so the
+		// component's own row sets are bounded together with them.
+		held := len(merged)
+		if err := meter.holdRows(held); err != nil {
+			return nil, err
+		}
 		rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
+		meter.releaseRows(held)
 		if err != nil {
+			return nil, err
+		}
+		if err := meter.observeRows(held + len(rows)); err != nil {
 			return nil, err
 		}
 		if first {
@@ -2069,13 +2099,21 @@ func scanAnchorVisitReusing(env *Env, meter *workMeter, sym string, nc *NodeCons
 // scanAnchor produces sym's initial row set (see scanAnchorVisit's doc for
 // the exact candidate-source/work-accounting contract). A thin
 // append-collecting wrapper over scanAnchorVisit: its own visit callback
-// never returns errStopScan, so scanAnchorVisit's return value here is
-// always either nil or a genuine evaluator error, never the sentinel.
+// returns errStopScan never, and ErrBudget once the rows it has collected
+// exceed MaxLiveRows (observeRows, as each row is kept), so scanAnchorVisit's
+// return value here is nil, a budget refusal or a genuine evaluator error,
+// never the sentinel.
+//
+// The collected set is a materialized intermediate row set like any other:
+// `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both kinds' rows
+// whole before it joins them. The streaming scanAnchorVisit callers (the
+// chunked LIMIT driver, the DISTINCT streamer, a reusing scan) retain
+// nothing per candidate and are not charged.
 func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint) ([]*Row, error) {
 	var rows []*Row
 	if err := scanAnchorVisitHinted(env, meter, sym, nc, hint, func(r *Row) error {
 		rows = append(rows, r)
-		return nil
+		return meter.observeRows(len(rows))
 	}); err != nil {
 		return nil, err
 	}
@@ -2083,14 +2121,7 @@ func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint
 }
 
 func scanAnchor(env *Env, meter *workMeter, sym string, nc *NodeConstraint) ([]*Row, error) {
-	var rows []*Row
-	if err := scanAnchorVisit(env, meter, sym, nc, func(r *Row) error {
-		rows = append(rows, r)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return scanAnchorHinted(env, meter, sym, nc, nil)
 }
 
 // predicatesAdmit evaluates nc's pushed single-symbol predicates against r,

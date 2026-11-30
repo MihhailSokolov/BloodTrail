@@ -486,14 +486,14 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 // would double-count against that single canonical charge.
 //
 // The match's own SIZE is observed before the clone loop runs, though. The
-// clone set is the same size as the match, so one seed holds both at once,
-// and matchPart does not itself observe every shape it can return (a single
-// node pattern with no steps comes straight out of scanAnchorHinted, which
-// collects without observing). crossJoinCarried's own observeRows call, on
-// the slice this function returns, therefore ran only after a match already
-// past the cap had been doubled in memory -- the exact allocation
-// MaxLiveRows exists to refuse while it is still small enough to refuse
-// (see workMeter.observeRows).
+// clone set is the same size as the match, so one seed holds both at once.
+// crossJoinCarried's own observeRows call, on the slice this function
+// returns, runs only after the match has been doubled in memory, and a match
+// already past the cap must be refused before that allocation -- what
+// MaxLiveRows exists to do while a set is still small enough to refuse (see
+// workMeter.observeRows). matchPart observes the sets it builds itself, the
+// anchor scan's included (scanAnchorHinted); this check keeps the guarantee
+// here rather than relying on that.
 func runCarriedPart(env *Env, part *Part, meter *workMeter, seed *Row) ([]*Row, error) {
 	if len(part.Nodes) == 0 {
 		return []*Row{cloneRow(seed)}, nil

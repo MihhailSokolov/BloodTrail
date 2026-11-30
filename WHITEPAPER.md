@@ -2796,10 +2796,18 @@ kind-only scan with `ORDER BY` whose kind exceeds the row budget declines before
 it is refused as soon as its first carried row shows the product cannot fit the work budget, and
 the rows it holds while it runs are charged to the live-row budget — the carried row's match
 first, before it is cloned into one merged row per match, since the two are the same size and one
-seed holds both. So are the rows the early-termination driver keeps across its batches, and the
-extra rows a step between two already bound nodes fans out into. (Before these were charged, a
-cross join after `WITH` held its whole product, 2.25 million rows for 1,500 × 1,500, to keep
-1,500.)
+seed holds both. So are the rows the early-termination driver keeps across its batches, the
+extra rows a step between two already bound nodes fans out into, and the rows an anchor scan
+collects (`scanAnchorHinted`), together with the rows already matched while the next pattern of the
+same stage is matched: `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both scans before it
+joins them. (Before these were charged, a cross join after `WITH` held its whole product, 2.25
+million rows for 1,500 × 1,500, to keep 1,500, and two scans were held whole whatever their size.)
+A scan keeps only the candidates its pushed-down conditions admit, so BloodHound's "Tier Zero AD
+principals synchronized with Entra ID" holds the synced Entra principals and the Tier Zero AD
+principals, not every node; the same correlation without those conditions,
+`MATCH (E:AZBase) MATCH (A:Base) WHERE E.onpremid = A.objectid`, holds every `Base` node and
+declines once those and the `AZBase` nodes pass two million. A scan that streams instead, as
+`RETURN DISTINCT`'s does, keeps nothing per candidate and is not charged for it.
 
 ### 11.10 The translate gate
 
