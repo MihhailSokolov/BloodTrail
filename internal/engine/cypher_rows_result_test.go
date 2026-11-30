@@ -74,10 +74,10 @@ func TestCypherRowsResultStopsAtClose(t *testing.T) {
 // TestCypherRowsResultStaysDoneAfterExhaustion pins that Next keeps
 // returning false once the rows have run out.
 func TestCypherRowsResultStaysDoneAfterExhaustion(t *testing.T) {
-	r := cypherRowsOf(nil, 2)
+	r := cypherRowsOf(context.Background(), 2)
 	for r.Next() {
 	}
-	if r.Next() || r.Next() {
+	if again, third := r.Next(), r.Next(); again || third {
 		t.Fatal("Next() returned true after the rows ran out")
 	}
 }

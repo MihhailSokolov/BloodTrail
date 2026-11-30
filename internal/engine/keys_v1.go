@@ -116,7 +116,7 @@ func bareFunctionColumnName(call pgsql.FunctionCall) (string, bool) {
 		return "", false
 	}
 	for i, c := range name {
-		if !(c == '_' || c >= 'a' && c <= 'z' || i > 0 && c >= '0' && c <= '9') {
+		if c != '_' && (c < 'a' || c > 'z') && (i == 0 || c < '0' || c > '9') {
 			return "", false
 		}
 	}

@@ -69,7 +69,7 @@ func TestRowResultKeysArePostgreSQLs(t *testing.T) {
 		}
 	}
 
-	empty := newRowResult(nil, nil, &sliceRelIter{}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
+	empty := newRowResult(context.Background(), nil, &sliceRelIter{}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
 	if empty.Keys() != nil {
 		t.Fatalf("Keys() before Next = %q, want nil", empty.Keys())
 	}
@@ -122,7 +122,7 @@ func TestRowResultStaysDoneAfterExhaustion(t *testing.T) {
 	r := newRowResult(context.Background(), snap, &sliceRelIter{edges: manyRelEdges(2)}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
 	for r.Next() {
 	}
-	if r.Next() || r.Next() {
+	if again, third := r.Next(), r.Next(); again || third {
 		t.Fatal("Next() returned true after the scan was exhausted")
 	}
 }
