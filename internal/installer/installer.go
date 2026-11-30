@@ -701,7 +701,8 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	}
 
 	say("==> Switching to the BloodTrail image and driver")
-	override := compose.Override{Service: bloodhoundService, Image: target, Environment: map[string]string{"bhe_graph_driver": driverName}}
+	override := compose.Override{Service: bloodhoundService, Image: target, Environment: map[string]string{"bhe_graph_driver": driverName},
+		StopGracePeriod: overrideStopGracePeriod(inv.Config.Services[bloodhoundService])}
 	if err := os.WriteFile(overridePath, []byte(override.Render()), 0o644); err != nil {
 		return fmt.Errorf("writing override: %w; %s", err, rollbackHint)
 	}
@@ -826,6 +827,30 @@ func checkToolAPI(ctx context.Context, tool toolapi.Client, network string) erro
 		return fmt.Errorf("BloodHound's migrator is %q, not %q: a migration is under way or being cancelled, and the install cannot start its own; wait for it to end and rerun; nothing has been changed", state, toolapi.StateIdle)
 	}
 	return nil
+}
+
+// stopGracePeriod is how long the override lets Docker wait for the
+// bloodhound container to stop before it kills it. Docker's default is 10 s,
+// and BloodTrail saves its snapshot file as it shuts down (with
+// BLOODTRAIL_SNAPSHOT_DIR set): about 30 s at 4.9 million nodes and 49 million
+// edges (27-30 s measured), and only once BloodHound has given its daemons
+// up to a minute (DefaultServerShutdownTimeout upstream) to stop. 120 s
+// covers that minute plus twice the measured save. A save cut short by the
+// kill writes no file -- it goes through a temporary file and a rename -- so
+// it costs only the next boot a load from PostgreSQL; and a container that
+// stops sooner is not held for the rest.
+const stopGracePeriod = 120 * time.Second
+
+// overrideStopGracePeriod is the stop_grace_period the override sets on the
+// bloodhound service: stopGracePeriod, unless the operator's own
+// configuration already gives the service at least that, or a value the
+// installer cannot read -- the override is merged last, so writing one would
+// replace theirs.
+func overrideStopGracePeriod(svc compose.Service) string {
+	if own, set, ok := svc.GracePeriod(); set && (!ok || own >= stopGracePeriod) {
+		return ""
+	}
+	return fmt.Sprintf("%ds", int(stopGracePeriod/time.Second))
 }
 
 // installEnv reads the project's .env (none is the same as an empty one) and

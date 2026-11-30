@@ -387,6 +387,12 @@ a large graph. Setting `BLOODTRAIL_SNAPSHOT_DIR` lets it reuse a saved copy inst
   The first boot after `bloodtrail install` always rebuilds, and so, once, does the first
   boot after an upgrade that changes the file's format, as every upgrade from v0.1.2 or
   earlier does: the older file is refused and rebuilt.
+- **The shutdown save needs time.** It takes about 30 s at 5 million nodes, and only
+  starts once BloodHound has stopped its own services, which it gives up to a minute.
+  Docker kills a stopping container after 10 s by default, so the installer's override
+  gives the `bloodhound` service a `stop_grace_period` of 120 s, unless your own
+  configuration gives it at least that when you install. A save cut short writes no file
+  and costs the next boot a full load.
 - **Rollback and reinstall keep this safe on their own.** Both end the lineage, so a
   file saved before a rollback is never adopted after the stock image has written the
   graph, wherever `BLOODTRAIL_SNAPSHOT_DIR` is configured. `--replace-postgres-graph`

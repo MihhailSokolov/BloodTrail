@@ -3623,7 +3623,12 @@ the file. The checksum does not vouch for it until the whole file has been read,
 the header only to refuse a file early ([§14.3](#143-boot)), never to trust one.
 
 At about 4.9 million nodes and 49 million edges the file is about 3.9 GiB; saving takes 27–30 s,
-reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load.
+reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load. The
+shutdown save starts only once BloodHound has stopped its daemons, which it allows up to a minute,
+and Docker kills a stopping container 10 s after asking by default, so the installer's override
+gives the `bloodhound` service a 120 s `stop_grace_period` (`stopGracePeriod`,
+[§18.3](#183-the-installer)). A save the kill cuts short leaves no file behind, since the file is
+written to a temporary name and renamed, and costs the next boot a full load.
 
 ### 14.3 Boot
 
@@ -4215,31 +4220,34 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
    if BloodHound restarted during the migration, if the Neo4j recount afterwards fails, if
    PostgreSQL ends up with fewer nodes or edges than Neo4j, or if the logs show import errors. The
    Neo4j password is passed through the process environment, never on a command line.
-4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image and `bhe_graph_driver=bloodtrail`)
-   and add it to `COMPOSE_FILE` in `.env`, so that a plain `docker compose up -d` keeps loading it.
-   An existing entry is extended in place, keeping its spelling; the override is added by its
-   absolute path when every name in the list is absolute (so the list still loads from any directory
-   Compose is run from), and by its relative name otherwise. Where there is no entry, writing one
-   switches off Compose's own file discovery, so the new entry names exactly the files discovery had
-   found and the installer has been addressing: the base file and, when there is one, the override
-   Compose loads beside it (the first of `compose.override.yml`, `compose.override.yaml`,
-   `docker-compose.override.yml` and `docker-compose.override.yaml`, whatever the base file is
-   called), then the installer's own file, by relative names. (Compose resolves a relative name in
-   `COMPOSE_FILE` against the directory it is run from, even under `--project-directory`, so the new
-   entry ties the project to that directory. An operator who ran Compose with `--project-directory`
-   from elsewhere against a project with no entry must run it from the project directory afterwards:
-   from anywhere else Compose looks for the names there, stops with an error if they are missing,
-   and loads files of the same names if it finds some. Writing the names as absolute paths by hand
-   lifts the restriction, and rollback finds its override under either spelling.) Every other line
-   of `.env` is kept as it was, so adding the entry and removing it again gives the file back as it
-   was, except that a missing final line break is added, and a `.env` the install had to create
-   stays behind, empty. `.env` is written only when it changes, and replaced atomically: a new file
-   beside it, given the old file's mode and owner, flushed and renamed over it, and the directory
-   synced. It keeps a symbolic link, but not extended attributes or ACLs; a hard link to it is lost,
-   because the new file takes the name and the other name keeps the old contents; and a `.env` that
-   is itself a mount point cannot be replaced. Then set the `database_switch` row, **end the
-   watermark lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's
-   own Compose file is never edited.
+4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image, `bhe_graph_driver=bloodtrail` and a
+   `stop_grace_period` of 120 s, for the shutdown save of [§14.2](#142-the-snapshot-file), unless
+   the operator's own configuration gives the service at least that or a value the installer cannot
+   read, which the override, merged last, would replace) and add it to `COMPOSE_FILE` in `.env`, so
+   that a plain `docker compose up -d` keeps loading it. An existing entry is extended in place,
+   keeping its spelling; the override is added by its absolute path when every name in the list is
+   absolute (so the list still loads from any directory Compose is run from), and by its relative
+   name otherwise. Where there is no entry, writing one switches off Compose's own file discovery,
+   so the new entry names exactly the files discovery had found and the installer has been
+   addressing: the base file and, when there is one, the override Compose loads beside it (the first
+   of `compose.override.yml`, `compose.override.yaml`, `docker-compose.override.yml` and
+   `docker-compose.override.yaml`, whatever the base file is called), then the installer's own file,
+   by relative names. (Compose resolves a relative name in `COMPOSE_FILE` against the directory it
+   is run from, even under `--project-directory`, so the new entry ties the project to that
+   directory. An operator who ran Compose with `--project-directory` from elsewhere against a
+   project with no entry must run it from the project directory afterwards: from anywhere else
+   Compose looks for the names there, stops with an error if they are missing, and loads files of
+   the same names if it finds some. Writing the names as absolute paths by hand lifts the
+   restriction, and rollback finds its override under either spelling.) Every other line of `.env`
+   is kept as it was, so adding the entry and removing it again gives the file back as it was,
+   except that a missing final line break is added, and a `.env` the install had to create stays
+   behind, empty. `.env` is written only when it changes, and replaced atomically: a new file beside
+   it, given the old file's mode and owner, flushed and renamed over it, and the directory synced.
+   It keeps a symbolic link, but not extended attributes or ACLs; a hard link to it is lost, because
+   the new file takes the name and the other name keeps the old contents; and a `.env` that is
+   itself a mount point cannot be replaced. Then set the `database_switch` row, **end the watermark
+   lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's own Compose
+   file is never edited.
 5. **Verify.** Check that the driver setting BloodHound will read (the `database_switch` row, else
    the service's `bhe_graph_driver`) names `bloodtrail`, wait for the container's *current* run to
    log `BloodTrail driver active` (an earlier run's line does not count), and wait for

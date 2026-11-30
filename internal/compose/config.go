@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 )
 
 // Config is the subset of `docker compose config --format json` we use.
@@ -29,6 +30,32 @@ type Service struct {
 	// service:<name>, container:<id>), or "" when it has none and is on its
 	// networks.
 	NetworkMode string `json:"network_mode"`
+	// StopGracePeriod is the service's stop_grace_period as the resolved
+	// configuration prints it, undecoded (GracePeriod reads it).
+	StopGracePeriod json.RawMessage `json:"stop_grace_period"`
+}
+
+// GracePeriod reads the service's stop_grace_period: how long Docker waits
+// after asking the container to stop before it kills it. set is false when
+// the configuration gives none (Docker's default, 10 s, applies); ok is false
+// when it gives one that cannot be read. Compose prints a duration string
+// ("2m", "1m30s"); a number is read as nanoseconds, the unit of the duration
+// type behind it.
+func (s Service) GracePeriod() (period time.Duration, set, ok bool) {
+	raw := s.StopGracePeriod
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false, true
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		d, err := time.ParseDuration(text)
+		return d, true, err == nil
+	}
+	var nanos int64
+	if err := json.Unmarshal(raw, &nanos); err == nil {
+		return time.Duration(nanos), true, true
+	}
+	return 0, true, false
 }
 
 // ServiceNetworks are the keys of the networks a service is attached to.
