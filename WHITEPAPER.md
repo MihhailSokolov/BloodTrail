@@ -847,15 +847,19 @@ it, and whether the read is autocommit or `REPEATABLE READ` or stronger (**Isola
   exactly as it would have without BloodTrail.
 - **`Nodes()`** returns a `recordingNodeQuery` ([`node_query.go`](node_query.go)), which records
   every `Filter` criterion and offers `Count`, `FetchIDs` and `FetchKinds` to the engine ([Section
-  10](#10-query-builder-serving)). `OrderBy`, `Offset`, `Limit`, `Query` and `Fetch` *taint* the
-  builder: a tainted builder is never answered from memory, because those modifiers change the
-  answer in ways the engine does not implement. `First` and `Fetch`, which return full entities
-  with properties, always go to PostgreSQL.
+  10](#10-query-builder-serving)). `OrderBy`, `Offset`, `Limit`, `Query`, `Fetch` and `First`
+  *taint* the builder: a tainted builder is never answered from memory, because those calls change
+  the answer in ways the engine does not implement. DAWGS's builder keeps what a call applies to
+  it, so a later call on the same builder carries it: `First` runs with a `LIMIT 1` that stays,
+  and `Query` and `Fetch` leave their final criteria (a skip, a limit, an order) behind. `First`
+  and `Fetch`, which return full entities with properties, always go to PostgreSQL.
 - **`Relationships()`** returns a `recordingRelationshipQuery`
   ([`relationship_query.go`](relationship_query.go)), which additionally intercepts
   `FetchAllShortestPaths` ([Section 9](#9-the-shortest-path-engine)), `FetchTriples`, and a few
-  recognised row projections through `Query`. An `OrderBy` on the edge id, ascending, is recognised
-  rather than tainting, because it is the paging order DAWGS's own traversal library uses.
+  recognised row projections through `Query`. `Offset`, `Limit` and `First` taint it, and so does
+  every `Query` once its own chance to be served is over, whether it was or not; `Fetch` applies
+  only a projection and does not. An `OrderBy` on the edge id, ascending, is recognised rather than
+  tainting, because it is the paging order DAWGS's own traversal library uses.
 - **`WithGraph(g)`** switches the transaction to another graph. The engine only replicates the
   default graph, so from then on the wrapper *declines* everything. It marks both the new wrapper
   and the old one, because DAWGS's PostgreSQL transaction changes itself and returns itself.
