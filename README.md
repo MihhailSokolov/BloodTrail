@@ -6,14 +6,15 @@ analysis and every other graph query stay fast on large Active Directory environ
 and ordinary hardware.
 
 Shortest paths, the structural queries BloodHound's own code issues, and a broad surface
-of Cypher -- including every pre-built query the UI ships, and OpenGraph data -- are
-served from an in-memory replica that is kept in sync with PostgreSQL write by write.
+of Cypher -- including the pre-built queries the UI ships (on a large graph, all but a few
+shortest-path searches), and OpenGraph data -- are served from an in-memory replica that
+is kept in sync with PostgreSQL write by write.
 Anything the engine cannot answer exactly as PostgreSQL would is delegated to PostgreSQL,
 so apart from a few narrow documented cases
 ([below](#what-is-accelerated-and-what-is-not);
 [WHITEPAPER.md §19](WHITEPAPER.md#19-limitations) lists them) the only difference you
-should see is latency. On a 1M-node forest, every shipped query plus a set of adversarial
-ones runs in 7.9s instead of 85.6s ([BENCHMARK.md](BENCHMARK.md)).
+should see is latency. On a 1M-node forest under BloodHound v9.7.0, every shipped query plus
+a set of adversarial ones runs in 7.9s instead of 85.6s ([BENCHMARK.md](BENCHMARK.md)).
 
 How it works, from the background up, is in [WHITEPAPER.md](WHITEPAPER.md).
 
@@ -400,7 +401,15 @@ Served from memory whenever the engine is up to date:
   property conditions, variable-length patterns, `shortestPath`/`allShortestPaths` (as the
   only pattern before any `WITH`), `OPTIONAL MATCH`, `WITH`, `COUNT`/`COLLECT`,
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
-  Every pre-built and selector query BloodHound v9.10.1 ships is served.
+  Every pre-built and selector query BloodHound v9.10.1 ships is in that subset, and the
+  test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
+  graph. On a large graph, though, a shortest-path search beyond the engine's search
+  budgets goes to PostgreSQL. Today that is "Shortest paths to Tier Zero / High Value
+  targets" (both variants) and "Shortest paths to systems trusted for unconstrained
+  delegation", which search from every node to more targets than those budgets cover
+  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)). On a million-node graph BloodHound
+  v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about a minute,
+  or fails, as it does without BloodTrail.
 
 Always answered by PostgreSQL (correct, just not faster):
 

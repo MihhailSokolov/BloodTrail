@@ -84,16 +84,19 @@ The few known exceptions to the second and third promises are narrow, and
 
 Three independent serving paths share the replica: a shortest-path engine, a recognizer for the
 structural queries BloodHound's own code issues, and an interpreter for a large subset of the Cypher
-query language, which covers every pre-built query BloodHound ships.
+query language, which covers every pre-built query BloodHound ships (on a large graph, a few of them
+search for shortest paths beyond the engine's budgets and go to PostgreSQL;
+[Section 19](#19-limitations)).
 
 ### 1.4 Results at a glance
 
 On a hybrid AD/Entra graph of about one million nodes, the 182 benchmark queries (every shipped
-pre-built and selector query, plus queries written to attack BloodTrail's weak spots) took
-**85.56 s** in total on stock BloodHound with PostgreSQL and **7.87 s** with BloodTrail. The slowest
-shipped query, "Shortest paths to Azure Subscriptions", went from **49 s to 63 ms**. The costs are
-memory (1.92 GiB against 1.21 GiB resident in that run) and slower writes: keeping the replica
-current adds about a quarter to write time. [Section 17](#17-performance) has the details.
+pre-built and selector query, as BloodHound v9.6.0 shipped them, plus queries written to attack
+BloodTrail's weak spots) took **85.56 s** in total on stock BloodHound v9.7.0 with PostgreSQL and
+**7.87 s** with BloodTrail. The slowest shipped query, "Shortest paths to Azure Subscriptions", went
+from **49 s to 63 ms**. The costs are memory (1.92 GiB against 1.21 GiB resident in that run) and
+slower writes: keeping the replica current adds about a quarter to write time.
+[Section 17](#17-performance) has the details.
 
 ### 1.5 How to read this paper
 
@@ -3811,7 +3814,7 @@ project checks that in four layers.
 
 ### 16.1 Unit tests
 
-About 1,156 unit tests in 168 files cover every component on its own: the data structures (including
+About 1,160 unit tests in 168 files cover every component on its own: the data structures (including
 randomized tests that compare the overlay fast paths with a slow, obviously correct walk, edge by
 edge, and folded bases with the layered views they came from), the search engine (bidirectional
 search checked against brute force, the depth ceiling, buffer reuse), the recognizers, the
@@ -4407,6 +4410,22 @@ in the [README](README.md).
   tied shortest paths (below; a test pins it, [§16.2](#162-differential-tests-against-postgresql)),
   and where its own budgets run out it declines, and PostgreSQL refuses as it would without
   BloodTrail.
+- **Shortest paths between two large endpoint sets.** The path search has no strategy for many
+  starts and many ends ([§9.3](#93-the-search-strategies)): when the starts and ends are not both
+  few enough for the pair budget and neither side fits the side budget, it declines, whatever the
+  query's `LIMIT` or depth bound. For a Cypher query the interpreter raises each budget to the
+  number of whole-graph searches its remaining work budget covers, where that is larger
+  (`strategyBudgetOverrides`, [§11.9](#119-budgets)): about 80 on a graph of a million nodes and 2.4
+  million edges, which lifts the side budget of 16 but not the pair budget of 4,096. Three pre-built
+  queries meet this on such a graph, each searching from every node: "Shortest paths to Tier Zero /
+  High Value targets", in both variants, and "Shortest paths to systems trusted for unconstrained
+  delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
+  [Section 17](#17-performance)). They go to PostgreSQL under either dialect. Under BloodHound
+  v9.9.0 (DAWGS v0.9.3, which stops a search at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s
+  on that graph. Under v9.10.1 (DAWGS v1.0.2, no depth cap) it took up to about a minute and then
+  answered, or refused the query on its traversal budget (`54000`), which BloodHound reports as an
+  error: what it does without BloodTrail too. On the pre-built corpus's own graph
+  ([§16.2](#162-differential-tests-against-postgresql)) the engine serves all three.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a
