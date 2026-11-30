@@ -2,6 +2,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"fmt"
 )
 
@@ -29,6 +30,15 @@ import (
 // at the array they index; targets or edge indices out of range) would panic
 // or silently answer the wrong node, on whichever query first happened to
 // touch that slot.
+//
+// Values in range are not enough on their own, because the arrays must also
+// agree with each other. The reverse CSR must describe exactly the forward
+// CSR's edges, or InEdges hands out the wrong source or kind for an edge;
+// edgeIDPerm must list the forward slots in ascending edge-id order, or
+// EdgeByID, which binary-searches it, misses edges that exist; and a list or
+// object value's bytes must be JSON of that shape, or decoding them panics on
+// the request path. validateEdgeAgreement and validatePropStore check these,
+// each in one pass over the arrays (and the arena) it covers.
 //
 // Every violation is reported as ErrCorrupt, so boot treats such a file the
 // way it treats any other unusable one: reject it and rebuild from
@@ -99,7 +109,57 @@ func validateSnapshotStructure(s *Snapshot) error {
 		}
 	}
 
+	if err := validateEdgeAgreement(s); err != nil {
+		return err
+	}
 	return validatePropStore(s.Props, n)
+}
+
+// validateEdgeAgreement checks that the arrays describing edges agree with
+// each other, once each is known to be in range.
+//
+// The reverse CSR: every forward edge is named by exactly one reverse slot,
+// and that slot sits in its target's section and repeats its source and
+// kind. A slot names its edge by forward index (InEdgeIdx), so "exactly one"
+// is a bit per edge, and "repeats its source" is a range test -- the forward
+// index must fall inside the claimed source's own forward section -- with no
+// search. Together these make the reverse arrays a re-indexing of the forward
+// ones, which is all InEdges and every backward traversal assume.
+//
+// edgeIDPerm: database edge ids strictly ascending in permutation order. That
+// is what EdgeByID's binary search needs, and it also makes the permutation a
+// permutation -- a repeated slot would repeat an id -- and the edge ids
+// unique, which PostgreSQL's primary key guarantees for every file this
+// package writes.
+func validateEdgeAgreement(s *Snapshot) error {
+	n := len(s.GraphIDs)
+	named := NewBitset(len(s.InEdgeIdx))
+	for t := 0; t < n; t++ {
+		for i := s.InOffsets[t]; i < s.InOffsets[t+1]; i++ {
+			f := s.InEdgeIdx[i]
+			if named.Has(f) {
+				return fmt.Errorf("%w: reverse slot %d names forward edge %d, which another reverse slot already names", ErrCorrupt, i, f)
+			}
+			named.Set(f)
+			if s.OutTargets[f] != NodeID(t) {
+				return fmt.Errorf("%w: reverse slot %d sits under node %d, but forward edge %d points at node %d", ErrCorrupt, i, t, f, s.OutTargets[f])
+			}
+			if s.InKinds[i] != s.OutKinds[f] {
+				return fmt.Errorf("%w: reverse slot %d has kind %d, but forward edge %d has kind %d", ErrCorrupt, i, s.InKinds[i], f, s.OutKinds[f])
+			}
+			if src := s.InTargets[i]; uint64(f) < s.OutOffsets[src] || uint64(f) >= s.OutOffsets[src+1] {
+				return fmt.Errorf("%w: reverse slot %d claims source %d, but forward edge %d is not one of its edges", ErrCorrupt, i, src, f)
+			}
+		}
+	}
+
+	for i := 1; i < len(s.edgeIDPerm); i++ {
+		prev, cur := s.OutEdgeIDs[s.edgeIDPerm[i-1]], s.OutEdgeIDs[s.edgeIDPerm[i]]
+		if cur <= prev {
+			return fmt.Errorf("%w: edgeIDPerm is not in strictly ascending edge-id order at %d (%d after %d)", ErrCorrupt, i, cur, prev)
+		}
+	}
+	return nil
 }
 
 // validatePropStore is the half of the structural check that guards memory
@@ -136,6 +196,16 @@ func validatePropStore(p *PropStore, n int) error {
 		firstByName[name] = i
 	}
 
+	// A list or object value is stored as its JSON text and decoded on every
+	// read, by decoders that treat a failure as this package's own invariant
+	// broken -- PropStore.decode panics. So the text must be valid JSON, and
+	// of the shape its kind names: an array's text decoded into a list is an
+	// error for an object, and the reverse. Every writer appends each value's
+	// bytes separately, so these entries' spans never overlap and their
+	// lengths sum to at most the arena's; a file whose spans add up to more
+	// is refused rather than validated, which keeps this pass linear in the
+	// arena even for a forged file pointing every entry at one large span.
+	var jsonBytes uint64
 	arenaLen := uint64(len(p.arena))
 	names := len(p.names)
 	for i, entry := range p.entries {
@@ -146,6 +216,16 @@ func validatePropStore(p *PropStore, n int) error {
 		case propKindString, propKindArray, propKindObject:
 			if uint64(entry.ref)+uint64(entry.len) > arenaLen {
 				return fmt.Errorf("%w: property entry %d spans arena bytes [%d,%d) of %d", ErrCorrupt, i, entry.ref, uint64(entry.ref)+uint64(entry.len), arenaLen)
+			}
+			if entry.kind == propKindString {
+				break
+			}
+			jsonBytes += uint64(entry.len)
+			if jsonBytes > arenaLen {
+				return fmt.Errorf("%w: list and object values span %d arena bytes or more, but the arena holds %d", ErrCorrupt, jsonBytes, arenaLen)
+			}
+			if err := validateJSONValue(p.arena[entry.ref:entry.ref+entry.len], entry.kind); err != nil {
+				return fmt.Errorf("%w: property entry %d: %v", ErrCorrupt, i, err)
 			}
 		case propKindNull, propKindFalse, propKindTrue, propKindNumber, propKindNumberNonCanonical:
 			// Value kinds carried inline; no arena reference to check.
@@ -168,6 +248,26 @@ func validatePropStore(p *PropStore, n int) error {
 				return fmt.Errorf("%w: node %d's property entries are out of property-id order (%d after %d)", ErrCorrupt, node, p.entries[i].prop, p.entries[i-1].prop)
 			}
 		}
+	}
+	return nil
+}
+
+// validateJSONValue checks that raw is one JSON value of the shape kind
+// names: an array for propKindArray, an object for propKindObject.
+func validateJSONValue(raw []byte, kind uint8) error {
+	open, what := byte('['), "list"
+	if kind == propKindObject {
+		open, what = '{', "object"
+	}
+	i := 0
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+		i++
+	}
+	if i == len(raw) || raw[i] != open {
+		return fmt.Errorf("%s value's bytes are not a JSON %s", what, what)
+	}
+	if !json.Valid(raw) {
+		return fmt.Errorf("%s value's bytes are not valid JSON", what)
 	}
 	return nil
 }
