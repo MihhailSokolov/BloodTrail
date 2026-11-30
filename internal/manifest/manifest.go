@@ -5,9 +5,11 @@ package manifest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const (
@@ -85,16 +87,65 @@ func Exists(projectDir string) bool {
 	return err == nil
 }
 
-// Save writes the manifest, creating .bloodtrail/ if needed.
+// Save writes the manifest, creating .bloodtrail/ if needed. The file is
+// replaced whole: written to a scratch file beside it, flushed, renamed over
+// it and the directory flushed, so that a crash or a full disk partway
+// through leaves the manifest as it was or as it is meant to be, never
+// truncated. Install and rollback save it again after they have changed the
+// deployment, and a manifest rollback cannot read leaves nothing to undo the
+// change with.
 func (m Manifest) Save(projectDir string) error {
-	if err := os.MkdirAll(filepath.Dir(Path(projectDir)), 0o755); err != nil {
+	dir := filepath.Dir(Path(projectDir))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating manifest directory: %w", err)
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding manifest: %w", err)
 	}
-	return os.WriteFile(Path(projectDir), append(data, '\n'), 0o644)
+	f, err := os.CreateTemp(dir, FileName+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("writing manifest: %w", err)
+	}
+	scratch := f.Name()
+	written := func() error {
+		if _, err := f.Write(append(data, '\n')); err != nil {
+			return err
+		}
+		if err := f.Chmod(0o644); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		return f.Close()
+	}()
+	if written != nil {
+		_ = f.Close()
+		_ = os.Remove(scratch)
+		return fmt.Errorf("writing manifest: %w", written)
+	}
+	if err := os.Rename(scratch, Path(projectDir)); err != nil {
+		_ = os.Remove(scratch)
+		return fmt.Errorf("writing manifest: %w", err)
+	}
+	return syncDir(dir)
+}
+
+// syncDir flushes the directory dir, which is what makes a rename in it
+// survive a crash. A file system that cannot flush a directory has nothing
+// more to offer, and is not an error.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, errors.ErrUnsupported) {
+		return fmt.Errorf("flushing %s: %w", dir, syncErr)
+	}
+	return closeErr
 }
 
 // Load reads the manifest.
