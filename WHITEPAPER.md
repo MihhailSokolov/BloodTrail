@@ -4169,7 +4169,13 @@ The releases in between otherwise get only
 the patch guard on each change; their images are compiled, patch applied, by the release and weekly
 workflows, and no end-to-end run covers them. The two workflows that run on pull requests, `ci.yml`
 and `e2e.yml`, each end in one aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job
-before it succeeded, so that a branch rule can require those two checks by name.
+before it succeeded, so that a branch rule can require those two checks by name. Every third-party
+action the workflows use is pinned to a full commit SHA, and goreleaser to an exact version, since a
+tag runs whatever it points to when the job runs, with that job's token. The release workflow
+stamps its images with the tag it was triggered by (image.yml's `driver_version` input), not with
+what `git describe` makes of the commit, which names a release candidate's annotated tag when one
+sits on the same commit. `build/test-workflows.sh` (`make test-build-scripts`) checks the pins and
+runs the workflows' key shell steps against stand-ins.
 
 ### 18.3 The installer
 
