@@ -731,24 +731,23 @@ func init() { dawgs.Register(DriverName, Open) }
    traversal limits included, so under DAWGS v1.0.2 PostgreSQL applies BloodHound's limits exactly
    as it would without BloodTrail; the engine itself never reads them
    ([Section 19](#19-limitations));
-4. creates the engine (`engine.New`), handing it that driver (for loading) and the raw pool (for
-   its own queries). The engine creates two small pools of its own. One is for the write path
+4. creates the engine (`engine.New`), handing it that driver (for loading) and the raw pool (for its
+   own queries). The engine creates two small pools of its own. One is for the write path
    (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two connections, made from
    BloodHound's pool configuration without DAWGS's connection hooks, opened on the first write and
-   closed at shutdown after the snapshot file is saved, so that a write's counter increment and
-   its read-back never need a second connection from BloodHound's pool while the write holds one
+   closed at shutdown after the snapshot file is saved, so that a write's counter increment and its
+   read-back never need a second connection from BloodHound's pool while the write holds one
    ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). The other is for served reads
-   (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four connections, made
-   from the same configuration with DAWGS's connection setup kept, so that properties decode
-   exactly as in DAWGS's own reads, opened on the first served read that reads PostgreSQL and
-   closed at shutdown, so that a served read never needs a second connection from BloodHound's
-   pool while its read transaction holds one ([§8.4](#84-completing-the-answer)). A pool that
-   cannot be created at all is logged once at Warn and its statements fall back to BloodHound's
-   pool, which is correct but restores that wait, so the log line is the only warning an
-   operator gets. The engine is
-   also told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the
-   binary links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from
-   the build information). A version missing from that table turns the engine off, exactly as
+   (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four connections, made from
+   the same configuration with DAWGS's connection setup kept, so that properties decode exactly as
+   in DAWGS's own reads, opened on the first served read that reads PostgreSQL and closed at
+   shutdown, so that a served read never needs a second connection from BloodHound's pool while its
+   read transaction holds one ([§8.4](#84-completing-the-answer)). A pool that cannot be created at
+   all is logged once at Warn and its statements fall back to BloodHound's pool, which is correct
+   but restores that wait, so the log line is the only warning an operator gets. The engine is also
+   told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary
+   links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the
+   build information). A version missing from that table turns the engine off, exactly as
    `BLOODTRAIL_ENGINE=off` does: no replica is loaded and every query goes to PostgreSQL. With the
    engine configured on, `Open` logs `dawgs version not recognised, engine disabled` at Error,
    naming the version. A known version is confirmed later, against the behaviour itself, by the
@@ -879,17 +878,16 @@ call it does not serve (`First`, say), `Commit` or `WithGraph` (`pgRead` in
 [`pg_read.go`](pg_read.go)). A read the engine answers whole never opens one, and pays nothing DAWGS
 does per transaction. (It can still read PostgreSQL for a round trip of the engine's own, such as
 fetching edge properties, on a small pool of its own, [§8.4](#84-completing-the-answer). And a
-served shortest-path
-request whose endpoint is given by criteria the engine cannot resolve from memory looks that
-endpoint up through the caller's read transaction, which opens it.) What DAWGS does per transaction
-is costly under DAWGS v1.0.2 when its traversal limits are configured, as BloodHound v9.10.1
-configures them: for an autocommit read, which is how BloodHound reads, it reads both settings and
-sets them on the session before running the callback, and restores them afterwards, three round
-trips on every read. `BenchmarkServedReadTransaction` (an Apple M3 Pro against a local PostgreSQL
-18, medians of ten) measured a read that runs nothing at 0.11 µs under v1.0.2 with BloodHound's
-limits, the same as under v0.9.3, where opening PostgreSQL's transaction first had cost about 540 µs
-under v1.0.2 and 0.6 µs under v0.9.3. A read that runs one served builder count took 0.43 µs and
-0.42 µs.
+served shortest-path request whose endpoint is given by criteria the engine cannot resolve from
+memory looks that endpoint up through the caller's read transaction, which opens it.) What DAWGS
+does per transaction is costly under DAWGS v1.0.2 when its traversal limits are configured, as
+BloodHound v9.10.1 configures them: for an autocommit read, which is how BloodHound reads, it reads
+both settings and sets them on the session before running the callback, and restores them
+afterwards, three round trips on every read. `BenchmarkServedReadTransaction` (an Apple M3 Pro
+against a local PostgreSQL 18, medians of ten) measured a read that runs nothing at 0.11 µs under
+v1.0.2 with BloodHound's limits, the same as under v0.9.3, where opening PostgreSQL's transaction
+first had cost about 540 µs under v1.0.2 and 0.6 µs under v0.9.3. A read that runs one served
+builder count took 0.43 µs and 0.42 µs.
 
 DAWGS's `ReadTransaction` runs its callback inside the call, so the wrapper starts it on a
 goroutine of its own when a call first needs PostgreSQL. DAWGS's callback hands its transaction
