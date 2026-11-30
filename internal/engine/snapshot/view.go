@@ -908,19 +908,21 @@ func containsKindID(kinds []KindID, k KindID) bool {
 // has no words, so Set is a no-op on it and sharing it is safe.
 var noNodes = NewBitset(0)
 
-// NodesOfKind returns the merged bitset of dense NodeIDs carrying kind k,
-// sized to NodeCount(). Memoized lazily per (View, kind) under
+// NodesOfKind returns the bitset of dense NodeIDs carrying kind k. With no
+// overlay that is the base snapshot's own bitset. On an overlay it is a
+// merged bitset sized to NodeCount(), memoized lazily per (View, kind) under
 // kindBitmapMu: Views are short-lived between commits, so this trades a
 // small map lookup for never recomputing the same kind's bitmap twice
 // against one View.
 //
-// A kind that no base node and no live delta node carries answers with
-// noNodes instead, an empty set sized to nothing, and is not memoized -- as
-// the base snapshot already answers it. Any name in the kind table is a valid label, relationship
-// kinds included, and memoizing a full-width bitmap for each one asked
-// about let a client pin 131 KB per kind per View at a million nodes, for
-// every entry of a table OpenGraph lets grow to 32,767 kinds. What remains
-// memoized is bounded by the kinds the data actually carries.
+// The one exception is a kind that no base node and no live delta node
+// carries. It answers with noNodes, an empty set sized to nothing, and is
+// not memoized -- as the base snapshot already answers it. Any name in the
+// kind table is a valid label, relationship kinds included, and memoizing a
+// full-width bitmap for each one asked about let a client pin 131 KB per
+// kind per View at a million nodes, for every entry of a table OpenGraph
+// lets grow to 32,767 kinds. What remains memoized is bounded by the kinds
+// the data actually carries.
 func (v *View) NodesOfKind(k KindID) *Bitset {
 	if !v.Overlay() {
 		return v.base.NodesOfKind(k)
