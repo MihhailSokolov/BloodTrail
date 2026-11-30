@@ -89,7 +89,7 @@ func (o dialectObservation) mismatch(want dialect.Dialect) string {
 // (PostgreSQL unreachable, the deadline passed) is a mismatch too: a dialect
 // that cannot be confirmed is not served.
 func CheckDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) (mismatches []string) {
-	for _, o := range observeDialect(ctx, pgDriver) {
+	for _, o := range observeDialect(ctx, pgDriver, d) {
 		if o.verdict != d {
 			mismatches = append(mismatches, o.mismatch(d))
 		}
@@ -192,8 +192,11 @@ func (e *Engine) rejectDialect(ctx context.Context, mismatches []string) {
 	)
 }
 
-// observeDialect runs every probe, in a fixed order.
-func observeDialect(ctx context.Context, pgDriver *pg.Driver) []dialectObservation {
+// observeDialect runs every probe, in a fixed order. d is the dialect being
+// checked: the translation probes translate as the pg driver of d
+// translates Cypher text (textTranslationOptions), which is what the
+// translate gate then reads.
+func observeDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) []dialectObservation {
 	ctx, cancel := context.WithTimeout(ctx, dialectCheckTimeout)
 	defer cancel()
 
@@ -207,7 +210,7 @@ func observeDialect(ctx context.Context, pgDriver *pg.Driver) []dialectObservati
 	} else {
 		observations = append(observations, classifyJSONInteger(integer), classifyJSONText(text))
 	}
-	return append(observations, observeCompare(ctx), observeAllShortest(ctx))
+	return append(observations, observeCompare(ctx, d), observeAllShortest(ctx, d))
 }
 
 // probeJSONValues reads dialectValuesSQL's row through a read transaction
@@ -258,9 +261,9 @@ func classifyJSONText(v any) dialectObservation {
 }
 
 // observeCompare: a cypher_compare call is dawgs v1.0, none is dawgs v0.x.
-func observeCompare(ctx context.Context) dialectObservation {
+func observeCompare(ctx context.Context, d dialect.Dialect) dialectObservation {
 	o := dialectObservation{probe: probeCompare}
-	names, err := translatedFunctionNames(ctx, dialectCompareCypher)
+	names, err := translatedFunctionNames(ctx, dialectCompareCypher, d)
 	switch {
 	case err != nil:
 		o.observed = fmt.Sprintf("an error (%v)", err)
@@ -279,9 +282,9 @@ func observeCompare(ctx context.Context) dialectObservation {
 // unidirectional_asp_harness_v2, which v1.0.0 and v1.0.2 call here, or one
 // of the predecessor-DAG functions v1.0 uses for bound endpoints. The names
 // are strings, not pgsql identifiers, because those exist only in dawgs v1.0.
-func observeAllShortest(ctx context.Context) dialectObservation {
+func observeAllShortest(ctx context.Context, d dialect.Dialect) dialectObservation {
 	o := dialectObservation{probe: probeAllShortest}
-	names, err := translatedFunctionNames(ctx, dialectAllShortestCypher)
+	names, err := translatedFunctionNames(ctx, dialectAllShortestCypher, d)
 	if err != nil {
 		o.observed = fmt.Sprintf("an error (%v)", err)
 		return o
@@ -307,14 +310,14 @@ func observeAllShortest(ctx context.Context) dialectObservation {
 	return o
 }
 
-// translatedFunctionNames parses text, translates it as the pg driver would,
-// and returns the name of every SQL function the translation calls.
-func translatedFunctionNames(ctx context.Context, text string) ([]string, error) {
+// translatedFunctionNames parses text, translates it as the pg driver of d
+// would, and returns the name of every SQL function the translation calls.
+func translatedFunctionNames(ctx context.Context, text string, d dialect.Dialect) ([]string, error) {
 	q, err := frontend.ParseCypher(frontend.NewContext(), text)
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
-	result, err := translateAsPG(ctx, q, noKindMapper{}, dialectProbeGraphID)
+	result, err := translateAsPG(ctx, q, noKindMapper{}, dialectProbeGraphID, d)
 	if err != nil {
 		return nil, fmt.Errorf("translate: %w", err)
 	}

@@ -970,7 +970,7 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //
 //  6. snap.MultiGraph -- decline reasonMultiGraph.
 //
-//  7. translateGate(ctx, cypher.Copy(rq), snap) not ok -- decline
+//  7. translateGate(ctx, cypher.Copy(rq), snap, cfg.Dialect) not ok -- decline
 //     reasonTranslateGate. For a query that plans an allShortestPaths()
 //     step, the same translation also says how PostgreSQL resolves it
 //     (harnessSemantics), which the interpreter must follow
@@ -1075,7 +1075,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 
 	// A fresh copy, never rq itself -- see this method's own step 7 doc.
-	translation, translated := translateGate(ctx, cypher.Copy[*cypher.RegularQuery](rq), snap)
+	translation, translated := translateGate(ctx, cypher.Copy[*cypher.RegularQuery](rq), snap, e.cfg.Dialect)
 	if !translated {
 		e.decline(ctx, reasonTranslateGate, nil)
 		return nil, false

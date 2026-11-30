@@ -2770,15 +2770,19 @@ cross join after `WITH` held its whole product, 2.25 million rows for 1,500 × 1
 The interpreter is an independent implementation, so it could in principle accept a query that DAWGS
 cannot translate, and that PostgreSQL would therefore never run. After planning, `translateGate`
 ([`gate.go`](internal/engine/gate.go)) runs DAWGS's real Cypher-to-SQL translator on a **copy** of
-the query, with the same optimizer setting the PostgreSQL driver compiles with, so that the SQL it
-inspects is the SQL PostgreSQL would run. For a query with an `allShortestPaths` pattern,
-`TryCypher` then reads which all-shortest-paths functions the SQL calls
-([§11.7](#117-executing-the-pattern)); otherwise the SQL is discarded. The copy matters because the
-translator can modify its input, and the plan still points into the original. Kind names are
-resolved from the view's kind table by a mapper that fails outright on an unknown kind, rather than
-returning an empty kind list, which DAWGS's "has all of these kinds" test would treat as matching
-every node. If translation fails, the query goes to PostgreSQL, which then reports the same error it
-always would.
+the query, with the options DAWGS's PostgreSQL driver translates Cypher text with
+(`textTranslationOptions`), so that the SQL it inspects is the SQL PostgreSQL would run. Under
+`legacy` that follows the driver's optimizer setting (`pg.SetOptimizedTranslation`). Under `v1` the
+optimizer is always on, because DAWGS v1.0 translates Cypher text with it on whatever that setting
+says; the setting reaches only its builder queries, which never reach the gate. For a query with an
+`allShortestPaths` pattern, `TryCypher` then reads which all-shortest-paths functions the SQL calls
+([§11.7](#117-executing-the-pattern)), and under `v1` it reads the column names off the SQL
+(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)); otherwise the SQL is discarded.
+The copy matters because the translator can modify its input, and the plan still points into the
+original. Kind names are resolved from the view's kind table by a mapper that fails outright on an
+unknown kind, rather than returning an empty kind list, which DAWGS's "has all of these kinds" test
+would treat as matching every node. If translation fails, the query goes to PostgreSQL, which then
+reports the same error it always would.
 
 The gate proves that DAWGS can **translate** a query, and tells which `allShortestPaths` answer
 PostgreSQL would give. It does not prove that PostgreSQL would run the SQL without an error: some
@@ -2829,7 +2833,8 @@ budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
 `mapCypherJSONObjectValue`. [`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`,
 `decodeJSONV1`, `materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
 [`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`.
-[`gate.go`](internal/engine/gate.go): `translateGate`, `harnessSemantics`, `snapshotKindMapper`.
+[`gate.go`](internal/engine/gate.go): `translateGate`, `textTranslationOptions`, `harnessSemantics`,
+`snapshotKindMapper`.
 
 ---
 

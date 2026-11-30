@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/cypher/models/pgsql"
+	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
+	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
@@ -115,7 +118,7 @@ func TestTranslateGateOK(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseCypher(%q): %v", tc.text, err)
 			}
-			if got := translateGateOK(context.Background(), rq, snapshot.NewView(snap)); got != tc.want {
+			if got := translateGateOK(context.Background(), rq, snapshot.NewView(snap), graphtest.TestDialect()); got != tc.want {
 				t.Fatalf("translateGateOK(%q) = %v, want %v", tc.text, got, tc.want)
 			}
 		})
@@ -274,7 +277,7 @@ func TestTranslateGateAllShortestSemantics(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseCypher(%q): %v", tc.text, err)
 			}
-			translation, ok := translateGate(context.Background(), rq, snapshot.NewView(snap))
+			translation, ok := translateGate(context.Background(), rq, snapshot.NewView(snap), tc.dialect)
 			if !ok {
 				t.Fatalf("translateGate(%q) did not translate", tc.text)
 			}
@@ -371,6 +374,83 @@ func TestHarnessSemanticsRules(t *testing.T) {
 				t.Fatalf("harnessSemantics(unknown) = %d, want %d", got, allShortestUnknown)
 			}
 		})
+	}
+}
+
+// disableOptimizedTranslation turns the pg driver's optimizer setting off
+// for one test and restores it afterwards; the setting is process-global.
+func disableOptimizedTranslation(t *testing.T) {
+	t.Helper()
+	previous := pg.SetOptimizedTranslation(false)
+	t.Cleanup(func() { pg.SetOptimizedTranslation(previous) })
+}
+
+// TestTranslateAsPGFollowsTextTranslation pins the options the gate
+// translates Cypher text with. With the pg driver's optimizer setting off,
+// dawgs v1.0's transaction.Query optimizes anyway, so under dialect.V1 the
+// gate must read the optimized translation, while dawgs v0.x's compiles as
+// the setting says, so under dialect.Legacy it reads the unoptimized one.
+// The translation is the linked dawgs's, but the choice is checked under
+// both dialects on every build, on a query whose optimized and unoptimized
+// translations differ in every vetted dawgs (the count-store fast path).
+func TestTranslateAsPGFollowsTextTranslation(t *testing.T) {
+	const text = `MATCH (n:User) RETURN count(n)`
+	view := snapshot.NewView(gateTestSnapshot(t))
+	mapper := snapshotKindMapper{kinds: view.Kinds()}
+	graphID := int32(view.Base().GraphID)
+	parse := func(t *testing.T) *cypher.RegularQuery {
+		t.Helper()
+		rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", text, err)
+		}
+		return rq
+	}
+	// sql prints a translation: its SQL text under dawgs v0.x, and its
+	// statement with the literal parameters under v1.0, whose Translated
+	// returns a struct.
+	sql := func(t *testing.T, translation translate.Result) string {
+		t.Helper()
+		formatted, err := translate.Translated(translation)
+		if err != nil {
+			t.Fatalf("Translated: %v", err)
+		}
+		return fmt.Sprint(formatted)
+	}
+	direct := func(t *testing.T, mode translate.OptimizerMode) string {
+		t.Helper()
+		translation, err := translate.TranslateWithOptions(context.Background(), parse(t), mapper, nil, graphID, translate.Options{OptimizerMode: mode})
+		if err != nil {
+			t.Fatalf("TranslateWithOptions(%s): %v", mode, err)
+		}
+		return sql(t, translation)
+	}
+	gate := func(t *testing.T, d dialect.Dialect) string {
+		t.Helper()
+		translation, err := translateAsPG(context.Background(), parse(t), mapper, graphID, d)
+		if err != nil {
+			t.Fatalf("translateAsPG(%s): %v", d, err)
+		}
+		return sql(t, translation)
+	}
+
+	disableOptimizedTranslation(t)
+	optimized, unoptimized := direct(t, translate.OptimizerEnabled), direct(t, translate.OptimizerDisabled)
+	if optimized == unoptimized {
+		t.Fatalf("%q translates the same with the optimizer on and off, so this test cannot tell them apart:\n%s", text, optimized)
+	}
+	if got := gate(t, dialect.V1); got != optimized {
+		t.Errorf("translateAsPG(v1), setting off:\n%s\nwant the optimized translation:\n%s", got, optimized)
+	}
+	if got := gate(t, dialect.Legacy); got != unoptimized {
+		t.Errorf("translateAsPG(legacy), setting off:\n%s\nwant the unoptimized translation:\n%s", got, unoptimized)
+	}
+
+	pg.SetOptimizedTranslation(true)
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		if got := gate(t, d); got != optimized {
+			t.Errorf("translateAsPG(%s), setting on:\n%s\nwant the optimized translation:\n%s", d, got, optimized)
+		}
 	}
 }
 
@@ -492,7 +572,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 
 	// Exactly TryCypher's own step 7: a copy goes to the gate, never rq
 	// itself.
-	if !translateGateOK(context.Background(), cypher.Copy[*cypher.RegularQuery](rq), view) {
+	if !translateGateOK(context.Background(), cypher.Copy[*cypher.RegularQuery](rq), view, graphtest.TestDialect()) {
 		t.Fatalf("translateGateOK(%q) = false, want true", text)
 	}
 

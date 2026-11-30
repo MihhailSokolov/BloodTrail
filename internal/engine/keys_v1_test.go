@@ -117,3 +117,30 @@ func TestTryCypherColumnNamesV1(t *testing.T) {
 		})
 	}
 }
+
+// TestTryCypherColumnNamesV1IgnoreOptimizerSetting serves the count-store
+// fast path with the pg driver's optimizer setting off. dawgs v1.0's
+// transaction.Query translates Cypher text with the optimizer on whatever
+// that setting says (pg.SetOptimizedTranslation reaches only its builder
+// queries), so PostgreSQL still names the column `count`; a gate that
+// followed the setting would read the unoptimized `count(n)` instead.
+func TestTryCypherColumnNamesV1IgnoreOptimizerSetting(t *testing.T) {
+	if graphtest.TestDialect() != dialect.V1 {
+		t.Skip("the names come from a dawgs v1.0 translation")
+	}
+	disableOptimizedTranslation(t)
+	view := snapshot.NewView(v1ValuesBase(t, `{"name":"a"}`, `{"name":"b"}`))
+	e, logs := v1ValuesEngine(t, view, dialect.V1)
+
+	result, ok := e.TryCypher(context.Background(), nil, `MATCH (n:V) RETURN count(n)`, nil)
+	if !ok {
+		t.Fatalf("TryCypher declined, want served\nlog:\n%s", logs.String())
+	}
+	defer result.Close()
+	if !result.Next() {
+		t.Fatal("no row")
+	}
+	if got, want := result.Keys(), []string{"count"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Keys() = %q, want %q", got, want)
+	}
+}

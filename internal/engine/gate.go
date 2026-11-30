@@ -111,17 +111,19 @@ func (m snapshotKindMapper) AssertKinds(context.Context, graph.Kinds) ([]int16, 
 // input tree, and a panic during a gate check must never propagate out and
 // take down the query-serving path the same way an ordinary translation
 // error would not.
-func translateGateOK(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View) bool {
-	_, ok := translateGate(ctx, q, snap)
+func translateGateOK(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) bool {
+	_, ok := translateGate(ctx, q, snap, d)
 	return ok
 }
 
 // translateGate is translateGateOK that also hands back the translation, for
 // a caller that needs to know what PostgreSQL will do with it (see
-// harnessSemantics). It translates with the optimizer setting the pg driver
-// itself compiles with (pg.OptimizedTranslationEnabled, drivers/pg/
-// compiler.go), since the optimizer is what picks a shortest-path harness.
-func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View) (result translate.Result, ok bool) {
+// harnessSemantics). q is Cypher text and d the dialect the engine serves:
+// it translates with the options the pg driver of d translates Cypher text
+// with (textTranslationOptions), since the optimizer is what picks a
+// shortest-path harness and, under dialect.V1, can name a column
+// (translatedColumnNames).
+func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (result translate.Result, ok bool) {
 	// translateAsPG recovers a panic in the translator; this covers reading
 	// snap.
 	defer func() {
@@ -130,26 +132,54 @@ func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.V
 		}
 	}()
 
-	result, err := translateAsPG(ctx, q, snapshotKindMapper{kinds: snap.Kinds()}, int32(snap.Base().GraphID))
+	result, err := translateAsPG(ctx, q, snapshotKindMapper{kinds: snap.Kinds()}, int32(snap.Base().GraphID), d)
 	return result, err == nil
 }
 
-// translateAsPG translates q through dawgs' own translator with the
-// optimizer setting the pg driver compiles with, never binding parameters.
-// A panic inside the translator comes back as an error.
-func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32) (result translate.Result, err error) {
+// translateAsPG translates q, Cypher text, through dawgs' own translator with
+// the options the pg driver of d translates Cypher text with
+// (textTranslationOptions), never binding parameters. A panic inside the
+// translator comes back as an error.
+func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32, d dialect.Dialect) (result translate.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = translate.Result{}, fmt.Errorf("bloodtrail: translator panic: %v", r)
 		}
 	}()
 
+	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, textTranslationOptions(d))
+}
+
+// textTranslationOptions is what the pg driver of dialect d translates
+// Cypher text (transaction.Query) with. Every caller of translateAsPG
+// translates Cypher text: TryCypher the text handed to
+// wrappedTransaction.Query, which is what reaches the pg driver's Query on
+// a decline, and the startup self-check its constant probe texts. No builder
+// query is translated here: the builder serving paths (serve_builder.go,
+// TryAllShortestPaths) translate nothing.
+//
+//   - dialect.V1 (dawgs v1.0.0, v1.0.2): transaction.Query translates with
+//     the optimizer on, whatever pg.SetOptimizedTranslation says. v1.0.0
+//     calls translate.Translate, which uses translate.DefaultOptions; v1.0.2
+//     calls TranslateWithOptions on DefaultOptions, varying only
+//     DisableBudgetedAllShortestPaths (set in an explicit transaction below
+//     REPEATABLE READ, where TryCypher declines every shortest path,
+//     shortestPathTxStable). A traversal policy's
+//     TranslateWithProductionOptions optimizes too. The setting reaches only
+//     builder queries (drivers/pg/compiler.go).
+//   - dialect.Legacy (dawgs v0.8.0 to v0.9.3): transaction.Query compiles
+//     through SchemaManager.compileText, which follows
+//     pg.OptimizedTranslationEnabled, so this does too.
+//   - Unknown has no rules and serves nothing; it gets Legacy's choice.
+func textTranslationOptions(d dialect.Dialect) translate.Options {
+	if d == dialect.V1 {
+		return translate.DefaultOptions()
+	}
 	options := translate.Options{OptimizerMode: translate.OptimizerDisabled}
 	if pg.OptimizedTranslationEnabled() {
 		options.OptimizerMode = translate.OptimizerEnabled
 	}
-
-	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, options)
+	return options
 }
 
 // allShortestSemantics is how PostgreSQL resolves a query's allShortestPaths()

@@ -47,7 +47,7 @@ func TestCheckDialectConfirmsLinked(t *testing.T) {
 	linked := graphtest.TestDialect()
 	otherDialect(t, linked)
 	version, _ := dialect.LinkedDawgsVersion()
-	for _, o := range observeDialect(ctx, pgDriver) {
+	for _, o := range observeDialect(ctx, pgDriver, linked) {
 		t.Logf("dawgs %s: %s: observed %s -> %s", version, o.probe, o.observed, o.verdict)
 	}
 
