@@ -46,7 +46,9 @@ type pgRead struct {
 	log         *slog.Logger
 
 	// mu guards open against a concurrent open, and against finish and
-	// abandon (seal), which wait for an open in progress to complete.
+	// abandon (seal), which wait for an open in progress to complete. It
+	// also guards the transaction each wrappedTransaction of the call binds
+	// (wrappedTransaction.pgTx and bound).
 	mu sync.Mutex
 
 	// tx is the backend's transaction once open received it; err is why open
@@ -116,7 +118,12 @@ var (
 func (p *pgRead) open() (graph.Transaction, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.openLocked()
+}
 
+// openLocked is open for a caller that holds mu (wrappedTransaction.pgTx,
+// which binds the result under the same lock).
+func (p *pgRead) openLocked() (graph.Transaction, error) {
 	if p.tx != nil || p.err != nil {
 		return p.tx, p.err
 	}

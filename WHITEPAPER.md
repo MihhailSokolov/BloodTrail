@@ -894,6 +894,15 @@ transaction (no connection, or options it cannot use, say), every call that need
 its error, and so does `ReadTransaction`, just as when DAWGS opened first; so does a context already
 done when a call first needs PostgreSQL.
 
+Until it is open, the transaction each wrapper embeds is nil, so the wrapper and the recording
+builders declare every method of DAWGS's transaction and builder interfaces themselves, and none is
+promoted from the embedded interface; a test reads the method sets
+(`TestWrappersOverrideEveryMethod`), so a DAWGS release that adds a method fails it when it is
+vetted. Like DAWGS's own transactions, a wrapper is meant for one goroutine at a time. Reads served
+from memory never wrote it, though, so the transaction a decline opens is bound to the wrapper, and
+read back, only under the call's lock (`pgTx`, `bound`): goroutines that share a wrapper for reads
+race on nothing, as before the transaction was opened lazily.
+
 **Context.** Engine-served reads run under the context BloodHound passed to `ReadTransaction`. In
 production that context comes from BloodHound's `DatabaseSwitch` and is cancelled with the request,
 so a cancelled request also cancels the engine's own PostgreSQL round trips (such as fetching edge
@@ -1058,7 +1067,8 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
 `WipeGraph`, `settleOverrideWrite`, `settleOverridePanic`, `SetDefaultGraph`,
 `DeleteNodesByKinds`, `DeleteRelationshipsByKinds`, `settleDeleteFailure`, `Close`.
 [`transaction.go`](transaction.go):
-`wrappedTransaction`, `readWrites`, `readQueryMutates`. [`pg_read.go`](pg_read.go): `pgRead`.
+`wrappedTransaction`, `pgTx`, `bound`, `readWrites`, `readQueryMutates`.
+[`pg_read.go`](pg_read.go): `pgRead`.
 [`node_query.go`](node_query.go),
 [`relationship_query.go`](relationship_query.go): the recording builders.
 [`write_observer.go`](write_observer.go): `observingTransaction`, `observingBatch`,

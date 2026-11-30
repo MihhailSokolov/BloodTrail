@@ -44,7 +44,17 @@ var _ servingEngine = (*engine.Engine)(nil)
 // here. So every graph.Transaction method is overridden, none promoted: the
 // four write methods and Raw note the write (readWrites' doc) and delegate,
 // Commit and WithGraph delegate, and GraphQueryMemoryLimit answers without
-// opening anything.
+// opening anything. TestWrappersOverrideEveryMethod pins that, so a dawgs
+// that adds a method fails the test instead of a promoted call panicking on
+// the nil interface.
+//
+// Like dawgs' own transactions, a wrapper is meant for one goroutine at a
+// time. Reads served from memory never wrote it, though, so callers that
+// shared one across goroutines for reads raced on nothing; binding the
+// PostgreSQL transaction on a decline must keep that so. The binding is
+// therefore read and written only under pg.mu (pgTx, bound), never through
+// the field directly. The rest of the wrapper's state (declined, writes)
+// changes only on WithGraph or a write, which were never safe to share.
 //
 // The zero value is not useful; a wrappedTransaction is only ever
 // constructed by Driver.ReadTransaction (driver.go), once per delegate
@@ -52,8 +62,9 @@ var _ servingEngine = (*engine.Engine)(nil)
 // same TransactionDelegate, and by WithGraph.
 type wrappedTransaction struct {
 	// Transaction is the PostgreSQL transaction this wrapper is bound to:
-	// nil until pgTx opens it through pg. A wrapper a unit test builds
-	// directly is bound from the start and has no pg.
+	// nil until pgTx opens it through pg. Read it through bound or pgTx,
+	// which hold pg.mu (the wrapper's doc). A wrapper a unit test builds
+	// directly is bound from the start, has no pg, and is never rebound.
 	graph.Transaction
 
 	// pg is the PostgreSQL side of the Driver.ReadTransaction call this
@@ -107,15 +118,37 @@ func (t *wrappedTransaction) StableOrAutocommit() bool { return t.stableOrAutoco
 // pgRead.open's: the caller's done context, or why the backend could not
 // open one. Every caller turns that error into its own return value without
 // running anything, and notes no write.
+//
+// The check, the open and the binding all run under pg.mu
+// (pgRead.openLocked), so a concurrent bound sees nil or the bound
+// transaction, never a torn write.
 func (t *wrappedTransaction) pgTx() (graph.Transaction, error) {
+	if t.pg == nil {
+		return t.Transaction, nil
+	}
+	t.pg.mu.Lock()
+	defer t.pg.mu.Unlock()
 	if t.Transaction == nil {
-		tx, err := t.pg.open()
+		tx, err := t.pg.openLocked()
 		if err != nil {
 			return nil, err
 		}
 		t.Transaction = tx
 	}
 	return t.Transaction, nil
+}
+
+// bound returns the PostgreSQL transaction this wrapper is bound to, or nil
+// when nothing has opened it yet, without opening it. It reads under pg.mu,
+// which pgTx binds under; a wrapper with no pg was bound when it was built
+// and is never rebound.
+func (t *wrappedTransaction) bound() graph.Transaction {
+	if t.pg == nil {
+		return t.Transaction
+	}
+	t.pg.mu.Lock()
+	defer t.pg.mu.Unlock()
+	return t.Transaction
 }
 
 // readWrites records the writes made through one Driver.ReadTransaction
@@ -292,8 +325,8 @@ func (t *wrappedTransaction) Commit() error {
 // for every query it serves (engine.servePathQuery), which must not open the
 // backend.
 func (t *wrappedTransaction) GraphQueryMemoryLimit() size.Size {
-	if t.Transaction != nil {
-		return t.Transaction.GraphQueryMemoryLimit()
+	if tx := t.bound(); tx != nil {
+		return tx.GraphQueryMemoryLimit()
 	}
 	return t.pg.memoryLimit
 }
@@ -305,8 +338,8 @@ func (t *wrappedTransaction) GraphQueryMemoryLimit() size.Size {
 // PostgreSQL (recordingRelationshipQuery.inner).
 func (t *wrappedTransaction) Relationships() graph.RelationshipQuery {
 	q := &recordingRelationshipQuery{tx: t}
-	if t.Transaction != nil {
-		q.RelationshipQuery = t.Transaction.Relationships()
+	if tx := t.bound(); tx != nil {
+		q.RelationshipQuery = tx.Relationships()
 	}
 	return q
 }
@@ -318,8 +351,8 @@ func (t *wrappedTransaction) Relationships() graph.RelationshipQuery {
 // query needs PostgreSQL (recordingNodeQuery.inner).
 func (t *wrappedTransaction) Nodes() graph.NodeQuery {
 	q := &recordingNodeQuery{tx: t}
-	if t.Transaction != nil {
-		q.NodeQuery = t.Transaction.Nodes()
+	if tx := t.bound(); tx != nil {
+		q.NodeQuery = tx.Nodes()
 	}
 	return q
 }
