@@ -4343,9 +4343,10 @@ is running (it prints the `psql` statement) or delete the snapshot file before s
 any way other than `bloodtrail install` (`lineageLeftToTheOperator`). It does not restore the
 database dump or delete the migrated PostgreSQL graph: a deployment that started on Neo4j returns to
 its untouched Neo4j graph, and anything imported while BloodTrail was active stays in PostgreSQL.
-That is why a second install from Neo4j refuses until `--replace-postgres-graph` is given; when
-BloodTrail's watermark table is in the database (`dbswitch.Store.HasWatermark`), the refusal says
-the graph is very likely the one BloodTrail kept and points to `rollback --keep-postgres` instead
+That is why a second install from Neo4j refuses until `--replace-postgres-graph` is given. When
+BloodTrail's watermark table is in the database (`dbswitch.Store.HasWatermark`) and no migration
+into it is recorded as unfinished (below), the refusal also points to `rollback --keep-postgres`,
+saying what that check cannot rule out; when the check cannot be made, it names both
 (`checkPostgresGraphEmpty`). `bloodtrail status` shows the configured and the running image, which
 differ while an install or rollback is half done.
 
@@ -4360,13 +4361,24 @@ records `pg` as the original driver, so its own rollback returns to PostgreSQL. 
 keeps only a graph BloodTrail kept (`checkKeepPostgres`), and refuses before changing anything
 otherwise: the install must have switched the deployment to BloodTrail (the row names it, or the
 manifest records the switch, `Switched`), by which time any migration had passed every check; or it
-must never have touched the PostgreSQL graph (`PostgresGraphChanged`, which an install saves as
-true before it clears the graph or starts the migration) while BloodTrail's watermark table shows a
-BloodTrail server ran against that graph and it holds one, which is the reinstall after a plain
-rollback that the refusal above points here. A manifest from before `PostgresGraphChanged` was
-recorded has only the row to go by. A `--keep-postgres` rollback records itself in the manifest
-(`KeepPostgres`) before it writes the row, so that a rerun after a failure is not refused over the
-`pg` row it wrote, which is also what BloodHound's migrator leaves.
+must never have touched the PostgreSQL graph (`PostgresGraphChanged`, which an install saves as true
+before it clears the graph or starts the migration), with no migration into that graph recorded as
+unfinished, BloodTrail's watermark table showing that a BloodTrail server ran against it, and a
+graph there, which is the reinstall after a plain rollback that the refusal above points here. The
+record of an unfinished migration is kept in PostgreSQL itself, since a rollback deletes the
+manifest: a row in the installer's own `bloodtrail_migration` table, written right after the
+manifest records the change and before the graph is cleared or the migration starts
+(`dbswitch.Store.MarkMigrationStarted`), and removed only in the statement that switches the row to
+BloodTrail once every check has passed (`SetEndingMigration`); a truncate and a rollback leave it.
+Without it, the sequence install, plain rollback, a reinstall with `--replace-postgres-graph` whose
+migration fails, plain rollback, would leave a half-filled graph that the watermark table alone
+cannot tell apart. The second way in remains the weaker: the watermark table only shows that a
+BloodTrail server ran there once, and the marker covers only migrations by installers that write it,
+so a graph a failed migration by an earlier release left, or one written since without BloodTrail,
+passes. A manifest from before `PostgresGraphChanged` was recorded has only the row to go by. A
+`--keep-postgres` rollback records itself in the manifest (`KeepPostgres`) before it writes the row,
+so that a rerun after a failure is not refused over the `pg` row it wrote, which is also what
+BloodHound's migrator leaves.
 
 The operator guidance (pausing ingest during a migration, the memory limit, the snapshot directory
 and ending the lineage after writing the graph without BloodTrail, Compose commands that name files
@@ -4630,7 +4642,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/recognize/`](internal/engine/recognize) | Query-builder shape recognizers |
 | [`internal/engine/interpret/`](internal/engine/interpret) | The Cypher planner (`plan.go`), executor (`exec.go`, `expand.go`, `pipeline.go`), evaluator (`eval.go`, `value.go`), the PostgreSQL types of numbers (`sqlnum.go`), DAWGS v1.0's column names and the aliases it cannot translate (`names_v1.go`), ordered comparisons (`cypher_compare.go`) and text, equality and `size()` semantics (`text_v1.go`), the variable-length shapes DAWGS translates wrongly or cannot run (`expansion_suffix.go`), regex support (`regexfast.go`) |
 | [`cmd/bloodtrail/`](cmd/bloodtrail), [`internal/installer/`](internal/installer) | The CLI and the install/rollback/status/verify logic |
-| `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch and ending the watermark lineage, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
+| `internal/compose/`, `internal/dockerx/`, `internal/dbswitch/`, `internal/backup/`, `internal/manifest/`, `internal/toolapi/`, `internal/verify/` | Installer helpers: Compose files, Compose's discovery lists and `.env` read with Compose's own rules, running Docker, BloodHound's driver switch, ending the watermark lineage and the installer's record of an unfinished migration, backups, the install manifest (including the `COMPOSE_FILE` entry an install wrote), the migration API, post-install checks |
 | [`integration/`](integration), `internal/graphtest/` | The integration and differential test suites and their fixtures, including the OpenGraph replay and a runner for the installer's `psql` statements |
 | [`bench/`](bench) | Benchmarks (`csrbench`, `pathbench`, `builderbench`, `cypherbench`, `applybench`) and graph generators (`adgen`, `shgen`, and `oggen`, an OpenGraph organization generator with its own benchmark script) |
 | [`build/`](build) | Image build, end-to-end test and its OpenGraph phase (`e2e-opengraph.sh`), the script that derives the supported-version list |

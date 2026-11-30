@@ -192,3 +192,52 @@ func TestHasWatermarkAgainstPostgreSQL(t *testing.T) {
 		t.Fatalf("HasWatermark with the table = %v, %v; want true", has, err)
 	}
 }
+
+// TestMigrationMarkerAgainstPostgreSQL pins the marker install leaves while a
+// migration into the PostgreSQL graph is unfinished: absent before any, there
+// once marked (and marking twice is fine), and gone together with the driver
+// row's switch, which a truncate of the graph does not do.
+func TestMigrationMarkerAgainstPostgreSQL(t *testing.T) {
+	ctx := context.Background()
+	store, pool := pgStore(t)
+	if _, err := pool.Exec(ctx, "drop table if exists bloodtrail_migration"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "drop table if exists bloodtrail_migration")
+		_, _ = pool.Exec(context.Background(), "drop table if exists database_switch")
+	})
+
+	if pending, err := store.MigrationPending(ctx); err != nil || pending {
+		t.Fatalf("MigrationPending with no table = %v, %v; want false", pending, err)
+	}
+	for range 2 {
+		if err := store.MarkMigrationStarted(ctx); err != nil {
+			t.Fatalf("MarkMigrationStarted: %v", err)
+		}
+	}
+	if pending, err := store.MigrationPending(ctx); err != nil || !pending {
+		t.Fatalf("MigrationPending once marked = %v, %v; want true", pending, err)
+	}
+	if err := store.ClearGraph(ctx); err != nil {
+		t.Fatalf("ClearGraph: %v", err)
+	}
+	if pending, err := store.MigrationPending(ctx); err != nil || !pending {
+		t.Fatalf("a truncate of the graph cleared the marker: %v, %v", pending, err)
+	}
+	if err := store.Delete(ctx); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if pending, err := store.MigrationPending(ctx); err != nil || !pending {
+		t.Fatalf("deleting the driver row (a plain rollback) cleared the marker: %v, %v", pending, err)
+	}
+	if err := store.SetEndingMigration(ctx, "bloodtrail"); err != nil {
+		t.Fatalf("SetEndingMigration: %v", err)
+	}
+	if pending, err := store.MigrationPending(ctx); err != nil || pending {
+		t.Fatalf("MigrationPending after the switch = %v, %v; want false", pending, err)
+	}
+	if driver, present, err := store.Read(ctx); err != nil || !present || driver != "bloodtrail" {
+		t.Fatalf("driver row after the switch = %q, %v, %v", driver, present, err)
+	}
+}

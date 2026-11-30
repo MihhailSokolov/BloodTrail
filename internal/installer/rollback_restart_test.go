@@ -369,3 +369,23 @@ func TestRollbackSaysWhatIsRestoredWhenTheRestartOfTheServiceFails(t *testing.T)
 		t.Fatalf("the lineage was not ended after the failed restart:\n%s", strings.Join(fake.Calls, "\n"))
 	}
 }
+
+// TestRollbackDoesNotRestartAServiceUpStarted covers a bloodhound service
+// with no running container when rollback reaches `up -d` (stopped, or never
+// started): `up -d` starts it, and a container that starts now reads the
+// restored driver setting at its boot, so there is nothing to restart.
+func TestRollbackDoesNotRestartAServiceUpStarted(t *testing.T) {
+	dir, composeFile, fake, api := rollbackFixture(t)
+	base := "docker compose --project-directory " + dir + " -f " + composeFile + " "
+	fake.Sequences[base+"ps --format json bloodhound"] = [][]byte{[]byte("[]\n")}
+	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
+		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.Called(base + "restart") {
+		t.Fatalf("rollback restarted a container `up -d` had just started:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+	if callIndex(fake, base+"up -d") == -1 || manifest.Exists(dir) {
+		t.Fatalf("the rollback did not finish:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+}

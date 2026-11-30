@@ -113,6 +113,15 @@ const endLineageSQL = "do $$ begin " +
 	"update bloodtrail_watermark set lineage = gen_random_uuid() where id = 1; " +
 	"end if; end $$"
 
+// markMigrationSQL is the exact statement dbswitch.Store.MarkMigrationStarted
+// sends before a migration, and setRowEndingMigrationSQL the one
+// dbswitch.Store.SetEndingMigration switches the row with after it.
+const (
+	migrationTableDDL        = "create table if not exists bloodtrail_migration (id smallint primary key default 1 check (id = 1), started_at timestamptz not null default now())"
+	markMigrationSQL         = migrationTableDDL + "; insert into bloodtrail_migration (id) values (1) on conflict (id) do update set started_at = now()"
+	setRowEndingMigrationSQL = setRowSQL + "; " + migrationTableDDL + "; delete from bloodtrail_migration"
+)
+
 // clearGraphSQL is the exact statement dbswitch.Store.ClearGraph sends.
 const clearGraphSQL = "truncate table edge, node; " + endLineageSQL
 
@@ -153,7 +162,8 @@ func TestInstallOnNeo4jDeployment(t *testing.T) {
 			// Read once for migrator failures, before the override exists.
 			base + "logs --no-color bloodhound":    []byte("boot\n"),
 			"docker image inspect " + image:        []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:        []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                []byte("INSERT 0 1\n"),
 			base + "-f " + overridePath + " up -d": nil,
 			base + neo4jNodeCount:                  []byte("count\n10\n"),
 			base + neo4jEdgeCount:                  []byte("count\n20\n"),
@@ -289,6 +299,8 @@ func migrationFake(dir, composeFile, image, neo4jNodes, neo4jEdges, pg, preLogs,
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 			base + neo4jNodeCount:                                           []byte("count\n" + neo4jNodes + "\n"),
 			base + neo4jEdgeCount:                                           []byte("count\n" + neo4jEdges + "\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
 		},
 		Sequences: map[string][][]byte{
 			psql + "select (select count(*) from node)": {[]byte("0|0\n")},
@@ -475,8 +487,9 @@ func TestInstallSucceedsWhenPostgresMatchesFreshNeo4jCountsButNotStaleInventory(
 			base + "logs --no-color bloodhound":                             []byte(""),
 			"docker image inspect " + image:                                 []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
-			base + "-f " + overridePath + " up -d": nil,
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			base + "-f " + overridePath + " up -d":                          nil,
 		},
 		Sequences: map[string][][]byte{
 			psql + "select (select count(*) from node)": {[]byte("0|0\n")},
@@ -593,10 +606,11 @@ func TestInstallIgnoresAPreExistingMigratorFailureLog(t *testing.T) {
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
-			base + "-f " + overridePath + " up -d": nil,
-			base + neo4jNodeCount:                  []byte("count\n10\n"),
-			base + neo4jEdgeCount:                  []byte("count\n20\n"),
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			base + "-f " + overridePath + " up -d":                          nil,
+			base + neo4jNodeCount:                                           []byte("count\n10\n"),
+			base + neo4jEdgeCount:                                           []byte("count\n20\n"),
 		},
 		Sequences: map[string][][]byte{
 			// PostgreSQL holds no graph before the migration (so the
@@ -707,7 +721,8 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 			psql + clearGraphSQL:                        []byte("TRUNCATE TABLE\nDO\n"),
 			"docker image inspect " + image:             []byte(""),
 			"docker image inspect " + toolapi.CurlImage: []byte(""),
-			psql + setRowSQL:                            []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:             []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                     []byte("INSERT 0 1\n"),
 			base + "-f " + overridePath + " up -d":      nil,
 			base + neo4jNodeCount:                       []byte("count\n10\n"),
 			base + neo4jEdgeCount:                       []byte("count\n20\n"),
@@ -753,6 +768,11 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 	}
 	if !clearedBeforeMigration {
 		t.Fatalf("the stale graph must be cleared before the migration starts:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+	// Clearing the graph changes it as much as a migration does: PostgreSQL
+	// records the unfinished migration first.
+	if mark, clear := callIndex(fake, psql+markMigrationSQL), callIndex(fake, psql+clearGraphSQL); mark == -1 || mark > clear {
+		t.Fatalf("the graph was cleared before PostgreSQL recorded the migration:\n%s", strings.Join(fake.Calls, "\n"))
 	}
 	// The truncate ends the lineage as it commits, and the migration that
 	// refills the graph writes without the counter too, so the lineage has to

@@ -187,6 +187,60 @@ func (s Store) HasWatermark(ctx context.Context) (bool, error) {
 	return false, fmt.Errorf("unexpected answer %q to whether bloodtrail_watermark exists", out)
 }
 
+// migrationTableDDL creates the table the installer keeps its migration
+// marker in: one row while a migration into the PostgreSQL graph has started
+// and not completed. It is the installer's own; neither BloodHound nor the
+// engine reads it.
+const migrationTableDDL = "create table if not exists bloodtrail_migration (id smallint primary key default 1 check (id = 1), started_at timestamptz not null default now())"
+
+const (
+	markMigrationSQL    = migrationTableDDL + "; insert into bloodtrail_migration (id) values (1) on conflict (id) do update set started_at = now()"
+	migrationPendingSQL = "select count(*) from bloodtrail_migration"
+	endMigrationSQL     = migrationTableDDL + "; delete from bloodtrail_migration"
+)
+
+// MarkMigrationStarted records, in PostgreSQL itself, that a migration into
+// its graph has started: the install marks it before it clears the graph or
+// starts BloodHound's migrator, and only SetEndingMigration, once every check
+// of the migrated graph has passed, takes it away. A truncate of the graph
+// (ClearGraph) leaves it, and so does rollback, so it outlives the manifest
+// of the install that failed: a later `rollback --keep-postgres` must not
+// keep a graph that a migration left half filled.
+func (s Store) MarkMigrationStarted(ctx context.Context) error {
+	_, err := s.psql(ctx, markMigrationSQL)
+	return err
+}
+
+// MigrationPending reports whether MarkMigrationStarted's marker is there: a
+// migration into the PostgreSQL graph started and never completed. No table
+// means no installer that keeps the marker has migrated into this database.
+func (s Store) MigrationPending(ctx context.Context) (bool, error) {
+	out, err := s.psql(ctx, migrationPendingSQL)
+	if err != nil {
+		if isMissingRelation(err, "bloodtrail_migration") {
+			return false, nil
+		}
+		return false, err
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("unexpected count of migration markers %q", out)
+	}
+	return n > 0, nil
+}
+
+// SetEndingMigration is Set for the install that migrated: it replaces the
+// driver row and removes the migration marker in one psql -c string, which
+// PostgreSQL runs as one transaction, so the row never names the BloodTrail
+// driver while the marker still says the migration is unfinished.
+func (s Store) SetEndingMigration(ctx context.Context, driver string) error {
+	if !driverNamePattern.MatchString(driver) {
+		return fmt.Errorf("refusing to write driver name %q", driver)
+	}
+	_, err := s.psql(ctx, setSQL(driver)+"; "+endMigrationSQL)
+	return err
+}
+
 // EndWatermarkLineage ends BloodTrail's watermark lineage (endLineageSQL), so
 // that no snapshot file saved so far can be adopted by a later BloodTrail
 // boot. The installer calls it wherever the graph changes hands with a

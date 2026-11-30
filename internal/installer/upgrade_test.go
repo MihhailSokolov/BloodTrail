@@ -25,8 +25,9 @@ const keepPostgresRowSQL = "create table if not exists database_switch (driver t
 
 // readRowSQL and watermarkSQL are the reads the --keep-postgres check runs.
 const (
-	readRowSQL   = "select driver from database_switch limit 1"
-	watermarkSQL = "select to_regclass('bloodtrail_watermark') is not null"
+	readRowSQL          = "select driver from database_switch limit 1"
+	watermarkSQL        = "select to_regclass('bloodtrail_watermark') is not null"
+	migrationPendingSQL = "select count(*) from bloodtrail_migration"
 )
 
 // installedProject saves the state a completed install from Neo4j leaves --
@@ -228,12 +229,13 @@ func TestRollbackKeepPostgresAcceptsAnInstallThatSwitched(t *testing.T) {
 func TestRollbackKeepPostgresKeepsTheGraphAPlainRollbackLeft(t *testing.T) {
 	psql := "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
 	for _, c := range []struct {
-		name, watermark, counts string
-		ok                      bool
+		name, watermark, counts, pending string
+		ok                               bool
 	}{
-		{"the graph BloodTrail kept", "t", "100|200", true},
-		{"a graph BloodTrail never ran against", "f", "100|200", false},
-		{"an empty graph", "t", "0|0", false},
+		{"the graph BloodTrail kept", "t", "100|200", "0", true},
+		{"a graph BloodTrail never ran against", "f", "100|200", "0", false},
+		{"an empty graph", "t", "0|0", "0", false},
+		{"a graph a migration left unfinished", "t", "100|200", "1", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir, composeFile := setupProject(t)
@@ -251,6 +253,7 @@ func TestRollbackKeepPostgresKeepsTheGraphAPlainRollbackLeft(t *testing.T) {
 			base := "docker compose --project-directory " + dir + " -f " + composeFile + " "
 			fake := keepPostgresFake(base, base, "")
 			fake.Outputs[base+psql+watermarkSQL] = []byte(c.watermark + "\n")
+			fake.Outputs[base+psql+migrationPendingSQL] = []byte(c.pending + "\n")
 			fake.Prefixes = map[string][]byte{base + psql + "select (select count(*) from node)": []byte(c.counts + "\n")}
 			// The stock image runs on Neo4j, and the restored configuration
 			// is the one it runs: `up -d` leaves it, and only the restart
@@ -308,33 +311,51 @@ func TestRollbackKeepPostgresFinishesOnARerun(t *testing.T) {
 }
 
 // TestInstallPointsToKeepPostgresWhenBloodTrailKeptTheGraph pins the refusal
-// a reinstall after a plain rollback meets: when BloodTrail's watermark table
-// says BloodTrail ran against the PostgreSQL graph, the refusal says that the
-// graph very likely holds everything ingested under BloodTrail, that
-// --replace-postgres-graph would discard it, and how to keep it. A graph
-// BloodTrail never ran against gets the refusal as before.
+// a reinstall after a plain rollback meets. When BloodTrail's watermark table
+// says BloodTrail ran against the PostgreSQL graph and no migration into it
+// is recorded as unfinished, the refusal points to --keep-postgres as well as
+// to --replace-postgres-graph, which would discard the graph, and says what
+// that check cannot rule out. A recorded unfinished migration gets only the
+// replacement; a check that could not be made says so and names both; a
+// graph BloodTrail never ran against gets the refusal as before.
 func TestInstallPointsToKeepPostgresWhenBloodTrailKeptTheGraph(t *testing.T) {
 	for _, c := range []struct {
-		watermark string
-		keep      bool
-	}{{"t", true}, {"f", false}} {
-		t.Run("watermark "+c.watermark, func(t *testing.T) {
+		name, watermark, pending string
+		keep                     bool
+		want                     string
+	}{
+		{"the graph BloodTrail kept", "t", "0", true, "cannot tell"},
+		{"a graph a migration left unfinished", "t", "1", false, "did not complete"},
+		{"a graph BloodTrail never ran against", "f", "", false, "from an earlier migration or install"},
+		{"a check that fails", "error", "", true, "could not be checked"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			dir, composeFile := setupProject(t)
 			image := "ghcr.io/x/bt:v9.6.0-bt0.1.0"
 			base := "docker compose --project-directory " + dir + " -f " + composeFile + " "
 			psql := base + "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
 			fake := migrationFake(dir, composeFile, image, "10", "20", "100|200", "", "")
 			delete(fake.Sequences, psql+"select (select count(*) from node)")
-			fake.Outputs[psql+watermarkSQL] = []byte(c.watermark + "\n")
+			if c.watermark == "error" {
+				fake.Errors = map[string]error{psql + watermarkSQL: errors.New("psql: error: connection to server failed")}
+			} else {
+				fake.Outputs[psql+watermarkSQL] = []byte(c.watermark + "\n")
+			}
+			if c.pending != "" {
+				fake.Outputs[psql+migrationPendingSQL] = []byte(c.pending + "\n")
+			}
 			err := runMigrationInstall(t, dir, composeFile, image, fake)
-			if err == nil || !strings.Contains(err.Error(), "refusing") || !strings.Contains(err.Error(), "--replace-postgres-graph") {
-				t.Fatalf("expected the refusal, got %v", err)
+			if err == nil || !strings.Contains(err.Error(), "refusing") || !strings.Contains(err.Error(), "--replace-postgres-graph") || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("expected the refusal saying %q, got %v", c.want, err)
 			}
 			if got := strings.Contains(err.Error(), "rollback --keep-postgres"); got != c.keep {
 				t.Fatalf("the refusal names --keep-postgres: %v, want %v:\n%v", got, c.keep, err)
 			}
-			if fake.Called(psql + "truncate") {
-				t.Fatal("the refused install cleared the graph")
+			if strings.Contains(err.Error(), "very likely") {
+				t.Fatalf("the refusal claims more than the check proves:\n%v", err)
+			}
+			if fake.Called(psql+"truncate") || fake.Called(psql+markMigrationSQL) {
+				t.Fatal("the refused install touched the PostgreSQL graph")
 			}
 			// What the refused install recorded is what lets --keep-postgres
 			// keep the graph afterwards.
@@ -363,12 +384,14 @@ func TestInstallRecordsWhatItDidToThePostgresGraph(t *testing.T) {
 	scriptRunningBloodhound(fake, base+"-f "+overridePath+" ", "BloodTrail driver active version=test\n", "bloodtrail")
 
 	var changedAtMigration *bool
+	markedAtMigration := false
 	tool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "PUT /pg-migration/neo-to-pg":
 			if m, err := manifest.Load(dir); err == nil {
 				changedAtMigration = m.PostgresGraphChanged
 			}
+			markedAtMigration = fake.Called(psql + markMigrationSQL)
 		case "PUT /graph-db/switch/pg":
 		case "GET /pg-migration/status":
 			_, _ = w.Write([]byte(`{"state":"idle"}`))
@@ -389,5 +412,52 @@ func TestInstallRecordsWhatItDidToThePostgresGraph(t *testing.T) {
 	}
 	if m, err := manifest.Load(dir); err != nil || !m.Switched {
 		t.Fatalf("the manifest does not record the switch: %+v, %v", m, err)
+	}
+	// The marker in PostgreSQL, which outlives the manifest: written before
+	// the migration starts, and removed in the statement that switches the
+	// row, not before.
+	if !markedAtMigration {
+		t.Fatalf("the migration started before PostgreSQL recorded it:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+	if !fake.Called(psql + setRowEndingMigrationSQL) {
+		t.Fatalf("the switch did not end the migration marker in the same statement:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+}
+
+// TestRollbackKeepPostgresThatLeavesTheRestartSaysSo pins the closing line of
+// a --keep-postgres rollback that left the restart to the operator (the
+// restored project loads from another directory): the deployment is not yet
+// on the PostgreSQL graph, and saying it runs there would be false until the
+// operator has restarted it.
+func TestRollbackKeepPostgresThatLeavesTheRestartSaysSo(t *testing.T) {
+	root := t.TempDir()
+	composeFile := writeProjectFile(t, root, "docker/compose.yml")
+	override := filepath.Join(root, "docker-compose.bloodtrail.yml")
+	if err := os.WriteFile(override, []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("COMPOSE_FILE=docker/compose.yml:docker-compose.bloodtrail.yml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := (manifest.Manifest{ProjectDir: root, ComposeFile: composeFile, ProjectName: "bh", OriginalImage: upstreamImage,
+		OverrideFile: override, PGUser: "bloodhound", PGDatabase: "bloodhound", Switched: true}).Save(root); err != nil {
+		t.Fatal(err)
+	}
+	installed := "docker compose --project-directory " + root + " -f " + composeFile + " -f " + override + " "
+	restored := "docker compose --project-directory " + root + " -f " + composeFile + " "
+	fake := keepPostgresFake(installed, restored, "bloodtrail")
+	var out bytes.Buffer
+	if err := Rollback(context.Background(), Deps{Runner: fake, Out: &out},
+		Options{ComposeFile: composeFile, ProjectDir: root, Yes: true, VerifyTimeout: time.Second, KeepPostgres: true}); err != nil {
+		t.Fatalf("rollback --keep-postgres: %v\n%s", err, out.String())
+	}
+	if fake.Called(restored + "up -d") {
+		t.Fatalf("rollback restarted a project that loads from another directory:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+	if strings.Contains(out.String(), "    the original image runs on the PostgreSQL graph") {
+		t.Errorf("rollback says the original image runs on the PostgreSQL graph before anyone restarted it:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "once you have restarted it") {
+		t.Errorf("rollback does not say the PostgreSQL graph takes the operator's restart:\n%s", out.String())
 	}
 }

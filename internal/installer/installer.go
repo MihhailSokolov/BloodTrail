@@ -633,6 +633,14 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		if err := m.Save(opts.ProjectDir); err != nil {
 			return fmt.Errorf("saving manifest: %w; %s", err, rollbackHint)
 		}
+		// And in PostgreSQL itself, where it outlives this manifest: a
+		// rollback deletes the manifest, and a later `rollback
+		// --keep-postgres` must still find that a migration into this graph
+		// never completed (dbswitch.Store.MarkMigrationStarted). Cleared with
+		// the switch to BloodTrail below, once every check has passed.
+		if err := store.MarkMigrationStarted(ctx); err != nil {
+			return fmt.Errorf("recording the migration in PostgreSQL: %w; %s", err, rollbackHint)
+		}
 		if replace.nodes > 0 {
 			say("    clearing %d nodes and %d edges left in PostgreSQL by an earlier migration", replace.nodes, replace.edges)
 			if err := store.ClearGraph(ctx); err != nil {
@@ -718,7 +726,14 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 			return fmt.Errorf("writing .env: %w; %s", err, rollbackHint)
 		}
 	}
-	if err := store.Set(ctx, driverName); err != nil {
+	// An install that migrated ends the migration marker in the same
+	// transaction as it switches the row: every check of the migrated graph
+	// has passed by now.
+	setDriver := store.Set
+	if inv.ActiveDriver == "neo4j" {
+		setDriver = store.SetEndingMigration
+	}
+	if err := setDriver(ctx, driverName); err != nil {
 		return fmt.Errorf("setting database_switch: %w; %s", err, rollbackHint)
 	}
 	// For `rollback --keep-postgres`, which keeps the graph of an install
@@ -934,10 +949,12 @@ type graphCount struct{ nodes, edges int64 }
 // The usual way to get here is the operator who rolled back the plain way to
 // upgrade BloodTrail: the deployment went back to its Neo4j graph from before
 // that install, and PostgreSQL holds the graph BloodTrail kept, with
-// everything ingested while it ran. BloodTrail's watermark table tells that
-// graph apart from a migration's leftovers, and the refusal then says so and
-// points to `rollback --keep-postgres`, which keeps it, rather than to
-// --replace-postgres-graph alone, which discards it.
+// everything ingested while it ran. When BloodTrail's watermark table is
+// there and no migration into the graph is recorded as unfinished, the
+// refusal points to `rollback --keep-postgres`, which keeps it, as well as to
+// --replace-postgres-graph, which discards it -- saying what that check
+// cannot rule out. A recorded unfinished migration points only to the
+// replacement; a check that could not be made names both.
 func checkPostgresGraphEmpty(ctx context.Context, opts Options, store dbswitch.Store, backupDir, rollbackHint string) (graphCount, error) {
 	nodes, edges, err := store.CountGraph(ctx)
 	if err != nil {
@@ -949,11 +966,24 @@ func checkPostgresGraphEmpty(ctx context.Context, opts Options, store dbswitch.S
 	if opts.ReplacePostgresGraph {
 		return graphCount{nodes, edges}, nil
 	}
-	if kept, err := store.HasWatermark(ctx); err == nil && kept {
-		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges, and BloodTrail's watermark table: BloodTrail has run against this database, so this is very likely the graph an earlier BloodTrail install kept up to date, "+
-			"with everything ingested while it ran (a plain `bloodtrail rollback` returns a deployment to the Neo4j graph it had before the install and leaves this one in PostgreSQL); refusing to migrate on top of it. "+
-			"To keep it, run `bloodtrail rollback --keep-postgres`, which undoes this install (it has changed nothing yet but take the backup in %s) and brings BloodHound back on this PostgreSQL graph, then run `bloodtrail install` again (see \"Upgrading BloodTrail\" in the README). "+
-			"To replace it with the Neo4j graph instead, which discards what it holds, run `bloodtrail rollback`, then rerun with --replace-postgres-graph", nodes, edges, backupDir)
+	kept, err := store.HasWatermark(ctx)
+	pending := false
+	if err == nil && kept {
+		pending, err = store.MigrationPending(ctx)
+	}
+	replaceIt := fmt.Sprintf("to replace it with the Neo4j graph, which discards what it holds, run `bloodtrail rollback`, then rerun with --replace-postgres-graph (the backup in %s holds the current state)", backupDir)
+	switch {
+	case err != nil:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges; refusing to migrate on top of them. Whether BloodTrail kept that graph could not be checked (%v). "+
+			"If it is the graph an earlier BloodTrail install kept and you rolled back to upgrade, run `bloodtrail rollback --keep-postgres` to keep it, which checks again (see \"Upgrading BloodTrail\" in the README); %s", nodes, edges, err, replaceIt)
+	case kept && pending:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges, and a migration into it was started and did not complete (an install that stopped during or after its migration, then rolled back), so it may hold only part of a graph; "+
+			"refusing to migrate on top of it; %s", nodes, edges, replaceIt)
+	case kept:
+		return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges, and BloodTrail's watermark table: a BloodTrail server has run against this database, and no migration into it is recorded as unfinished. "+
+			"If you rolled back the plain way to upgrade BloodTrail, this is the graph that install kept, with everything ingested while it ran, and --replace-postgres-graph would discard it; refusing to migrate on top of it. "+
+			"The check cannot tell that graph from one changed since without BloodTrail, or from one a failed migration by a release before this one left. "+
+			"To keep it, run `bloodtrail rollback --keep-postgres`, which undoes this install (it has changed nothing yet but take the backup in %s) and brings BloodHound back on this PostgreSQL graph, then run `bloodtrail install` again (see \"Upgrading BloodTrail\" in the README); %s", nodes, edges, backupDir, replaceIt)
 	}
 	return graphCount{}, fmt.Errorf("PostgreSQL already holds %d nodes and %d edges from an earlier migration or install; "+
 		"refusing to migrate on top of them; run `bloodtrail rollback` first, then rerun with --replace-postgres-graph "+
@@ -1291,7 +1321,10 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	} else {
 		say("    rolled back; backups kept in %s", m.BackupDir)
 	}
-	if opts.KeepPostgres {
+	switch {
+	case opts.KeepPostgres && elsewhere:
+		say("    once you have restarted it as above, the original image runs on the PostgreSQL graph; upgrade BloodHound if that is the plan, then run `bloodtrail install`, which installs onto it with no migration")
+	case opts.KeepPostgres:
 		say("    the original image runs on the PostgreSQL graph; upgrade BloodHound if that is the plan, then run `bloodtrail install`, which installs onto it with no migration")
 	}
 	return nil
@@ -1307,11 +1340,18 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 //     migration it ran had passed every check by then, and BloodTrail has
 //     written the graph since; or
 //   - the install never touched the graph (manifest.PostgresGraphChanged
-//     false), BloodTrail's watermark table shows a BloodTrail server ran
-//     against it before, and it holds a graph: that is the operator who
-//     rolled back the plain way to upgrade, whose reinstall then refused
-//     the graph BloodTrail had kept (checkPostgresGraphEmpty).
+//     false), no migration into it is recorded as unfinished
+//     (dbswitch.Store.MigrationPending, a marker in PostgreSQL that outlives
+//     the manifest of the install that left it), BloodTrail's watermark
+//     table shows a BloodTrail server ran against it, and it holds a graph:
+//     that is the operator who rolled back the plain way to upgrade, whose
+//     reinstall then refused the graph BloodTrail had kept
+//     (checkPostgresGraphEmpty).
 //
+// The second is the weaker: the watermark table only proves a BloodTrail
+// server ran there once (a truncate keeps it), and the marker covers only
+// migrations by installers that write it, so a graph a failed migration by
+// an earlier release left, or one written since without BloodTrail, passes.
 // A manifest from before PostgresGraphChanged was recorded cannot say the
 // install did not migrate, so for it the row is the only record. store
 // addresses the project as installed; nothing is changed.
@@ -1334,6 +1374,13 @@ func checkKeepPostgres(ctx context.Context, store dbswitch.Store, m manifest.Man
 			why = "its manifest, from before installs recorded whether they changed the PostgreSQL graph, cannot say it did not migrate into it"
 		}
 		return fmt.Errorf("--keep-postgres keeps the PostgreSQL graph BloodTrail has been running on, but %s, not %q, so this install never switched the deployment to BloodTrail, and %s: PostgreSQL may hold only part of a migration; %s", setting, driverName, why, plain)
+	}
+	pending, err := store.MigrationPending(ctx)
+	if err != nil {
+		return fmt.Errorf("checking for an unfinished migration into the PostgreSQL graph: %w; nothing has been changed", err)
+	}
+	if pending {
+		return fmt.Errorf("--keep-postgres keeps the PostgreSQL graph BloodTrail has kept, but this install never switched the deployment to BloodTrail (%s), and a migration into the PostgreSQL graph was started and did not complete -- an earlier install that stopped during or after its migration and was rolled back -- so it may hold only part of a graph; %s", setting, plain)
 	}
 	kept, err := store.HasWatermark(ctx)
 	if err != nil {

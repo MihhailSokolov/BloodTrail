@@ -206,14 +206,22 @@ it ran:
 - **`--keep-postgres` refuses, before changing anything,** when the PostgreSQL graph
   may not be one BloodTrail kept: an install that never switched the deployment to
   BloodTrail (one that stopped during or after its migration) may have left part of a
-  migration there. Roll back without it then.
+  migration there. An install that migrates records in PostgreSQL that its migration
+  has started, and clears that record only together with its switch to BloodTrail, so
+  the record survives a rollback and keeps refusing. Roll back without
+  `--keep-postgres` then.
 - **If you already rolled back the plain way**, the deployment is back on its Neo4j
-  graph from before the install, and the reinstall refuses the PostgreSQL graph. It
-  recognises a graph BloodTrail kept by BloodTrail's watermark table and says so: run
-  `rollback --keep-postgres` then, which undoes the refused install (it has changed
-  nothing but take a backup) and brings BloodHound back on the PostgreSQL graph, and
-  install again. Anything ingested since the plain rollback went into Neo4j and stays
-  there. `--replace-postgres-graph` would discard the PostgreSQL graph instead.
+  graph from before the install, and the reinstall refuses the PostgreSQL graph. When
+  BloodTrail's watermark table is in the database and no migration into it is recorded
+  as unfinished, the refusal points to `rollback --keep-postgres`, which undoes the
+  refused install (it has changed nothing but take a backup) and brings BloodHound back
+  on the PostgreSQL graph; then install again. Anything ingested since the plain
+  rollback went into Neo4j and stays there. `--replace-postgres-graph` would discard the
+  PostgreSQL graph instead. That check proves less than it may seem: the watermark table
+  only shows that a BloodTrail server ran against the database at some point, and the
+  record of an unfinished migration is kept only by installers from this release on.
+  It cannot rule out a graph that a failed migration by an older release left, or one
+  changed since without BloodTrail; if you know of either, replace the graph instead.
 - A deployment that was on PostgreSQL before its first install comes back on it with a
   plain rollback too, so either kind of rollback works for it.
 
@@ -342,9 +350,9 @@ it ran:
   still in PostgreSQL, because BloodHound's migrator would layer the new graph on top of
   the old one instead of replacing it. `--replace-postgres-graph` clears it first; the
   backup taken at the start of that install holds the state it replaced. When
-  BloodTrail's watermark table shows that BloodTrail ran against that graph, the refusal
-  says it is very likely the graph BloodTrail kept and points to `--keep-postgres`
-  ([Upgrading BloodTrail](#upgrading-bloodtrail)).
+  BloodTrail's watermark table shows that BloodTrail ran against that graph and no
+  migration into it is recorded as unfinished, the refusal also points to
+  `--keep-postgres` ([Upgrading BloodTrail](#upgrading-bloodtrail)), which keeps it.
 - `status` prints both the image the compose files name and the image the container is
   actually running, which differ while an install or rollback is half done.
 - **Expect ingest to take longer.** Keeping the replica current adds roughly a quarter
