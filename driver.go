@@ -80,7 +80,12 @@ var Version = "dev"
 // explicit override here none of the five would ever reach engine.Apply().
 // OptimizeStorage and AssertSchema/kind assertion are deliberately left
 // promoted unmodified: neither one changes graph data the engine's replica
-// would have to reflect.
+// would have to reflect. AssertSchema does set the default graph, but only
+// the first time one is set: dawgs records a driver's default graph once
+// (SchemaManager.setDefaultGraph returns early once one is set, in every
+// supported version), and no replica is loaded before then, so it never
+// changes the graph a View mirrors
+// (TestAssertSchemaCannotRetargetTheDefaultGraph).
 type Driver struct {
 	*pg.Driver
 	settings Settings
@@ -948,17 +953,18 @@ func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.
 	eng.Apply(ctx, scope)
 }
 
-// SetDefaultGraph retargets the embedded PostgreSQL driver's default graph
-// and notifies the engine of the write once it completes successfully. See
-// Run's doc for why an override is needed at all: pg.Driver.SetDefaultGraph
-// resolves internally to the *pg.Driver's own ReadTransaction
-// (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a concrete,
-// same-package call that never reaches this package's own WriteTransaction
-// override, so without this override the engine would keep serving
-// snapshots -- and this driver's own mapKind/mapKindNames lookups
-// (internal/engine's KindMapper seam) would keep resolving kind names --
-// built against whichever graph was default *before* this call,
-// potentially indefinitely.
+// SetDefaultGraph asks the embedded PostgreSQL driver to retarget its
+// default graph and notifies the engine of the write once it completes
+// successfully. See Run's doc for why an override is needed at all:
+// pg.Driver.SetDefaultGraph resolves internally to the *pg.Driver's own
+// ReadTransaction (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a
+// concrete, same-package call that never reaches this package's own
+// WriteTransaction override. Every supported dawgs version records a
+// driver's default graph once and ignores a later one
+// (SchemaManager.setDefaultGraph), and the engine only ever serves from a
+// driver whose default graph is set, so today the call changes nothing the
+// replica mirrors; the fallback below is a precaution against a dawgs that
+// honoured it, at the cost of one rebuild.
 //
 // A ChangeSet fallback is recorded, exactly like Run/WipeGraph (so Apply
 // rebuilds rather than guesses): retargeting the default graph changes

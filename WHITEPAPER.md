@@ -826,6 +826,11 @@ rest pass straight through. BloodTrail overrides nine methods:
 | `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
 
+`SetDefaultGraph` is a precaution: every supported DAWGS version records a driver's default graph
+once and ignores a later one, so on a driver the engine serves from it changes nothing, and its
+override costs one rebuild. For the same reason `AssertSchema`, which also names a default graph,
+is left alone: it sets the default graph only the first time, before any replica is loaded.
+
 The last row needs one more word of explanation. Go embedding has no "virtual dispatch": when the
 embedded PostgreSQL driver's `Run` calls its own `WriteTransaction`, it calls the PostgreSQL
 version, not BloodTrail's. And BloodHound finds `WipeGraph` and the two delete-by-kind methods
