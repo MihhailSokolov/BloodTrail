@@ -734,8 +734,10 @@ func init() { dawgs.Register(DriverName, Open) }
 4. creates the engine (`engine.New`), handing it that driver (for kind-name lookups and loading) and
    the raw pool (for its own queries). The one pool the engine creates itself is a small one for
    the write path (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two
-   connections, made from BloodHound's pool configuration without DAWGS's connection hooks, opened
-   on the first write and closed at shutdown after the snapshot file is saved, so that a write's
+   connections, made from BloodHound's pool configuration without DAWGS's connection hooks and with
+   statements sent unnamed, so PostgreSQL never settles on a generic plan for them
+   ([§12.3](#123-reading-back)), opened on the first write and closed at shutdown after the
+   snapshot file is saved, so that a write's
    counter increment and its read-back never need a second connection from BloodHound's pool
    while the write holds one
    ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). A pool that cannot be created at all
@@ -2978,6 +2980,26 @@ SELECT id, start_id, end_id, kind_id, properties FROM edge WHERE graph_id = $1
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1
        AND end_id = ANY($2) AND kind_id = $3 LIMIT $4
 ```
+
+Every one of these statements, and the kind lookups below, is sent as PostgreSQL's unnamed
+statement, which PostgreSQL plans afresh for its parameters on every execution (`planSafeExecMode`
+in [`writepool.go`](internal/engine/writepool.go): pgx's `QueryExecModeCacheDescribe`, or
+`QueryExecModeDescribeExec` when the connection disables the description cache it needs; any mode
+the deployment configured in place of pgx's default is kept). pgx's default prepares each statement
+under a name, and once PostgreSQL has planned a named statement five times it also makes a generic
+plan, for no parameter values in particular, and keeps using it whenever it looks no dearer than
+the custom plans did. That plan is costed for the table as it was when it was made, and is not
+costed again as the table grows, only replaced when something invalidates it, such as an `ANALYZE`.
+On the write path's two long-lived connections it is made early in an ingest, while the edge table
+is small and a hash join that reads the whole partition is the cheapest plan; kept while the ingest
+grew the table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the
+index lookup a fresh plan makes takes about 1 ms, and made a whole ingest about five times as slow
+as stock BloodHound's. Parsing every execution costs about half a millisecond a batch. The
+write path's pool has that mode as its connections' default, and a statement that falls back to
+BloodHound's pool carries it itself, so BloodHound's own statements are unchanged
+(`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). A server-side `plan_cache_mode`
+would do the same, but as a connection parameter it fails every connection made through a pooler
+that refuses unknown startup parameters.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten

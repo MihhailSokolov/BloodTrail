@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -95,5 +96,61 @@ func TestWritePathPoolGetTolerance(t *testing.T) {
 	main := offlineMainPool(t)
 	if got := w.get(main, nil); got != main {
 		t.Fatalf("get with a nil logger = %v, want the main pool", got)
+	}
+}
+
+// TestPlanSafeExecMode pins the one replacement planSafeExecMode makes: pgx's
+// default, which names every statement and so lets PostgreSQL settle on a
+// generic plan, becomes a mode that sends the unnamed statement, and every
+// mode a deployment chose instead is kept.
+func TestPlanSafeExecMode(t *testing.T) {
+	cases := []struct {
+		mode         pgx.QueryExecMode
+		descriptions int
+		want         pgx.QueryExecMode
+	}{
+		{pgx.QueryExecModeCacheStatement, 512, pgx.QueryExecModeCacheDescribe},
+		{pgx.QueryExecModeCacheStatement, 0, pgx.QueryExecModeDescribeExec},
+		{pgx.QueryExecModeCacheDescribe, 512, pgx.QueryExecModeCacheDescribe},
+		{pgx.QueryExecModeDescribeExec, 512, pgx.QueryExecModeDescribeExec},
+		{pgx.QueryExecModeExec, 512, pgx.QueryExecModeExec},
+		{pgx.QueryExecModeSimpleProtocol, 0, pgx.QueryExecModeSimpleProtocol},
+	}
+	for _, tc := range cases {
+		cc := &pgx.ConnConfig{DefaultQueryExecMode: tc.mode, DescriptionCacheCapacity: tc.descriptions}
+		if got := planSafeExecMode(cc); got != tc.want {
+			t.Errorf("planSafeExecMode(%v, description cache %d) = %v, want %v", tc.mode, tc.descriptions, got, tc.want)
+		}
+	}
+}
+
+// TestWritePathPoolNeverNamesItsStatements pins that both pools a write-path
+// statement can run on send it in a plan-safe mode: the pool get creates,
+// through its connections' default, and the main pool it falls back to,
+// through the mode db hands every statement -- without the main pool's own
+// configuration changing.
+func TestWritePathPoolNeverNamesItsStatements(t *testing.T) {
+	main := offlineMainPool(t)
+	if mode := main.Config().ConnConfig.DefaultQueryExecMode; mode != pgx.QueryExecModeCacheStatement {
+		t.Fatalf("the main pool's default exec mode is %v, want pgx's default for this test to mean anything", mode)
+	}
+
+	var w writePathPool
+	t.Cleanup(w.close)
+	db := w.db(main, nil)
+	if db.pool == main {
+		t.Fatal("db fell back to the main pool")
+	}
+	if got := db.pool.Config().ConnConfig.DefaultQueryExecMode; got != pgx.QueryExecModeCacheDescribe || db.mode != got {
+		t.Fatalf("own pool: default mode %v, db mode %v, want both %v", got, db.mode, pgx.QueryExecModeCacheDescribe)
+	}
+
+	w.close()
+	db = w.db(main, nil)
+	if db.pool != main || db.mode != pgx.QueryExecModeCacheDescribe {
+		t.Fatalf("after close: pool is main = %v, mode %v; want main and %v", db.pool == main, db.mode, pgx.QueryExecModeCacheDescribe)
+	}
+	if mode := main.Config().ConnConfig.DefaultQueryExecMode; mode != pgx.QueryExecModeCacheStatement {
+		t.Fatalf("the main pool's own default exec mode changed to %v", mode)
 	}
 }
