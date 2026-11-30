@@ -50,11 +50,13 @@ var _ servingEngine = (*engine.Engine)(nil)
 //
 // Like dawgs' own transactions, a wrapper is meant for one goroutine at a
 // time. Reads served from memory never wrote it, though, so callers that
-// shared one across goroutines for reads raced on nothing; binding the
-// PostgreSQL transaction on a decline must keep that so. The binding is
-// therefore read and written only under pg.mu (pgTx, bound), never through
-// the field directly. The rest of the wrapper's state (declined, writes)
-// changes only on WithGraph or a write, which were never safe to share.
+// shared one across goroutines for reads met no race in the wrapper itself
+// (two declines then share the one PostgreSQL transaction, which is dawgs'
+// own concern); binding that transaction on a decline must keep it so. The
+// binding is therefore read and written only under pg.mu (pgTx, bound),
+// never through the field directly. The rest of the wrapper's state
+// (declined, writes) changes only on WithGraph or a write, which were never
+// safe to share.
 //
 // The zero value is not useful; a wrappedTransaction is only ever
 // constructed by Driver.ReadTransaction (driver.go), once per delegate
