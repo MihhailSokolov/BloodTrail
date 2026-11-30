@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ const (
 	DefaultImageRepo  = "ghcr.io/mihhailsokolov/bloodtrail"
 	DefaultAPIURL     = "http://127.0.0.1:8080"
 	DefaultAdminUser  = "admin"
-	toolAPIBaseURL    = "http://bloodhound:2112"
+	toolAPIPort       = "2112" // BloodHound's default metrics_port, where its tool API listens
 	driverName        = "bloodtrail"
 	pgDriverName      = "pg" // BloodHound's own PostgreSQL driver
 	migrationPoll     = 5 * time.Second
@@ -502,6 +503,20 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	if inv.ActiveDriver == "neo4j" && inv.CountErr != nil {
 		return fmt.Errorf("counting the Neo4j graph: %w; the install checks the migrated graph against this count, so it needs cypher-shell and NEO4J_AUTH (as <user>/<password>) in the %s service; it stopped before changing anything", inv.CountErr, graphDBService)
 	}
+	// The migration reaches BloodHound's tool API from a throwaway container
+	// on one of the bloodhound service's networks; a service that has none
+	// such, or a tool API that only listens on loopback, is known from the
+	// configuration alone.
+	var tool toolapi.Client
+	var toolNetwork string
+	if inv.ActiveDriver == "neo4j" {
+		network, baseURL, err := toolAPIEndpoint(inv.Config)
+		if err != nil {
+			return fmt.Errorf("%w; nothing has been changed", err)
+		}
+		toolNetwork = network
+		tool = toolapi.Client{BaseURL: baseURL, Transport: deps.NewToolAPITransport(network)}
+	}
 	// alias is the moving tag for this upstream release, named only in the
 	// error for a derived target that is missing (resolveImage's doc): an
 	// explicit --image is taken literally.
@@ -535,6 +550,12 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	}
 	if inv.ActiveDriver == "neo4j" {
 		if err := ensureCurlImage(ctx, deps.Runner); err != nil {
+			return err
+		}
+		// Asked before the backup: a tool API the curl container cannot
+		// reach, or a migrator already busy, used to show only once the
+		// migration was due, with the backup and the manifest in place.
+		if err := checkToolAPI(ctx, tool, toolNetwork); err != nil {
 			return err
 		}
 	}
@@ -637,8 +658,7 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("reading the %s container's identity before the migration: %w; %s", bloodhoundService, err, rollbackHint)
 		}
-		client := toolapi.Client{BaseURL: toolAPIBaseURL, Transport: deps.NewToolAPITransport(inv.Config.DefaultNetworkName())}
-		if err := client.MigrateNeoToPG(ctx, migrationPoll, opts.MigrationTimeout); err != nil {
+		if err := tool.MigrateNeoToPG(ctx, migrationPoll, opts.MigrationTimeout); err != nil {
 			return fmt.Errorf("the migration reported an error: %w; BloodHound's migrator may already have switched the active driver to pg; %s", err, rollbackHint)
 		}
 		epochAfter, err := bloodhoundContainerEpoch(ctx, c)
@@ -727,6 +747,83 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	say("==> Verifying")
 	if err := runVerification(ctx, deps, opts, c); err != nil {
 		return fmt.Errorf("the image and driver switch completed, but verification failed: %w; run `bloodtrail rollback` to revert if needed", err)
+	}
+	return nil
+}
+
+// toolAPIEndpoint works out how the migration reaches BloodHound's tool API,
+// which is not published on the host: the Docker network a throwaway curl
+// container joins, and the URL it asks. The bloodhound service's name is a
+// DNS alias on every network it is attached to, so any of them does; the
+// project's default network is preferred when the service is on it (which a
+// service that lists no networks is), else the first of its networks by key.
+// A service with a network_mode is on no such network -- host shares the
+// host's network, none has none, and service: and container: share another
+// container's, where the service's name resolves to nothing -- and is
+// refused. The port is toolAPIPortOf's.
+func toolAPIEndpoint(cfg compose.Config) (network, baseURL string, err error) {
+	svc := cfg.Services[bloodhoundService]
+	if svc.NetworkMode != "" {
+		return "", "", fmt.Errorf("the %s service sets network_mode %q, so it is on no Compose network: the migration reaches BloodHound's tool API from a throwaway container that joins one of the service's networks and asks for it by name, "+
+			"which host (the host's own network), none (no network) and service:/container: (another container's) all rule out; run the install with the service on its Compose networks, "+
+			"or move the deployment to PostgreSQL with BloodHound's own migration first, after which the install migrates nothing", bloodhoundService, svc.NetworkMode)
+	}
+	port, err := toolAPIPortOf(svc)
+	if err != nil {
+		return "", "", err
+	}
+	key := compose.DefaultNetworkKey
+	if len(svc.Networks) > 0 && !slices.Contains(svc.Networks, compose.DefaultNetworkKey) {
+		key = slices.Min(svc.Networks)
+	}
+	return cfg.NetworkName(key), "http://" + bloodhoundService + ":" + port, nil
+}
+
+// toolAPIPortOf is the port BloodHound's tool API listens on: that of the
+// service's bhe_metrics_port setting, host:port like upstream's default
+// ":2112" (BloodHound reads its bhe_ settings without regard to case), or
+// toolAPIPort without one. One that listens on loopback only cannot be
+// reached from another container, and is refused, as is one that is not
+// host:port (BloodHound would then fail to listen at all). A metrics_port set
+// in BloodHound's configuration file instead is not seen here; the check of
+// the tool API before the backup (checkToolAPI) is what finds it.
+func toolAPIPortOf(svc compose.Service) (string, error) {
+	var values []string
+	for key, value := range svc.Environment {
+		if strings.EqualFold(strings.TrimSpace(key), "bhe_metrics_port") {
+			values = append(values, strings.TrimSpace(value))
+		}
+	}
+	slices.Sort(values)
+	switch values = slices.Compact(values); len(values) {
+	case 0:
+		return toolAPIPort, nil
+	case 1:
+	default:
+		return "", fmt.Errorf("the %s service sets bhe_metrics_port more than once, to %q, under spellings that differ only in case, and which one BloodHound takes depends on the order of its environment; keep one", bloodhoundService, values)
+	}
+	host, port, err := net.SplitHostPort(values[0])
+	if n, convErr := strconv.Atoi(port); err != nil || convErr != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("the %s service's bhe_metrics_port is %q, which is not host:port with a port number (BloodHound's default is \":2112\"); BloodHound's tool API, which the migration uses, cannot listen on it", bloodhoundService, values[0])
+	}
+	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return "", fmt.Errorf("the %s service's bhe_metrics_port is %q, so BloodHound's tool API listens on loopback only, where the container the migration reaches it from cannot; set it to \":%s\" for the install", bloodhoundService, values[0], port)
+	}
+	return port, nil
+}
+
+// checkToolAPI asks BloodHound's tool API for the migrator's state, before
+// the install changes anything: an install that cannot reach it, or finds
+// a migration under way, could not run its own.
+func checkToolAPI(ctx context.Context, tool toolapi.Client, network string) error {
+	state, err := tool.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("BloodHound's tool API, which runs the migration, does not answer at %s from a container on the %s network: %w; "+
+			"check that the %s service is running and attached to that network, and that the tool API listens on that port (BloodHound's metrics_port, bhe_metrics_port in the service's environment); nothing has been changed",
+			tool.BaseURL, network, err, bloodhoundService)
+	}
+	if state != toolapi.StateIdle {
+		return fmt.Errorf("BloodHound's migrator is %q, not %q: a migration is under way or being cancelled, and the install cannot start its own; wait for it to end and rerun; nothing has been changed", state, toolapi.StateIdle)
 	}
 	return nil
 }

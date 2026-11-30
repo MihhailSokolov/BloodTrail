@@ -59,26 +59,29 @@ func composeConfigJSON(image, driver string) []byte {
 	return data
 }
 
-// fakeToolAPI answers the migrator endpoints, reporting "migrating" for the
-// first migratingPolls status calls and idle after that. Each such poll costs
-// a real migrationPoll wait, so only the test that has to prove the installer
-// waits asks for one. *manifestExistsAtFirstCall records whether the install
-// manifest already existed by the time the very first tool-API request
-// arrived, proving the manifest is saved before migration begins.
-func fakeToolAPI(t *testing.T, dir string, manifestExistsAtFirstCall *bool, migratingPolls int) *httptest.Server {
+// fakeToolAPI answers the migrator endpoints: idle until the migration is
+// started, then "migrating" for the first migratingPolls status calls and
+// idle after that. Each such poll costs a real migrationPoll wait, so only the
+// test that has to prove the installer waits asks for one.
+// *manifestExistsAtStart records whether the install manifest already
+// existed by the time the migration was started, proving the manifest is
+// saved before migration begins.
+func fakeToolAPI(t *testing.T, dir string, manifestExistsAtStart *bool, migratingPolls int) *httptest.Server {
 	polls := 0
-	first := true
+	started := false
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if first {
-			*manifestExistsAtFirstCall = manifest.Exists(dir)
-			first = false
-		}
 		switch r.Method + " " + r.URL.Path {
-		case "PUT /pg-migration/neo-to-pg", "PUT /graph-db/switch/pg":
+		case "PUT /pg-migration/neo-to-pg":
+			*manifestExistsAtStart = manifest.Exists(dir)
+			started = true
+			w.WriteHeader(200)
+		case "PUT /graph-db/switch/pg":
 			w.WriteHeader(200)
 		case "GET /pg-migration/status":
-			polls++
-			if polls <= migratingPolls {
+			if started {
+				polls++
+			}
+			if started && polls <= migratingPolls {
 				_, _ = w.Write([]byte(`{"state":"migrating"}`))
 			} else {
 				_, _ = w.Write([]byte(`{"state":"idle"}`))
@@ -661,8 +664,7 @@ func TestInstallRefusesMigrationIntoPopulatedPostgres(t *testing.T) {
 	deps := Deps{
 		Runner: fake, Out: &bytes.Buffer{},
 		NewToolAPITransport: func(string) toolapi.Transport {
-			t.Fatal("the migration must not be started when PostgreSQL already holds a graph")
-			return nil
+			return idleToolAPI{t: t, refuse: "the migration must not be started when PostgreSQL already holds a graph"}
 		},
 	}
 	opts := Options{ComposeFile: composeFile, Image: image, Yes: true,
@@ -719,14 +721,12 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 
 	// The migrator must only be started once the stale graph is gone.
 	clearedBeforeMigration := false
-	firstToolCall := true
 	tool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if firstToolCall {
-			clearedBeforeMigration = fake.Called(psql + "truncate table edge, node")
-			firstToolCall = false
-		}
 		switch r.Method + " " + r.URL.Path {
-		case "PUT /pg-migration/neo-to-pg", "PUT /graph-db/switch/pg":
+		case "PUT /pg-migration/neo-to-pg":
+			clearedBeforeMigration = fake.Called(psql + "truncate table edge, node")
+			w.WriteHeader(200)
+		case "PUT /graph-db/switch/pg":
 			w.WriteHeader(200)
 		case "GET /pg-migration/status":
 			_, _ = w.Write([]byte(`{"state":"idle"}`))
@@ -1360,6 +1360,22 @@ func TestVerifyChecksTheDriverRow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// idleToolAPI is a tool API whose migrator is idle and stays so: it answers
+// the status the install checks before it changes anything, and fails the
+// test, with refuse, on anything else.
+type idleToolAPI struct {
+	t      *testing.T
+	refuse string
+}
+
+func (s idleToolAPI) Do(_ context.Context, method, url string) (int, []byte, error) {
+	if method == http.MethodGet && strings.HasSuffix(url, "/pg-migration/status") {
+		return http.StatusOK, []byte(`{"state":"idle"}`), nil
+	}
+	s.t.Errorf("%s: %s %s", s.refuse, method, url)
+	return 0, nil, errors.New(s.refuse)
 }
 
 // rewriteTransport sends tool API calls meant for http://bloodhound:2112 to the test server.

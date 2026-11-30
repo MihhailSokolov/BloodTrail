@@ -4203,14 +4203,18 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
    records whether the install is about to create the `COMPOSE_FILE` entry and, if so, the list it
    will write, which rollback needs.
 3. **Migrate Neo4j → PostgreSQL**, if the deployment uses Neo4j, with BloodHound's own migrator on
-   its internal tool API (port 2112). The port is not published and the BloodHound image has no
-   shell, so the installer reaches it through a throwaway `curl` container on the Compose network.
-   It refuses to migrate onto an existing PostgreSQL graph unless `--replace-postgres-graph` is
-   given, which empties the graph tables and ends the watermark lineage in one transaction
-   ([§13.5](#135-the-lineage)), and aborts if BloodHound restarted during the migration, if the
-   Neo4j recount afterwards fails, if PostgreSQL ends up with fewer nodes or edges than Neo4j, or if
-   the logs show import errors. The Neo4j password is passed through the process environment, never
-   on a command line.
+   its internal tool API (the port of the service's `bhe_metrics_port`, 2112 by default). The port
+   is not published and the BloodHound image has no shell, so the installer reaches it through a
+   throwaway `curl` container on one of the `bloodhound` service's Compose networks, the default one
+   when the service is on it (`toolAPIEndpoint`). A service with a `network_mode`, or a
+   `bhe_metrics_port` on loopback, cannot be reached that way and stops the install before it
+   changes anything, and so does a tool API that does not answer, or whose migrator is not idle,
+   when the installer asks it before the backup (`checkToolAPI`). It refuses to migrate onto an
+   existing PostgreSQL graph unless `--replace-postgres-graph` is given, which empties the graph
+   tables and ends the watermark lineage in one transaction ([§13.5](#135-the-lineage)), and aborts
+   if BloodHound restarted during the migration, if the Neo4j recount afterwards fails, if
+   PostgreSQL ends up with fewer nodes or edges than Neo4j, or if the logs show import errors. The
+   Neo4j password is passed through the process environment, never on a command line.
 4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image and `bhe_graph_driver=bloodtrail`)
    and add it to `COMPOSE_FILE` in `.env`, so that a plain `docker compose up -d` keeps loading it.
    An existing entry is extended in place, keeping its spelling; the override is added by its

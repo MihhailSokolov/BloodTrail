@@ -226,6 +226,13 @@ it ran:
   post-migration Neo4j recount cannot be read at all. It takes the first count before
   changing anything, which needs `cypher-shell` and `NEO4J_AUTH` (as
   `<user>/<password>`) in the `graph-db` service; without them it stops right there.
+- **The migration runs through BloodHound's tool API**, which is not published on the
+  host: the installer reaches it from a throwaway `curl` container on one of the
+  `bloodhound` service's Compose networks (the default one when the service is on it),
+  at the port of its `bhe_metrics_port` setting (2112 by default), and asks it for the
+  migrator's state before it changes anything. A `bloodhound` service with a
+  `network_mode` (`host`, `none`, `service:...`), or a `bhe_metrics_port` on loopback,
+  cannot be reached that way, and the installer says so up front.
 - **Run one BloodHound API server per database.** BloodTrail only sees writes made
   through its own driver. A write made directly against PostgreSQL (`psql`, a second,
   unpatched server) is invisible to the replica. A second BloodTrail server is detected:
