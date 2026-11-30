@@ -731,16 +731,21 @@ func init() { dawgs.Register(DriverName, Open) }
    traversal limits included, so under DAWGS v1.0.2 PostgreSQL applies BloodHound's limits exactly
    as it would without BloodTrail; the engine itself never reads them
    ([Section 19](#19-limitations));
-4. creates the engine (`engine.New`), handing it that driver (for kind-name lookups and loading) and
-   the raw pool (for its own queries). The one pool the engine creates itself is a small one for
-   the write path (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two
-   connections, made from BloodHound's pool configuration without DAWGS's connection hooks, opened
-   on the first write and closed at shutdown after the snapshot file is saved, so that a write's
-   counter increment and its read-back never need a second connection from BloodHound's pool
-   while the write holds one
-   ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). A pool that cannot be created at all
-   is logged once at Warn and those statements fall back to BloodHound's pool, which is correct
-   but restores that wait, so the log line is the only warning an operator gets. The engine is
+4. creates the engine (`engine.New`), handing it that driver (for loading) and the raw pool (for
+   its own queries). The engine creates two small pools of its own. One is for the write path
+   (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two connections, made from
+   BloodHound's pool configuration without DAWGS's connection hooks, opened on the first write and
+   closed at shutdown after the snapshot file is saved, so that a write's counter increment and
+   its read-back never need a second connection from BloodHound's pool while the write holds one
+   ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). The other is for served reads
+   (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four connections, made
+   from the same configuration with DAWGS's connection setup kept, so that properties decode
+   exactly as in DAWGS's own reads, opened on the first served read that reads PostgreSQL and
+   closed at shutdown, so that a served read never needs a second connection from BloodHound's
+   pool while its read transaction holds one ([§8.4](#84-completing-the-answer)). A pool that
+   cannot be created at all is logged once at Warn and its statements fall back to BloodHound's
+   pool, which is correct but restores that wait, so the log line is the only warning an
+   operator gets. The engine is
    also told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the
    binary links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from
    the build information). A version missing from that table turns the engine off, exactly as
@@ -818,7 +823,7 @@ rest pass straight through. BloodTrail overrides nine methods:
 |---|---|
 | `ReadTransaction` | Wraps each transaction so reads can be answered from memory, and opens PostgreSQL's only when a read needs it ([§5.4](#54-the-read-side)) |
 | `WriteTransaction`, `BatchOperation` | Wrap the transaction or batch in an *observer* that records what each write touched, then call `engine.Apply` ([§5.5](#55-the-write-side)) |
-| `Close` | Stops the engine and saves the snapshot file, then closes the write path's pool and PostgreSQL |
+| `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
 
 The last row needs one more word of explanation. Go embedding has no "virtual dispatch": when the
@@ -863,8 +868,9 @@ not to serve.
 only when something first needs PostgreSQL: a query the engine declines, a write, `Raw`, a builder
 call it does not serve (`First`, say), `Commit` or `WithGraph` (`pgRead` in
 [`pg_read.go`](pg_read.go)). A read the engine answers whole never opens one, and pays nothing DAWGS
-does per transaction. (It can still borrow a pooled connection for a round trip of the engine's own,
-such as fetching edge properties, [§8.4](#84-completing-the-answer). And a served shortest-path
+does per transaction. (It can still read PostgreSQL for a round trip of the engine's own, such as
+fetching edge properties, on a small pool of its own, [§8.4](#84-completing-the-answer). And a
+served shortest-path
 request whose endpoint is given by criteria the engine cannot resolve from memory looks that
 endpoint up through the caller's read transaction, which opens it.) What DAWGS does per transaction
 is costly under DAWGS v1.0.2 when its traversal limits are configured, as BloodHound v9.10.1
@@ -1083,6 +1089,7 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
 `observingNodeQuery`, `observingRelationshipQuery`, `hasUpdatingClause`,
 `recordUpdatingFinalCriteria`, `scopeSlot`, `ensureBumped`, `settleCommitPanic`.
 [`writepool.go`](internal/engine/writepool.go): `writePathPool`.
+[`servepool.go`](internal/engine/servepool.go): `serveReadPool`.
 [`dialect.go`](internal/engine/dialect/dialect.go): `Dialect`, `Linked`, `LinkedDawgsVersion`,
 `FromDawgsVersion`, the version table. [`dialect_check.go`](internal/engine/dialect_check.go):
 `CheckDialect`, `confirmDialect`, `rejectDialect`, `dialectOff`.
@@ -1632,28 +1639,37 @@ The kind ids those rows carry, and every kind a builder answer lists ([§10.2](#
 named from the current view's kind table (`kindNamesByID`). PostgreSQL's `kind` table only ever
 gains rows, so an id the view names has that name in PostgreSQL too. A view started from a
 snapshot file names every kind PostgreSQL held at boot, not only those the file held: the boot
-merges PostgreSQL's table into the file's ([§14.3](#143-boot)). Only an id the view does not
-name goes to DAWGS's kind mapper, and if that fails the engine reloads the mapper's cache
-(`RefreshKinds`) and asks once more. The view comes first because DAWGS's kind cache belongs to one
-driver instance: it misses a kind another instance created, or one this process only met in a row
-it read back. DAWGS v0.x rereads the kind table on a miss, but v1.0 fails the lookup, so under v1.0
-an answer named only through that cache would decline, and the same driver's PostgreSQL answer
-cannot name those kinds either.
+merges PostgreSQL's table into the file's ([§14.3](#143-boot)). Kind names a query asks for are
+turned into ids the same way (`kindIDByName`). Only a name or id the view does not hold goes to
+PostgreSQL, as one query on the `kind` table itself (`readKindTable`), the same two statements
+read-back uses ([§12.3](#123-reading-back)), and a name or id no row holds declines the query.
+DAWGS's kind mapper is not asked: its cache belongs to one driver instance, so it misses a kind
+another instance created, or one this process only met in a row it read back, and on a miss it
+reads PostgreSQL through a connection of BloodHound's pool (DAWGS v1.0 then fails an id lookup
+outright, so an answer named only through it would decline).
 
 If any requested row has disappeared in the meantime (deleted since the view was captured), the
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
-so a cancelled request cancels them too. They draw their connection from BloodHound's pool while
-the caller's read transaction may already hold one (if a call in it, this one included, has gone to
-PostgreSQL,
-[§5.4](#54-the-read-side)), so on a pool exhausted by such transactions a
-served read that needs them waits for a connection, where the plain PostgreSQL driver would use the
-one it holds. The kind-cache reload above is one more such trip, and a hydration names its kinds
-once, after its node and edge queries have returned their connections, so the reload never waits
-for a connection while hydration still holds one.
+so a cancelled request cancels them too.
+
+Every one of these trips, the kind lookups included, runs on the serving path's own pool
+(`serveReadPool`, four connections), never on BloodHound's. The caller's read transaction may
+already hold a connection of BloodHound's pool (once a call in it has gone to PostgreSQL,
+[§5.4](#54-the-read-side)), and BloodHound's pathfinding always holds one by the time it asks for
+its paths: it looks both endpoint nodes up first, through the same transaction. Drawing a second
+connection from that pool made a burst of such reads wait on each other until their contexts
+ended, which BloodHound's API does not set by default; the plain PostgreSQL driver runs the same
+reads on the connection it holds. Nothing on the serving pool waits for anything while it holds a
+connection: each statement reads its rows and returns its connection before the next one runs, and
+a hydration names its kinds only once its node and edge queries have returned theirs. A served
+read may hold a connection of BloodHound's pool while it waits for one of the serving pool, never
+the other way round, so the two cannot wait on each other. A burst of served reads queues for the
+serving pool's four connections instead.
 
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
-`TryCypher`, `kindNamesByID`.
+`TryCypher`, `kindNamesByID`, `kindIDByName`.
+[`servepool.go`](internal/engine/servepool.go): `serveReadPool`, `readKindTable`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
 [`serve_cypher.go`](internal/engine/serve_cypher.go), [`hydrate.go`](internal/engine/hydrate.go),
 [`result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go).
@@ -4458,9 +4474,9 @@ in the [README](README.md).
   and length; rows as sets or multisets, tied `ORDER BY` keys group by group, and a cut-off `LIMIT`
   by its number of rows.
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
-  trip to fetch them; pathfinding answers fetch nodes too. That round trip takes a connection from
-  BloodHound's pool, a second one if a call in the same read transaction, this one included, has
-  gone to PostgreSQL ([§8.4](#84-completing-the-answer)).
+  trip to fetch them; pathfinding answers fetch nodes too. That round trip runs on the engine's own
+  four-connection pool, so a burst of such reads queues for those connections
+  ([§8.4](#84-completing-the-answer)).
 - **Cancellation is checked in batches, not per row.** Every served read declines a request whose
   context is already done, and one cancelled while it runs stops at the next check of whatever was
   running — the interpreter's 1,024-unit work check, the path search's per-pair or per-BFS check, or
@@ -4532,6 +4548,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file skipped` | Debug | A post-compaction save found writes layered on since the adoption; the next compaction's save covers them ([§14.2](#142-the-snapshot-file)) |
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |
 | `the write path's own connection pool could not be created` | Warn | Logged once; watermark bumps and read-backs run on BloodHound's pool instead, where a write holding a connection can wait on another's ([§5.2](#52-registration-and-open)) |
+| `the serving path's own connection pool could not be created` | Warn | Logged once; served reads complete their answers on BloodHound's pool instead, where a read holding a connection can wait on another's ([§8.4](#84-completing-the-answer)) |
 | `watermark lineage DDL failed; no snapshot file will be written or adopted` | Warn | The `lineage` column could not be added; the counter still works |
 | `could not read the watermark lineage; no snapshot file will be written from this rebuild` | Warn | A full load could not read the lineage; its replica is used but never saved |
 | `could not read the watermark counter during the load; this rebuild did not account for it, so a snapshot file save may be refused as if another server were writing` | Warn | An adopted load could not read the counter, so the ledger was not rebased onto it ([§13.4](#134-one-writer)) |
@@ -4558,6 +4575,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/changes.go`](internal/engine/changes.go), [`changes_scope.go`](internal/engine/changes_scope.go) | `ChangeSet` and `WriteScope`: what a write touched |
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
+| [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
 | [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information, and the expansion depth cap per dialect |

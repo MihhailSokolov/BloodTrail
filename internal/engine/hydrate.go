@@ -30,7 +30,7 @@ type edgeKey struct {
 
 // kindNameResolver names kind ids, in order: the engine's mapKindNames
 // (e.kindNamesByID in production), which answers from the View's kind table
-// before it asks the pg driver's kind cache.
+// before it reads PostgreSQL's.
 type kindNameResolver func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)
 
 // hydratedNode is one node row as hydrateNodes read it, its kinds still ids.
@@ -48,16 +48,17 @@ type hydratedEdge struct {
 }
 
 // hydratePaths maps dense paths to graph.Path values with full nodes and
-// relationships fetched from PostgreSQL. Node and edge kinds are named
-// through kindNames and jsonb property columns are carried through as
-// map[string]any, matching what the pg driver itself returns for the same
-// entities.
+// relationships fetched from PostgreSQL, on pool -- the serving path's own
+// (serveReadPool), never one the caller may already hold a connection of.
+// Node and edge kinds are named through kindNames and jsonb property columns
+// are carried through as map[string]any, matching what the pg driver itself
+// returns for the same entities.
 //
 // The kinds are named once, for every row, after the node and edge queries
 // have returned their connections (nameHydratedKinds). Naming can reach
-// PostgreSQL (kindNamesByID reloads the driver's kind cache for an id the
-// View lacks), and doing that while a result set still held its connection
-// would have taken a second one on top of it and the caller's own.
+// PostgreSQL (kindNamesByID reads the kind table for an id the View lacks),
+// and doing that while a result set still held its connection would hold
+// one connection of the pool while waiting for another.
 //
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
