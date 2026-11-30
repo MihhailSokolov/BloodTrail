@@ -89,6 +89,10 @@ type serveReadPool struct {
 	// set together with pool.
 	mode pgx.QueryExecMode
 
+	// mainMode is the exec mode a statement that falls back to the main
+	// pool is sent in there, read once.
+	mainMode mainPoolMode
+
 	// warned records that the creation failure below has been logged once,
 	// so a pool that cannot be created does not log on every served read.
 	// Creation is still retried on every get.
@@ -108,7 +112,7 @@ func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return mainPoolDB(main)
+		return p.mainMode.db(main)
 	}
 	if p.pool == nil {
 		cfg := main.Config()
@@ -129,7 +133,7 @@ func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 					slog.Any("error", err),
 				)
 			}
-			return mainPoolDB(main)
+			return p.mainMode.db(main)
 		}
 		p.pool, p.mode = pool, cfg.ConnConfig.DefaultQueryExecMode
 	}

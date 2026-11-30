@@ -91,6 +91,10 @@ type writePathPool struct {
 	// set together with pool.
 	mode pgx.QueryExecMode
 
+	// mainMode is the exec mode a statement that falls back to the main
+	// pool is sent in there, read once.
+	mainMode mainPoolMode
+
 	// warned records that the Warn below has already been logged, so a
 	// pool that cannot be created does not log once per write-path
 	// statement for the rest of the process's life. The creation itself is
@@ -131,7 +135,7 @@ func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 	defer w.mu.Unlock()
 
 	if w.closed {
-		return mainPoolDB(main)
+		return w.mainMode.db(main)
 	}
 	if w.pool == nil {
 		cfg := main.Config()
@@ -151,7 +155,7 @@ func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 					slog.Any("error", err),
 				)
 			}
-			return mainPoolDB(main)
+			return w.mainMode.db(main)
 		}
 		w.pool, w.mode = pool, cfg.ConnConfig.DefaultQueryExecMode
 	}
@@ -161,9 +165,29 @@ func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 // mainPoolDB is main with the exec mode a plan-safe statement needs there
 // (planSafeExecMode): where the write path's statements (db) and the
 // serving path's (serveReadPool.get) go when their own pool is closed or
-// cannot be created.
+// cannot be created. It reads main's configuration, which pgxpool copies
+// whole on every call; those two read it through a mainPoolMode instead.
 func mainPoolDB(main *pgxpool.Pool) planSafeDB {
 	return planSafeDB{pool: main, mode: planSafeExecMode(main.Config().ConnConfig)}
+}
+
+// mainPoolMode remembers mainPoolDB's exec mode for the last main pool it
+// was asked about. A pool's configuration does not change once the pool is
+// created, so the mode is read once per main pool rather than once per
+// statement that falls back to it. Not safe for concurrent use: its owner's
+// mutex guards it.
+type mainPoolMode struct {
+	pool *pgxpool.Pool
+	mode pgx.QueryExecMode
+}
+
+// db is mainPoolDB(main), its mode read from main only when main is not the
+// pool it was last read for.
+func (m *mainPoolMode) db(main *pgxpool.Pool) planSafeDB {
+	if m.pool != main {
+		m.pool, m.mode = main, mainPoolDB(main).mode
+	}
+	return planSafeDB{pool: main, mode: m.mode}
 }
 
 // planSafeDB is a pool and the exec mode every statement this package runs

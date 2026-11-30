@@ -154,3 +154,29 @@ func TestWritePathPoolNeverNamesItsStatements(t *testing.T) {
 		t.Fatalf("the main pool's own default exec mode changed to %v", mode)
 	}
 }
+
+// TestMainPoolFallbackReadsItsConfigurationOnce pins that a statement falling
+// back to the main pool does not pay for its exec mode: pgxpool's Config
+// deep-copies the pool's configuration, and the write path's and the serving
+// path's fallbacks used to call it for every statement. The mode is read
+// once per main pool, and is the one planSafeExecMode gives.
+func TestMainPoolFallbackReadsItsConfigurationOnce(t *testing.T) {
+	main := offlineMainPool(t)
+
+	var w writePathPool
+	w.close()
+	var s serveReadPool
+	s.close()
+	for name, db := range map[string]func() planSafeDB{
+		"write path": func() planSafeDB { return w.db(main, nil) },
+		"serving":    func() planSafeDB { return s.get(main, nil) },
+	} {
+		got := db()
+		if got.pool != main || got.mode != pgx.QueryExecModeCacheDescribe {
+			t.Fatalf("%s fallback: pool is main = %v, mode %v; want main and %v", name, got.pool == main, got.mode, pgx.QueryExecModeCacheDescribe)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = db() }); allocs != 0 {
+			t.Errorf("%s fallback: %v allocations per statement, want 0", name, allocs)
+		}
+	}
+}
