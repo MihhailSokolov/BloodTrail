@@ -202,9 +202,9 @@ func validatePropStore(p *PropStore, n int) error {
 	// of the shape its kind names: an array's text decoded into a list is an
 	// error for an object, and the reverse. Every writer appends each value's
 	// bytes separately, so these entries' spans never overlap and their
-	// lengths sum to at most the arena's; a file whose spans add up to more
-	// is refused rather than validated, which keeps this pass linear in the
-	// arena even for a forged file pointing every entry at one large span.
+	// lengths sum to at most the arena's; a file is refused as soon as its
+	// running total passes that, which keeps this pass linear in the arena
+	// even for a forged file pointing every entry at one large span.
 	var jsonBytes uint64
 	arenaLen := uint64(len(p.arena))
 	names := len(p.names)

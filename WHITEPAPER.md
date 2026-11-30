@@ -3632,14 +3632,14 @@ permutation in strictly ascending edge-id order, which `EdgeByID` binary-searche
 object value's text being JSON of that shape, which every read decodes. A checksum proves the bytes
 are the ones written, not that they describe a valid graph, so any failure rejects the file. Each
 check is one pass over the arrays or the arena it covers; list and object values whose text spans
-add up to more than the arena holds, which no writer produces, are refused before any is parsed, so
-the JSON pass stays linear even for a forged file. The last three checks were added once it was
-shown that a file edited with its checksum recomputed could otherwise still mislead. Measured on 5
-million edges, they cost about 28 ns per edge and 1.7 ms per MiB of list and object text: roughly
-1.4 s more boot time for the edges of the 49-million-edge graph below. The header can also be read
-on its own, without the rest of the file. The checksum does not vouch for it until the whole file
-has been read, so the boot uses the header only to refuse a file early ([§14.3](#143-boot)), never
-to trust one.
+add up to more than the arena holds, which no writer produces, are refused as soon as their running
+total passes it, so the JSON pass stays linear even for a forged file. The last three checks were
+added once it was shown that a file edited with its checksum recomputed could otherwise still
+mislead. Measured on 5 million edges, they cost about 28 ns per edge and 1.7 ms per MiB of list and
+object text: roughly 1.4 s more boot time for the edges of the 49-million-edge graph below. The
+header can also be read on its own, without the rest of the file. The checksum does not vouch for it
+until the whole file has been read, so the boot uses the header only to refuse a file early
+([§14.3](#143-boot)), never to trust one.
 
 At about 4.9 million nodes and 49 million edges the file is about 3.9 GiB; saving takes 27–30 s,
 reading it 8–9 s, and a startup from the file 10–14 s, against 45–51 s for a full load.

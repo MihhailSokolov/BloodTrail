@@ -146,8 +146,8 @@ func TestReadSnapshotFileRejectsInconsistentStructure(t *testing.T) {
 // TestReadSnapshotFileRejectsOverlappingJSONSpans: checking every list and
 // object value's JSON is a pass over the arena only because no writer lets
 // two values share bytes. A forged file pointing many entries at one large
-// valid span would make that pass quadratic, so spans adding up to more than
-// the arena holds are refused before they are parsed.
+// valid span would make that pass quadratic, so spans whose running total
+// passes the arena's size are refused there.
 func TestReadSnapshotFileRejectsOverlappingJSONSpans(t *testing.T) {
 	b := NewBuilder(1)
 	b.SetKinds(map[KindID]string{1: "User"})
