@@ -3827,8 +3827,11 @@ merged adjacency, so on the 4.76-million-node graph a view with even a one-edge 
 about 40 MB above its base. The estimate once left those out, charging 36 bytes for a one-edge delta
 whose helpers held 8.7 MB on a million nodes. The delta's own property postings and edge-kind index,
 built per query, are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared
-against: for a full load, the new base; for each applied write, the warmed view. Adopting a
-compaction and merging the segment stack are not checked against the limit.
+against: for a full load, the new base; for each applied write, the warmed view. Because the view's
+figure includes those helpers, about 8 bytes per node plus a few bits per node and per base edge
+above the base's, a limit should leave at least that margin above the base estimate BloodTrail logs,
+or the first write after a load will switch the engine to fallback. Adopting a compaction and
+merging the segment stack are not checked against the limit.
 
 ### 15.3 Sizing a container
 
