@@ -15,6 +15,9 @@ import unittest
 _spec = importlib.util.spec_from_file_location("shgen_bench", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench.py"))
 bench = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bench)
+_spec = importlib.util.spec_from_file_location("shgen_compare", os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare.py"))
+compare = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(compare)
 
 
 @contextlib.contextmanager
@@ -87,6 +90,47 @@ class TimingTest(unittest.TestCase):
         self.assertLess(result["max_ms"], 200, result)
         self.assertGreaterEqual(result["min_ms"], 7, result)
         self.assertEqual(result["result_size"], 2)
+
+
+class StubAPI:
+    """Stands in for bench.API where the query runner never touches the network."""
+    attempt_s = 0.001
+
+    def left(self):
+        return 100
+
+
+class RepeatsTest(unittest.TestCase):
+    """What timed() reports about a query's answers across its repeats. compare.py
+    refuses a query whose repeats disagreed, which it can only do if every repeat's
+    answer is recorded, not just the last one's."""
+
+    def test_repeats_that_agree_report_their_size(self):
+        sizes = iter([5, 5, 5, 5])
+        result = bench.timed(StubAPI(), lambda: next(sizes), 3)
+        self.assertEqual(result["result_size"], 5)
+        self.assertNotIn("repeats_disagree", result)
+
+    def test_a_repeat_that_answers_differently_is_flagged(self):
+        # The last answer equals the first: keeping only the last run would see nothing.
+        sizes = iter([5, 5, 3, 5])
+        result = bench.timed(StubAPI(), lambda: next(sizes), 3)
+        self.assertTrue(result.get("repeats_disagree"), result)
+        self.assertEqual(result["repeat_sizes"], [5, 5, 3, 5])
+
+    def test_the_warm_up_answer_counts_too(self):
+        sizes = iter([7, 5, 5, 5])
+        result = bench.timed(StubAPI(), lambda: next(sizes), 3)
+        self.assertTrue(result.get("repeats_disagree"), result)
+
+    def test_compare_refuses_a_query_whose_repeats_disagreed(self):
+        sizes = iter([5, 3, 5, 3, 5, 7])
+        result = bench.timed(StubAPI(), lambda: next(sizes), 5)
+        base = {"label": "stock", "queries": {"q": {"result_size": 7, "p50_ms": 1.0}}}
+        other = {"label": "bloodtrail", "queries": {"q": result}}
+        mismatches = compare.answer_mismatches([base, other])
+        self.assertEqual(len(mismatches), 1, mismatches)
+        self.assertIn("repeats", mismatches[0][2])
 
 
 if __name__ == "__main__":
