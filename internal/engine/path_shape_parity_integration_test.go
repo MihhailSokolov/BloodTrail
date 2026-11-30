@@ -699,8 +699,8 @@ func TestVarLengthReverseLimitWithSiblingPatternMatchesOracle(t *testing.T) {
 	}
 }
 
-// TestShortestPathWithoutInequalityServesTheV1Answer pins the answer the
-// engine serves for a shortestPath without `s <> t` whose end kind has an
+// TestShortestPathWithoutInequalityServesWhereTheV0GuardFails pins the answer
+// the engine serves for a shortestPath without `s <> t` whose end kind has an
 // outgoing edge of the pattern's kinds, where dawgs v0.x makes PostgreSQL
 // fail instead.
 //
@@ -709,14 +709,18 @@ func TestVarLengthReverseLimitWithSiblingPatternMatchesOracle(t *testing.T) {
 // beside the join to the starts. A plan that scans the pattern's edges
 // before that join -- the one PostgreSQL picks on these small tables, every
 // run -- evaluates the guard on g0 -> g1 and raises SQLSTATE 22023 naming
-// g0, which is no start at all. dawgs v1.0 also requires the edge's start to
-// be a seed, so it answers, and its answer is the engine's. That v1.0
-// answer, and the hand-computed rows below, are the independent reference
-// the engine's serving rests on: it keeps answering under v0.x, as WHITEPAPER
-// §19 records. So the engine must serve these rows under every dialect; on a
-// release whose PostgreSQL answers, the answers must agree, and one that
-// fails may fail only with 22023, and only under v0.x.
-func TestShortestPathWithoutInequalityServesTheV1Answer(t *testing.T) {
+// g0, which is no start at all.
+//
+// Under v0.x the engine answers with what v0.x's own search gives on a plan
+// that does not trip the guard: v0.x's semantics, so allShortestPaths keeps
+// the overall-shortest answer (two rows here) and nothing goes past 15 hops.
+// The hand-computed rows below pin that. dawgs v1.0 also requires the
+// edge's start to be a seed, so it answers; for a shortestPath within 15
+// hops its answer is the same, and it is the independent reference for that
+// case, as WHITEPAPER §19 records. So the engine must serve these rows under
+// every dialect; on a release whose PostgreSQL answers, the answers must
+// agree, and one that fails may fail only with 22023, and only under v0.x.
+func TestShortestPathWithoutInequalityServesWhereTheV0GuardFails(t *testing.T) {
 	g := seedPathParityGraph(t, pathParityFixture{
 		nodes: []pathParityNode{
 			{name: "u0", kinds: []string{"ZRU"}},

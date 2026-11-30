@@ -1741,8 +1741,8 @@ three strategies:
 BloodHound's pathfinding asks about one start and one end, so it always uses strategy A. The Cypher
 interpreter may raise both budgets for a single query when its own remaining work budget
 ([§11.9](#119-budgets)) comfortably covers the extra searches; this matters on small graphs. The
-two budgets only choose a strategy; what bounds the strategy that runs is the work limit
-([§9.4](#94-limits-and-engineering-details)).
+two budgets only choose a strategy; for a Cypher query, what bounds the strategy that runs is the
+work limit ([§9.4](#94-limits-and-engineering-details)).
 
 **Strategy A, phase 1: find the distance.** A forward search from the start and a backward search
 from the end alternate; each step expands whichever frontier is currently smaller, by one whole
@@ -2667,13 +2667,17 @@ that scans the pattern's edges before joining the starts therefore raises the er
 of the pattern's kinds that leaves an end node, naming a node that is no start at all. Whether
 PostgreSQL picks that plan depends on the tables, so on a large graph the error can come and go
 with the plan; on small graphs it picks it every time, and there a query whose end kind has such an
-edge fails on every run, with no endpoint shared at all. DAWGS v1.0 also requires the edge to leave
-a start, so it answers those queries, and its answer is BloodTrail's; that answer, and hand-computed
-rows, are pinned by a test on every release (`TestShortestPathWithoutInequalityServesTheV1Answer`).
-A sound rule would decline the pre-built "Shortest paths to Domain Admins from Kerberoastable
-users" on any real Active Directory graph, where the end groups have outgoing edges, so it is not
-applied: BloodTrail answers such a query under DAWGS v0.x with the answer v1.0 gives, where
-PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
+edge fails on every run, with no endpoint shared at all. Under v0.x BloodTrail answers such a
+query with what v0.x's own search gives on a plan that does not trip that check: v0.x's answers,
+so `allShortestPaths` keeps the overall-shortest mode and nothing goes past 15 steps. A test pins
+that answer with hand-computed rows on every release
+(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 also requires the edge
+to leave a start, so it answers those queries, and for a `shortestPath` whose paths are within 15
+steps its answer is the same: v1.0 is the independent reference for that case, and the test
+compares BloodTrail with it wherever PostgreSQL answers. A sound rule would decline the pre-built
+"Shortest paths to Domain Admins from Kerberoastable users" on any real Active Directory graph,
+where the end groups have outgoing edges, so it is not applied: under DAWGS v0.x BloodTrail answers
+such a query where PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
 
 With an explicit `s <> t`, overlapping sets still decline in two modes whose answer the shared nodes
 decide. In the overall-shortest `allShortestPaths` mode, PostgreSQL's search keeps no record of
@@ -4429,9 +4433,11 @@ in the [README](README.md).
   through v0.9.3) checks for a start that is also an end with a test that reads only the edge, so
   whether PostgreSQL raises the error (22023) depends on its query plan, and it raises it more
   widely than BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where
-  it fails, BloodTrail still answers, with the answer DAWGS v1.0 gives, since v1.0 restricts the
-  check to edges leaving a start; a test pins that answer. On a small graph the failing plan is the
-  one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
+  it fails, BloodTrail still answers, with what v0.x's own search gives on a plan that does not
+  trip the check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also
+  DAWGS v1.0's answer, since v1.0 restricts the check to edges leaving a start and answers, and
+  v1.0 is the independent reference a test compares it with. On a small graph the failing plan is
+  the one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
   whenever an end node has an outgoing edge of the pattern's kinds
   ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
   BloodTrail never examines, because no candidate source proposes it (a node of another kind, say):
