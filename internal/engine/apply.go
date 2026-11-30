@@ -552,9 +552,13 @@ type viewCandidates struct {
 	// entries is how many segment entries the candidates so far can stage:
 	// one per candidate, plus each candidate node's edges, which a
 	// tombstone of the node cascades to (tombstoneNodeWithCascade). A
-	// node's edges are counted by its base degree (View.DegreeHint): exact
-	// without an overlay, and close to it with one, whose own edges are
-	// bounded by the compaction threshold. An edge between two candidates is
+	// node's edges are counted as the cascade would walk them, through the
+	// overlay: the lengths of its View.OutSlices and View.InSlices, which are
+	// the base CSR's own slices for a node the delta does not touch, and the
+	// merged adjacency View.Warm materializes for one it does or added --
+	// so counting costs no walk of the edges on a published View, which
+	// Apply has warmed, and at most that one materialization on a View the
+	// boot replay is still building. An edge between two candidates is
 	// counted at both ends, so this is an upper bound on what the cascade
 	// stages.
 	entries int
@@ -640,7 +644,9 @@ func (c *viewCandidates) addNode(n snapshot.NodeID) {
 		return
 	}
 	c.nodes.Set(n)
-	c.charge(1 + c.view.DegreeHint(n, true) + c.view.DegreeHint(n, false))
+	out, _, _ := c.view.OutSlices(n)
+	in, _, _ := c.view.InSlices(n)
+	c.charge(1 + len(out) + len(in))
 }
 
 // addEdge marks edge id as a candidate; the caller names each edge once.

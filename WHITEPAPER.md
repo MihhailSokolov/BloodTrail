@@ -2933,13 +2933,15 @@ results, the segment builder, the segment and the warmed view, against the 28 by
 per node the replica takes ([§15.1](#151-cost-per-element)): deleting 40,000 nodes and their million
 edges grew the heap by 403 MiB in one apply beside a 32 MiB replica, all of it before the memory
 limit was consulted. So enumeration counts what the candidates can stage, one entry each plus a
-candidate node's edges, and stops once that passes the larger of 65,536 and a sixteenth of the
-view's nodes plus edges (`candidateStagingBound`). Read-back then re-reads and stages nothing and
-records a fallback, and the reload loads what PostgreSQL still holds. Below the bound the transient
-stays under about 25 bytes per element of the graph, less than the replica's own size. A delete that
-large is one of BloodHound's bulk deletions of collected data, rare and started by a user, and it
-leaves a smaller graph to load; staged, it would have triggered a compaction, a rebuild of the base,
-anyway (`TestKindDeleteOfMostOfTheGraphFallsBackInsteadOfStagingIt`).
+candidate node's edges as the cascade would find them, the delta's included (the lengths of the
+view's adjacency slices, already built for a published view, so the count walks no edge), and stops
+once that passes the larger of 65,536 and a sixteenth of the view's nodes plus edges
+(`candidateStagingBound`). Read-back then re-reads and stages nothing and records a fallback, and
+the reload loads what PostgreSQL still holds. Below the bound the transient stays under about 25
+bytes per element of the graph, less than the replica's own size. A delete that large is one of
+BloodHound's bulk deletions of collected data, rare and started by a user, and it leaves a smaller
+graph to load; staged, it would have triggered a compaction, a rebuild of the base, anyway
+(`TestKindDeleteOfMostOfTheGraphFallsBackInsteadOfStagingIt`).
 
 The criteria must also name kinds the way PostgreSQL does. The replica learns kind names when its
 base is built (or adopted from a snapshot file, [§14.3](#143-boot)) and from the rows that writes

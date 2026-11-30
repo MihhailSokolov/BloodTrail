@@ -427,6 +427,38 @@ func TestViewCandidatesStopAtTheStagingLimit(t *testing.T) {
 	}
 }
 
+// TestViewCandidatesChargeOverlayEdges: the cascade of a candidate node's
+// tombstone reaches every edge OutEdges and InEdges show for it, the delta's
+// included, so the charge must count those too -- for a node the delta added,
+// which has no base degree at all, and for a base node the delta gave new
+// edges. One ingest Apply can add hundreds of thousands of delta entries
+// before a compaction folds them.
+func TestViewCandidatesChargeOverlayEdges(t *testing.T) {
+	view := buildApplyView(t)
+
+	var b snapshot.SegmentBuilder
+	if err := b.AddNodeState(4, []snapshot.KindID{applyKindUser}, nil); err != nil {
+		t.Fatalf("AddNodeState: %v", err)
+	}
+	b.AddEdgeState(20, 4, 1, applyKindAdminTo)
+	b.AddEdgeState(21, 4, 2, applyKindAdminTo)
+	b.AddEdgeState(22, 1, 4, applyKindMemberOf)
+	view = view.WithSegment(b.Build())
+	view.Warm()
+
+	users := &ChangeSet{}
+	users.RecordDeleteNodesByKinds(graph.Kinds{graph.StringKind("User")}, nil)
+	c, err := collectViewCandidates(view, nil, users, nil, 0)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	// Node 1: edges 10 and 22 out, 12 and 20 in. Node 3: 12 out, 11 in.
+	// Node 4, added by the delta: 20 and 21 out, 22 in.
+	if want := (1 + 4) + (1 + 2) + (1 + 3); c.entries != want {
+		t.Fatalf("charged %d entries for nodes 1, 3 and 4, want %d: the delta's edges are part of the cascade", c.entries, want)
+	}
+}
+
 // TestCandidateStagingBound pins the bound's two regimes: the floor on a
 // small graph, a sixteenth of the elements on a large one.
 func TestCandidateStagingBound(t *testing.T) {
