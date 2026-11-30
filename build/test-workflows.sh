@@ -129,6 +129,10 @@ run_step "$WORKFLOWS/image.yml" "- name: Build and push" UPSTREAM_TAG=v9.10.1 DR
 expect "a build given none (the weekly one) stamps what git describe says" test "$(sed -n 2p "$WORK/args" 2> /dev/null)" = v0.3.0-rc.1
 expect "image.yml takes driver_version from a calling workflow" \
   bash -c 'awk "/^  workflow_call:/,/^  schedule:/" "$1" | grep -q "driver_version:"' _ "$WORKFLOWS/image.yml"
+# A hand rebuild of a release's images has to be able to stamp the release's
+# tag too; left empty, it takes what git describe says, as before.
+expect "image.yml takes an optional driver_version when run by hand" \
+  bash -c 'awk "/^  workflow_dispatch:/,/^  workflow_call:/" "$1" | grep "driver_version:" | grep -q "required: false"' _ "$WORKFLOWS/image.yml"
 expect "the build step reads it" printed "$WORKFLOWS/image.yml" 'DRIVER_VERSION: \${{ inputs.driver_version }}'
 expect "release.yml passes the tag it runs for" printed "$WORKFLOWS/release.yml" 'driver_version: \${{ github.ref_name }}'
 

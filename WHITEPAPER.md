@@ -4165,17 +4165,17 @@ supported release with `build-image.sh --dawgs-only` (`build/dawgs-suites.sh --l
 job runs the unit and integration suites against each DAWGS version they resolve to other than the
 one in `go.mod`, one matrix leg per version (`build/dawgs-suites.sh --dawgs`; v0.8.1 for v9.7.1,
 v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1, today).
-The releases in between otherwise get only
-the patch guard on each change; their images are compiled, patch applied, by the release and weekly
-workflows, and no end-to-end run covers them. The two workflows that run on pull requests, `ci.yml`
-and `e2e.yml`, each end in one aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job
-before it succeeded, so that a branch rule can require those two checks by name. Every third-party
-action the workflows use is pinned to a full commit SHA, and goreleaser to an exact version, since a
-tag runs whatever it points to when the job runs, with that job's token. The release workflow
-stamps its images with the tag it was triggered by (image.yml's `driver_version` input), not with
-what `git describe` makes of the commit, which names a release candidate's annotated tag when one
-sits on the same commit. `build/test-workflows.sh` (`make test-build-scripts`) checks the pins and
-runs the workflows' key shell steps against stand-ins.
+The releases in between otherwise get only the patch guard on each change; their images are
+compiled, patch applied, by the release and weekly workflows, and no end-to-end run covers them. The
+two workflows that run on pull requests, `ci.yml` and `e2e.yml`, each end in one aggregate job,
+`ci-ok` and `e2e-ok`, that fails unless every job before it succeeded, so that a branch rule can
+require those two checks by name. Every third-party action the workflows use is pinned to a full
+commit SHA, and goreleaser to an exact version, since a tag runs whatever it points to when the job
+runs, with that job's token. The release workflow stamps its images with the tag it was triggered by
+(image.yml's `driver_version` input, which a hand-run rebuild of a release's images can set too),
+not with what `git describe` makes of the commit, which names a release candidate's annotated tag
+when one sits on the same commit. `build/test-workflows.sh` (`make test-build-scripts`) checks the
+pins and runs the workflows' key shell steps against stand-ins.
 
 ### 18.3 The installer
 

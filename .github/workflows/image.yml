@@ -3,6 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag: { description: "BloodHound release tag, e.g. v9.6.0", required: true }
+      # For a hand rebuild of a release's images: the release tag they are
+      # stamped with. Left empty, the build takes what `git describe` says.
+      driver_version: { description: "BloodTrail release tag to stamp, e.g. v0.3.0 (empty: git describe)", required: false, default: "" }
   # release.yml calls this for each supported upstream tag, from the release
   # tag's own ref, so the version-stamped images a released CLI asks for exist
   # before that CLI is published.
@@ -10,7 +13,7 @@ on:
     inputs:
       upstream_tag: { type: string, required: true }
       # The version the images are stamped with (a release tag such as
-      # v0.3.0); without one, the weekly and manual builds take what
+      # v0.3.0); without one, as in the weekly build, the build takes what
       # `git describe` says.
       driver_version: { type: string, required: false, default: "" }
   schedule:
