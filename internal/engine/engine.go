@@ -132,7 +132,9 @@ type Engine struct {
 	// for that verdict instead of probing again. The wait is not
 	// context-aware: a waiting caller blocks until the probing one is done,
 	// however its own context ends. dialectCheckTimeout (dialect_check.go)
-	// bounds the probes at 30 s, and so the wait.
+	// bounds the probes at 30 s and caseMappingCheckTimeout
+	// (case_mapping_check.go) the case-mapping check that follows them under
+	// the same lock at another 30 s, so the wait is at most 60 s.
 	dialectMu sync.Mutex
 
 	// dialectCheckFailures counts the runs of the self-check that ended

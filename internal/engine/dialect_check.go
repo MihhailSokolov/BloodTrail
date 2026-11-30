@@ -35,10 +35,13 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
-// dialectCheckTimeout bounds one run of the self-check, so a PostgreSQL that
-// does not answer cannot park the boot load: a probe still waiting when it
-// expires fails, which leaves the check without a verdict (confirmDialect).
-// It is also the longest a concurrent caller waits on dialectMu.
+// dialectCheckTimeout bounds one run of the self-check's probes, so a
+// PostgreSQL that does not answer cannot park the boot load: a probe still
+// waiting when it expires fails, which leaves the check without a verdict
+// (confirmDialect). The run whose probes confirm the dialect also runs the
+// case-mapping check under dialectMu, bounded by caseMappingCheckTimeout, so a
+// concurrent caller waits on dialectMu for up to dialectCheckTimeout +
+// caseMappingCheckTimeout, 60 s.
 const dialectCheckTimeout = 30 * time.Second
 
 // dialectCheckAttempts is how many runs of the self-check may end without a
@@ -108,13 +111,16 @@ func probeErrorObservation(probe string, err error) dialectObservation {
 }
 
 // transientProbeError reports whether err is one a later run of a probe can
-// get past: PostgreSQL answering with an error (one starting up, out of
-// connections, shutting down), a connection refused, reset or cut off, or a
-// deadline -- the check's own, which a saturated pool runs into. Every other
-// error a probe can return is deterministic: a value probe's result of the
-// wrong shape ("no row", the wrong number of columns), a translation that
-// fails to parse or translate, a pool that has been closed. No later run gets
-// past those, so they are mismatches, and reject at once.
+// get past: a deadline (the check's own, which a saturated pool runs into)
+// or a cancellation; PostgreSQL answering with an error that can clear
+// (transientSQLState: a server starting up, out of connections, shutting
+// down); or a connection refused, reset or cut off. Every other error a probe
+// can return is deterministic: any other error PostgreSQL answers with (an
+// undefined function, a character the database's encoding cannot hold), a
+// value probe's result of the wrong shape ("no row", the wrong number of
+// columns), a translation that fails to parse or translate, a pool that has
+// been closed. No later run gets past those, so they are mismatches, and
+// reject at once.
 func transientProbeError(err error) bool {
 	var (
 		pgErr      *pgconn.PgError
@@ -122,14 +128,36 @@ func transientProbeError(err error) bool {
 		netErr     net.Error
 	)
 	switch {
-	case errors.As(err, &pgErr), errors.As(err, &connectErr), errors.As(err, &netErr):
-		return true
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return true
+	case errors.As(err, &pgErr):
+		return transientSQLState(pgErr.Code)
+	case errors.As(err, &connectErr), errors.As(err, &netErr):
 		return true
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, pgconn.ErrConnClosed):
 		return true
 	}
 	return pgconn.SafeToRetry(err) || pgconn.Timeout(err)
+}
+
+// transientSQLState reports whether a PostgreSQL error with SQLSTATE code can
+// clear on a later run: class 08 (connection exception), 53 (insufficient
+// resources: too many connections, out of memory or disk), 57 (operator
+// intervention: an administrator's shutdown, a cancelled statement, a server
+// starting up) and 58 (system error), and the two rollbacks a retry is meant
+// for, serialization failure (40001) and deadlock (40P01).
+func transientSQLState(code string) bool {
+	if code == "40001" || code == "40P01" {
+		return true
+	}
+	if len(code) != 5 {
+		return false
+	}
+	switch code[:2] {
+	case "08", "53", "57", "58":
+		return true
+	}
+	return false
 }
 
 // mismatch describes o for a check that expected want.
@@ -221,8 +249,8 @@ var (
 //     rather than rejecting it: the ctype decides only case mapping.
 //
 // Each call holds dialectMu for one run of the probes and the case-mapping
-// check at most, which dialectCheckTimeout and caseMappingCheckTimeout bound;
-// the retries wait outside it.
+// check at most, which dialectCheckTimeout + caseMappingCheckTimeout bound at
+// 60 s; the retries wait outside it.
 func (e *Engine) confirmDialect(ctx context.Context) bool {
 	if state := e.dialectState.Load(); state != dialectPending {
 		return state == dialectConfirmed

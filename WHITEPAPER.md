@@ -814,24 +814,30 @@ as `dawgs behaviour does not match the expected rules, engine disabled` at Error
 mismatch, and turns the engine off for the rest of the process: it never loads, every query declines
 with `dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted;
 a recovery loop that finds the dialect rejected stops. So does a probe error no later run can get
-past: a value probe's result of the wrong shape, a translation that fails, a closed pool. A probe
-that cannot reach PostgreSQL, or that PostgreSQL answers with an error, says nothing about the
-dialect (a connection refused or reset, a pool BloodHound saturated at startup, a restarting
-PostgreSQL; `transientProbeError`), so a run of the check whose only failures are of that kind is no
-verdict: it logs `dawgs self-check could not run, will retry` at Warn, and the boot goroutine runs
-the check again on the doubling backoff its loads use, 100 ms up to 30 s (the fallback recovery
-retries on its own). The tenth such run (`dialectCheckAttempts`) rejects the dialect as a mismatch
-would: about 50 s of waiting in all, plus the runs themselves, each bounded at 30 s
-(`dialectCheckTimeout`), which also bounds how long another caller waits for a running check. The
-run whose probes confirm the dialect also runs the case-mapping check before it stores the verdict,
-bounded at another 30 s ([§11.2](#112-matching-dawgss-semantics)); one that cannot reach PostgreSQL
-makes the run one to retry in the same way, except that on the last attempt it confirms the dialect
-with case mapping left to PostgreSQL. `Config.Dialect` keeps its value; the engine only adds its
-verdict (`dialectState`, read through `confirmDialect` and `dialectOff`). The probes tell the two
-rule sets apart, so a table row that names the wrong one of the two (`legacy` for a v1.0 release, or
-`v1` for a v0.x one) costs speed, never a wrong answer. They look at only a few behaviours, though:
-that a version mapped to a rule set, a future one included, behaves as that rule set says everywhere
-else is backed by the suites, which run against every listed version ([§18.1](#181-the-image),
+past: a value probe's result of the wrong shape, a translation that fails, a closed pool, and any
+error PostgreSQL answers with other than those below, such as an undefined function (SQLSTATE 42883)
+or a character the database's encoding cannot hold (22P05). A probe that cannot reach PostgreSQL,
+whose deadline passes, or that PostgreSQL answers with an error that can clear -- SQLSTATE class 08
+(connection exception), 53 (insufficient resources), 57 (operator intervention: an administrator's
+shutdown, a cancelled statement, a server starting up) or 58 (system error), or a serialization
+failure or deadlock (40001, 40P01) -- says nothing about the dialect (a connection refused or reset,
+a pool BloodHound saturated at startup, a restarting PostgreSQL; `transientProbeError`), so a run of
+the check whose only failures are of that kind is no verdict: it logs `dawgs self-check could not
+run, will retry` at Warn, and the boot goroutine runs the check again on the doubling backoff its
+loads use, 100 ms up to 30 s (the fallback recovery retries on its own). The tenth such run
+(`dialectCheckAttempts`) rejects the dialect as a mismatch would: about 50 s of waiting in all, plus
+the runs themselves, their probes each bounded at 30 s (`dialectCheckTimeout`). The run whose probes
+confirm the dialect also runs the case-mapping check before it stores the verdict, bounded at
+another 30 s (`caseMappingCheckTimeout`, [§11.2](#112-matching-dawgss-semantics)), so another
+caller waits at most 60 s for a running check. A case-mapping check that fails in a way that can
+clear, as above, makes the run one to retry in the same way, except that on the last attempt it
+confirms the dialect with case mapping left to PostgreSQL; any other failure leaves case mapping to
+PostgreSQL at once. `Config.Dialect` keeps its value; the engine only adds its verdict
+(`dialectState`, read through `confirmDialect` and `dialectOff`). The probes tell the two rule sets
+apart, so a table row that names the wrong one of the two (`legacy` for a v1.0 release, or `v1` for
+a v0.x one) costs speed, never a wrong answer. They look at only a few behaviours, though: that a
+version mapped to a rule set, a future one included, behaves as that rule set says everywhere else
+is backed by the suites, which run against every listed version ([§18.1](#181-the-image),
 [`build/README.md`](build/README.md)), not by this check.
 
 ### 5.3 The wrapper
