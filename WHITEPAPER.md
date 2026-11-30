@@ -749,11 +749,16 @@ func init() { dawgs.Register(DriverName, Open) }
    but restores that wait, so the log line is the only warning an operator gets. The engine is also
    told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary
    links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the
-   build information). A version missing from that table turns the engine off, exactly as
-   `BLOODTRAIL_ENGINE=off` does: no replica is loaded and every query goes to PostgreSQL. With the
-   engine configured on, `Open` logs `dawgs version not recognised, engine disabled` at Error,
-   naming the version. A known version is confirmed later, against the behaviour itself, by the
-   startup self-check, which the engine runs before its first load (below);
+   build information). A test binary built by Go 1.26 lists no modules there, so when the build
+   information names no DAWGS the version comes instead from the source path the binary records for
+   a DAWGS function, `.../github.com/specterops/dawgs@<version>/...` in the module cache and under
+   `-trimpath` alike (`SourcePathDawgsVersion`); a DAWGS replaced by a local directory, or vendored,
+   has no version in that path either, so it stays unknown. A version missing from the dialect table
+   turns the engine off, exactly as `BLOODTRAIL_ENGINE=off` does: no replica is loaded and every
+   query goes to PostgreSQL. With the engine configured on, `Open` logs `dawgs version not
+   recognised, engine disabled` at Error, naming the version. A known version is confirmed later,
+   against the behaviour itself, by the startup self-check, which the engine runs before its first
+   load (below);
 5. calls `engine.Start` with a background context, because the boot goroutine must outlive `Open`.
    `Start` synchronously sweeps stale snapshot temp files, creates the watermark table if it is
    missing and gives it its `lineage` column if that is missing ([Section 13](#13-the-watermark)).
@@ -4838,7 +4843,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | Message | Level | Meaning |
 |---|---|---|
 | `BloodTrail driver active` (no prefix) | Info | The driver opened; its `mode` is logged before the startup self-check, so a later rejection shows only as the Error below ([§5.2](#52-registration-and-open)) |
-| `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when the build information names none) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when neither the build information nor a DAWGS function's source path names one) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not reach PostgreSQL, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
@@ -4896,7 +4901,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
-| [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information, and the expansion depth cap per dialect |
+| [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information (or, in a Go 1.26 test binary, from a DAWGS function's source path), and the expansion depth cap per dialect |
 | [`internal/engine/dialect_check.go`](internal/engine/dialect_check.go) | The startup self-check (`CheckDialect`), decided once per process (`confirmDialect`), and the engine-off state a rejection leaves |
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |

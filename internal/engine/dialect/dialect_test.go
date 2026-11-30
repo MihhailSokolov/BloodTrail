@@ -5,13 +5,10 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"testing"
-
-	// Build info lists only modules with a package linked into the binary, and this package
-	// does not import dawgs itself, so link one the way the engine does.
-	_ "github.com/specterops/dawgs/graph"
 )
 
 func TestFromDawgsVersion(t *testing.T) {
@@ -110,4 +107,61 @@ func TestLinkedReportsThisBuildsDawgs(t *testing.T) {
 	if Linked() == Unknown {
 		t.Fatalf("linked dawgs %s maps to Unknown", v)
 	}
+}
+
+// A Go 1.26 test binary lists no module dependencies in its build information, so the version
+// is read from the source path recorded for a dawgs function. That path has the module cache's
+// layout, or module@version under -trimpath; a dawgs replaced by a local directory or vendored
+// has no version in its path, and stays unknown.
+func TestDawgsVersionFromSourcePath(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, want string
+		ok               bool
+	}{
+		{"module cache", "/home/runner/go/pkg/mod/github.com/specterops/dawgs@v0.8.0/util/size/size.go", "v0.8.0", true},
+		{"trimpath", "github.com/specterops/dawgs@v1.0.2/util/size/size.go", "v1.0.2", true},
+		{"pseudo-version", "/root/go/pkg/mod/github.com/specterops/dawgs@v0.0.0-20251104123456-0123456789ab/util/size/size.go", "v0.0.0-20251104123456-0123456789ab", true},
+		{"windows separators", `C:\Users\me\go\pkg\mod\github.com\specterops\dawgs@v0.9.3\util\size\size.go`, "v0.9.3", true},
+		{"replace by a local directory", "/home/me/src/dawgs/util/size/size.go", "", false},
+		{"replace by a local directory, trimpath", "github.com/specterops/dawgs/util/size/size.go", "", false},
+		{"vendored", "/home/me/BloodTrail/vendor/github.com/specterops/dawgs/util/size/size.go", "", false},
+		{"another module's directory", "/home/me/go/pkg/mod/example.com/mydawgs@v0.8.0/util/size/size.go", "", false},
+		{"empty version", "/home/me/go/pkg/mod/github.com/specterops/dawgs@/util/size/size.go", "", false},
+		{"no path", "", "", false},
+	} {
+		got, ok := dawgsVersionFromSourcePath(tc.path)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: dawgsVersionFromSourcePath(%q) = (%q, %v), want (%q, %v)", tc.name, tc.path, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// The source path must name the dawgs this binary links, and agree with the build information
+// whenever that lists dawgs (a Go 1.27 test binary, or any program).
+func TestSourcePathNamesTheLinkedDawgs(t *testing.T) {
+	v, ok := SourcePathDawgsVersion()
+	if !ok {
+		t.Fatal("no dawgs version in the source path of a linked dawgs function")
+	}
+	if FromDawgsVersion(v) == Unknown {
+		t.Fatalf("source path names dawgs %s, which maps to Unknown", v)
+	}
+	info, found := debug.ReadBuildInfo()
+	if !found {
+		return
+	}
+	for _, dep := range info.Deps {
+		if dep.Path != dawgsModule {
+			continue
+		}
+		want := dep.Version
+		if dep.Replace != nil {
+			want = dep.Replace.Version
+		}
+		if v != want {
+			t.Fatalf("source path names dawgs %s, build information %s", v, want)
+		}
+		return
+	}
+	t.Logf("build information lists no dawgs (deps=%d); the source path names %s", len(info.Deps), v)
 }

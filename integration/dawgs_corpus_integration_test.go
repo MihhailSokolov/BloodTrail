@@ -127,6 +127,7 @@ import (
 	"github.com/specterops/dawgs/opengraph"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
@@ -266,12 +267,16 @@ const dawgsModulePath = "github.com/specterops/dawgs"
 //
 // The version comes from the binary's own build information
 // (debug.ReadBuildInfo), a replace directive winning over the required
-// version, as dialect.LinkedDawgsVersion decides it. That is the dawgs every
-// query in this test actually runs through, whatever selected it: go.mod,
-// `go get` (build/dawgs-suites.sh), or `go test -modfile`. Asking `go list
-// -m` instead, as this function once did, reads go.mod and ignores
-// -modfile, so a v1.0 build silently ran the v0.8.0 corpus; it also fails
-// outright under GOFLAGS=-json.
+// version, as dialect.LinkedDawgsVersion decides it. A test binary built by
+// Go 1.26 lists no module dependencies there, so when dawgs is not among
+// them the version comes from the source path the binary records for a
+// dawgs function (dialect.SourcePathDawgsVersion), as LinkedDawgsVersion
+// then reads it too. That is the dawgs every query in this test actually
+// runs through, whatever selected it: go.mod, `go get`
+// (build/dawgs-suites.sh), or `go test -modfile`. Asking `go list -m`
+// instead, as this function once did, reads go.mod and ignores -modfile, so
+// a v1.0 build silently ran the v0.8.0 corpus; it also fails outright under
+// GOFLAGS=-json.
 //
 // The directory is the module cache entry for that path and version
 // (GOMODCACHE from `go env -json`, which honours the environment and `go env
@@ -286,19 +291,23 @@ const dawgsModulePath = "github.com/specterops/dawgs"
 func locateDAWGSModuleDir(t *testing.T) (dir, label string) {
 	t.Helper()
 
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		t.Fatal("the test binary carries no build information: cannot tell which dawgs it links, so cannot pick its corpus")
-	}
 	var dep *debug.Module
-	for _, m := range info.Deps {
-		if m.Path == dawgsModulePath {
-			dep = m
-			break
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, m := range info.Deps {
+			if m.Path == dawgsModulePath {
+				dep = m
+				break
+			}
 		}
 	}
+	fromSource := ""
 	if dep == nil {
-		t.Fatalf("%s is not among the test binary's dependencies", dawgsModulePath)
+		version, ok := dialect.SourcePathDawgsVersion()
+		if !ok {
+			t.Fatalf("%s is not among the test binary's dependencies, and the source path of a linked dawgs function names no version (a local replace or vendoring): cannot tell which dawgs it links, so cannot pick its corpus", dawgsModulePath)
+		}
+		dep = &debug.Module{Path: dawgsModulePath, Version: version}
+		fromSource = ", read from a linked dawgs function's source path"
 	}
 
 	mod := dep
@@ -314,7 +323,7 @@ func locateDAWGSModuleDir(t *testing.T) (dir, label string) {
 		label = fmt.Sprintf("%s (replaced by local directory %s)", dawgsModulePath, dir)
 	} else {
 		dir = filepath.Join(goModCache(t), escapeModulePart(mod.Path)+"@"+escapeModulePart(mod.Version))
-		label = mod.Path + "@" + mod.Version
+		label = mod.Path + "@" + mod.Version + fromSource
 		if dep.Replace != nil {
 			label = fmt.Sprintf("%s (replaced by %s)", dawgsModulePath, label)
 		}
