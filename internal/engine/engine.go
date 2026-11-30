@@ -1294,10 +1294,11 @@ func mentionsShortestPath(text string) bool {
 // rather than invalidating an in-flight query's, so the traversal itself
 // needs no re-check. Step 6's rows are another matter: they are read from
 // PostgreSQL after the traversal, and must describe the state of the graph
-// snap does. So a non-empty answer declines "hydration" when a write may
-// have committed in PostgreSQL without being in snap: one open when snap was
-// captured (writeQuiet, sampled just before it), or one opened or applied
-// since (stillQuiet, after the hydration).
+// snap does, as must an endpoint step 2 looks up in PostgreSQL by criteria.
+// So a non-empty answer, or any answer with such an endpoint, declines
+// "hydration" when a write may have committed in PostgreSQL without being in
+// snap: one open when snap was captured (writeQuiet, sampled just before
+// it), or one opened or applied since (stillQuiet, after the hydration).
 func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq recognize.PathQuery) (graph.PathSet, bool) {
 	if err := ctx.Err(); err != nil {
 		e.decline(ctx, reasonError, err)
@@ -1332,6 +1333,15 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 
 	if e.cfg.Dialect != dialect.Legacy && !shortestPathTxStable(tx) {
 		e.decline(ctx, reasonShortestSemantics, nil)
+		return nil, false
+	}
+
+	// An endpoint given by criteria is looked up in PostgreSQL, through tx
+	// (resolveCriteriaEndpoint), so the answer is then part PostgreSQL even
+	// when no path is found, and needs the same guard as hydration's rows.
+	readsPG := criteriaEndpoint(pq.Start) || criteriaEndpoint(pq.End)
+	if readsPG && !quiet.quiet {
+		e.decline(ctx, reasonHydration, errWriteDuringHydration)
 		return nil, false
 	}
 
@@ -1407,8 +1417,10 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 
 	// The paths come from snap, their nodes and edges from PostgreSQL, so the
 	// two must describe one state of the graph (writeQuiet). No path means no
-	// PostgreSQL read, and nothing to disagree with.
-	if len(dense) > 0 && !quiet.quiet {
+	// hydration, and nothing to disagree with unless an endpoint was read
+	// from PostgreSQL.
+	readsPG = readsPG || len(dense) > 0
+	if readsPG && !quiet.quiet {
 		e.decline(ctx, reasonHydration, errWriteDuringHydration)
 		return nil, false
 	}
@@ -1417,7 +1429,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		e.decline(ctx, reasonHydration, err)
 		return nil, false
 	}
-	if len(dense) > 0 && !e.stillQuiet(quiet, snap) {
+	if readsPG && !e.stillQuiet(quiet, snap) {
 		e.decline(ctx, reasonHydration, errWriteDuringHydration)
 		return nil, false
 	}
@@ -1462,6 +1474,12 @@ func resolveEndpoint(ctx context.Context, tx graph.Transaction, mapKind func(con
 	default:
 		return traverse.Endpoint{}, nil
 	}
+}
+
+// criteriaEndpoint reports whether resolveEndpoint resolves ep through its
+// Criteria branch, the one that reads PostgreSQL.
+func criteriaEndpoint(ep recognize.Endpoint) bool {
+	return len(ep.IDs) == 0 && ep.Criteria != nil
 }
 
 // resolveIDEndpoint maps ep's explicit database ids to their dense NodeIDs,

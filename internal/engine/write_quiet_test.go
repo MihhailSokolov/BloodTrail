@@ -3,10 +3,16 @@
 package engine
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/query"
+	"github.com/specterops/dawgs/util/size"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -86,5 +92,58 @@ func TestStillQuietConcurrentReadsDoNotFailEachOther(t *testing.T) {
 	wg.Wait()
 	if n := declined.Load(); n != 0 {
 		t.Fatalf("%d of %d concurrent checks declined with no write in flight", n, readers*rounds)
+	}
+}
+
+// criteriaLookupTx counts the PostgreSQL lookups a criteria endpoint makes
+// through it, and answers each with no node.
+type criteriaLookupTx struct {
+	graph.Transaction
+	lookups *int
+}
+
+func (criteriaLookupTx) GraphQueryMemoryLimit() size.Size { return size.Gibibyte }
+
+func (tx criteriaLookupTx) Nodes() graph.NodeQuery {
+	*tx.lookups++
+	return criteriaLookupQuery{}
+}
+
+type criteriaLookupQuery struct{ graph.NodeQuery }
+
+func (q criteriaLookupQuery) Filter(graph.Criteria) graph.NodeQuery { return q }
+
+func (criteriaLookupQuery) FetchIDs(delegate func(graph.Cursor[graph.ID]) error) error {
+	cursor := newFeedCursor(context.Background(), func(func(graph.ID) bool) {})
+	defer cursor.Close()
+	return delegate(cursor)
+}
+
+// TestShortestPathCriteriaEndpointNeedsAQuietWrite pins that a shortest-path
+// endpoint looked up in PostgreSQL by criteria gets the same guard as
+// hydration's rows, even when the search then finds no path to hydrate:
+// with a write in flight it declines before the lookup; with none it is
+// served (an endpoint matching no node finds no path).
+func TestShortestPathCriteriaEndpointNeedsAQuietWrite(t *testing.T) {
+	e := newServedReadContextEngine(t)
+	lookups := 0
+	tx := criteriaLookupTx{lookups: &lookups}
+	pq := recognize.PathQuery{
+		Start: recognize.Endpoint{Criteria: query.Kind(query.Node(), graph.StringKind("User"))},
+		End:   recognize.Endpoint{IDs: []graph.ID{1}},
+	}
+
+	e.inflightBumps.Add(1)
+	if _, served := e.TryAllShortestPaths(context.Background(), tx, pq); served {
+		t.Fatal("served a criteria endpoint while a write was in flight")
+	}
+	if lookups != 0 {
+		t.Fatalf("looked the endpoint up %d times before declining, want 0", lookups)
+	}
+
+	e.inflightBumps.Add(-1)
+	paths, served := e.TryAllShortestPaths(context.Background(), tx, pq)
+	if !served || len(paths) != 0 || lookups != 1 {
+		t.Fatalf("with no write: served %v, %d paths, %d lookups; want served, no path, one lookup", served, len(paths), lookups)
 	}
 }
