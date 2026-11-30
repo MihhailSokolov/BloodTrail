@@ -2236,7 +2236,8 @@ writes `r:A:B` as `kind_id = any(array[A, B])`, "has either kind", and BloodTrai
 
 **Names.** Output columns are named the way PostgreSQL reports them: DAWGS v0.x writes aliases
 without quotes and PostgreSQL folds unquoted names to lower case, so `RETURN count(u) AS Total`
-yields a column `total`. An unaliased property lookup is named `?column?`, an unaliased count
+yields a column `total`, and keeps the first 63 bytes of a longer name, cut at a character boundary
+(`pgColumnName`). An unaliased property lookup is named `?column?`, an unaliased count
 `count`. The same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases
 differ only in case, so that declines (`orderByNameMisresolved`, below). v1.0 quotes such an alias
 and its `ORDER BY` reference, so the query is not ambiguous there, but BloodTrail declines it under

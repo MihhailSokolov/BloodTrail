@@ -17,6 +17,9 @@ import (
 // "n." plus the name, is 66 bytes: PostgreSQL keeps the first 63.
 const keysLongProperty = "averyveryveryveryveryveryveryveryveryveryveryverylongpropertyname"
 
+// keysLongAlias is a 70-byte alias: PostgreSQL keeps the first 63.
+var keysLongAlias = "Long" + strings.Repeat("a", 66)
+
 // TestProjectionKeysV1 pins the column names each dialect reports for a
 // RETURN item. dawgs v0.x writes an alias unquoted, so PostgreSQL folds it
 // to lower case, and writes an unaliased property lookup or aggregate with
@@ -69,8 +72,13 @@ func TestProjectionKeysV1(t *testing.T) {
 		{"MATCH (n:V) RETURN n.name AS `object id`", []string{"object id"}, nil},
 		{"MATCH (n:V) RETURN n.name AS `object``id`", []string{"object`id"}, nil},
 		{"MATCH (n:V) RETURN n.name AS `select`", []string{"select"}, nil},
-		// PostgreSQL truncates an identifier to 63 bytes.
+		// PostgreSQL truncates an identifier to 63 bytes, an alias written
+		// by either dialect included.
 		{`MATCH (n:V) RETURN n.` + keysLongProperty, []string{("n." + keysLongProperty)[:63]}, []string{"?column?"}},
+		{`MATCH (n:V) RETURN n.name AS ` + keysLongAlias, []string{keysLongAlias[:63]}, []string{strings.ToLower(keysLongAlias[:63])}},
+		{`MATCH (` + keysLongAlias + `:V) RETURN ` + keysLongAlias, []string{keysLongAlias[:63]}, []string{strings.ToLower(keysLongAlias[:63])}},
+		{`MATCH (n:V) RETURN count(n) AS ` + keysLongAlias, []string{keysLongAlias[:63]}, []string{strings.ToLower(keysLongAlias[:63])}},
+		{`MATCH (n:V) WITH count(n) AS ` + keysLongAlias + ` RETURN ` + keysLongAlias, []string{keysLongAlias[:63]}, []string{strings.ToLower(keysLongAlias[:63])}},
 	} {
 		for _, d := range []dialect.Dialect{dialect.V1, dialect.Legacy} {
 			want := tc.wantLegacy
@@ -149,6 +157,37 @@ func TestPGColumnNameV1(t *testing.T) {
 		got, ok := PGColumnNameV1(tc.alias)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("PGColumnNameV1(%q) = (%q, %v), want (%q, %v)", tc.alias, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestPGColumnName pins how an alias dawgs v0.x writes, unquoted, becomes
+// the name PostgreSQL reports: folded to lower case (ASCII only), then
+// truncated to 63 bytes at a character boundary. A backticked alias, a
+// syntax error there, is refused, as is text that is not UTF-8.
+func TestPGColumnName(t *testing.T) {
+	long := strings.Repeat("a", 62)
+	for _, tc := range []struct {
+		alias string
+		want  string
+		ok    bool
+	}{
+		{"total", "total", true},
+		{"Total", "total", true},
+		{"Étiquette", "Étiquette", true},
+		{long + "b", long + "b", true},
+		{long + "B", long + "b", true},
+		{long + "bc", long + "b", true},
+		{strings.ToUpper(long) + "BC", long + "b", true},
+		// A two-byte character straddling byte 63 is dropped whole.
+		{long + "é", long, true},
+		{long + "bé", long + "b", true},
+		{"`a`", "", false},
+		{"\xff", "", false},
+	} {
+		got, ok := pgColumnName(tc.alias)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("pgColumnName(%q) = (%q, %v), want (%q, %v)", tc.alias, got, ok, tc.want, tc.ok)
 		}
 	}
 }

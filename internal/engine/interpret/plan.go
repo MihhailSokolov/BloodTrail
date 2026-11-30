@@ -31,6 +31,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
@@ -5489,14 +5490,17 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 }
 
 // pgColumnName returns the column name PostgreSQL reports for a projection
-// dawgs aliases as `name`. dawgs writes the alias UNQUOTED (`select s0.n0 as
-// adminCount`), and pg folds an unquoted identifier to lower case, so the
-// caller sees `admincount` -- the engine used to report the Cypher spelling.
-// The folding is ASCII-only, as pg's downcase_identifier is for a multibyte
-// encoding. A backticked alias reaches pg with its backticks, which is a
-// syntax error there, so it is refused.
+// dawgs v0.x aliases as `name`. dawgs writes the alias UNQUOTED (`select
+// s0.n0 as adminCount`), and pg folds an unquoted identifier to lower case,
+// so the caller sees `admincount` -- the engine used to report the Cypher
+// spelling. The folding is ASCII-only, as pg's downcase_identifier is for a
+// multibyte encoding, and it is followed by the lexer's truncation to 63
+// bytes at a character boundary (truncatePGIdentifier), so a 70-character
+// alias is reported by its first 63. A backticked alias reaches pg with its
+// backticks, which is a syntax error there, so it is refused; so is text
+// that is not UTF-8, which pg would refuse in the query itself.
 func pgColumnName(name string) (string, bool) {
-	if strings.ContainsRune(name, '`') {
+	if strings.ContainsRune(name, '`') || !utf8.ValidString(name) {
 		return "", false
 	}
 	b := []byte(name)
@@ -5505,7 +5509,7 @@ func pgColumnName(name string) (string, bool) {
 			b[i] = c + ('a' - 'A')
 		}
 	}
-	return string(b), true
+	return truncatePGIdentifier(string(b)), true
 }
 
 func skipExpr(s *cypher.Skip) cypher.Expression {
