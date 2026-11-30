@@ -972,7 +972,7 @@ func TestBuildCypherRowsResultRecoversPanic(t *testing.T) {
 	}
 
 	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
-		result, err := buildCypherRowsResult(snapshot.NewView(snap), rs, []valueKind{valueDefault}, nil, d)
+		result, err := buildCypherRowsResult(context.Background(), snapshot.NewView(snap), rs, []valueKind{valueDefault}, nil, d)
 		if !errors.Is(err, errCypherPanic) {
 			t.Fatalf("buildCypherRowsResult(%s): err = %v, want errCypherPanic (poison NodeID should panic and be recovered)", d, err)
 		}

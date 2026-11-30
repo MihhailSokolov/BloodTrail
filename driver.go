@@ -80,7 +80,12 @@ var Version = "dev"
 // explicit override here none of the five would ever reach engine.Apply().
 // OptimizeStorage and AssertSchema/kind assertion are deliberately left
 // promoted unmodified: neither one changes graph data the engine's replica
-// would have to reflect.
+// would have to reflect. AssertSchema does set the default graph, but only
+// the first time one is set: dawgs records a driver's default graph once
+// (SchemaManager.setDefaultGraph returns early once one is set, in every
+// supported version), and no replica is loaded before then, so it never
+// changes the graph a View mirrors
+// (TestAssertSchemaCannotRetargetTheDefaultGraph).
 type Driver struct {
 	*pg.Driver
 	settings Settings
@@ -439,9 +444,11 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 // SUCCESSFUL delegate arose in the embedded driver's own final Commit, whose
 // outcome is ambiguous (the write may be durable); that branch records a
 // fallback and Applies instead -- unless the transaction wrote nothing at
-// all, see resolveWriteTransactionFailure's doc. observer can be nil here
-// only if d.Driver.WriteTransaction's own delegate closure never ran at all
-// (never observed in the pinned pg driver, but checked defensively).
+// all, see resolveWriteTransactionFailure's doc. observer is nil only if
+// d.Driver.WriteTransaction's own delegate closure never ran at all, which
+// every supported dawgs version does only on an error it returns before
+// opening the transaction (no configuration, no connection); both branches
+// check it all the same, and the success branch then has nothing to apply.
 //
 // observer is declared once, outside the delegate closure below, then
 // reconstructed fresh inside it on every invocation -- matching
@@ -458,19 +465,18 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 //
 // Forward-looking guard note, watermark protocol specifically: "a fresh
 // scope per invocation" is exactly what would ORPHAN a bump if
-// d.Driver.WriteTransaction (the embedded pg driver) ever retried
-// txDelegate internally -- e.g. on a serialization failure -- rather than
-// only ever invoking it once per call, as the pinned dawgs pg driver is
-// believed to today (unverified against its source, the same caveat
-// observingTransaction.Commit's own doc already carries for a different
-// retry question). A retried attempt #2 would construct its own fresh
-// WriteScope (line below), ensureBumped its own eager bump, and overwrite
-// the `observer` variable this method reads -- so attempt #1's own bump,
-// if it landed before the retry, would never be resolved by the success or
-// error branch below at all: its e.inflightBumps entry would never be
-// retired, permanently breaking watermarkConverged (watermark.go's own
-// doc), and its counter value would never be recorded in e.appliedWatermark's
-// ledger.
+// d.Driver.WriteTransaction (the embedded pg driver) ever retried txDelegate
+// internally -- e.g. on a serialization failure -- rather than invoking it
+// at most once per call, as every supported dawgs version does
+// (SchemaManager.WriteTransaction, v0.8.0 through v1.0.2: acquire, begin,
+// run the delegate once, commit). A retried attempt #2 would construct its
+// own fresh WriteScope (line below), ensureBumped its own eager bump, and
+// overwrite the `observer` variable this method reads -- so attempt #1's own
+// bump, if it landed before the retry, would never be resolved by the
+// success or error branch below at all: its e.inflightBumps entry would
+// never be retired, permanently breaking watermarkConverged (watermark.go's
+// own doc), and its counter value would never be recorded in
+// e.appliedWatermark's ledger.
 //
 // A second, independent consequence of the same orphaning: if attempt #1's
 // bump instead FAILED (rather than succeeded), its scope's bump-failure mark
@@ -531,7 +537,9 @@ func (d *Driver) WriteTransaction(ctx context.Context, txDelegate graph.Transact
 		resolveWriteTransactionFailure(ctx, d.engine, observer, delegateErr, err)
 		return err
 	}
-	d.engine.Apply(ctx, observer.scope)
+	if observer != nil {
+		d.engine.Apply(ctx, observer.scope)
+	}
 	return nil
 }
 
@@ -716,8 +724,9 @@ func settleBatchOutcome(scope *engine.WriteScope, err error) {
 // recovery), then gives the engine one best-effort chance to persist its
 // current View to a snapshot file (engine.SaveSnapshot) while the embedded
 // PostgreSQL driver -- and therefore its connection pool -- is still open,
-// then closes the engine's write-path pool (engine.CloseWritePool) and
-// finally that driver, so no engine goroutine outlives the driver.
+// then closes the engine's write-path and serving-path pools
+// (engine.CloseWritePool, engine.CloseServeReadPool) and finally that
+// driver, so no engine goroutine outlives the driver.
 //
 // SaveSnapshot's own error is deliberately ignored here, not just left
 // unlogged: it already logs (Warn) any failure itself, and a snapshot file
@@ -774,6 +783,7 @@ func (d *Driver) Close(ctx context.Context) error {
 	// Only now: an Apply the save waited for may have been reading back on
 	// the write path's pool (engine.Stop's doc).
 	d.engine.CloseWritePool()
+	d.engine.CloseServeReadPool()
 
 	return d.Driver.Close(ctx)
 }
@@ -943,17 +953,18 @@ func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.
 	eng.Apply(ctx, scope)
 }
 
-// SetDefaultGraph retargets the embedded PostgreSQL driver's default graph
-// and notifies the engine of the write once it completes successfully. See
-// Run's doc for why an override is needed at all: pg.Driver.SetDefaultGraph
-// resolves internally to the *pg.Driver's own ReadTransaction
-// (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a concrete,
-// same-package call that never reaches this package's own WriteTransaction
-// override, so without this override the engine would keep serving
-// snapshots -- and this driver's own mapKind/mapKindNames lookups
-// (internal/engine's KindMapper seam) would keep resolving kind names --
-// built against whichever graph was default *before* this call,
-// potentially indefinitely.
+// SetDefaultGraph asks the embedded PostgreSQL driver to retarget its
+// default graph and notifies the engine of the write once it completes
+// successfully. See Run's doc for why an override is needed at all:
+// pg.Driver.SetDefaultGraph resolves internally to the *pg.Driver's own
+// ReadTransaction (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a
+// concrete, same-package call that never reaches this package's own
+// WriteTransaction override. Every supported dawgs version records a
+// driver's default graph once and ignores a later one
+// (SchemaManager.setDefaultGraph), and the engine only ever serves from a
+// driver whose default graph is set, so today the call changes nothing the
+// replica mirrors; the fallback below is a precaution against a dawgs that
+// honoured it, at the cost of one rebuild.
 //
 // A ChangeSet fallback is recorded, exactly like Run/WipeGraph (so Apply
 // rebuilds rather than guesses): retargeting the default graph changes

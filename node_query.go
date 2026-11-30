@@ -51,14 +51,15 @@ type recordingNodeQuery struct {
 	// recordingRelationshipQuery.criteria; see relationship_query.go's doc).
 	criteria []graph.Criteria
 
-	// tainted is set by OrderBy, Offset, Limit, Update, Delete, Query, or
-	// Fetch: any of these changes what Count/FetchIDs/FetchKinds would need
-	// to mean -- an order/offset/limit the engine's own bitset-backed answer
-	// does not implement, a mutation that must go straight to PostgreSQL, or
-	// caller-supplied final criteria (Query's and Fetch's), which the pg
-	// driver applies to this query's builder for good -- so once set the
-	// engine must not be consulted for any of the three for the rest of this
-	// query's life (mirrors recordingRelationshipQuery.tainted).
+	// tainted is set by OrderBy, Offset, Limit, Update, Delete, Query, Fetch,
+	// or First: any of these changes what Count/FetchIDs/FetchKinds would
+	// need to mean -- an order/offset/limit the engine's own bitset-backed
+	// answer does not implement, a mutation that must go straight to
+	// PostgreSQL, or final criteria (Query's and Fetch's, and the Limit(1)
+	// First runs with), which the pg driver applies to this query's builder
+	// for good -- so once set the engine must not be consulted for any of the
+	// three for the rest of this query's life (mirrors
+	// recordingRelationshipQuery.tainted).
 	tainted bool
 }
 
@@ -234,8 +235,11 @@ func (r *recordingNodeQuery) Fetch(delegate func(cursor graph.Cursor[*graph.Node
 }
 
 // First delegates to the inner query: it returns a whole node, properties
-// included, which the engine never serves.
+// included, which the engine never serves. It taints the query: dawgs runs
+// it with a Limit(1) it keeps on the builder, so a later call on the same
+// builder carries that limit.
 func (r *recordingNodeQuery) First() (*graph.Node, error) {
+	r.tainted = true
 	q, err := r.inner()
 	if err != nil {
 		return nil, err

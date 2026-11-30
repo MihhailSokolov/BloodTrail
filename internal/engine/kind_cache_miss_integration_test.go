@@ -295,8 +295,8 @@ func TestKindKnownToSnapshotNeverDeclinesOnCacheMiss(t *testing.T) {
 // TestKindNamesByIDResolvesKindsTheViewLacks pins kindNamesByID's fallback.
 // An id the View does not name -- a kind another driver instance created
 // after the load, which the engine's driver has not cached either -- is
-// named through PostgreSQL, under dawgs v1.0 by reloading that driver's kind
-// cache. An id no kind row holds fails instead of coming back unnamed.
+// named from PostgreSQL's kind table (readKindTable). An id no kind row holds
+// fails instead of coming back unnamed.
 func TestKindNamesByIDResolvesKindsTheViewLacks(t *testing.T) {
 	ctx := context.Background()
 	dsn := graphtest.PGAvailable(t)

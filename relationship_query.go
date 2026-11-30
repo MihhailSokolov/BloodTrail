@@ -50,15 +50,17 @@ type recordingRelationshipQuery struct {
 	// composed together.
 	criteria []graph.Criteria
 
-	// tainted is set by Offset, Limit, Update, Delete, a Query whose final
-	// criteria carry an updating clause, or an OrderBy call
+	// tainted is set by Offset, Limit, Update, Delete, First, every Query
+	// once its own serve attempt is over (before it when its final criteria
+	// carry an updating clause), or an OrderBy call
 	// recognize.OrderIsEdgeIDAscending does not recognize (see
 	// orderByEdgeID's doc for the one OrderBy shape that does NOT taint):
 	// any of these changes what FetchAllShortestPaths or Count/FetchIDs/
 	// FetchTriples/FetchKinds would need to mean (an order/offset/limit the
-	// engine's own path search or structural scan does not implement, or a
-	// mutation that must go straight to PostgreSQL), so once set the engine
-	// must not be consulted for this query at all.
+	// engine's own path search or structural scan does not implement, final
+	// criteria -- First's Limit(1), a Query's -- the pg driver applies to the
+	// builder for good, or a mutation that must go straight to PostgreSQL),
+	// so once set the engine must not be consulted for this query at all.
 	tainted bool
 
 	// orderByEdgeID is set by OrderBy when its criteria recognizably
@@ -186,8 +188,10 @@ func (r *recordingRelationshipQuery) Delete() error {
 }
 
 // First delegates to the inner query: it returns a whole relationship,
-// properties included, which the engine never serves.
+// properties included, which the engine never serves. It taints the query,
+// as recordingNodeQuery.First does: dawgs keeps its Limit(1) on the builder.
 func (r *recordingRelationshipQuery) First() (*graph.Relationship, error) {
+	r.tainted = true
 	q, err := r.inner()
 	if err != nil {
 		return nil, err
@@ -404,6 +408,13 @@ func projectionDirectionConsistent(proj recognize.RowProjection, spec recognize.
 // write_observer.go) make this call a write, not a candidate for service:
 // it taints the query and is noted on the owning transaction before it
 // reaches PostgreSQL, exactly like Update/Delete above.
+//
+// Every Query taints the query once its own serve attempt is over, served or
+// not. The pg driver applies a Query's final criteria to the builder for
+// good, so a later call on the same builder carries them (a Skip, a Limit,
+// an order) and must go to PostgreSQL, which has them. A served Query
+// carries exactly one recognised Return and nothing else, so nothing a later
+// call depends on is lost by not handing it to PostgreSQL first.
 func (r *recordingRelationshipQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
 	mutates := hasUpdatingClause(finalCriteria)
 	if mutates {
@@ -413,12 +424,14 @@ func (r *recordingRelationshipQuery) Query(delegate func(results graph.Result) e
 		if proj, ok := recognize.FromReturning(finalCriteria[0]); ok {
 			if spec, ok := recognize.FromRelCriteria(r.criteria[0]); ok && projectionDirectionConsistent(proj, spec) {
 				if result, served := r.tx.engine.TryRelQueryRows(r.tx.readContext(), spec, proj, r.orderByEdgeID); served {
+					r.tainted = true
 					defer result.Close()
 					return delegate(result)
 				}
 			}
 		}
 	}
+	r.tainted = true
 	q, err := r.inner()
 	if err != nil {
 		return err

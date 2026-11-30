@@ -338,18 +338,14 @@ type Engine struct {
 	settledDirtyGen  atomic.Uint64
 	resolvedDirtyGen atomic.Uint64
 
-	// mapKind resolves a graph.Kind name to its KindID, as
-	// e.pgDriver.KindMapper().MapKind would. The builder-serving path
-	// (serve_builder.go: TryNodeCount/TryNodeFetchIDs/TryNodeFetchKinds and
-	// the rel-query siblings) calls this instead of reaching into
-	// pgDriver directly, purely so unit tests can fake kind-name resolution
-	// without standing up a real KindMapper (which needs a live PostgreSQL
-	// connection), adapted to a field since these methods are themselves the
-	// entry points under test, with no wrapper to hand a fake resolver into
-	// at the call site. New defaults this to the real KindMapper call.
-	// servePathQuery's name-to-id lookups (resolveKindsEndpoint,
-	// buildKindMask) still call e.pgDriver.KindMapper() directly; its
-	// id-to-name lookups for hydration go through mapKindNames below.
+	// mapKind resolves a graph.Kind name to its KindID for every serving
+	// path: the builder's (serve_builder.go: TryNodeCount/TryNodeFetchIDs/
+	// TryNodeFetchKinds and the rel-query siblings) and servePathQuery's
+	// (resolveKindsEndpoint, buildKindMask). A field rather than a direct
+	// call purely so unit tests can fake kind-name resolution without a live
+	// PostgreSQL connection, since these methods are themselves the entry
+	// points under test, with no wrapper to hand a fake resolver into at the
+	// call site. New defaults this to e.kindIDByName (below).
 	mapKind func(ctx context.Context, kind graph.Kind) (int16, error)
 
 	// mapKindNames resolves KindIDs back to their graph.Kind names, as
@@ -361,6 +357,24 @@ type Engine struct {
 	// the serving request's own ctx so a PostgreSQL round trip behind a
 	// served answer honors the caller's deadline/cancellation.
 	mapKindNames func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)
+
+	// readPool is the small pool the serving path's own PostgreSQL reads --
+	// hydration, and kind-table lookups for a kind the View does not name --
+	// run on, so a served read never draws a second connection from e.pool
+	// while its caller holds one (serveReadPool, servepool.go). Closed by
+	// CloseServeReadPool.
+	readPool serveReadPool
+
+	// quietCheckMu runs stillQuiet's (hydrate.go) look under applyMu one
+	// served read at a time, so that its TryLock on applyMu fails only while
+	// a publication holds it, never because another served read is taking the
+	// same look. Held for a handful of atomic loads; taken before applyMu,
+	// and never while anything else is held.
+	quietCheckMu sync.Mutex
+
+	// writeOpenWatch warns when served reads keep declining because the
+	// write path looks open with nothing moving (hydrate.go).
+	writeOpenWatch writeOpenWatch
 }
 
 // New constructs an Engine bound to pgDriver/pool. It does not load a
@@ -372,9 +386,7 @@ func New(pgDriver *pg.Driver, pool *pgxpool.Pool, cfg Config) *Engine {
 	}
 	e := &Engine{pgDriver: pgDriver, pool: pool, cfg: cfg}
 	e.bgCtx, e.bgCancel = context.WithCancel(context.Background())
-	e.mapKind = func(ctx context.Context, kind graph.Kind) (int16, error) {
-		return e.pgDriver.KindMapper().MapKind(ctx, kind)
-	}
+	e.mapKind = e.kindIDByName
 	e.mapKindNames = e.kindNamesByID
 	return e
 }
@@ -391,14 +403,15 @@ func New(pgDriver *pg.Driver, pool *pgxpool.Pool, cfg Config) *Engine {
 // names the kinds of rows it has just read from PostgreSQL, and the current
 // View is at least as new as any captured one.
 //
-// Only the ids the View does not name go to the driver's KindMapper. Its
-// cache is per driver instance, so a kind another instance created, or one
-// this process only met in a row it read back, is a miss there, and dawgs
-// v1.0's MapKindIDs answers a miss with an error instead of refetching the
-// kind table as v0.x did. A failure therefore reloads that cache
-// (RefreshKinds) and asks once more; under v0.x, where MapKindIDs had already
-// refetched before failing, the retry only repeats that lookup. The caller's
-// ctx bounds every PostgreSQL round trip here.
+// The ids the View does not name are read from the kind table itself, in one
+// query on the serving path's own pool (readKindTable over servePool), never
+// through the pg driver's kind mapper: a miss in that mapper's per-instance
+// cache reaches PostgreSQL through a connection of BloodHound's pool, which a
+// served read must not wait for while its caller may hold one
+// (serveReadPool), and dawgs v1.0 answers a missed id with an error instead
+// of rereading the table. An id no kind row holds is an error, as a failed
+// query is: the caller declines either way. The caller's ctx bounds the
+// query.
 func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error) {
 	kinds := make(graph.Kinds, len(ids))
 
@@ -424,22 +437,53 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 		return kinds, nil
 	}
 
-	resolved, err := e.pgDriver.KindMapper().MapKindIDs(ctx, missing)
-	if err != nil {
-		if refreshErr := e.pgDriver.RefreshKinds(ctx); refreshErr != nil {
-			return nil, fmt.Errorf("engine: kindNamesByID: %w (refreshing the kind cache: %w)", err, refreshErr)
-		}
-		if resolved, err = e.pgDriver.KindMapper().MapKindIDs(ctx, missing); err != nil {
-			return nil, fmt.Errorf("engine: kindNamesByID: %w", err)
-		}
+	pool := e.servePool()
+	if pool == nil {
+		return nil, fmt.Errorf("engine: kindNamesByID: kind ids %v are not in the view, and there is no pool to read the kind table on", missing)
 	}
-	if len(resolved) != len(missing) {
-		return nil, fmt.Errorf("engine: kindNamesByID: the kind mapper returned %d kinds for %d ids", len(resolved), len(missing))
+	names, _, err := readKindTable(ctx, pool, "SELECT id, name FROM kind WHERE id = ANY($1::int2[])", missing)
+	if err != nil {
+		return nil, fmt.Errorf("engine: kindNamesByID: %w", err)
 	}
 	for j, i := range missingAt {
-		kinds[i] = resolved[j]
+		name, ok := names[missing[j]]
+		if !ok {
+			return nil, fmt.Errorf("engine: kindNamesByID: no kind row holds id %d", missing[j])
+		}
+		kinds[i] = graph.StringKind(name)
 	}
 	return kinds, nil
+}
+
+// kindIDByName resolves a kind name to its KindID -- mapKind's production
+// default (New, above), the name-to-id direction of kindNamesByID, on the
+// same rules: the current View's kind table first (an id never moves, so
+// a name the View holds has that id in PostgreSQL), then one kind-table
+// query on the serving path's own pool, never the pg driver's kind mapper.
+// A name the kind table holds no row for is an error, as a failed query is,
+// and every caller declines on either: the PostgreSQL answer for a kind
+// that does not exist is not one the engine reproduces.
+func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, error) {
+	name := kindName(kind)
+	if view := e.snap.Load(); view != nil {
+		if id, ok := view.Kinds().ID(name); ok {
+			return id, nil
+		}
+	}
+
+	pool := e.servePool()
+	if pool == nil {
+		return 0, fmt.Errorf("engine: kindIDByName: kind %q is not in the view, and there is no pool to read the kind table on", name)
+	}
+	_, ids, err := readKindTable(ctx, pool, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", []string{name})
+	if err != nil {
+		return 0, fmt.Errorf("engine: kindIDByName: %w", err)
+	}
+	id, ok := ids[name]
+	if !ok {
+		return 0, fmt.Errorf("engine: kindIDByName: no kind row holds %q", name)
+	}
+	return id, nil
 }
 
 // ApplyCount returns how many times Apply (apply.go) has been called,
@@ -999,12 +1043,13 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     here, after the gate rather than immediately after step 4, preserving
 //     the pipeline order the retired freshness check had: whether to even
 //     attempt planning and gating a query does not depend on the serving
-//     state, only whether to actually execute it against snap does. There is
-//     no re-check after this one: with write-through, snap is not a
-//     might-be-behind copy that a concurrent write invalidates mid-query --
-//     it is an immutable View that was current when this call captured it,
-//     and a write landing during execution publishes a NEW View for the next
-//     query rather than making this one wrong.
+//     state, only whether to actually execute it against snap does. With
+//     write-through, snap is not a might-be-behind copy that a concurrent
+//     write invalidates mid-query -- it is an immutable View that was current
+//     when this call captured it, and a write landing during execution
+//     publishes a NEW View for the next query rather than making this one
+//     wrong. The one re-check is step 10's, for the part of the answer read
+//     from PostgreSQL rather than from snap.
 //
 //  9. interpret.Execute, run via safeExecuteCypher (serve_cypher.go) rather
 //     than called directly -- its sentinel errors map to specific reasons
@@ -1018,7 +1063,12 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     result references (collectEdgeIDs); if any exist, hydrate their
 //     properties (hydrateEdgePropsByID) -- decline reasonHydration on
 //     failure. Edge properties are the one thing the replica does not hold,
-//     so this round trip reads them straight from PostgreSQL.
+//     so this round trip reads them straight from PostgreSQL, on the serving
+//     path's own pool (servePool). The rows must describe the state of the
+//     graph snap does, so this also declines reasonHydration when a write
+//     may have committed in PostgreSQL without being in snap: one open when
+//     snap was captured (writeQuiet, sampled just before step 4), or one
+//     opened or applied since (stillQuiet, after the round trip).
 //
 //  11. Build the served result via buildCypherRowsResult (serve_cypher.go),
 //     which -- the same recovered-panic fail-safe as step 9 -- eagerly materializes
@@ -1057,6 +1107,8 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	// Sampled before the View is captured: see writeQuiet.
+	quiet := e.sampleWriteQuiet()
 	snap, serving := e.serveState()
 	if snap == nil {
 		e.decline(ctx, reasonNoSnapshot, nil)
@@ -1110,6 +1162,16 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	// An answer that returns an edge or a path is completed with PostgreSQL's
+	// rows, which the guard below refuses whenever a write was open when snap
+	// was captured: decline it now rather than execute it for nothing. The
+	// guard after the round trip is what makes serving sound; this only
+	// saves the work under write load.
+	if !quiet.quiet && projectsEdgeOrPath(q) {
+		e.declineWriteOpen(ctx)
+		return nil, false
+	}
+
 	env := &interpret.Env{Snap: snap, Now: time.Now(), Dialect: e.cfg.Dialect, AllShortestPerPair: perPair, Ctx: ctx}
 	rs, err := safeExecuteCypher(env, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork, MaxLiveRows: maxCypherLiveRows})
 	if err != nil {
@@ -1123,19 +1185,27 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	var edgeProps map[uint64]*graph.Properties
 	if edgeIDs := collectEdgeIDs(snap, rs); len(edgeIDs) > 0 {
 		// Edge properties are the one part of an edge the replica does not
-		// hold, so they are read from PostgreSQL directly. No post-I/O
-		// re-check follows: snap is an immutable View that was current when
-		// this call captured it, and a write landing during this round trip
-		// publishes a new View for the next query rather than invalidating
-		// this one -- the write-through model's whole point (apply.go).
-		edgeProps, err = hydrateEdgePropsByID(ctx, e.pool, snap.Base().GraphID, edgeIDs)
+		// hold, so they are read from PostgreSQL directly. The rest of the
+		// row comes from snap, so the two must describe one state of the
+		// graph: a write that committed in PostgreSQL without being in snap
+		// would pair its edge properties with snap's older nodes. Declined
+		// unless no write can have done so (writeQuiet, stillQuiet).
+		if !quiet.quiet {
+			e.declineWriteOpen(ctx)
+			return nil, false
+		}
+		edgeProps, err = hydrateEdgePropsByID(ctx, e.servePool(), snap.Base().GraphID, edgeIDs)
 		if err != nil {
 			e.decline(ctx, reasonHydration, err)
 			return nil, false
 		}
+		if !e.stillQuiet(quiet, snap) {
+			e.declineWriteOpen(ctx)
+			return nil, false
+		}
 	}
 
-	result, err := buildCypherRowsResult(snap, rs, projectionValueKindsAs(q, e.cfg.Dialect), edgeProps, e.cfg.Dialect)
+	result, err := buildCypherRowsResult(ctx, snap, rs, projectionValueKindsAs(q, e.cfg.Dialect), edgeProps, e.cfg.Dialect)
 	if err != nil {
 		e.decline(ctx, cypherExecReason(err), err)
 		return nil, false
@@ -1211,7 +1281,7 @@ func mentionsShortestPath(text string) bool {
 //     transaction PostgreSQL refuses shortest paths in
 //     (shortestPathTxStable).
 //  2. Resolve pq.Start/pq.End into traverse.Endpoint values (decline
-//     "unresolvable" on error, including a kindMapper.MapKind failure for a
+//     "unresolvable" on error, including an e.mapKind failure for a
 //     Kinds-constrained endpoint -- see resolveKindsEndpoint's doc).
 //  3. Unless pq.ExcludeSelf, decline "self_endpoint" if the resolved roots
 //     and terminals share a node with an outgoing edge
@@ -1223,20 +1293,26 @@ func mentionsShortestPath(text string) bool {
 //     and v1.0.0's answer for one without an edge (nothing) is what
 //     PostgreSQL gives the declined call.
 //  4. Build the edge KindMask from pq.EdgeKinds (decline "error" if mapping
-//     one of pq.EdgeKinds through kindMapper.MapKind fails). Take the hop
+//     one of pq.EdgeKinds through e.mapKind fails). Take the hop
 //     bound from the dialect (Dialect.ExpansionDepthCap); one that is not
 //     positive declines "dialect".
 //  5. traverse.AllShortestPaths (decline "too_large" / "memory_limit" /
 //     "error").
-//  6. Hydrate the resulting dense paths into graph.Path values, naming their
-//     kinds through e.mapKindNames, View first (kindNamesByID) (decline
-//     "hydration" on error).
+//  6. Hydrate the resulting dense paths into graph.Path values, on the
+//     serving path's own pool (servePool), naming their kinds through
+//     e.mapKindNames, View first (kindNamesByID) (decline "hydration" on
+//     error).
 //
-// There is no post-execution re-check: snap is an immutable View that was
-// current the moment step 1 captured it, and every committed write publishes
-// a new View of its own (apply.go) rather than invalidating an in-flight
-// query's. The retired generation re-check existed because a snapshot could
-// silently fall behind PostgreSQL mid-query; with write-through it cannot.
+// snap is an immutable View that was current the moment step 1 captured it,
+// and every committed write publishes a new View of its own (apply.go)
+// rather than invalidating an in-flight query's, so the traversal itself
+// needs no re-check. Step 6's rows are another matter: they are read from
+// PostgreSQL after the traversal, and must describe the state of the graph
+// snap does, as must an endpoint step 2 looks up in PostgreSQL by criteria.
+// So a non-empty answer, or any answer with such an endpoint, declines
+// "hydration" when a write may have committed in PostgreSQL without being in
+// snap: one open when snap was captured (writeQuiet, sampled just before
+// it), or one opened or applied since (stillQuiet, after the hydration).
 func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq recognize.PathQuery) (graph.PathSet, bool) {
 	if err := ctx.Err(); err != nil {
 		e.decline(ctx, reasonError, err)
@@ -1252,6 +1328,8 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
+	// Sampled before the View is captured: see writeQuiet.
+	quiet := e.sampleWriteQuiet()
 	snap, serving := e.serveState()
 	if !serving {
 		reason := reasonFallback
@@ -1272,14 +1350,28 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
-	kindMapper := e.pgDriver.KindMapper()
+	// A path found is completed with PostgreSQL's rows (step 6), which the
+	// guard there refuses whenever a write was open when snap was captured:
+	// decline now rather than search for nothing. (An answer with no path
+	// would have needed no rows; under write load it goes to PostgreSQL
+	// too.) The guard after hydration is what makes serving sound; this only
+	// saves the work.
+	if !quiet.quiet {
+		e.declineWriteOpen(ctx)
+		return nil, false
+	}
 
-	roots, err := resolveEndpoint(ctx, tx, kindMapper, snap, pq.Start)
+	// An endpoint given by criteria is looked up in PostgreSQL, through tx
+	// (resolveCriteriaEndpoint), so the answer is then part PostgreSQL even
+	// when no path is found, and needs the same guard as hydration's rows.
+	readsPG := criteriaEndpoint(pq.Start) || criteriaEndpoint(pq.End)
+
+	roots, err := resolveEndpoint(ctx, tx, e.mapKind, snap, pq.Start)
 	if err != nil {
 		e.decline(ctx, reasonUnresolvable, err)
 		return nil, false
 	}
-	terminals, err := resolveEndpoint(ctx, tx, kindMapper, snap, pq.End)
+	terminals, err := resolveEndpoint(ctx, tx, e.mapKind, snap, pq.End)
 	if err != nil {
 		e.decline(ctx, reasonUnresolvable, err)
 		return nil, false
@@ -1299,7 +1391,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		}
 	}
 
-	edgeKinds, err := buildKindMask(ctx, kindMapper, snap.MaxKindID(), pq.EdgeKinds)
+	edgeKinds, err := buildKindMask(ctx, e.mapKind, snap.MaxKindID(), pq.EdgeKinds)
 	if err != nil {
 		e.decline(ctx, reasonError, err)
 		return nil, false
@@ -1344,9 +1436,19 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
-	hydrated, err := hydratePaths(ctx, e.pool, e.mapKindNames, snap, dense)
+	// The paths come from snap, their nodes and edges from PostgreSQL, so the
+	// two must describe one state of the graph (writeQuiet; no write was open
+	// at capture, or the search would not have run). No path means no
+	// hydration, and nothing to disagree with unless an endpoint was read
+	// from PostgreSQL.
+	readsPG = readsPG || len(dense) > 0
+	hydrated, err := hydratePaths(ctx, e.servePool(), e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
+		return nil, false
+	}
+	if readsPG && !e.stillQuiet(quiet, snap) {
+		e.declineWriteOpen(ctx)
 		return nil, false
 	}
 
@@ -1373,23 +1475,29 @@ func (e *Engine) decline(ctx context.Context, reason string, err error) {
 // unconstrained.
 //
 // Two branches can fail: Criteria runs a live query through tx, and Kinds
-// maps each label through kindMapper.MapKind, which can itself fail for
-// reasons the dawgs pg driver doesn't distinguish from a genuinely unknown
-// kind (see resolveKindsEndpoint's doc). The IDs branch never errors --
+// maps each label through mapKind, which fails for a kind the kind table
+// does not hold as well as for a lookup that could not run (see
+// resolveKindsEndpoint's doc). The IDs branch never errors --
 // including an id that snap doesn't recognize, which correctly narrows the
 // endpoint to zero matches (see resolveIDEndpoint) rather than failing the
 // call -- nor does the unconstrained default branch.
-func resolveEndpoint(ctx context.Context, tx graph.Transaction, kindMapper pg.KindMapper, snap *snapshot.View, ep recognize.Endpoint) (traverse.Endpoint, error) {
+func resolveEndpoint(ctx context.Context, tx graph.Transaction, mapKind func(context.Context, graph.Kind) (int16, error), snap *snapshot.View, ep recognize.Endpoint) (traverse.Endpoint, error) {
 	switch {
 	case len(ep.IDs) > 0:
 		return resolveIDEndpoint(snap, ep.IDs), nil
 	case ep.Criteria != nil:
 		return resolveCriteriaEndpoint(ctx, tx, snap, ep.Criteria)
 	case len(ep.Kinds) > 0:
-		return resolveKindsEndpoint(ctx, kindMapper, snap, ep.Kinds)
+		return resolveKindsEndpoint(ctx, mapKind, snap, ep.Kinds)
 	default:
 		return traverse.Endpoint{}, nil
 	}
+}
+
+// criteriaEndpoint reports whether resolveEndpoint resolves ep through its
+// Criteria branch, the one that reads PostgreSQL.
+func criteriaEndpoint(ep recognize.Endpoint) bool {
+	return len(ep.IDs) == 0 && ep.Criteria != nil
 }
 
 // resolveIDEndpoint maps ep's explicit database ids to their dense NodeIDs,
@@ -1456,24 +1564,20 @@ func resolveCriteriaEndpoint(_ context.Context, tx graph.Transaction, snap *snap
 // kinds: a node pattern like (n:A:B) requires ALL of its labels at once, so
 // multiple kinds narrow the match rather than widen it.
 //
-// kindMapper.MapKind failing for one of kinds declines the whole call
-// (distinct from an empty-but-successful result) rather than treating the
-// failure as "this label matches zero nodes": dawgs' pg.SchemaManager
-// implementation (the only one BloodTrail runs against) returns the same
-// plain error, "unable to map kind: <kind>", both when the kind genuinely
-// doesn't exist yet and when the re-fetch it tries first fails outright
-// (e.g. the database is unreachable) -- there is no sentinel or typed error
-// to tell those two cases apart. Silently collapsing every MapKind error to
-// "zero matches" (this function's behavior before this doc) would be wrong
-// for the latter case: it would confidently report no paths exist when the
-// truth is simply unknown. Declining is the safe choice either way -- the
-// caller falls back to PostgreSQL, which answers a genuinely unknown label
-// with zero matches on its own, so the only cost is the rarer, slower
-// fallback path for that case.
-func resolveKindsEndpoint(ctx context.Context, kindMapper pg.KindMapper, snap *snapshot.View, kinds graph.Kinds) (traverse.Endpoint, error) {
+// mapKind (e.mapKind, kindIDByName in production) failing for one of kinds
+// declines the whole call (distinct from an empty-but-successful result)
+// rather than treating the failure as "this label matches zero nodes": it
+// fails both for a kind the kind table holds no row for and for a lookup
+// that could not run at all (the database is unreachable, the request was
+// cancelled), and silently collapsing the latter to "zero matches" would
+// confidently report no paths where the truth is simply unknown. Declining
+// is the safe choice either way -- the caller falls back to PostgreSQL,
+// which answers a genuinely unknown label on its own -- so the only cost is
+// the rarer, slower fallback path for that case.
+func resolveKindsEndpoint(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), snap *snapshot.View, kinds graph.Kinds) (traverse.Endpoint, error) {
 	bitmaps := make([]*snapshot.Bitset, 0, len(kinds))
 	for _, kind := range kinds {
-		kindID, err := kindMapper.MapKind(ctx, kind)
+		kindID, err := mapKind(ctx, kind)
 		if err != nil {
 			return traverse.Endpoint{}, fmt.Errorf("engine: resolveKindsEndpoint: map kind %s: %w", kind, err)
 		}
@@ -1516,15 +1620,13 @@ func intersectBitmaps(n int, bitmaps []*snapshot.Bitset) *snapshot.Bitset {
 // AllShortestPaths expects: an empty EdgeKinds means "every kind allowed"
 // (SetAll); otherwise every kind must map to a KindID known to the database.
 //
-// A kindMapper.MapKind failure declines the whole call rather than silently
-// leaving that kind unset in the mask, for the same reason resolveKindsEndpoint
-// declines rather than treating the failure as "matches nothing": dawgs' pg
-// driver returns the same error for a genuinely unknown kind and for a
-// fetch failure along the way, so leaving the kind unset on any error risked
-// quietly serving an incomplete edge-kind filter (fewer kinds allowed than
-// the query asked for) instead of falling back to PostgreSQL. See
-// resolveKindsEndpoint's doc for the full reasoning.
-func buildKindMask(ctx context.Context, kindMapper pg.KindMapper, maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
+// A mapKind failure declines the whole call rather than silently leaving
+// that kind unset in the mask, for the same reason resolveKindsEndpoint
+// declines rather than treating the failure as "matches nothing": leaving
+// the kind unset on any error risked quietly serving an incomplete edge-kind
+// filter (fewer kinds allowed than the query asked for) instead of falling
+// back to PostgreSQL. See resolveKindsEndpoint's doc for the full reasoning.
+func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
 	mask := snapshot.NewKindMask(maxKindID)
 
 	if len(edgeKinds) == 0 {
@@ -1533,7 +1635,7 @@ func buildKindMask(ctx context.Context, kindMapper pg.KindMapper, maxKindID snap
 	}
 
 	for _, kind := range edgeKinds {
-		kindID, err := kindMapper.MapKind(ctx, kind)
+		kindID, err := mapKind(ctx, kind)
 		if err != nil {
 			return nil, fmt.Errorf("engine: buildKindMask: map kind %s: %w", kind, err)
 		}

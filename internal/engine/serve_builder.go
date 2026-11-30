@@ -172,10 +172,9 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 //  2. spec.Constraints non-empty (reasonNoKindConstraint otherwise).
 //  3. Every constraint's kinds mapped to a KindID via e.mapKind
 //     (reasonError on the first failure -- consistent with the path engine's
-//     MapKind stance in resolveKindsEndpoint/buildKindMask: a mapping
-//     failure is ambiguous between "kind genuinely doesn't exist" and "the
-//     lookup itself failed", so it is never silently treated as "matches
-//     nothing").
+//     stance in resolveKindsEndpoint/buildKindMask: a mapping failure is
+//     either a kind the kind table does not hold or a lookup that could not
+//     run, and is never silently treated as "matches nothing").
 //  4. The matching dense-NodeID bitset itself: each KindConstraint's
 //     any-of union or all-of intersection of NodesOfKind bitmaps
 //     (matchConstraint), every constraint's result intersected with the
@@ -650,32 +649,12 @@ func (e *Engine) resolveRelSpec(ctx context.Context, op string, spec recognize.R
 	}, true
 }
 
-// buildKindMaskSeam is buildKindMask (engine.go) adapted to the mapKind seam
-// (a plain function value) instead of a live pg.KindMapper, for the same
-// reason resolveNodeSpec/matchConstraint go through e.mapKind rather than
-// e.pgDriver.KindMapper() directly: it lets this file's unit tests fake kind
-// resolution without a live PostgreSQL connection. Semantics are unchanged
-// from buildKindMask: an empty edgeKinds means "every kind allowed"
-// (SetAll); otherwise every kind must map successfully via mapKind, or the
-// whole call fails -- servePathQuery's own buildKindMask call site is left
-// untouched, exactly like every other seam this file introduces.
+// buildKindMaskSeam is the builder path's name for buildKindMask (engine.go),
+// which servePathQuery calls with the same e.mapKind seam: an empty
+// edgeKinds means "every kind allowed" (SetAll); otherwise every kind must
+// map successfully via mapKind, or the whole call fails.
 func buildKindMaskSeam(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
-	mask := snapshot.NewKindMask(maxKindID)
-
-	if len(edgeKinds) == 0 {
-		mask.SetAll()
-		return mask, nil
-	}
-
-	for _, kind := range edgeKinds {
-		kindID, err := mapKind(ctx, kind)
-		if err != nil {
-			return nil, fmt.Errorf("engine: buildKindMaskSeam: map kind %s: %w", kind, err)
-		}
-		mask.Set(kindID)
-	}
-
-	return mask, nil
+	return buildKindMask(ctx, mapKind, maxKindID, edgeKinds)
 }
 
 // relScanIter is the one live-scan relIterator every TryRel* entry point's
@@ -1337,7 +1316,7 @@ func (e *Engine) TryRelQueryRows(ctx context.Context, spec recognize.RelSpec, pr
 		it = &sliceRelIter{edges: edges}
 	}
 
-	result := newRowResult(ctx, plan.snap, it, proj, kindNames)
+	result := newRowResult(ctx, plan.snap, it, proj, kindNames, e.cfg.Dialect)
 
 	e.servedOp(ctx, opRelRows, start)
 	return result, true
