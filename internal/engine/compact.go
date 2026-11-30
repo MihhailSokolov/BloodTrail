@@ -201,9 +201,11 @@ func (e *Engine) collapseSegmentStackIfNeeded(ctx context.Context, view *snapsho
 	}
 
 	merged := snapshot.NewView(view.Base()).WithSegment(snapshot.MergeSegments(segs))
-	// A fold produces a NEW base snapshot, so its indexes are built here
-	// rather than by the next query -- see Snapshot.Warm.
-	merged.Base().Warm()
+	// The base is the one view already had, warm since it was adopted; the
+	// View is new, and so are its overlay projections, which are built here
+	// rather than by the next query -- see View.Warm, and Apply, which warms
+	// every View it publishes for the same reason.
+	merged.Warm()
 	e.snap.Store(merged)
 
 	e.cfg.Log.DebugContext(ctx, "bloodtrail: segment stack merged",

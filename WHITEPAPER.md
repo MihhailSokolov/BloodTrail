@@ -3542,7 +3542,8 @@ Every applied write adds a segment, and reading through segments costs time prop
 total size on each new view, so they must periodically be folded back into a fresh base.
 
 - **Too many segments.** When a view has more than 32 segments, `Apply` immediately replaces them
-  with one merged segment over the same base. This only bounds the *number* of segments.
+  with one merged segment over the same base, and warms the new view before publishing it, as it
+  does every view it publishes. This only bounds the *number* of segments.
 - **Too much change.** When the segments together describe more than `BLOODTRAIL_COMPACT_ENTRIES`
   changed entries (default 65,536) or more than `BLOODTRAIL_COMPACT_BYTES` (default 512 MiB), a
   background goroutine runs `Fold(base, segments)` ([§6.7](#67-fold)) outside the lock. Writes keep
