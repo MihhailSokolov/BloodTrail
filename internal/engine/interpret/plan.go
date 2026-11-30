@@ -3094,6 +3094,9 @@ func objectIDEqualsLiteral(propSide, litSide cypher.Expression, sym string) (str
 // item), which pushdown/RETURN-item bookkeeping then reads to learn which
 // symbols the just-validated expression referenced.
 func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool) bool {
+	if predicatePosition && !boolTypedPredicateTerm(expr) {
+		return false
+	}
 	switch e := expr.(type) {
 	case nil:
 		return true
@@ -3169,6 +3172,61 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 		// An arithmetic operand is always a value position.
 		return e != nil && pb.checkExpr(e.Right, false)
 
+	default:
+		return false
+	}
+}
+
+// boolTypedPredicateTerm reports whether expr, standing in predicate position
+// (a WHERE conjunct, or an operand of the AND/OR/NOT/parentheses above one),
+// is something dawgs gives the SQL type boolean. PostgreSQL rejects any other
+// type there while it analyses the statement (42804, "argument of WHERE/AND/
+// NOT must be type boolean"), whatever the data -- so a query the evaluator
+// would answer with the value's truthiness, or with no rows at all when no
+// candidate reaches evaluation, is an error in PostgreSQL.
+//
+// The boolean-shaped terms are a comparison, a kind matcher, a pattern
+// predicate and the logical operators over them (each checked recursively).
+// Of the value-shaped ones, dawgs gives boolean type only to:
+//
+//   - a plain property lookup, `n.enabled` and `NOT n.enabled`, which it
+//     casts: `((p ->> 'enabled'))::bool`. In parentheses, `(n.enabled)`,
+//     the cast is not applied and the property stays `->>` text;
+//   - a boolean or null literal (`WHERE true`, `WHERE null`);
+//   - a coalesce() whose literal arguments are booleans, which dawgs casts
+//     to bool (`coalesce(n.enabled, false)`), parenthesised or not.
+//
+// Everything else declines: a variable (a node or edge is a composite, a
+// WITH alias its column's type), a number, string or list literal, id(),
+// size(), labels(), split(), toLower(), toUpper(), type(), a coalesce() of
+// any other type, arithmetic, a unary sign and a datetime() accessor (a
+// numeric).
+func boolTypedPredicateTerm(expr cypher.Expression) bool {
+	switch e := expr.(type) {
+	case nil, *cypher.Negation, *cypher.Conjunction, *cypher.Disjunction, *cypher.ExclusiveDisjunction,
+		*cypher.Comparison, *cypher.KindMatcher, *cypher.PatternPredicate:
+		return true
+	case *cypher.Parenthetical:
+		// What is inside is checked in its own turn, except a property read,
+		// which the parentheses keep from being cast.
+		return e != nil && !propertyRead(e)
+	case *cypher.PropertyLookup:
+		return isPlainPropertyLookup(e)
+	case *cypher.Literal:
+		if e == nil {
+			return false
+		}
+		if e.Null {
+			return true
+		}
+		_, isBool := e.Value.(bool)
+		return isBool
+	case *cypher.FunctionInvocation:
+		if e == nil || strings.ToLower(e.Name) != cypher.CoalesceFunction {
+			return false
+		}
+		kind, ok := coalesceCastKind(e)
+		return ok && kind == coalesceBool
 	default:
 		return false
 	}
@@ -3964,10 +4022,12 @@ func classesComparable(a, b sqlClass) bool {
 }
 
 // textOperand reports whether a string predicate (STARTS WITH, ENDS WITH,
-// CONTAINS, =~) can take expr as its subject: an operand PostgreSQL has as
-// text -- a plain property's `->>`, a text-typed expression, an untyped
-// coalesce() (text on its own) -- rather than a number, boolean or array,
-// which `~~`/`~` reject (`bigint ~~ unknown`).
+// CONTAINS, =~) can take expr as its subject, or toLower(), toUpper() and
+// split() as an argument: an operand PostgreSQL has as text -- a plain
+// property's `->>`, a text-typed expression, an untyped coalesce() (text on
+// its own) -- rather than a number, boolean or array, which `~~`/`~`,
+// lower()/upper() and string_to_array() reject (`bigint ~~ unknown`,
+// `lower(bigint)`).
 func (pb *partBuilder) textOperand(expr cypher.Expression) bool {
 	if isPlainPropertyLookup(expr) {
 		return true
@@ -4590,7 +4650,13 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		return true
 
 	case cypher.ToLowerFunction, cypher.ToUpperFunction:
-		return len(fi.Arguments) == 1 && pb.checkExpr(fi.Arguments[0], false)
+		// dawgs calls lower()/upper(), which PostgreSQL has for text only:
+		// over a number, boolean, node or array (`toLower(1)`,
+		// `toLower(id(n))`, `toLower(n)`, a count alias) it fails the
+		// statement while analysing it (42883), whatever the data -- where
+		// the evaluator, erroring only when a row reached it, answered no
+		// rows when none did.
+		return len(fi.Arguments) == 1 && pb.textOperand(fi.Arguments[0]) && pb.checkExpr(fi.Arguments[0], false)
 
 	case cypher.CoalesceFunction:
 		// Only the shapes evalCoalesce reproduces dawgs' casts for.
@@ -4615,7 +4681,12 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		return pb.checkExpr(pl, false)
 
 	case cypher.StringSplitToArrayFunction:
-		return len(fi.Arguments) == 2 && pb.checkExpr(fi.Arguments[0], false) && pb.checkExpr(fi.Arguments[1], false)
+		// string_to_array(text, text): either argument of another type is
+		// the same analysis-time 42883 as toLower()'s (`split(n, ',')`,
+		// `split(n.x, 1)`).
+		return len(fi.Arguments) == 2 &&
+			pb.textOperand(fi.Arguments[0]) && pb.textOperand(fi.Arguments[1]) &&
+			pb.checkExpr(fi.Arguments[0], false) && pb.checkExpr(fi.Arguments[1], false)
 
 	default:
 		return false

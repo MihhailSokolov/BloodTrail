@@ -2221,7 +2221,13 @@ test, and BloodTrail declines it there too). `XOR` declines too: DAWGS writes it
 v0.x the operands go in without parentheses, a syntax error between two comparisons, and two
 properties compare as `jsonb` values, which counts a JSON null as a value. v1.0 adds the
 parentheses but compares two properties by their `->>` text, so `'1'` differs from `'true'`, and a
-property beside a boolean literal compares text with a boolean, which PostgreSQL rejects.
+property beside a boolean literal compares text with a boolean, which PostgreSQL rejects. A value
+standing alone as a condition must be one DAWGS gives the boolean type: a plain property, which it
+casts (`WHERE n.enabled`, `WHERE NOT n.enabled`), a boolean or `null` literal, or a `coalesce()`
+with a boolean default (`boolTypedPredicateTerm`). PostgreSQL rejects anything else while it
+analyses the statement (`42804`), so `WHERE (n.enabled)` (the parentheses keep the property text),
+`WHERE 1`, `WHERE n`, `WHERE id(n)` and `WHERE toLower(n.name)` decline, even where no candidate
+would reach the condition.
 
 **Kind tests.** On a node, `n:A:B` means "has every one of these kinds", as DAWGS writes it
 (`kind_ids @> array[A, B]`). On a relationship, which has exactly one kind, every DAWGS release
@@ -2276,6 +2282,7 @@ be reproduced exactly:
 | `x IS NULL`/`IS NOT NULL` where `x` is not a plain property | DAWGS v0.x drops the test (every row passes); v1.0 keeps it, but BloodTrail declines the shape under both versions |
 | `XOR` | DAWGS writes it as `!=` |
 | `STARTS WITH`, `ENDS WITH`, `CONTAINS` or `=~` on an expression whose SQL type is not text: arithmetic, `id()`, `size()`, `labels()`, `split()` (`(n.v + 1) STARTS WITH 'a'`) | PostgreSQL has no such operator for numbers or arrays |
+| `toLower()`, `toUpper()` or either argument of `split()` with a SQL type other than text: a number, a boolean, a node, a list, `id()`, a numeric `coalesce()` or `WITH` alias (`toLower(id(n))`, `toUpper(true)`, `split(n.p, 1)`) | DAWGS calls `lower()`, `upper()` and `string_to_array()`, which PostgreSQL has for text only: it rejects the statement while analysing it (`42883`), whatever the data |
 | A `LIKE` pattern ([§2.6](#26-cypher-and-how-dawgs-translates-it)) that ends in a lone backslash (DAWGS v0.x; v1.0 escapes every literal) | PostgreSQL rejects it ("LIKE pattern must not end with escape character") |
 | A `null` or boolean `WITH` constant | PostgreSQL types the column by the literal; nulls and boolean comparisons would differ |
 | A `WITH` that carries only constants after a `MATCH` (`MATCH (n) WITH 60 AS d RETURN d`) | DAWGS computes it once, not once per matched row |
@@ -2388,7 +2395,8 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
 - **Functions.** `id`, `labels`, `type`, `toLower`, `toUpper`, `coalesce` (property and literal
   arguments), `size` (of a property), `split`, and `datetime().epochseconds` / `.epochmillis`
   (inside conditions; returned as a column they decline). A compared function result must have the
-  SQL type PostgreSQL gives the other side, and `labels()` and `split()` are never compared with `=`
+  SQL type PostgreSQL gives the other side, the arguments of `toLower`, `toUpper` and `split` must
+  be text, and `labels()` and `split()` are never compared with `=`
   ([§11.2](#112-matching-dawgss-semantics)). Everything else declines.
 
 ### 11.4 Components and anchors
@@ -4446,7 +4454,9 @@ in the [README](README.md).
   answer on a fixture; where it does, the same cast fails and it declines. A statement PostgreSQL
   rejects while analysing it fails whatever the data holds, so it is DAWGS's translation that fails,
   and BloodTrail declines it under that release (the bound-suffix paths and shadowed aliases of
-  [§11.2](#112-matching-dawgss-semantics)); the empty list below is the one exception.
+  [§11.2](#112-matching-dawgss-semantics), and a condition or a text function's argument whose type
+  PostgreSQL refuses), even where no candidate would reach it; the empty list below is the one
+  exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
   `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
   a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
