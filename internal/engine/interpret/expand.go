@@ -1680,8 +1680,8 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 //
 // The product saturates at math.MaxUint64 rather than wrapping: with no
 // live-row cap, rowCap is the remaining work, and a work budget near
-// math.MaxInt64 would otherwise wrap to a small limit that declines
-// everything.
+// math.MaxInt64 wrapped it -- to zero, which traverse reads as no limit at
+// all, or to a few hundred bytes, which declines everything.
 func shortestPathBytes(rowCap, maxDepth int) uint64 {
 	depth := maxDepth
 	if depth <= 0 {
