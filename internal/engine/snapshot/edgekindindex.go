@@ -41,10 +41,10 @@ type edgeKindIndex struct {
 	// every named kind, on a hot path the planner and the router both hit
 	// several times per query -- hundreds of thousands of nodes' worth of
 	// work to answer a question whose answer never changes for an immutable
-	// snapshot. The memo is bounded in bytes (see endpointCacheBytes), and
-	// it also holds every View's merged base-plus-delta results, so one
-	// bound covers both. nil on a View's delta-side index, which memoizes
-	// nothing.
+	// snapshot. The memo is bounded in bytes, in proportion to the node
+	// count (see endpointCacheBytes), and it also holds every View's merged
+	// base-plus-delta results, so one bound covers both. nil on a View's
+	// delta-side index, which memoizes nothing.
 	unions *endpointCache
 }
 
@@ -103,7 +103,7 @@ func (s *Snapshot) ensureEdgeKindIndex() *edgeKindIndex {
 	idx := &edgeKindIndex{
 		out:    make(map[KindID][]NodeID),
 		in:     make(map[KindID][]NodeID),
-		unions: newEndpointCache(endpointCacheBytes),
+		unions: newEndpointCache(endpointCacheBytes(s.NodeCount())),
 	}
 	n := s.NodeCount()
 	for node := 0; node < n; node++ {
@@ -190,6 +190,13 @@ func dedupeSorted(ids []NodeID) []NodeID {
 // author, and an unbounded memo let one author pin a node-count-sized slice
 // per query. A set the memo has evicted is rebuilt on its next request, at
 // the cost of one pass over the endpoints involved.
+//
+// On an overlay the View's own entry is looked up FIRST, and the base union
+// is fetched, or built, only when that misses. Fetching it first -- as this
+// once did -- refreshed and if need be rebuilt the base union on every
+// call, so a wide alternation kept a near-full-size base entry hot beside
+// its merged copy, in each direction: on a 4.76-million-node graph the
+// shipped AD pathfinding list alone then wanted more than the memo held.
 func (v *View) EdgeKindEndpoints(kinds []KindID, outgoing bool) ([]NodeID, bool) {
 	if len(kinds) == 0 {
 		return nil, false
@@ -201,25 +208,23 @@ func (v *View) EdgeKindEndpoints(kinds []KindID, outgoing bool) ([]NodeID, bool)
 	}
 
 	set := kindSet(kinds)
-	var setKey string
+	if !v.Overlay() {
+		if len(set) == 1 {
+			return side[set[0]], true
+		}
+		return idx.unionFor(side, set, unionKey(set, outgoing)), true
+	}
+
+	setKey := unionKey(set, outgoing)
+	key := endpointCacheKey{view: v.id, set: setKey}
+	if got, ok := idx.unions.get(key); ok {
+		return got, true
+	}
 	var base []NodeID
 	if len(set) == 1 {
 		base = side[set[0]]
 	} else {
-		setKey = unionKey(set, outgoing)
 		base = idx.unionFor(side, set, setKey)
-	}
-
-	if !v.Overlay() {
-		return base, true
-	}
-
-	if setKey == "" {
-		setKey = unionKey(set, outgoing)
-	}
-	key := endpointCacheKey{view: v.id, set: setKey}
-	if got, ok := idx.unions.get(key); ok {
-		return got, true
 	}
 	delta := v.deltaEdgeEndpointsFor(set, outgoing)
 	if len(delta) == 0 {

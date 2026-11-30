@@ -135,7 +135,7 @@ func TestEdgeKindEndpointMemoRetainsABoundedTotal(t *testing.T) {
 			total, flat := end-start, end-mid
 			t.Logf("%d alternations over %d nodes: retained %.1f MiB in all, %.1f MiB during the last %d",
 				len(alts), n, float64(total)/(1<<20), float64(flat)/(1<<20), len(phaseTwo))
-			if limit := int64(endpointCacheBytes) + 8<<20; total > limit {
+			if limit := endpointCacheBytes(n) + 8<<20; total > limit {
 				t.Errorf("the endpoint memo retained %d bytes after %d distinct alternations; want at most %d",
 					total, len(alts), limit)
 			}
@@ -202,8 +202,8 @@ func TestEndpointCacheEvictsLeastRecentlyUsed(t *testing.T) {
 		return out
 	}
 	key := func(s string) endpointCacheKey { return endpointCacheKey{set: s} }
-	entry := int64(1000*bytesPerNodeID + 1 + endpointCacheEntryOverhead)
-	c := newEndpointCache(3 * entry)
+	entry := endpointCacheCost(1000, 1)
+	c := newEndpointCache(6 * entry) // three entries per half; only base keys here
 
 	a, b, d := ids(1000), ids(1000), ids(1000)
 	c.put(key("a"), a)
@@ -388,5 +388,218 @@ func TestEdgeKindEndpointsConcurrentEviction(t *testing.T) {
 	wg.Wait()
 	if n := snap.ensureEdgeKindIndex().unions.retained(); n > 40_000 {
 		t.Fatalf("memo retains %d bytes, past its bound", n)
+	}
+}
+
+// dropEntry removes key's entry from c, as an eviction would.
+func dropEntry(c *endpointCache, key endpointCacheKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	h := &c.halves[key.half()]
+	h.order.Remove(el)
+	h.used -= el.Value.(*endpointCacheEntry).bytes
+	delete(c.entries, key)
+	return true
+}
+
+func hasEntry(c *endpointCache, key endpointCacheKey) bool {
+	_, ok := peekEntry(c, key)
+	return ok
+}
+
+// peekEntry returns key's memoized set without marking it used.
+func peekEntry(c *endpointCache, key endpointCacheKey) ([]NodeID, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	return el.Value.(*endpointCacheEntry).ids, true
+}
+
+// TestEdgeKindEndpointsViewHitSkipsTheBaseUnion: on an overlay, the answer
+// is the View's merged set, so a query whose merged set is memoized must be
+// answered from it alone. Fetching the base union first -- as this once did
+// -- refreshed it in the memo on every call and rebuilt it whenever it had
+// been evicted, so each wide alternation kept two near-full-size entries
+// resident (the base union and the merged copy) per direction, and the
+// shipped prebuilt alternations no longer fitted at all on a large graph.
+func TestEdgeKindEndpointsViewHitSkipsTheBaseUnion(t *testing.T) {
+	snap := memoWideFixture(t, 2000, 4)
+	var sb SegmentBuilder
+	sb.AddEdgeState(1<<40, 2000, 1, 1) // a delta Wide edge: every Wide alternation has a delta half
+	v := NewView(snap).WithSegment(sb.Build())
+	kinds := []KindID{1, 10, 11}
+
+	first, ok := v.EdgeKindEndpoints(kinds, true)
+	if !ok {
+		t.Fatal("not answered")
+	}
+	cache := snap.ensureEdgeKindIndex().unions
+	set := unionKey(kindSet(kinds), true)
+	baseKey := endpointCacheKey{set: set}
+	viewKey := endpointCacheKey{view: v.id, set: set}
+	if !hasEntry(cache, viewKey) {
+		t.Fatal("the merged set was not memoized for the View")
+	}
+	if !dropEntry(cache, baseKey) {
+		t.Fatal("the base union was not memoized")
+	}
+
+	again, ok := v.EdgeKindEndpoints(kinds, true)
+	if !ok || len(again) != len(first) {
+		t.Fatalf("second answer has %d ids, ok=%v; first had %d", len(again), ok, len(first))
+	}
+	if hasEntry(cache, baseKey) {
+		t.Error("a View-keyed hit rebuilt the base union; it must be answered from the View's entry alone")
+	}
+
+	// A View that misses still builds from the base union, and memoizes it.
+	v2 := NewView(snap).WithSegment(sb.Build())
+	if got, ok := v2.EdgeKindEndpoints(kinds, true); !ok || len(got) != len(first) {
+		t.Fatalf("a fresh View answered %d ids, ok=%v; want %d", len(got), ok, len(first))
+	}
+	if !hasEntry(cache, baseKey) {
+		t.Error("a View miss did not memoize the base union it merged from")
+	}
+}
+
+// TestEndpointCacheViewEntriesNeverEvictBaseUnions pins the split between the
+// memo's two halves. Every write publishes a new View, whose first query per
+// alternation adds a merged entry; in one shared LRU those entries made room
+// by evicting the base unions -- older than the previous View's entries,
+// since a View hit no longer touches them -- so every write rebuilt every
+// base union. View entries must only ever evict View entries.
+func TestEndpointCacheViewEntriesNeverEvictBaseUnions(t *testing.T) {
+	ids := make([]NodeID, 1000)
+	entry := endpointCacheCost(len(ids), 1)
+	c := newEndpointCache(6 * entry)
+	for _, s := range []string{"a", "b", "c"} {
+		c.put(endpointCacheKey{set: s}, ids)
+	}
+	for view := uint64(1); view <= 20; view++ {
+		for _, s := range []string{"a", "b"} {
+			c.put(endpointCacheKey{view: view, set: s}, ids)
+		}
+	}
+	for _, s := range []string{"a", "b", "c"} {
+		if !hasEntry(c, endpointCacheKey{set: s}) {
+			t.Errorf("base union %q was evicted by View entries", s)
+		}
+	}
+	// The newest View's entries are the ones kept; the oldest went first.
+	if !hasEntry(c, endpointCacheKey{view: 20, set: "a"}) || !hasEntry(c, endpointCacheKey{view: 20, set: "b"}) {
+		t.Error("the newest View's entries were evicted")
+	}
+	if hasEntry(c, endpointCacheKey{view: 1, set: "a"}) {
+		t.Error("the oldest View's entry survived while newer ones were added")
+	}
+	if got := c.retained(); got > 6*entry {
+		t.Errorf("retained %d, past the bound %d", got, 6*entry)
+	}
+}
+
+// TestEndpointCacheBytesKeepsThePrebuiltAlternationsResident checks the
+// memo's sizing at the benchmark graph's scale: each half must hold the four
+// unions the shipped prebuilt queries repeat -- the 67-kind AD and 42-kind
+// Azure pathfinding lists, out and in -- even if every one of them spanned
+// every node. A fixed 64 MiB held three.
+func TestEndpointCacheBytesKeepsThePrebuiltAlternationsResident(t *testing.T) {
+	const n = 4_760_000
+	adKey := 1 + 67*len(":32767") // the longest a 67-kind key can be
+	half := endpointCacheBytes(n) / 2
+	if need := 4 * endpointCacheCost(n, adKey); need > half {
+		t.Errorf("four full-size prebuilt unions need %d bytes; each half of the memo holds %d", need, half)
+	}
+	if fixed := int64(64 << 20); 4*endpointCacheCost(n, adKey) <= fixed {
+		t.Fatal("the fixture no longer exercises the large-graph case")
+	}
+	if got := endpointCacheBytes(1000); got != endpointCacheMinBytes {
+		t.Errorf("a small graph's memo is %d bytes, want the %d floor", got, int64(endpointCacheMinBytes))
+	}
+	t.Logf("at %d nodes the memo is bounded at %.0f MiB (%.0f MiB per half)", n, float64(endpointCacheBytes(n))/(1<<20), float64(half)/(1<<20))
+}
+
+// TestEdgeKindEndpointsPrebuiltWorkingSetSurvivesWrites runs the steady state
+// of a live deployment at a scale where the memo is sized by the graph: two
+// wide alternations (standing in for the AD and Azure pathfinding lists)
+// whose unions span every node, each asked in both directions, while writes
+// keep publishing new Views. The base unions must be built once and stay,
+// and each View must keep its own four merged sets, however many Views come
+// and go -- a rebuild per write, or per query, is the latency regression
+// this sizing exists to rule out.
+func TestEdgeKindEndpointsPrebuiltWorkingSetSurvivesWrites(t *testing.T) {
+	const n = 100_000
+	b := NewBuilder(1)
+	b.SetKinds(map[KindID]string{1: "Fwd", 2: "Back", 3: "Base", 10: "R1", 11: "R2"})
+	for i := 0; i < n; i++ {
+		if err := b.AddNode(uint64(i+1), []KindID{3}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var eid uint64
+	for i := 1; i <= n; i++ {
+		next := uint64(i%n + 1)
+		eid++
+		b.AddEdge(eid, uint64(i), next, 1)
+		eid++
+		b.AddEdge(eid, next, uint64(i), 2)
+	}
+	b.AddEdge(eid+1, 1, 2, 10)
+	b.AddEdge(eid+2, 2, 1, 11)
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The memo as endpointCacheBytes sizes it for a graph past the floor.
+	cache := newEndpointCache(endpointCacheFullUnions * endpointCacheCost(n, endpointCacheKeyAllowance))
+	snap.ensureEdgeKindIndex().unions = cache
+
+	alts := [][]KindID{{1, 10}, {2, 11}}
+	baseKeys := func() []endpointCacheKey {
+		var keys []endpointCacheKey
+		for _, a := range alts {
+			for _, out := range []bool{true, false} {
+				keys = append(keys, endpointCacheKey{set: unionKey(kindSet(a), out)})
+			}
+		}
+		return keys
+	}()
+
+	v := NewView(snap)
+	var firstBase [][]NodeID
+	for write := 0; write < 6; write++ {
+		var sb SegmentBuilder
+		sb.AddEdgeState(uint64(1<<40+write), 3, 5, 1)
+		sb.AddEdgeState(uint64(1<<41+write), 5, 3, 2)
+		v = v.WithSegment(sb.Build())
+		for q := 0; q < 5; q++ {
+			for _, a := range alts {
+				for _, out := range []bool{true, false} {
+					if ids, ok := v.EdgeKindEndpoints(a, out); !ok || len(ids) != n {
+						t.Fatalf("write %d: %v out=%v answered %d ids, ok=%v; want %d", write, a, out, len(ids), ok, n)
+					}
+				}
+			}
+		}
+		for i, key := range baseKeys {
+			ids, ok := peekEntry(cache, key)
+			if !ok {
+				t.Fatalf("after write %d the base union %q was evicted", write, key.set)
+			}
+			if write == 0 {
+				firstBase = append(firstBase, ids)
+			} else if &ids[0] != &firstBase[i][0] {
+				t.Fatalf("after write %d the base union %q was rebuilt", write, key.set)
+			}
+			if !hasEntry(cache, endpointCacheKey{view: v.id, set: key.set}) {
+				t.Fatalf("after write %d the current View's merged %q is not memoized", write, key.set)
+			}
+		}
 	}
 }

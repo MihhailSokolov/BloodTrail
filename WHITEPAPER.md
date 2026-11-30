@@ -1298,12 +1298,26 @@ needed it cost more than 200 ms.
 A pattern usually names several relationship kinds (`[:MemberOf|AdminTo]`, or upwards of sixty in
 the shipped shortest-path queries), and its candidates are then the union of those kinds' lists. The
 planner asks for the same union several times per query, so unions are memoized
-(`edgeKindIndex.unions`), together with each view's union of the base and delta lists. The memo is
-bounded at 64 MiB per base snapshot (`endpointCacheBytes`) and evicts the least recently used union
-first. It once had no bound: which kinds a query names is up to whoever writes it, and each new
-combination kept a list about the size of the graph's node count until the base was replaced. A few
-hundred queries from any user allowed to run Cypher could exhaust the process's memory. An evicted
-union is rebuilt when next asked for, in one pass over the lists it combines.
+(`edgeKindIndex.unions`), together with each view's union of the base and delta lists. The memo once
+had no bound: which kinds a query names is up to whoever writes it, and each new combination kept a
+list about the size of the graph's node count until the base was replaced, so a few hundred queries
+from any user allowed to run Cypher could exhaust the process's memory. It is now bounded in
+proportion to the graph, never to the number of queries: room for eight unions of 4 bytes per node,
+with a floor of 64 MiB (`endpointCacheBytes`), split evenly between base unions and views' merged
+copies, each half evicting its least recently used entry first. That is about 145 MiB on the
+4.76-million-node benchmark graph. Eight is what keeps the shipped prebuilt queries' alternations
+resident however large their unions get: the 67-kind Active Directory and 42-kind Azure pathfinding
+lists, each asked in both directions, are four unions on the base and four merged copies on the
+current view. The split keeps a write from costing the base its unions: every write publishes a new
+view, and its merged copies evict only view entries, the previous view's first. On a view with
+segments, the view's own entry is looked up before the base union, which is fetched or built only
+when that misses; fetching it first, as the code once did, kept a near-full-size base union hot
+beside every merged copy, and the AD list alone could then need more than a fixed 64 MiB. A union
+too large for its half is never memoized and is rebuilt on every call. Any rebuild, after an
+eviction or of a set too large to keep, is plan-time work the work meter does not charge: one pass
+over the lists of the kinds it combines, asked for a number of times that grows with the query's
+size and not with the data, so its cost is bounded by the query's size times the endpoints in the
+graph.
 
 ### 6.4 Segments: the write-through deltas
 
@@ -3799,21 +3813,22 @@ realistic property bags, the whole estimate came to about **3.76 GiB**.
 ### 15.2 What the estimate leaves out
 
 `ApproxBytes` is computed from fixed constants and array lengths, not measured. For a base it does
-not include the eagerly built edge-kind index and its memo of relationship-kind unions (at most 64
-MiB per base, [§6.3](#63-read-indexes-that-postgresql-does-not-have)), the lazily built property
-indexes and value-shape memos, or Go's own heap overhead. For a view with segments
-(`View.ApproxBytes`) it adds each segment, and then every helper structure `View.Warm` builds,
-building them first if nothing has: the merged segment and the virtual ids, the dead, overridden,
-touched-edge, dirty and delta-adjacency bitsets, the delta adjacency, and the merged adjacency of
-the touched nodes, plus the merged kind table and any merged kind bitsets queries have built.
-Several of these are sized by the base rather than the delta, a bit per node (per base edge for the
-touched-edge set) for each bitset and 4 bytes per node for each side of the merged adjacency, so on
-the 4.76-million-node graph a view with even a one-edge delta is estimated about 40 MB above its
-base. The estimate once left those out, charging 36 bytes for a one-edge delta whose helpers held
-8.7 MB on a million nodes. The delta's own property postings and edge-kind index, built per query,
-are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared against: for a full
-load, the new base; for each applied write, the warmed view. Adopting a compaction and merging the
-segment stack are not checked against the limit.
+not include the eagerly built edge-kind index, its memo of relationship-kind unions
+([§6.3](#63-read-indexes-that-postgresql-does-not-have); it also holds every view's merged copies,
+and is bounded at eight unions of 4 bytes per node with a 64 MiB floor, about 145 MiB at 4.76
+million nodes), the lazily built property indexes and value-shape memos, or Go's own heap overhead.
+For a view with segments (`View.ApproxBytes`) it adds each segment, and then every helper structure
+`View.Warm` builds, building them first if nothing has: the merged segment and the virtual ids, the
+dead, overridden, touched-edge, dirty and delta-adjacency bitsets, the delta adjacency, and the
+merged adjacency of the touched nodes, plus the merged kind table and any merged kind bitsets
+queries have built. Several of these are sized by the base rather than the delta, a bit per node
+(per base edge for the touched-edge set) for each bitset and 4 bytes per node for each side of the
+merged adjacency, so on the 4.76-million-node graph a view with even a one-edge delta is estimated
+about 40 MB above its base. The estimate once left those out, charging 36 bytes for a one-edge delta
+whose helpers held 8.7 MB on a million nodes. The delta's own property postings and edge-kind index,
+built per query, are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared
+against: for a full load, the new base; for each applied write, the warmed view. Adopting a
+compaction and merging the segment stack are not checked against the limit.
 
 ### 15.3 Sizing a container
 
