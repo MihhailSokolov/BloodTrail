@@ -1358,7 +1358,10 @@ follows.
   edges-only delta.
 - **Kinds.** `NodesOfKind(k)` returns the base bitset when there are no segments, and otherwise a
   memoized merged bitset: base bits for nodes no segment overrides, plus live segment nodes that
-  carry `k`.
+  carry `k`. A kind that no base node and no live segment node carries gets one shared empty set and
+  is not memoized. Any name in the kind table is a valid label, relationship kinds included, and
+  memoizing a full-width bitset for each one asked about once let a client hold 131 KB per kind per
+  view on a million-node graph.
 - **Adjacency.** A node's edges are its base CSR slots, minus slots whose edge a segment touched
   (tracked in a bitset over forward slots) and minus edges to dead nodes, followed by the segments'
   own live edges. Walking that union through a callback for every node was the dominant cost of

@@ -55,6 +55,12 @@ type View struct {
 	kindBitmapMu sync.Mutex
 	kindBitmaps  map[KindID]*Bitset
 
+	// deltaKindsOnce guards deltaKinds, every node kind a live node of the
+	// merged delta carries -- see deltaCarriesKind, which keeps kinds no
+	// node carries out of kindBitmaps.
+	deltaKindsOnce sync.Once
+	deltaKinds     map[KindID]struct{}
+
 	// kindsOnce guards kindTable, the merged base+AddedKinds table -- see
 	// Kinds.
 	kindsOnce sync.Once
@@ -898,14 +904,29 @@ func containsKindID(kinds []KindID, k KindID) bool {
 	return false
 }
 
+// noNodes is the bitset NodesOfKind answers for a kind no node carries. It
+// has no words, so Set is a no-op on it and sharing it is safe.
+var noNodes = NewBitset(0)
+
 // NodesOfKind returns the merged bitset of dense NodeIDs carrying kind k,
 // sized to NodeCount(). Memoized lazily per (View, kind) under
 // kindBitmapMu: Views are short-lived between commits, so this trades a
 // small map lookup for never recomputing the same kind's bitmap twice
 // against one View.
+//
+// A kind that no base node and no live delta node carries answers with
+// noNodes instead, and is not memoized -- as the base snapshot already
+// answers it. Any name in the kind table is a valid label, relationship
+// kinds included, and memoizing a full-width bitmap for each one asked
+// about let a client pin 131 KB per kind per View at a million nodes, for
+// every entry of a table OpenGraph lets grow to 32,767 kinds. What remains
+// memoized is bounded by the kinds the data actually carries.
 func (v *View) NodesOfKind(k KindID) *Bitset {
 	if !v.Overlay() {
 		return v.base.NodesOfKind(k)
+	}
+	if _, inBase := v.base.kindBitmaps[k]; !inBase && !v.deltaCarriesKind(k) {
+		return noNodes
 	}
 
 	v.kindBitmapMu.Lock()
@@ -919,6 +940,29 @@ func (v *View) NodesOfKind(k KindID) *Bitset {
 	}
 	v.kindBitmaps[k] = bm
 	return bm
+}
+
+// deltaCarriesKind reports whether any live node of the merged delta
+// carries kind k, from the set of such kinds, built once per View.
+func (v *View) deltaCarriesKind(k KindID) bool {
+	v.deltaKindsOnce.Do(func() {
+		v.ensureDelta()
+		kinds := make(map[KindID]struct{})
+		if v.merged != nil {
+			v.merged.IterNodes(func(_ uint64, st NodeSegState) bool {
+				if st.Tombstoned {
+					return true
+				}
+				for _, kk := range st.KindIDs {
+					kinds[kk] = struct{}{}
+				}
+				return true
+			})
+		}
+		v.deltaKinds = kinds
+	})
+	_, ok := v.deltaKinds[k]
+	return ok
 }
 
 // buildKindBitmap computes NodesOfKind(k)'s merged result: copy the base
