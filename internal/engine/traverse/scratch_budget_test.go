@@ -111,3 +111,42 @@ func TestMemBudgetKeepsReservationsAcrossReset(t *testing.T) {
 		t.Fatalf("add(1) at 80 reserved + 20 used = %v, want ErrMemoryLimit (the reset dropped the reservation)", err)
 	}
 }
+
+// TestScratchLimitCapsTheReservationOnItsOwn: a caller that sizes
+// MemoryLimit for its output, by the longest path the query may return, can
+// cap the scratch separately (Query.ScratchLimit): the buffers are 5 bytes
+// per node of the whole snapshot per small-side node, whatever the depth.
+// The reservation must fit both, and the output keeps the rest of
+// MemoryLimit.
+func TestScratchLimitCapsTheReservationOnItsOwn(t *testing.T) {
+	const nodes = 1100
+	s := buildScratchBudgetFixture(t, nodes)
+	scratch := scratchBytes(nodes)
+
+	for _, tc := range []struct {
+		name         string
+		memoryLimit  uint64
+		scratchLimit uint64
+		wantErr      bool
+	}{
+		{"scratch over its own cap, output room to spare", 100 * scratch, scratch - 1, true},
+		{"scratch at its own cap", 100 * scratch, scratch, false},
+		{"no scratch cap", 100 * scratch, 0, false},
+		{"scratch cap above the memory limit", scratch - 1, 100 * scratch, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := Query{Roots: Endpoint{IDs: []snapshot.NodeID{0}}, Mode: ModeAll,
+				MemoryLimit: tc.memoryLimit, ScratchLimit: tc.scratchLimit}
+			paths, err := AllShortestPaths(s, q)
+			if tc.wantErr {
+				if !errors.Is(err, ErrTooLarge) {
+					t.Fatalf("got (%d paths, %v), want ErrTooLarge", len(paths), err)
+				}
+				return
+			}
+			if err != nil || len(paths) != 2 {
+				t.Fatalf("got (%d paths, %v), want the 2 paths", len(paths), err)
+			}
+		})
+	}
+}

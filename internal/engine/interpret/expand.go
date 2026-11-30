@@ -144,6 +144,7 @@ package interpret
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -1455,6 +1456,20 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			endpointInequality: step.HasExplicitEndpointInequality,
 		}))
 		q.MemoryLimit = memLimit
+		// Strategy B's distance buffers are 5 bytes per node of the whole
+		// snapshot per small-side node, however long the paths, so their
+		// reservation gets the room of a path no longer than an unbounded
+		// pattern's under dawgs v0.x. memLimit is sized for output, by the
+		// deepest path the query can return, and reckons an unbounded
+		// pattern under v1.0 at the 127-hop clamp: 6.6 times the room the
+		// same query has under v0.x, so on a sparse graph the reservation
+		// refused nothing. A pattern carrying its own bound keeps that
+		// bound's room under either dialect, as before.
+		scratchDepth := maxDepth
+		if maxDepth == env.Dialect.ExpansionDepthCap() {
+			scratchDepth = traverse.MaxDepth
+		}
+		q.ScratchLimit = shortestPathBytes(rowCap, scratchDepth)
 	}
 
 	dense, work, err := traverse.AllShortestPathsCounted(env.Snap, q)
@@ -1649,12 +1664,25 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		rowCap = live
 	}
 
-	// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
-	// (expandShortestPathComponent never passes zero; it declines a bound
-	// that is not positive), and no deeper than MaxRepresentableDepth, since
-	// no path traverse returns is longer than that whatever the bound (it
-	// declines a search that would need more). The bound of an unbounded
-	// pattern under V1, math.MaxInt32, is no path length at all.
+	return rowCap, shortestPathBytes(rowCap, maxDepth), false
+}
+
+// shortestPathBytes is what rowCap+1 paths of at most maxDepth hops are
+// charged by traverse's memBudget (bfs.go's enumerate/pairEnumerate: 12
+// bytes per node plus 48 per path).
+//
+// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
+// (expandShortestPathComponent never passes zero; it declines a bound that
+// is not positive), and no deeper than MaxRepresentableDepth, since no path
+// traverse returns is longer than that whatever the bound (it declines a
+// search that would need more). The bound of an unbounded pattern under V1,
+// math.MaxInt32, is no path length at all.
+//
+// The product saturates at math.MaxUint64 rather than wrapping: with no
+// live-row cap, rowCap is the remaining work, and a work budget near
+// math.MaxInt64 would otherwise wrap to a small limit that declines
+// everything.
+func shortestPathBytes(rowCap, maxDepth int) uint64 {
 	depth := maxDepth
 	if depth <= 0 {
 		depth = traverse.MaxDepth
@@ -1663,8 +1691,11 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		depth = traverse.MaxRepresentableDepth
 	}
 	bytesPerPath := uint64(depth+1)*12 + 48
-
-	return rowCap, uint64(rowCap+1) * bytesPerPath, false
+	paths := uint64(rowCap) + 1
+	if paths > math.MaxUint64/bytesPerPath {
+		return math.MaxUint64
+	}
+	return paths * bytesPerPath
 }
 
 // shortestPathLimit resolves the traverse.Query.Limit value for one

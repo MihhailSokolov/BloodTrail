@@ -1774,6 +1774,89 @@ func TestExpandShortestPathChargesTraversalWork(t *testing.T) {
 	}
 }
 
+// TestShortestPathBudgetSaturatesInsteadOfWrapping: with no live-row cap,
+// rowCap is the whole remaining work, and (rowCap+1) times the per-path
+// bytes wrapped for a work budget near math.MaxInt64 -- to zero, the
+// "unbounded" memory limit, at the default depth. It must saturate.
+func TestShortestPathBudgetSaturatesInsteadOfWrapping(t *testing.T) {
+	for _, maxWork := range []int64{math.MaxInt64, 1 << 62} {
+		for _, depth := range []int{traverse.MaxDepth, traverse.MaxRepresentableDepth, math.MaxInt32} {
+			_, memLimit, unbounded := shortestPathBudget(&workMeter{budget: Budgets{MaxWork: maxWork}}, depth)
+			if unbounded || memLimit != math.MaxUint64 {
+				t.Errorf("MaxWork %d, depth %d: memLimit = %d (unbounded %v), want math.MaxUint64",
+					maxWork, depth, memLimit, unbounded)
+			}
+		}
+	}
+}
+
+// TestExpandShortestPathScratchReservationIgnoresTheDepthClamp: strategy B
+// reserves its distance buffers (5 bytes per node of the whole snapshot, per
+// small-side node) against the query's memory limit before allocating them.
+// That limit is sized for path output, by the deepest path the query can
+// return, and an unbounded pattern under dialect.V1 is reckoned at the
+// 127-hop clamp where dialect.Legacy reckons it at 15 -- 6.6 times the room.
+// The same budgets on the same graph declined the 25 MB buffer set under
+// Legacy and allocated it under V1. The buffers do not grow with path
+// length, so their reservation must not either: both dialects decline.
+func TestExpandShortestPathScratchReservationIgnoresTheDepthClamp(t *testing.T) {
+	const (
+		kTerm snapshot.KindID = 1
+		kMid  snapshot.KindID = 2
+		kE    snapshot.KindID = 10
+	)
+	kinds := map[snapshot.KindID]string{kTerm: "Term", kMid: "Mid", kE: "E"}
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	const n, terms = 50_000, 100
+	for i := 0; i < n; i++ {
+		k := kMid
+		if i < terms {
+			k = kTerm
+		}
+		nodes = append(nodes, execNodeSpec{uint64(i + 1), []snapshot.KindID{k}, nil})
+	}
+	for i := 0; i < terms; i++ {
+		edges = append(edges, execEdgeSpec{uint64(1_000_000 + i), uint64(terms + i + 1), uint64(i + 1), kE})
+	}
+	snap := buildExecSnapshot(t, kinds, nodes, edges)
+	budget := Budgets{MaxRows: 100_000, MaxWork: 10_000_000, MaxLiveRows: 20_000}
+
+	// The buffers alone outgrow what the budgets give a path of 15 hops,
+	// and fit in what they give one of 127.
+	scratch := uint64(5 * n * terms)
+	_, limit15, _ := shortestPathBudget(&workMeter{budget: budget}, traverse.MaxDepth)
+	_, limit127, _ := shortestPathBudget(&workMeter{budget: budget}, traverse.MaxRepresentableDepth)
+	if scratch <= limit15 || scratch >= limit127 {
+		t.Fatalf("fixture: scratch %d must lie between the depth-15 limit %d and the depth-127 limit %d", scratch, limit15, limit127)
+	}
+
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		q := planUnder(t, snap, d, `MATCH p = shortestPath((s)-[:E*1..]->(t:Term)) WHERE s <> t RETURN p`)
+		rs, err := Execute(&Env{Dialect: d, Snap: snap}, q, budget)
+		if !errors.Is(err, ErrBudget) {
+			rows := -1
+			if rs != nil {
+				rows = len(rs.Rows)
+			}
+			t.Errorf("%s: got %d rows, err %v; want ErrBudget for %d bytes of buffers", d, rows, err, scratch)
+		}
+	}
+
+	// A buffer set that fits the depth-15 room still serves under both.
+	roomy := Budgets{MaxRows: 100_000, MaxWork: 10_000_000, MaxLiveRows: 200_000}
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		q := planUnder(t, snap, d, `MATCH p = shortestPath((s)-[:E*1..]->(t:Term)) WHERE s <> t RETURN p`)
+		rs, err := Execute(&Env{Dialect: d, Snap: snap}, q, roomy)
+		if err != nil {
+			t.Fatalf("%s: with room for the buffers: %v", d, err)
+		}
+		if len(rs.Rows) != terms {
+			t.Errorf("%s: got %d rows, want %d", d, len(rs.Rows), terms)
+		}
+	}
+}
+
 // --- convertPath -------------------------------------------------------
 
 // TestExpandConvertPathErrorsOnNoMatchingForwardEdge: a fabricated traverse.Path

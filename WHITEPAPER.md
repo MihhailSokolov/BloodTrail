@@ -1873,7 +1873,10 @@ reported as a path to itself, matching BloodHound's own filter.
   from its parallel fan-out until its merge finishes. A query whose buffers alone do not fit
   declines (`too_large`) rather than allocating them. Nothing accounted for that set before, and
   a caller that raises `SideBudget` from its own work budget ([§11.9](#119-budgets)) scales it:
-  at the interpreter's default work budget, up to roughly 1.3 GB on a sparse graph.
+  at the interpreter's default work budget, up to roughly 1.3 GB on a sparse graph. A caller can
+  also cap the reservation on its own (`Query.ScratchLimit`), which the interpreter does because
+  it sizes the memory limit for output, by path length, and the buffers do not grow with path
+  length ([§11.7](#117-executing-the-pattern)).
 
   The reservation is `5 × node count × small-side size` bytes, so two numbers follow for a very
   large graph. At the default `SideBudget` of 16 it reaches a 1 GiB `GraphQueryMemoryLimit` at
@@ -2707,7 +2710,13 @@ an explicit deep range keeps its proportional room — a flat ceiling tight enou
 15 would have refused one that works today. The depth is reckoned at no more than 127 steps
 (`MaxRepresentableDepth`), the longest path the search returns. That is also what an unbounded
 pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
-2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach.
+2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach. Strategy B's
+search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room, because they
+cost the same whatever the paths' length: their reservation is also capped (`Query.ScratchLimit`)
+at the byte limit for paths of 15 steps when the pattern carries no upper bound, which is the
+room the same query has under DAWGS v0.x, and at the pattern's own bound's limit when it carries
+one. Before, the same budgets on the same sparse graph declined 25 MB of buffers under v0.x and
+allocated them under v1.0, where the clamp's room meant the reservation refused nothing.
 
 None of the pre-built queries in BloodHound v9.10.1 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two

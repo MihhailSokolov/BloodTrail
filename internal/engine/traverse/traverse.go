@@ -165,9 +165,12 @@ func (s *scratch) set(v snapshot.NodeID, d int8) {
 //     precisely because discarding paths does not free it.
 //
 // The limit covers their sum: both are resident at the same time.
+// scratchLimit, when positive, also caps reserved on its own (Query.
+// ScratchLimit).
 type memBudget struct {
 	mu                    sync.Mutex
 	limit, used, reserved uint64
+	scratchLimit          uint64
 }
 
 // add accounts n more bytes of output, returning ErrMemoryLimit without
@@ -184,9 +187,10 @@ func (b *memBudget) add(n uint64) error {
 
 // reserve accounts n bytes of scratch a strategy is about to allocate and
 // hold for its whole run, returning false without recording it if that
-// would exceed the budget's limit. The caller is expected to decline the
-// whole query rather than allocate the scratch anyway -- which is what this
-// exists to prevent, so the reservation is taken before that allocation.
+// would exceed the budget's limit, or the scratch alone would exceed
+// scratchLimit. The caller is expected to decline the whole query rather
+// than allocate the scratch anyway -- which is what this exists to prevent,
+// so the reservation is taken before that allocation.
 //
 // There is no matching release, and none is needed: a memBudget is built per
 // AllShortestPaths call and the scratch outlives every phase charged against
@@ -195,6 +199,9 @@ func (b *memBudget) reserve(n uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.limit > 0 && b.reserved+b.used+n > b.limit {
+		return false
+	}
+	if b.scratchLimit > 0 && b.reserved+n > b.scratchLimit {
 		return false
 	}
 	b.reserved += n
@@ -675,6 +682,20 @@ type Query struct {
 	// work budget interpret allows a whole query. AllShortestPathsCounted
 	// reports the work done, so the caller charges it too.
 	WorkLimit int64
+
+	// ScratchLimit, when positive, caps strategy B's scratch reservation on
+	// its own, on top of the MemoryLimit check the reservation always makes
+	// (memBudget.reserve). Zero leaves MemoryLimit as the only check.
+	//
+	// It exists because a caller may size MemoryLimit for its OUTPUT, by the
+	// longest path the query can return -- interpret's shortestPathBudget
+	// does -- and the scratch does not grow with path length: it is 5 bytes
+	// per node of the whole snapshot per small-side element, whatever the
+	// depth. Under dawgs v1.0 an unbounded pattern is reckoned at
+	// MaxRepresentableDepth, which gave the scratch 6.6 times the room the
+	// same query had under v0.x, enough that on a sparse graph the
+	// reservation refused nothing.
+	ScratchLimit uint64
 }
 
 // ErrTooLarge is returned by AllShortestPaths when a Query is too large for
@@ -763,7 +784,7 @@ func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, erro
 	// trying to widen it.
 	kinds := q.Kinds
 
-	budget := &memBudget{limit: q.MemoryLimit}
+	budget := &memBudget{limit: q.MemoryLimit, scratchLimit: q.ScratchLimit}
 
 	pairBudget := int64(PairBudget)
 	if q.PairBudget > 0 {
@@ -1037,9 +1058,10 @@ func materialize(e Endpoint, s *snapshot.View) []snapshot.NodeID {
 //
 // The scratch set this holds -- one distance buffer per small-side element,
 // live from bfsSmallSide's fan-out until the merge below has returned -- is
-// charged to the query's own memory limit (budget.reserve) before any of
-// THAT set is allocated, and the whole query declines ErrTooLarge if it does
-// not fit, so the caller delegates to PostgreSQL instead. The small-side id
+// charged to the query's own memory limit (budget.reserve), and capped by
+// Query.ScratchLimit when the caller sets one, before any of THAT set is
+// allocated, and the whole query declines ErrTooLarge if it does not fit, so
+// the caller delegates to PostgreSQL instead. The small-side id
 // slice materialize builds just above is deliberately left out of the
 // reservation: the reservation needs its length, and the slice is 8 bytes
 // per element against the scratch's 5*NodeCount bytes per element, so it is
