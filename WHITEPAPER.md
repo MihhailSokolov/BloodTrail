@@ -3029,16 +3029,17 @@ in [`writepool.go`](internal/engine/writepool.go): pgx's `QueryExecModeCacheDesc
 `QueryExecModeDescribeExec` when the connection disables the description cache it needs; any mode
 the deployment configured in place of pgx's default is kept). pgx's default prepares each statement
 under a name, and once PostgreSQL has planned a named statement five times it also makes a generic
-plan, for no parameter values in particular, and keeps using it whenever it looks no dearer than
-the custom plans did. That plan is costed for the table as it was when it was made, and is not
-costed again as the table grows, only replaced when something invalidates it, such as an `ANALYZE`.
-On the write path's two long-lived connections it is made early in an ingest, while the edge table
-is small and a hash join that reads the whole partition is the cheapest plan; kept while the ingest
-grew the table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the
-index lookup a fresh plan makes takes about 1 ms, and made a whole ingest about five times as slow
-as stock BloodHound's. Parsing every execution costs about half a millisecond a batch. The
-write path's pool has that mode as its connections' default, and a statement that falls back to
-BloodHound's pool carries it itself, so BloodHound's own statements are unchanged
+plan, for no parameter values in particular, and keeps using it whenever it looks no dearer than the
+custom plans did. That plan is costed for the table as it was when it was made, and is not costed
+again as the table grows, only replaced when something invalidates it, such as an `ANALYZE`. On the
+write path's two long-lived connections it is made early in an ingest, while the edge table is small
+and a hash join that reads the whole partition is the cheapest plan; kept while the ingest grew the
+table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the index
+lookup a fresh plan makes takes about 1 ms. It was the dominant statement during an ingest that took
+about five times as long as stock BloodHound's; how much of that it accounts for is to be
+re-measured. Parsing every execution costs about half a millisecond a batch. The write path's pool
+has that mode as its connections' default, and a statement that falls back to BloodHound's pool
+carries it itself, so BloodHound's own statements are unchanged
 (`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). A server-side `plan_cache_mode`
 would do the same, but as a connection parameter it fails every connection made through a pooler
 that refuses unknown startup parameters.
