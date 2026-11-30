@@ -33,11 +33,11 @@ const (
 	budgetWidth  = 25
 	budgetLayers = 21
 
-	// budgetStateLimit is the traversal state limit of the low-budget pool,
-	// far below what one shortest-path search over the fixture admits.
 	// budgetEdgeCount is the number of edges seedBudgetFixture writes.
 	budgetEdgeCount = budgetRoots*budgetWidth + (budgetLayers-1)*budgetWidth*budgetWidth + budgetWidth
 
+	// budgetStateLimit is the traversal state limit of the low-budget pool,
+	// far below what one shortest-path search over the fixture admits.
 	budgetStateLimit = "50"
 
 	// pgProgramLimitExceeded is the SQLSTATE dawgs v1.0's traversal functions
