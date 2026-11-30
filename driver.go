@@ -439,9 +439,11 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 // SUCCESSFUL delegate arose in the embedded driver's own final Commit, whose
 // outcome is ambiguous (the write may be durable); that branch records a
 // fallback and Applies instead -- unless the transaction wrote nothing at
-// all, see resolveWriteTransactionFailure's doc. observer can be nil here
-// only if d.Driver.WriteTransaction's own delegate closure never ran at all
-// (never observed in the pinned pg driver, but checked defensively).
+// all, see resolveWriteTransactionFailure's doc. observer is nil only if
+// d.Driver.WriteTransaction's own delegate closure never ran at all, which
+// every supported dawgs version does only on an error it returns before
+// opening the transaction (no configuration, no connection); both branches
+// check it all the same, and the success branch then has nothing to apply.
 //
 // observer is declared once, outside the delegate closure below, then
 // reconstructed fresh inside it on every invocation -- matching
@@ -458,19 +460,18 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 //
 // Forward-looking guard note, watermark protocol specifically: "a fresh
 // scope per invocation" is exactly what would ORPHAN a bump if
-// d.Driver.WriteTransaction (the embedded pg driver) ever retried
-// txDelegate internally -- e.g. on a serialization failure -- rather than
-// only ever invoking it once per call, as the pinned dawgs pg driver is
-// believed to today (unverified against its source, the same caveat
-// observingTransaction.Commit's own doc already carries for a different
-// retry question). A retried attempt #2 would construct its own fresh
-// WriteScope (line below), ensureBumped its own eager bump, and overwrite
-// the `observer` variable this method reads -- so attempt #1's own bump,
-// if it landed before the retry, would never be resolved by the success or
-// error branch below at all: its e.inflightBumps entry would never be
-// retired, permanently breaking watermarkConverged (watermark.go's own
-// doc), and its counter value would never be recorded in e.appliedWatermark's
-// ledger.
+// d.Driver.WriteTransaction (the embedded pg driver) ever retried txDelegate
+// internally -- e.g. on a serialization failure -- rather than invoking it
+// at most once per call, as every supported dawgs version does
+// (SchemaManager.WriteTransaction, v0.8.0 through v1.0.2: acquire, begin,
+// run the delegate once, commit). A retried attempt #2 would construct its
+// own fresh WriteScope (line below), ensureBumped its own eager bump, and
+// overwrite the `observer` variable this method reads -- so attempt #1's own
+// bump, if it landed before the retry, would never be resolved by the
+// success or error branch below at all: its e.inflightBumps entry would
+// never be retired, permanently breaking watermarkConverged (watermark.go's
+// own doc), and its counter value would never be recorded in
+// e.appliedWatermark's ledger.
 //
 // A second, independent consequence of the same orphaning: if attempt #1's
 // bump instead FAILED (rather than succeeded), its scope's bump-failure mark
@@ -531,7 +532,9 @@ func (d *Driver) WriteTransaction(ctx context.Context, txDelegate graph.Transact
 		resolveWriteTransactionFailure(ctx, d.engine, observer, delegateErr, err)
 		return err
 	}
-	d.engine.Apply(ctx, observer.scope)
+	if observer != nil {
+		d.engine.Apply(ctx, observer.scope)
+	}
 	return nil
 }
 
