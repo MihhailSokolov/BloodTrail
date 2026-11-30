@@ -9,9 +9,9 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 
-	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestCaseMappingVerdict pins how the startup check classifies a database:
@@ -68,14 +68,11 @@ func TestCaseMappingSampleIsServed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		// Legacy rather than graphtest.TestDialect: a test binary built by Go
-		// 1.26 carries no dependency versions, so the linked dialect reads
-		// as Unknown there, and the sample's mapping does not depend on it.
-		q, ok := interpret.Plan(rq, view, dialect.Legacy)
+		q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 		if !ok {
 			t.Fatalf("Plan declined %s", query)
 		}
-		env := &interpret.Env{Snap: view, Now: time.Now(), Dialect: dialect.Legacy, CaseMapping: interpret.CaseMappingUnicode}
+		env := &interpret.Env{Snap: view, Now: time.Now(), Dialect: graphtest.TestDialect(), CaseMapping: interpret.CaseMappingUnicode}
 		rs, err := interpret.Execute(env, q, interpret.Budgets{MaxRows: 10, MaxWork: 1 << 20})
 		if err != nil {
 			t.Fatalf("%s(sample) under the Unicode verdict: %v", fn, err)

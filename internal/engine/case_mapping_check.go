@@ -127,20 +127,29 @@ func (o caseMappingObservation) verdict() interpret.CaseMapping {
 }
 
 // checkCaseMapping runs the check and records its verdict for every query
-// served from now on (caseMappingVerdict). It runs once, from the dialect
-// self-check, before the first snapshot is published. A check that cannot
-// run leaves CaseMappingNone, and is logged: toLower(), toUpper() and `(?i)`
-// then go to PostgreSQL for the life of the engine.
-func (e *Engine) checkCaseMapping(ctx context.Context) {
+// served from now on (caseMappingVerdict). It runs from the dialect
+// self-check (confirmDialect), once the probes have confirmed the dialect and
+// before the dialect is stored as confirmed, so before the first snapshot is
+// published.
+//
+// A check that could not run for a reason a later run can get past
+// (transientProbeError: PostgreSQL unreachable, or answering with an error;
+// the check's own deadline) records nothing and returns that error, and
+// confirmDialect runs the self-check again as it does for a probe that could
+// not run. Any other failure records CaseMappingNone and is logged
+// (giveUpCaseMapping): toLower(), toUpper() and `(?i)` then go to PostgreSQL
+// for the life of the engine.
+func (e *Engine) checkCaseMapping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, caseMappingCheckTimeout)
 	defer cancel()
 
-	o, err := observeCaseMapping(ctx, e.pgDriver)
+	o, err := observeCaseMappingFunc(ctx, e.pgDriver)
 	if err != nil {
-		e.caseMapping.Store(uint32(interpret.CaseMappingNone))
-		e.cfg.Log.WarnContext(ctx, "bloodtrail: could not read the database's ctype, case mapping goes to PostgreSQL",
-			slog.String("error", err.Error()))
-		return
+		if transientProbeError(err) {
+			return err
+		}
+		e.giveUpCaseMapping(ctx, err)
+		return nil
 	}
 	verdict := o.verdict()
 	e.caseMapping.Store(uint32(verdict))
@@ -154,6 +163,15 @@ func (e *Engine) checkCaseMapping(ctx context.Context) {
 			slog.String("library_version", o.glibc),
 		)
 	}
+	return nil
+}
+
+// giveUpCaseMapping records CaseMappingNone for a check that will not
+// complete, err being why, and logs it.
+func (e *Engine) giveUpCaseMapping(ctx context.Context, err error) {
+	e.caseMapping.Store(uint32(interpret.CaseMappingNone))
+	e.cfg.Log.WarnContext(ctx, "bloodtrail: could not read the database's ctype, case mapping goes to PostgreSQL",
+		slog.String("error", err.Error()))
 }
 
 // caseMappingVerdict is the verdict checkCaseMapping recorded, and
@@ -161,6 +179,12 @@ func (e *Engine) checkCaseMapping(ctx context.Context) {
 func (e *Engine) caseMappingVerdict() interpret.CaseMapping {
 	return interpret.CaseMapping(e.caseMapping.Load())
 }
+
+// observeCaseMappingFunc is observeCaseMapping, held in a package-level var
+// purely as a test seam, as newWritePathPool is: the tests of a check that
+// cannot run (case_mapping_check_integration_test.go) replace it. Production
+// always runs with this default value.
+var observeCaseMappingFunc = observeCaseMapping
 
 // observeCaseMapping reads the settings and the probes in one read
 // transaction on pgDriver.

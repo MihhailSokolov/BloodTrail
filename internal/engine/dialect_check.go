@@ -211,10 +211,18 @@ var (
 //     counted, and the caller retries -- the boot load on its backoff
 //     (runBootLoad), the fallback recovery on its own -- until a verdict or
 //     dialectCheckAttempts such runs, and the last of those rejects. A probe
-//     error that cannot clear is a mismatch, and rejects at once.
+//     error that cannot clear is a mismatch, and rejects at once;
+//   - the run whose probes confirm the dialect then runs the case-mapping
+//     check (checkCaseMapping), before it stores the verdict, so nothing is
+//     served before the case-mapping verdict is in. A check that could not
+//     run for a reason that can clear makes the run one more that could not
+//     finish, retried the same way, except that the last attempt confirms
+//     the dialect with case mapping left to PostgreSQL (giveUpCaseMapping)
+//     rather than rejecting it: the ctype decides only case mapping.
 //
-// Each call holds dialectMu for one run of the probes at most, which
-// dialectCheckTimeout bounds; the retries wait outside it.
+// Each call holds dialectMu for one run of the probes and the case-mapping
+// check at most, which dialectCheckTimeout and caseMappingCheckTimeout bound;
+// the retries wait outside it.
 func (e *Engine) confirmDialect(ctx context.Context) bool {
 	if state := e.dialectState.Load(); state != dialectPending {
 		return state == dialectConfirmed
@@ -233,11 +241,18 @@ func (e *Engine) confirmDialect(ctx context.Context) bool {
 		return false
 	}
 	mismatches, failures := judgeDialect(observeDialect(ctx, e.pgDriver, e.cfg.Dialect), e.cfg.Dialect)
+	var caseMappingErr error
+	if len(mismatches) == 0 && len(failures) == 0 {
+		// The probes confirm the dialect. The case-mapping check runs only
+		// now, and before the Store, so that nothing is served before its
+		// verdict is in; one that could not run is retried like a probe.
+		if caseMappingErr = e.checkCaseMapping(ctx); caseMappingErr == nil {
+			e.dialectState.Store(dialectConfirmed)
+			return true
+		}
+		failures = []string{fmt.Sprintf("case mapping check: an error (%v)", caseMappingErr)}
+	}
 	switch {
-	case len(mismatches) == 0 && len(failures) == 0:
-		e.checkCaseMapping(ctx)
-		e.dialectState.Store(dialectConfirmed)
-		return true
 	case ctx.Err() != nil:
 		return false
 	case len(mismatches) > 0:
@@ -248,6 +263,14 @@ func (e *Engine) confirmDialect(ctx context.Context) bool {
 	e.dialectCheckFailures++
 	attempts := e.dialectCheckAttemptLimit()
 	if e.dialectCheckFailures >= attempts {
+		if caseMappingErr != nil {
+			// This run's probes confirmed the dialect; only the database's
+			// ctype could not be read, which costs case mapping, not the
+			// engine.
+			e.giveUpCaseMapping(ctx, caseMappingErr)
+			e.dialectState.Store(dialectConfirmed)
+			return true
+		}
 		e.rejectDialect(ctx, failures)
 		return false
 	}

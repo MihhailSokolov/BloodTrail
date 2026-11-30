@@ -820,15 +820,18 @@ dialect (a connection refused or reset, a pool BloodHound saturated at startup, 
 PostgreSQL; `transientProbeError`), so a run of the check whose only failures are of that kind is no
 verdict: it logs `dawgs self-check could not run, will retry` at Warn, and the boot goroutine runs
 the check again on the doubling backoff its loads use, 100 ms up to 30 s (the fallback recovery
-retries on its own). The tenth such run rejects the dialect as a mismatch would
-(`dialectCheckAttempts`): about 50 s of waiting in all, plus the runs themselves, each bounded at 30
-s (`dialectCheckTimeout`), which also bounds how long another caller waits for a running check.
-`Config.Dialect` keeps its value; the engine only adds its verdict (`dialectState`, read through
-`confirmDialect` and `dialectOff`). The probes tell the two rule sets apart, so a table row that
-names the wrong one of the two (`legacy` for a v1.0 release, or `v1` for a v0.x one) costs speed,
-never a wrong answer. They look at only a few behaviours, though: that a version mapped to a rule
-set, a future one included, behaves as that rule set says everywhere else is backed by the suites,
-which run against every listed version ([§18.1](#181-the-image),
+retries on its own). The tenth such run (`dialectCheckAttempts`) rejects the dialect as a mismatch
+would: about 50 s of waiting in all, plus the runs themselves, each bounded at 30 s
+(`dialectCheckTimeout`), which also bounds how long another caller waits for a running check. The
+run whose probes confirm the dialect also runs the case-mapping check before it stores the verdict,
+bounded at another 30 s ([§11.2](#112-matching-dawgss-semantics)); one that cannot reach PostgreSQL
+makes the run one to retry in the same way, except that on the last attempt it confirms the dialect
+with case mapping left to PostgreSQL. `Config.Dialect` keeps its value; the engine only adds its
+verdict (`dialectState`, read through `confirmDialect` and `dialectOff`). The probes tell the two
+rule sets apart, so a table row that names the wrong one of the two (`legacy` for a v1.0 release, or
+`v1` for a v0.x one) costs speed, never a wrong answer. They look at only a few behaviours, though:
+that a version mapped to a rule set, a future one included, behaves as that rule set says everywhere
+else is backed by the suites, which run against every listed version ([§18.1](#181-the-image),
 [`build/README.md`](build/README.md)), not by this check.
 
 ### 5.3 The wrapper
@@ -2466,9 +2469,17 @@ scripts, and to match ASCII letters with `(?i)` (`checkCaseMapping`). The verdic
   read a version for -- PostgreSQL 14 (`pg_database_collation_actual_version` arrived in 15), the
   `C.UTF-8` ctype (which PostgreSQL gives no version) and the alpine images (musl). A mapping is
   served only when its argument is ASCII.
-- **none**: a database whose ASCII letters map or match differently (a Turkic locale), or the check
-  could not run (it logs a warning): a query that maps case anywhere, `(?i)` included, declines
-  before it runs, for the life of the process.
+- **none**: a database whose ASCII letters map or match differently (a Turkic locale), or the
+  check could not be completed (it logs a warning): a query that maps case anywhere, `(?i)`
+  included, declines before it runs, for the life of the process.
+
+The check runs in the self-check's confirming run, after the dialect probes have passed and before
+the dialect is confirmed, so nothing is served before its verdict is in
+([§5.2](#52-registration-and-open)). A check PostgreSQL could not answer for a moment
+(`transientProbeError`, as for a probe) decides nothing: the run counts as one that could not run,
+and the self-check runs again. Should the check still fail that way on the self-check's last
+attempt, the dialect is confirmed anyway with the verdict **none**, since the ctype decides only
+case mapping; any other failure gives **none** at once.
 
 A mapping outside the verdict fails the query with `ErrCaseMapping`, a collation refusal, and the
 query declines with reason `collation`. Only values the interpreter actually maps are checked, so
@@ -4949,7 +4960,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not reach PostgreSQL, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
 | `the database's ctype is not vetted for case mapping beyond ASCII` | Info | The startup case-mapping check (`checkCaseMapping`) found a provider, ctype, encoding or C library (`library_version`) other than a vetted libc UTF-8 one: `toLower()`/`toUpper()` over non-ASCII text, or with `case_mapping` `none` every case mapping and `(?i)`, go to PostgreSQL ([§11.2](#112-matching-dawgss-semantics)) |
-| `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`): every query that maps case goes to PostgreSQL for the life of the process |
+| `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`) in a way no later run gets past, or could still not reach PostgreSQL on the self-check's last attempt: every query that maps case goes to PostgreSQL for the life of the process ([§11.2](#112-matching-dawgss-semantics)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
