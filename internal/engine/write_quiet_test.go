@@ -3,10 +3,14 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
@@ -145,5 +149,65 @@ func TestShortestPathCriteriaEndpointNeedsAQuietWrite(t *testing.T) {
 	paths, served := e.TryAllShortestPaths(context.Background(), tx, pq)
 	if !served || len(paths) != 0 || lookups != 1 {
 		t.Fatalf("with no write: served %v, %d paths, %d lookups; want served, no path, one lookup", served, len(paths), lookups)
+	}
+}
+
+// TestWriteOpenWatchWarnsOnlyWhenNothingMoves pins the rate-limited Warn for
+// a write path stuck open: none while the state keeps changing (an ingest
+// applying writes), one once the same state has persisted for
+// writeOpenStuckAfter, at most one per writeOpenWarnEvery after that, and the
+// clock restarts when the state moves.
+func TestWriteOpenWatchWarnsOnlyWhenNothingMoves(t *testing.T) {
+	var w writeOpenWatch
+	t0 := time.Unix(1_000_000, 0)
+	stuck := writePathState{epoch: 7, inflight: 1}
+
+	if warn, _, _ := w.note(stuck, t0); warn {
+		t.Fatal("warned on the first decline")
+	}
+	if warn, _, _ := w.note(stuck, t0.Add(writeOpenStuckAfter-time.Second)); warn {
+		t.Fatal("warned before the state had been stuck for writeOpenStuckAfter")
+	}
+	warn, stuckFor, declines := w.note(stuck, t0.Add(writeOpenStuckAfter))
+	if !warn || stuckFor != writeOpenStuckAfter || declines != 3 {
+		t.Fatalf("note at the threshold = (%v, %v, %d), want (true, %v, 3)", warn, stuckFor, declines, writeOpenStuckAfter)
+	}
+	if warn, _, _ := w.note(stuck, t0.Add(writeOpenStuckAfter+writeOpenWarnEvery-time.Second)); warn {
+		t.Fatal("warned twice within writeOpenWarnEvery")
+	}
+	if warn, _, _ := w.note(stuck, t0.Add(writeOpenStuckAfter+writeOpenWarnEvery)); !warn {
+		t.Fatal("did not warn again after writeOpenWarnEvery")
+	}
+
+	// An ingest: the state moves at every decline, so it never looks stuck.
+	var busy writeOpenWatch
+	for i := 0; i < 100; i++ {
+		state := writePathState{epoch: uint64(i), inflight: 1}
+		if warn, _, _ := busy.note(state, t0.Add(time.Duration(i)*writeOpenStuckAfter)); warn {
+			t.Fatalf("warned at decline %d although the write path kept moving", i)
+		}
+	}
+}
+
+// TestDeclineWriteOpenLogsTheStuckWritePath pins that the Warn reaches the
+// engine's log, with the counts that say what is stuck.
+func TestDeclineWriteOpenLogsTheStuckWritePath(t *testing.T) {
+	var buf bytes.Buffer
+	e := New(nil, nil, Config{Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	e.inflightBumps.Add(1)
+
+	e.declineWriteOpen(context.Background())
+	if strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("warned on the first decline:\n%s", buf.String())
+	}
+	// The same state, first seen writeOpenStuckAfter ago.
+	e.writeOpenWatch.since = e.writeOpenWatch.since.Add(-writeOpenStuckAfter)
+	e.declineWriteOpen(context.Background())
+	e.declineWriteOpen(context.Background())
+	if n := strings.Count(buf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("logged %d Warns, want 1:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "writes_in_flight=1") {
+		t.Fatalf("the Warn does not report the write in flight:\n%s", buf.String())
 	}
 }

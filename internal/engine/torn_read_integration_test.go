@@ -274,3 +274,65 @@ func toFloat(v any) float64 {
 	}
 	return -1
 }
+
+// TestWriteOpenAtCaptureDeclinesBeforeRunning pins the pre-checks: while a
+// write is open, an answer that would be completed from PostgreSQL --
+// a Cypher query returning an edge or a path, any shortest-path search --
+// declines before the interpreter or the search runs, where it used to run
+// in full only for the guard after the round trip to decline it. A Cypher
+// answer that needs no PostgreSQL row is still executed and served.
+func TestWriteOpenAtCaptureDeclinesBeforeRunning(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	scope := f.openWrite(t, ctx)
+	t.Cleanup(func() { f.eng.Apply(ctx, scope) })
+
+	executions := 0
+	orig := executeCypher
+	t.Cleanup(func() { executeCypher = orig })
+	executeCypher = func(env *interpret.Env, q *interpret.Query, b interpret.Budgets) (*interpret.ResultSet, error) {
+		executions++
+		return orig(env, q, b)
+	}
+
+	for _, text := range []string{
+		"MATCH (a:TornReadNode)-[r:TornReadEdge]->(b) RETURN a, r",
+		"MATCH p = (a:TornReadNode)-[:TornReadEdge]->(b) RETURN p",
+	} {
+		if _, served := f.eng.TryCypher(ctx, nil, text, nil); served {
+			t.Fatalf("served %q while a write was open", text)
+		}
+	}
+	if executions != 0 {
+		t.Fatalf("executed %d edge-returning queries while a write was open, want 0", executions)
+	}
+
+	result, served := f.eng.TryCypher(ctx, nil, "MATCH (a:TornReadNode) RETURN a", nil)
+	if !served {
+		t.Fatal("declined a node-only answer, which needs no PostgreSQL row")
+	}
+	result.Close()
+	if executions != 1 {
+		t.Fatalf("executions = %d after the node-only query, want 1", executions)
+	}
+
+	mapped := 0
+	mapKind := f.eng.mapKind
+	f.eng.mapKind = func(ctx context.Context, kind graph.Kind) (int16, error) {
+		mapped++
+		return mapKind(ctx, kind)
+	}
+	t.Cleanup(func() { f.eng.mapKind = mapKind })
+	pq := recognize.PathQuery{
+		Start:     recognize.Endpoint{IDs: []graph.ID{f.a.ID}},
+		End:       recognize.Endpoint{IDs: []graph.ID{f.c}},
+		EdgeKinds: graph.Kinds{graph.StringKind("TornReadEdge")},
+		Mode:      recognize.ModeAll,
+	}
+	if _, served := f.eng.TryAllShortestPaths(ctx, heldPoolTx{}, pq); served {
+		t.Fatal("served a shortest path while a write was open")
+	}
+	if mapped != 0 {
+		t.Fatalf("resolved %d edge kinds for a search that should not have started", mapped)
+	}
+}

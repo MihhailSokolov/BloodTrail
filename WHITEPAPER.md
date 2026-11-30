@@ -1671,9 +1671,9 @@ so a cancelled request cancels them too.
 
 These rows are read from PostgreSQL as it stands when they are read, while the rest of the answer
 comes from the view the query captured: a Cypher row's nodes, a path's topology. A write that
-commits in between, before its `Apply` has published a view holding it, would pair the two
-states: a row with `a.v = 1` from the view and `r.v = 2` from PostgreSQL, a combination PostgreSQL
-never held. So the engine samples the write path's counters just before it captures the view
+commits in between, before its `Apply` has published a view holding it, would pair the two states: a
+row with `a.v = 1` from the view and `r.v = 2` from PostgreSQL, a combination PostgreSQL never held.
+So the engine samples the write path's counters just before it captures the view
 (`sampleWriteQuiet`) and checks them again once the rows are read (`stillQuiet`), and declines with
 reason `hydration` unless no write can have committed outside the view. Every write the driver makes
 is counted from before its first statement until its `Apply` has run: a bumped write in the
@@ -1685,11 +1685,25 @@ opened or failed its bump since, no `Apply` has run, the engine is still SERVING
 still the current one. A write open at capture may have committed already, or may commit before the
 rows are read; one opened later has either not been applied, and still counts, or has, and moved the
 epoch; and an `Apply` already under way at capture has finished by the second check, so it has
-published a new view or left SERVING. The cost is that while any write is in flight, which is most
-of the time during an upload or analysis, an answer that needs these rows goes to PostgreSQL; one
-that needs none, a Cypher answer holding no edge or a shortest-path search that finds no path, is
-still served. Writes made without BloodTrail are outside this check, as they are outside the replica
-([Section 19](#19-limitations)).
+published a new view or left SERVING. One other path retires a write: `ResolveAbandonedWrite`,
+outside `applyMu` and without moving the epoch. That is sound only because it is reserved for writes
+that committed nothing, which is the same premise the replica itself rests on, so the check relies
+on the driver's calls to it being right: a transaction whose delegate failed or panicked
+(`resolveWriteTransactionFailure`, `settleWriteTransactionPanic`), an overridden method that failed
+before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph`, and a delete that
+provably never reached PostgreSQL (`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
+with a fallback instead. Writes made without BloodTrail are outside this check, as they are outside
+the replica ([Section 19](#19-limitations)).
+
+The cost is that while any write is in flight, which is most of the time during an upload or
+analysis, an answer that needs these rows goes to PostgreSQL. Such an answer is declined before it
+runs, when a write was already open as the view was captured: a Cypher query that returns an edge or
+a path variable (`projectsEdgeOrPath`) is not executed, and a shortest-path search is not started,
+though one that would have found no path then goes to PostgreSQL too. A Cypher answer holding no
+edge is still served. Should the write path look open with nothing in it moving for five minutes
+while such answers keep declining (an in-flight count or failure generation that nothing resolves,
+or an `Apply` that never returns), the engine says so at Warn, at most once a minute
+(`writeOpenWatch`); an upload never trips it, since every write it applies moves the counters.
 
 Every one of these trips, the kind lookups included, runs on the serving path's own pool
 (`serveReadPool`, four connections), never on BloodHound's. The caller's read transaction may
@@ -1708,7 +1722,8 @@ serving pool's four connections instead.
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
 `TryCypher`, `kindNamesByID`, `kindIDByName`.
-[`hydrate.go`](internal/engine/hydrate.go): `sampleWriteQuiet`, `stillQuiet`.
+[`hydrate.go`](internal/engine/hydrate.go): `sampleWriteQuiet`, `stillQuiet`, `writeOpenWatch`.
+[`serve_cypher.go`](internal/engine/serve_cypher.go): `projectsEdgeOrPath`.
 [`servepool.go`](internal/engine/servepool.go): `serveReadPool`, `readKindTable`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
 [`serve_cypher.go`](internal/engine/serve_cypher.go), [`hydrate.go`](internal/engine/hydrate.go),
@@ -4592,6 +4607,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file skipped` | Debug | A post-compaction save found writes layered on since the adoption; the next compaction's save covers them ([§14.2](#142-the-snapshot-file)) |
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |
 | `the write path's own connection pool could not be created` | Warn | Logged once; watermark bumps and read-backs run on BloodHound's pool instead, where a write holding a connection can wait on another's ([§5.2](#52-registration-and-open)) |
+| `served reads that need PostgreSQL rows keep declining: the write path has looked open, unchanged, for a long time` | Warn | At most once a minute, after five minutes in which no write applied or resolved while answers holding edges or paths declined (`unchanged_for`, `declines`, `writes_in_flight`, `unsettled_bump_failures`, `apply_epoch`); a count stuck above zero with no write running means a write was never resolved, and such answers go to PostgreSQL until it is resolved or the process restarts ([§8.4](#84-completing-the-answer)) |
 | `the serving path's own connection pool could not be created` | Warn | Logged once; served reads complete their answers on BloodHound's pool instead, where a read holding a connection can wait on another's ([§8.4](#84-completing-the-answer)) |
 | `watermark lineage DDL failed; no snapshot file will be written or adopted` | Warn | The `lineage` column could not be added; the counter still works |
 | `could not read the watermark lineage; no snapshot file will be written from this rebuild` | Warn | A full load could not read the lineage; its replica is used but never saved |

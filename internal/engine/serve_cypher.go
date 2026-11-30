@@ -135,6 +135,38 @@ func collectEdgeIDs(snap *snapshot.View, rs *interpret.ResultSet) []uint64 {
 	return ids
 }
 
+// projectsEdgeOrPath reports whether q returns an edge or a path: a RETURN
+// item that is a bare variable named as a relationship or a path in one of
+// q's patterns, OPTIONAL MATCH ones included. Those are the only items
+// interpret projects as interpret.OutEdge or OutPath (its projectItem), so
+// they are the only ones whose rows hydration completes from PostgreSQL
+// (collectEdgeIDs). It is TryCypher's pre-check under write load, so a false
+// answer only costs an execution the guard then declines, and a true one
+// where the item turns out to hold no edge (a name a later WITH rebinds, an
+// OPTIONAL MATCH that matched nothing, no row at all) only declines an
+// answer PostgreSQL then gives.
+func projectsEdgeOrPath(q *interpret.Query) bool {
+	names := map[string]bool{}
+	for i := range q.Parts {
+		for p := &q.Parts[i]; p != nil; p = p.Optional {
+			for _, step := range p.Chains {
+				if step.EdgeSym != "" {
+					names[step.EdgeSym] = true
+				}
+				if step.PathSym != "" {
+					names[step.PathSym] = true
+				}
+			}
+		}
+	}
+	for _, item := range q.Returning.Items {
+		if v, ok := unwrapParens(item.Expr).(*cypher.Variable); ok && v != nil && names[v.Symbol] {
+			return true
+		}
+	}
+	return false
+}
+
 // cypherExecReason maps one interpret.Execute error to the TryCypher decline
 // reason it logs, per this pinned sentinel-to-reason table:
 // interpret.ErrBudget (a MaxRows/MaxWork budget was exceeded) ->

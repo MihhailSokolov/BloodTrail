@@ -371,6 +371,10 @@ type Engine struct {
 	// same look. Held for a handful of atomic loads; taken before applyMu,
 	// and never while anything else is held.
 	quietCheckMu sync.Mutex
+
+	// writeOpenWatch warns when served reads keep declining because the
+	// write path looks open with nothing moving (hydrate.go).
+	writeOpenWatch writeOpenWatch
 }
 
 // New constructs an Engine bound to pgDriver/pool. It does not load a
@@ -1158,6 +1162,16 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	// An answer that returns an edge or a path is completed with PostgreSQL's
+	// rows, which the guard below refuses whenever a write was open when snap
+	// was captured: decline it now rather than execute it for nothing. The
+	// guard after the round trip is what makes serving sound; this only
+	// saves the work under write load.
+	if !quiet.quiet && projectsEdgeOrPath(q) {
+		e.declineWriteOpen(ctx)
+		return nil, false
+	}
+
 	env := &interpret.Env{Snap: snap, Now: time.Now(), Dialect: e.cfg.Dialect, AllShortestPerPair: perPair, Ctx: ctx}
 	rs, err := safeExecuteCypher(env, q, interpret.Budgets{MaxRows: maxCypherRows, MaxWork: maxCypherWork, MaxLiveRows: maxCypherLiveRows})
 	if err != nil {
@@ -1177,7 +1191,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		// would pair its edge properties with snap's older nodes. Declined
 		// unless no write can have done so (writeQuiet, stillQuiet).
 		if !quiet.quiet {
-			e.decline(ctx, reasonHydration, errWriteDuringHydration)
+			e.declineWriteOpen(ctx)
 			return nil, false
 		}
 		edgeProps, err = hydrateEdgePropsByID(ctx, e.servePool(), snap.Base().GraphID, edgeIDs)
@@ -1186,7 +1200,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 			return nil, false
 		}
 		if !e.stillQuiet(quiet, snap) {
-			e.decline(ctx, reasonHydration, errWriteDuringHydration)
+			e.declineWriteOpen(ctx)
 			return nil, false
 		}
 	}
@@ -1336,14 +1350,21 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		return nil, false
 	}
 
+	// A path found is completed with PostgreSQL's rows (step 6), which the
+	// guard there refuses whenever a write was open when snap was captured:
+	// decline now rather than search for nothing. (An answer with no path
+	// would have needed no rows; under write load it goes to PostgreSQL
+	// too.) The guard after hydration is what makes serving sound; this only
+	// saves the work.
+	if !quiet.quiet {
+		e.declineWriteOpen(ctx)
+		return nil, false
+	}
+
 	// An endpoint given by criteria is looked up in PostgreSQL, through tx
 	// (resolveCriteriaEndpoint), so the answer is then part PostgreSQL even
 	// when no path is found, and needs the same guard as hydration's rows.
 	readsPG := criteriaEndpoint(pq.Start) || criteriaEndpoint(pq.End)
-	if readsPG && !quiet.quiet {
-		e.decline(ctx, reasonHydration, errWriteDuringHydration)
-		return nil, false
-	}
 
 	roots, err := resolveEndpoint(ctx, tx, e.mapKind, snap, pq.Start)
 	if err != nil {
@@ -1416,21 +1437,18 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 	}
 
 	// The paths come from snap, their nodes and edges from PostgreSQL, so the
-	// two must describe one state of the graph (writeQuiet). No path means no
+	// two must describe one state of the graph (writeQuiet; no write was open
+	// at capture, or the search would not have run). No path means no
 	// hydration, and nothing to disagree with unless an endpoint was read
 	// from PostgreSQL.
 	readsPG = readsPG || len(dense) > 0
-	if readsPG && !quiet.quiet {
-		e.decline(ctx, reasonHydration, errWriteDuringHydration)
-		return nil, false
-	}
 	hydrated, err := hydratePaths(ctx, e.servePool(), e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
 		return nil, false
 	}
 	if readsPG && !e.stillQuiet(quiet, snap) {
-		e.decline(ctx, reasonHydration, errWriteDuringHydration)
+		e.declineWriteOpen(ctx)
 		return nil, false
 	}
 

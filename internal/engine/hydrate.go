@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/graph"
@@ -58,6 +61,19 @@ var errWriteDuringHydration = errors.New("engine: a write may have committed out
 // write's first statement; settleWatermarkFailure, inside Apply or once the
 // write is known to have left nothing). Apply bumps applyEpoch and publishes
 // its View under applyMu, after retiring the write.
+//
+// The one other way a write is retired is ResolveAbandonedWrite (watermark.go),
+// which retires a bump and settles a failure outside applyMu, moving
+// neither applyEpoch nor the View. That is sound only because it is called
+// for writes that committed nothing: a write retired there leaves nothing in
+// PostgreSQL for the View to lack. So the guard also relies on the root
+// package's callers getting that call right -- resolveWriteTransactionFailure
+// and settleWriteTransactionPanic (a delegate error or panic, rolled back),
+// settleOverrideWrite (an error before the commit step), SetDefaultGraph's
+// error branch (no write at all), and settleDeleteFailure's
+// deleteNeverExecuted (a delete that provably never reached PostgreSQL) --
+// as the replica itself already does: every ambiguous outcome goes to Apply
+// with a fallback instead.
 type writeQuiet struct {
 	// quiet is whether no write was open when sampled: none bumped and
 	// unresolved, none whose bump failed still unsettled.
@@ -104,8 +120,11 @@ func (e *Engine) sampleWriteQuiet() writeQuiet {
 // lack W: W's Apply was
 // already running when q was sampled, past retiring W. That Apply cannot
 // still be running (TryLock), so it has published a different View, or
-// left SERVING, or found nothing to apply. Writes from outside this driver
-// are outside the replica's model altogether ("One writer", WHITEPAPER).
+// left SERVING, or found nothing to apply. A write retired by
+// ResolveAbandonedWrite instead, outside applyMu and with no epoch bump,
+// committed nothing (see writeQuiet), so no row read can hold it. Writes
+// from outside this driver are outside the replica's model altogether ("One
+// writer", WHITEPAPER).
 //
 // The price is declining an answer that needs PostgreSQL's rows whenever a
 // write is in flight; one that needs none -- most Cypher answers holding no
@@ -125,6 +144,94 @@ func (e *Engine) stillQuiet(q writeQuiet, view *snapshot.View) bool {
 		e.applyEpoch.Load() == q.epoch &&
 		e.state.Load() == stateServing &&
 		e.snap.Load() == view
+}
+
+// writeOpenStuckAfter and writeOpenWarnEvery govern the Warn that makes a
+// write path stuck "open" visible (writeOpenWatch): served reads declining
+// because a write looks open, with nothing about the write path's counters
+// moving for writeOpenStuckAfter, log at most once per writeOpenWarnEvery.
+// An ingest or analysis keeps applying writes, which moves the counters, so
+// it never looks stuck however long it runs.
+const (
+	writeOpenStuckAfter = 5 * time.Minute
+	writeOpenWarnEvery  = time.Minute
+)
+
+// writePathState is the part of the write path's state a served read's
+// guard looks at (writeQuiet, stillQuiet).
+type writePathState struct {
+	epoch, inflight, dirty, settled uint64
+}
+
+func (e *Engine) loadWritePathState() writePathState {
+	return writePathState{
+		epoch:    e.applyEpoch.Load(),
+		inflight: uint64(e.inflightBumps.Load()),
+		dirty:    e.dirtyGen.Load(),
+		settled:  e.settledDirtyGen.Load(),
+	}
+}
+
+// writeOpenWatch makes a write path that stays "open" visible. The guard
+// declines any answer that needs PostgreSQL's rows while a write is open,
+// so a bump nothing ever resolves (an orphaned inflightBumps entry), a bump
+// failure nothing ever settles, or an Apply that never returns would stop
+// all such serving silently and for good: every one of those declines is a
+// Debug line. It is consulted only on that decline path, never on a served
+// read.
+type writeOpenWatch struct {
+	mu sync.Mutex
+
+	// state is the write path's state at the last such decline, since when
+	// it has not changed, and declines how many declines have seen it so.
+	state    writePathState
+	since    time.Time
+	declines uint64
+
+	lastWarn time.Time
+}
+
+// note records one decline at now, and reports what to warn about: whether
+// state has stayed the same for writeOpenStuckAfter and no Warn has been
+// logged for writeOpenWarnEvery, how long it has, and how many declines saw
+// it.
+func (w *writeOpenWatch) note(state writePathState, now time.Time) (warn bool, stuckFor time.Duration, declines uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.since.IsZero() || state != w.state {
+		w.state, w.since, w.declines = state, now, 0
+	}
+	w.declines++
+	stuckFor = now.Sub(w.since)
+	if stuckFor < writeOpenStuckAfter || (!w.lastWarn.IsZero() && now.Sub(w.lastWarn) < writeOpenWarnEvery) {
+		return false, stuckFor, w.declines
+	}
+	w.lastWarn = now
+	return true, stuckFor, w.declines
+}
+
+// declineWriteOpen declines a served read whose answer needs PostgreSQL's
+// rows because a write may land, or have landed, outside its View
+// (errWriteDuringHydration), and warns, rate-limited, once the write path
+// has looked open with nothing moving for writeOpenStuckAfter
+// (writeOpenWatch).
+func (e *Engine) declineWriteOpen(ctx context.Context) {
+	e.decline(ctx, reasonHydration, errWriteDuringHydration)
+
+	state := e.loadWritePathState()
+	warn, stuckFor, declines := e.writeOpenWatch.note(state, time.Now())
+	if !warn {
+		return
+	}
+	e.cfg.Log.WarnContext(ctx, "bloodtrail: served reads that need PostgreSQL rows keep declining: the write path has looked open, unchanged, for a long time",
+		slog.Duration("unchanged_for", stuckFor),
+		slog.Uint64("declines", declines),
+		slog.Uint64("writes_in_flight", state.inflight),
+		slog.Uint64("unsettled_bump_failures", state.dirty-state.settled),
+		slog.Uint64("apply_epoch", state.epoch),
+		slog.String("consequence", "answers holding edges or paths go to PostgreSQL until a write resolves; a count stuck above zero with no write running means a write was never resolved"),
+	)
 }
 
 // hydratedNode is one node row as hydrateNodes read it, its kinds still ids.
