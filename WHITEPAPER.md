@@ -3864,7 +3864,11 @@ overlay helper structures (the liveness and override bitsets, and the dirty and 
 or Go's own heap overhead; for a view with segments it does count the merged kind bitsets, the edge
 tombstones and the delta adjacency. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared against:
 for a full load, the new base; for each applied write, the base plus its segments. Adopting a
-compaction and merging the segment stack are not checked against the limit.
+compaction and merging the segment stack are not checked against the limit. An applied write is
+compared only after its segment is built, which takes several times the memory the segment ends up
+holding, so the one write that can be arbitrarily large, a kind-scoped delete, is capped before
+anything is built: past the staging bound it is a fallback, whatever the limit
+([§12.1](#121-record-the-keys-then-read-back-the-truth)).
 
 ### 15.3 Sizing a container
 
