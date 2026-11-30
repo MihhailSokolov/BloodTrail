@@ -206,7 +206,8 @@ func (e *Engine) CloseWritePool() {
 // Start's own claimRebuildLoop call has won the single rebuild-loop gate
 // (fallbackRebuilding): once the default graph has resolved it runs the
 // startup self-check (confirmDialect), ending the loop -- claim released,
-// nothing loaded -- on a rejected dialect or a Stop during the check; then
+// nothing loaded -- on a rejected dialect or a Stop during the check, and
+// running it again after a backoff while a probe cannot run; then
 // it makes one attempt to load a local snapshot file (tryLoadSnapshotFile)
 // and otherwise keeps calling rebuildOnce, labeled triggerStartup, until one
 // is actually adopted, then hands off to
@@ -296,6 +297,7 @@ func (e *Engine) CloseWritePool() {
 // before any load attempt, so a Stop during startup still exits promptly.
 func (e *Engine) runBootLoad(ctx context.Context) {
 	backoff := fallbackRetryInterval
+	dialectBackoff := fallbackRetryInterval
 	fileTried := false
 
 	for {
@@ -331,12 +333,28 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 
 		// The startup self-check, now that the default graph has resolved
 		// and before either load (confirmDialect; both loads would run it
-		// too). false is a rejected dialect, which never loads, or a Stop
-		// during the check, which leaves it pending for whatever loads next:
-		// either way this loop is done.
+		// too). false is a rejected dialect, which never loads and ends this
+		// loop; a Stop during the check, which leaves it pending for whatever
+		// loads next and ends this loop too; or a probe that could not run,
+		// which is no verdict, so the check runs again after a backoff of its
+		// own -- confirmDialect bounds how many times (dialectCheckAttempts).
 		if !e.confirmDialect(e.bgCtx) {
-			e.fallbackRebuilding.Store(false)
-			return
+			if e.dialectOff() {
+				e.fallbackRebuilding.Store(false)
+				return
+			}
+			var wait time.Duration
+			wait, dialectBackoff = fallbackRetryDelay(false, dialectBackoff)
+			select {
+			case <-ctx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-e.bgCtx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-time.After(wait):
+			}
+			continue
 		}
 
 		if !fileTried {
@@ -650,9 +668,11 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 var readSnapshotFile = snapshot.ReadSnapshotFile
 
 // warmSnapshotFile is adoptSnapshotFileAttempt's warm-up of the file-loaded
-// base (snapshot.Snapshot.Warm), a variable only so that a test can make the
-// file-boot attempt panic in the other window than readSnapshotFile's: with
-// applyMu held, after the replay and before the view is published.
+// base (snapshot.Snapshot.Warm), which finds the work done: the caller,
+// adoptSnapshotFileView, warmed the base before taking applyMu
+// (warmNewBase). A variable only so that a test can make the file-boot
+// attempt panic in the other window than readSnapshotFile's: with applyMu
+// held, after the replay and before the view is published.
 var warmSnapshotFile = (*snapshot.Snapshot).Warm
 
 // bootGapSettleTimeout and bootGapSettleRetryInterval pace the settle-wait
@@ -809,6 +829,11 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 	}
 
 	fileWatermark := stamp.Watermark
+
+	// Outside applyMu, which every write arriving during the boot takes, and
+	// before the settle-wait's clock starts: see warmNewBase. The attempt's
+	// own warm (warmSnapshotFile) then finds the work done.
+	warmNewBase(snap)
 
 	start := time.Now()
 	deadline := start.Add(bootGapSettleTimeout)
@@ -982,8 +1007,8 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 			reject("boot write replay failed", slog.Any("error", err))
 			return 0, adoptAttemptRejected, 0
 		}
-		// A fallback read-back recorded on the way (readBack's "The one
-		// fallback this records") rejects the file, as every other doubt
+		// A fallback read-back recorded on the way (readBack's "The
+		// fallbacks this records") rejects the file, as every other doubt
 		// does: the buffer's own observe already poisoned anything that
 		// arrived carrying a fallback, so a fallback here is one this replay
 		// just learned about, and a view published without it would be
@@ -1011,9 +1036,16 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 		}
 	}
 
-	// Build the derived read indexes now, on the write path, rather than
-	// leaving them for whichever query arrives first -- see Snapshot.Warm.
+	// The derived read indexes are built before the view is published,
+	// rather than left for whichever query arrives first -- see
+	// Snapshot.Warm. adoptSnapshotFileView built them before taking this
+	// lock (warmNewBase), so this finds them done. A replay that staged
+	// segments makes the View an overlay, whose own projections depend on
+	// those segments and are built here, as Apply builds them for every View
+	// it publishes (View.Warm); the memory limit's estimate above builds
+	// them as a side effect, but only when a limit is set.
 	warmSnapshotFile(view.Base())
+	view.Warm()
 	// The view accounts for every value up to the frozen target: the file
 	// through its stamp, the replay above it. The ledger learns that before
 	// the view is published -- nothing between here and the Store can refuse

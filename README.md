@@ -369,8 +369,12 @@ it ran:
   `--keep-postgres` ([Upgrading BloodTrail](#upgrading-bloodtrail)), which keeps it.
 - `status` prints both the image the compose files name and the image the container is
   actually running, which differ while an install or rollback is half done.
-- **Expect ingest to take longer.** Keeping the replica current adds roughly a quarter
-  to write time (19-34% measured, [`bench/applybench`](bench/applybench)).
+- **Expect ingest to take longer.** Keeping the replica current adds time to every
+  write: 19-34% in [`bench/applybench`](bench/applybench). A whole BloodHound ingest
+  has been measured far slower than that, about five times stock's time, while a
+  cached generic plan made each edge read-back batch take about 1.3 s instead of about
+  1 ms and was the dominant statement. That plan can no longer be cached; the
+  whole-ingest cost is being re-measured.
 
 ### Set a memory target
 

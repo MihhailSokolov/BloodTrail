@@ -205,7 +205,7 @@ func TestBuildApplySegmentPresentStateWinsOverCascadeTombstone(t *testing.T) {
 func requireViewCandidates(t *testing.T, view *snapshot.View, resolved map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string, wantNodes, wantEdges []uint64) {
 	t.Helper()
 
-	c, err := collectViewCandidates(view, resolved, cs, absentObjectIDs)
+	c, err := collectViewCandidates(view, resolved, cs, absentObjectIDs, 0)
 	if err != nil {
 		t.Fatalf("collectViewCandidates: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestViewCandidatesNodeKindCriteriaUnresolvableExcludeErrors(t *testing.T) {
 
 	cs := &ChangeSet{}
 	cs.RecordDeleteNodesByKinds(graph.Kinds{graph.StringKind("User")}, graph.Kinds{graph.StringKind("NeverAsserted")})
-	if _, err := collectViewCandidates(view, nil, cs, nil); err == nil {
+	if _, err := collectViewCandidates(view, nil, cs, nil, 0); err == nil {
 		t.Fatalf("collectViewCandidates with an unresolvable exclude kind = nil error, want an error")
 	}
 
@@ -381,6 +381,114 @@ func TestViewCandidatesEdgeKindCriteriaCoversEveryDeltaRecord(t *testing.T) {
 	cs.RecordDeleteRelationshipsByKinds(graph.Kinds{graph.StringKind("AdminTo")})
 
 	requireViewCandidates(t, view, nil, cs, nil, nil, []uint64{10, 20})
+}
+
+// TestViewCandidatesStopAtTheStagingLimit pins the count the staging bound
+// is checked against: each candidate node costs one entry plus its edges,
+// which its tombstone would cascade to, each candidate edge one entry, and
+// enumeration stops, reporting over, once the count passes the limit.
+func TestViewCandidatesStopAtTheStagingLimit(t *testing.T) {
+	view := buildApplyView(t)
+
+	users := &ChangeSet{}
+	users.RecordDeleteNodesByKinds(graph.Kinds{graph.StringKind("User")}, nil)
+	// Nodes 1 and 3 are Users, each with one edge out and one in: 3 + 3.
+	c, err := collectViewCandidates(view, nil, users, nil, 6)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	if c.over || c.entries != 6 || len(c.nodeIDs()) != 2 {
+		t.Fatalf("limit 6: over %v, entries %d, %d nodes; want false, 6, 2", c.over, c.entries, len(c.nodeIDs()))
+	}
+	c, err = collectViewCandidates(view, nil, users, nil, 5)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	if !c.over {
+		t.Fatalf("limit 5: over = false at %d entries", c.entries)
+	}
+
+	everything := &ChangeSet{}
+	everything.RecordDeleteNodesByKinds(nil, nil)
+	everything.RecordDeleteRelationshipsByKinds(graph.Kinds{graph.StringKind("AdminTo"), graph.StringKind("MemberOf")})
+	c, err = collectViewCandidates(view, nil, everything, nil, 7)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	if !c.over || len(c.edges) != 0 {
+		t.Fatalf("limit 7 over three nodes of 3 entries each: over %v, %d edges collected; want true and none, enumeration having stopped", c.over, len(c.edges))
+	}
+	c, err = collectViewCandidates(view, nil, everything, nil, 12)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	if c.over || c.entries != 12 || len(c.edges) != 3 {
+		t.Fatalf("limit 12: over %v, entries %d, %d edges; want false, 12 (9 for the nodes, 3 for the edges), 3", c.over, c.entries, len(c.edges))
+	}
+}
+
+// TestViewCandidatesChargeOverlayEdges: the cascade of a candidate node's
+// tombstone reaches every edge OutEdges and InEdges show for it, the delta's
+// included, so the charge must count those too -- for a node the delta added,
+// which has no base degree at all, and for a base node the delta gave new
+// edges. One ingest Apply can add hundreds of thousands of delta entries
+// before a compaction folds them.
+func TestViewCandidatesChargeOverlayEdges(t *testing.T) {
+	view := buildApplyView(t)
+
+	var b snapshot.SegmentBuilder
+	if err := b.AddNodeState(4, []snapshot.KindID{applyKindUser}, nil); err != nil {
+		t.Fatalf("AddNodeState: %v", err)
+	}
+	b.AddEdgeState(20, 4, 1, applyKindAdminTo)
+	b.AddEdgeState(21, 4, 2, applyKindAdminTo)
+	b.AddEdgeState(22, 1, 4, applyKindMemberOf)
+	view = view.WithSegment(b.Build())
+	view.Warm()
+
+	users := &ChangeSet{}
+	users.RecordDeleteNodesByKinds(graph.Kinds{graph.StringKind("User")}, nil)
+	c, err := collectViewCandidates(view, nil, users, nil, 0)
+	if err != nil {
+		t.Fatalf("collectViewCandidates: %v", err)
+	}
+	// Node 1: edges 10 and 22 out, 12 and 20 in. Node 3: 12 out, 11 in.
+	// Node 4, added by the delta: 20 and 21 out, 22 in.
+	if want := (1 + 4) + (1 + 2) + (1 + 3); c.entries != want {
+		t.Fatalf("charged %d entries for nodes 1, 3 and 4, want %d: the delta's edges are part of the cascade", c.entries, want)
+	}
+}
+
+// TestCandidateStagingBound pins the bound's two regimes: the floor on a
+// small graph, a sixteenth of the elements on a large one.
+func TestCandidateStagingBound(t *testing.T) {
+	if got := candidateStagingBound(buildApplyView(t)); got != candidateStagingFloor {
+		t.Fatalf("bound on a 3-node graph = %d, want the floor %d", got, candidateStagingFloor)
+	}
+
+	const nodes, edgesPerNode = 50_000, 30
+	b := snapshot.NewBuilder(1)
+	b.SetKinds(applyKindNames())
+	for i := uint64(1); i <= nodes; i++ {
+		if err := b.AddNode(i, []snapshot.KindID{applyKindUser}, nil); err != nil {
+			t.Fatalf("AddNode(%d): %v", i, err)
+		}
+	}
+	id := uint64(1)
+	for i := uint64(1); i <= nodes; i++ {
+		for j := uint64(1); j <= edgesPerNode; j++ {
+			b.AddEdge(id, i, (i+j)%nodes+1, applyKindMemberOf)
+			id++
+		}
+	}
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	view := snapshot.NewView(snap)
+	if want := (view.NodeCount() + view.EdgeCount()) / candidateStagingShare; candidateStagingBound(view) != want || want <= candidateStagingFloor {
+		t.Fatalf("bound on %d nodes and %d edges = %d, want %d, above the floor", view.NodeCount(), view.EdgeCount(), candidateStagingBound(view), want)
+	}
 }
 
 // TestEnterFallbackFlipsStateOnceAndStopsServing covers the state half of

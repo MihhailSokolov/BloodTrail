@@ -12,6 +12,28 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
+// warmNewBase builds a new base snapshot's derived indexes
+// (snapshot.Snapshot.Warm) before the base is adopted, and outside applyMu:
+// a rebuild's freshly loaded base (rebuildOnce), a compaction's folded one
+// (foldAndAdoptCompaction) and a snapshot file's (adoptSnapshotFileView).
+// The adoptions still warm the base they publish, under the lock, and find
+// the work done.
+//
+// The warm reads the whole edge-kind column: 351 ms measured at 3M edges,
+// and so seconds at the 49M edges of the largest graph measured. Done under
+// applyMu, every
+// write's Apply waited for it; out here only the adoption that follows
+// waits, and nothing else is reading this base yet. The cost is a wider
+// window for the adoption's own checks to fail in: a write that lands during
+// the warm discards a rebuild, and a rebuild adopted during it discards a
+// fold, both after the work. Each caller checks those conditions first,
+// with an atomic read, and skips the warm when its adoption is already
+// bound to fail; what can still slip into the warm itself costs CPU, and no
+// write any time.
+//
+// A variable only so that a test can see where it runs.
+var warmNewBase = (*snapshot.Snapshot).Warm
+
 // maxSegments bounds how many delta Segments Apply lets a View's overlay
 // stack grow to before collapsing it, synchronously, into one merged
 // Segment (collapseSegmentStackIfNeeded). Every overlay accessor's first read
@@ -201,9 +223,11 @@ func (e *Engine) collapseSegmentStackIfNeeded(ctx context.Context, view *snapsho
 	}
 
 	merged := snapshot.NewView(view.Base()).WithSegment(snapshot.MergeSegments(segs))
-	// A fold produces a NEW base snapshot, so its indexes are built here
-	// rather than by the next query -- see Snapshot.Warm.
-	merged.Base().Warm()
+	// The base is the one view already had, warm since it was adopted; the
+	// View is new, and so are its overlay projections, which are built here
+	// rather than by the next query -- see View.Warm, and Apply, which warms
+	// every View it publishes for the same reason.
+	merged.Warm()
 	e.snap.Store(merged)
 
 	e.cfg.Log.DebugContext(ctx, "bloodtrail: segment stack merged",
@@ -440,10 +464,13 @@ func (e *Engine) adoptCompaction(capturedBase *snapshot.Snapshot, capturedSegs [
 	if len(carried) > 0 {
 		newView = newView.WithSegment(snapshot.MergeSegments(carried))
 	}
-	// A fold produces a NEW base snapshot, so its indexes are built here
-	// rather than by the next query -- see Snapshot.Warm. When a tail or
+	// A fold produces a NEW base snapshot, whose indexes are built before
+	// it is published rather than by the next query -- see Snapshot.Warm.
+	// foldAndAdoptCompaction has built them already, outside this lock
+	// (warmNewBase), so the base's Warm here finds them done. When a tail or
 	// pending edges are carried the published View is an overlay again, and
-	// its own projections are built here for the same reason (View.Warm).
+	// its own projections, which depend on that tail, are built here
+	// (View.Warm).
 	newView.Base().Warm()
 	newView.Warm()
 	e.snap.Store(newView)
@@ -618,6 +645,14 @@ func (e *Engine) foldAndAdoptCompaction(capturedBase *snapshot.Snapshot, capture
 	if e.bgCtx.Err() != nil {
 		e.cfg.Log.InfoContext(e.bgCtx, "bloodtrail: compaction discarded", slog.String("reason", "engine stopping"))
 		return nil, 0, false
+	}
+
+	// Outside applyMu: see warmNewBase. Skipped for a fold adoptCompaction
+	// is already bound to discard -- its base replaced by a rebuild, or the
+	// engine in fallback -- which one atomic read each tells; adoptCompaction
+	// checks both again, and the segment stack, under the lock.
+	if current := e.snap.Load(); current != nil && current.Base() == capturedBase && e.state.Load() == stateServing {
+		warmNewBase(folded)
 	}
 
 	if !e.adoptCompaction(capturedBase, capturedSegs, folded, pending) {

@@ -41,6 +41,12 @@ import (
 // above already gives unit tests (write_observer_test.go's disabledEngine()
 // helper is exactly Enabled: false with a nil pool).
 //
+// ctx's cancellation does not reach the bump: BumpWatermark runs its UPDATE
+// on context.WithoutCancel(ctx) under a bound of its own
+// (bumpWatermarkTimeout), so a caller that has gone away -- whose write,
+// on that same context, cannot land -- gets a successful bump that resolves
+// as abandoned, not a failure that deletes the snapshot file.
+//
 // Any other error is a genuine failure: BumpWatermark's own protocol
 // promise is that it never blocks the write it guards, so this logs once
 // (every call, including a retry -- see below) and, the first time this

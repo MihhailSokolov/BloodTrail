@@ -734,10 +734,12 @@ func init() { dawgs.Register(DriverName, Open) }
 4. creates the engine (`engine.New`), handing it that driver (for loading) and the raw pool (for its
    own queries). The engine creates two small pools of its own. One is for the write path
    (`writePathPool` in [`writepool.go`](internal/engine/writepool.go)): two connections, made from
-   BloodHound's pool configuration without DAWGS's connection hooks, opened on the first write and
-   closed at shutdown after the snapshot file is saved, so that a write's counter increment and its
-   read-back never need a second connection from BloodHound's pool while the write holds one
-   ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). The other is for served reads
+   BloodHound's pool configuration without DAWGS's connection hooks and with statements sent
+   unnamed, so PostgreSQL never settles on a generic plan for them ([§12.3](#123-reading-back)),
+   opened on the first write and closed at shutdown after the snapshot file is saved, so that a
+   write's counter increment and its read-back never need a second connection from BloodHound's pool
+   while the write holds one ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). The other is
+   for served reads
    (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four connections, made from
    the same configuration with DAWGS's connection setup kept, so that properties decode exactly as
    in DAWGS's own reads, opened on the first served read that reads PostgreSQL and closed at
@@ -789,18 +791,27 @@ against does. The two translation probes ask DAWGS's translator, as the translat
 | `MATCH (n) WHERE n.x < 5 RETURN n` translated | no `cypher_compare` call | a `cypher_compare` call |
 | `MATCH p = allShortestPaths((a)-[*1..]->(b)) RETURN p` translated | `unidirectional_asp_harness` | `unidirectional_asp_harness_v2` |
 
-Any mismatch, a probe that cannot run included, is logged as
-`dawgs behaviour does not match the expected rules, engine disabled` at Error, with every mismatch,
-and turns the engine off for the rest of the process: it never loads, every query declines with
-`dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted; a
-recovery loop that finds the dialect rejected stops. The probes are not retried. `Config.Dialect`
-keeps its value; the engine only adds its verdict (`dialectState`, read through `confirmDialect`
-and `dialectOff`). The probes tell the two rule sets apart, so a table row that names the wrong one
-of the two (`legacy` for a v1.0 release, or `v1` for a v0.x one) costs speed, never a wrong answer.
-They look at only a few behaviours, though: that a version mapped to a rule set, a future one
-included, behaves as that rule set says everywhere else is backed by the suites, which run against
-every listed version ([§18.1](#181-the-image), [`build/README.md`](build/README.md)), not by this
-check.
+Any mismatch -- a probe that ran and saw the other rule set's behaviour, or neither's -- is logged
+as `dawgs behaviour does not match the expected rules, engine disabled` at Error, with every
+mismatch, and turns the engine off for the rest of the process: it never loads, every query declines
+with `dialect` and goes to PostgreSQL, writes are not applied, and nothing is rebuilt or compacted;
+a recovery loop that finds the dialect rejected stops. So does a probe error no later run can get
+past: a value probe's result of the wrong shape, a translation that fails, a closed pool. A probe
+that cannot reach PostgreSQL, or that PostgreSQL answers with an error, says nothing about the
+dialect (a connection refused or reset, a pool BloodHound saturated at startup, a restarting
+PostgreSQL; `transientProbeError`), so a run of the check whose only failures are of that kind is no
+verdict: it logs `dawgs self-check could not run, will retry` at Warn, and the boot goroutine runs
+the check again on the doubling backoff its loads use, 100 ms up to 30 s (the fallback recovery
+retries on its own). The tenth such run rejects the dialect as a mismatch would
+(`dialectCheckAttempts`): about 50 s of waiting in all, plus the runs themselves, each bounded at 30
+s (`dialectCheckTimeout`), which also bounds how long another caller waits for a running check.
+`Config.Dialect` keeps its value; the engine only adds its verdict (`dialectState`, read through
+`confirmDialect` and `dialectOff`). The probes tell the two rule sets apart, so a table row that
+names the wrong one of the two (`legacy` for a v1.0 release, or `v1` for a v0.x one) costs speed,
+never a wrong answer. They look at only a few behaviours, though: that a version mapped to a rule
+set, a future one included, behaves as that rule set says everywhere else is backed by the suites,
+which run against every listed version ([§18.1](#181-the-image),
+[`build/README.md`](build/README.md)), not by this check.
 
 ### 5.3 The wrapper
 
@@ -1281,7 +1292,7 @@ always re-checked, but must never omit one. None is stored in the snapshot file.
 | Distinct-value count | [`valueindex.go`](internal/engine/snapshot/valueindex.go) | How many different text values a property has (the count stops early at a cap) | Lazily, memoized | Deciding whether to evaluate a regular expression once per distinct value |
 | Value shape | [`valueshape.go`](internal/engine/snapshot/valueshape.go) | Whether any node carries the property as something other than text (or other than a list of text) | Lazily, per property | Guarding the text-based anchors (below) |
 | Number spellings | [`valueshape.go`](internal/engine/snapshot/valueshape.go), [`props.go`](internal/engine/snapshot/props.go) | Whether any number the property holds, as its value or inside a list or object, is stored in a non-canonical spelling (`View.NumbersCanonical`) | **Eagerly** for a new base (one pass over the property store), and once per segment when it is built | Declining every read of such a property ([§11.2](#112-matching-dawgss-semantics)) |
-| Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, whenever a new base is adopted (`Snapshot.Warm`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
+| Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, for every new base before it is adopted, outside the publishing lock (`Snapshot.Warm` through `warmNewBase`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
 
 **Why the value-shape guard exists.** The string index only contains nodes whose value *is* text.
 But DAWGS v0.x evaluates `STARTS WITH`, `CONTAINS`, `IN [...]` and similar on the *text form* of any
@@ -1496,10 +1507,19 @@ The load (`loadSnapshot` in [`load.go`](internal/engine/load.go)) reads everythi
 `REPEATABLE READ, READ ONLY` transaction, so the kinds, nodes and edges all come from the same
 instant of the database:
 
-1. a probe
-   (`SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2`)
-   that sets `MultiGraph` when more than one graph holds nodes. It comes first because it reads
-   `graph`, which the load must lock before `node` and `edge` (the lock order below);
+1. a probe that sets `MultiGraph` when more than one graph holds nodes:
+
+   ```sql
+   SELECT g.id FROM graph g
+          CROSS JOIN LATERAL (SELECT 1 FROM node n WHERE n.graph_id = g.id LIMIT 1) AS has_node
+    LIMIT 2
+   ```
+
+   It reads at most one node row per graph. Written as `WHERE EXISTS (...)`, PostgreSQL planned a
+   hash join that read every node, about 0.1 s per million on every load. It comes first because it
+   reads `graph`, which the load must lock before `node` and `edge` (the lock order below), and it
+   names `graph` first, so it locks `graph` before the subquery's `node`
+   (`TestMultiGraphProbeLocksGraphBeforeNode`);
 2. `SELECT id, name FROM kind`, the global kind table;
 3. `SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id`; the ascending order
    is what makes dense ids follow database ids;
@@ -1541,7 +1561,11 @@ away a good load; it never publishes a stale one. Under a stream of writes that 
 long as a load takes (a long ingest, say), every load is discarded, and a FALLBACK lasts until the
 writes pause: every query is still answered correctly, by PostgreSQL, at the cost of repeated full
 loads. An adopted load also brings the watermark bookkeeping up to the counter it read
-(`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)).
+(`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)). The new base's eager index
+([§6.3](#63-read-indexes-that-postgresql-does-not-have)) is built before the lock is taken
+(`warmNewBase`), as it is for a compaction's fold and a snapshot file: it reads every edge (351 ms
+measured at 3 million edges, so seconds at 49 million), and under the lock every write would wait
+for it.
 
 **A panicking load.** The load runs on a background goroutine that no request could recover a
 panic for, so a panic there once ended the process, and a panic that depended on the data ended
@@ -3047,6 +3071,23 @@ more rows than PostgreSQL deleted costs only extra re-reads. Enumerating the can
 view's kind bitsets (or every node for an empty `include`) or the edge-kind column once, inside
 `Apply`; it never touches a query's read path, and the re-reads go 50,000 ids per round trip.
 
+The candidates are the one thing read-back stages that the write itself does not bound: one
+`DeleteNodesByKinds` names the whole graph if its kinds cover it, and every deleted node also stages
+a tombstone for each of its edges. Staging costs about 390 bytes an entry, through the read-back's
+results, the segment builder, the segment and the warmed view, against the 28 bytes per edge and 52
+per node the replica takes ([§15.1](#151-cost-per-element)): deleting 40,000 nodes and their million
+edges grew the heap by 403 MiB in one apply beside a 32 MiB replica, all of it before the memory
+limit was consulted. So enumeration counts what the candidates can stage, one entry each plus a
+candidate node's edges as the cascade would find them, the delta's included (the lengths of the
+view's adjacency slices, already built for a published view, so the count walks no edge), and stops
+once that passes the larger of 65,536 and a sixteenth of the view's nodes plus edges
+(`candidateStagingBound`). Read-back then re-reads and stages nothing and records a fallback, and
+the reload loads what PostgreSQL still holds. Below the bound the transient stays under about 25
+bytes per element of the graph, less than the replica's own size. A delete that large is one of
+BloodHound's bulk deletions of collected data, rare and started by a user, and it leaves a smaller
+graph to load; staged, it would have triggered a compaction, a rebuild of the base, anyway
+(`TestKindDeleteOfMostOfTheGraphFallsBackInsteadOfStagingIt`).
+
 The criteria must also name kinds the way PostgreSQL does. The replica learns kind names when its
 base is built (or adopted from a snapshot file, [§14.3](#143-boot)) and from the rows that writes
 bring back, but PostgreSQL can know more: an OpenGraph
@@ -3102,7 +3143,10 @@ on whether the write that recorded it got as far as creating the row.
 `readBack` ([`readback.go`](internal/engine/readback.go)) runs these queries after commit, on the
 write path's own pool ([§5.2](#52-registration-and-open)): a mid-batch `Commit` applies while its
 batch still holds a connection from BloodHound's pool, and a second connection from that pool is
-what saturated writers once waited on each other for.
+what saturated writers once waited on each other for. `$1` is the driver's current default graph,
+and a read-back whose default graph is not the one the view holds is an error, so a fallback: its
+rows belong to another replica. Switching the default graph through the driver records a fallback
+anyway ([§12.5](#125-fallback)); this check does not depend on that.
 
 ```sql
 -- nodes by id, in chunks of 50,000
@@ -3120,6 +3164,27 @@ SELECT id, start_id, end_id, kind_id, properties FROM edge WHERE graph_id = $1
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1
        AND end_id = ANY($2) AND kind_id = $3 LIMIT $4
 ```
+
+Every one of these statements, and the kind lookups below, is sent as PostgreSQL's unnamed
+statement, which PostgreSQL plans afresh for its parameters on every execution (`planSafeExecMode`
+in [`writepool.go`](internal/engine/writepool.go): pgx's `QueryExecModeCacheDescribe`, or
+`QueryExecModeDescribeExec` when the connection disables the description cache it needs; any mode
+the deployment configured in place of pgx's default is kept). pgx's default prepares each statement
+under a name, and once PostgreSQL has planned a named statement five times it also makes a generic
+plan, for no parameter values in particular, and keeps using it whenever it looks no dearer than the
+custom plans did. That plan is costed for the table as it was when it was made, and is not costed
+again as the table grows, only replaced when something invalidates it, such as an `ANALYZE`. On the
+write path's two long-lived connections it is made early in an ingest, while the edge table is small
+and a hash join that reads the whole partition is the cheapest plan; kept while the ingest grew the
+table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the index
+lookup a fresh plan makes takes about 1 ms. It was the dominant statement during an ingest that took
+about five times as long as stock BloodHound's; how much of that it accounts for is to be
+re-measured. Parsing every execution costs about half a millisecond a batch. The write path's pool
+has that mode as its connections' default, and a statement that falls back to BloodHound's pool
+carries it itself, so BloodHound's own statements are unchanged
+(`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). A server-side `plan_cache_mode`
+would do the same, but as a connection parameter it fails every connection made through a pooler
+that refuses unknown startup parameters.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten
@@ -3179,7 +3244,11 @@ ingest batch carrying relationship upserts. So the driver marks a scope whose ba
 did. What remains is narrow: inside a batch that FAILED, a triple whose edge committed and whose
 both endpoints are unnameable -- or whose one nameable endpoint is a hub over the cap -- is skipped
 with the rest of that batch's keys, so such an edge stays out of the replica until a later write
-names it or a reload brings it in ([Section 19](#19-limitations)).
+names it or a full load from PostgreSQL brings it in ([Section 19](#19-limitations)). With a
+snapshot directory configured, a restart is not such a load: the shutdown save stamps the replica,
+edge still missing, with the watermark it has converged on, and the next startup adopts that file
+([§14.3](#143-boot)), so the edge stays missing across restarts until a fallback or a missing or
+refused snapshot file makes the engine load from PostgreSQL.
 
 That remainder stays, and the reason is worth stating, because it is also why finding the edge
 replaced inferring about it rather than joining it: the obvious narrowings do not survive contact
@@ -3246,7 +3315,16 @@ the engine to FALLBACK.
 7. If already in FALLBACK, make sure a recovery load is running, and return.
 8. Return if there is no view yet: the startup load will read the post-write state anyway.
 9. **Read back** the touched keys and the view's candidates ([§12.3](#123-reading-back)); an error
-   enters FALLBACK.
+   enters FALLBACK. The read-back keeps the caller's context values but not its cancellation or
+   deadline, and runs under a bound of two minutes of its own (`applyReadBackTimeout`): the write
+   has committed by now, so its effect is known whatever became of its caller, and a read-back
+   failed by a caller that went away (an aborted analysis sink, a disconnected client, a shutdown)
+   would otherwise cost a full reload. Past two minutes, the reload the fallback starts is the
+   cheaper way to the same state, and every other write is waiting on `applyMu` meanwhile. Once
+   the engine is stopping, the read-back gets at most 5 s more (`shutdownReadBackGrace`): the
+   shutdown save waits for it on `applyMu`, and a PostgreSQL that stopped answering would
+   otherwise hold shutdown for the full two minutes. A read-back cut short there is a fallback, so
+   the save skips, as it does for any fallback at shutdown.
 10. **Build the segment** (`buildApplySegment`) from read-back's answers alone. The order matters,
     because the segment builder keeps the last state written for each id:
     1. newly seen kinds, including any kind a delete's criteria name that the view did not know;
@@ -3309,6 +3387,10 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   endpoint objectids matches no row in PostgreSQL and names no node the view holds either. Read-back
   records this one itself, after its queries have all succeeded ([§12.3](#123-reading-back)); it
   takes a re-key racing an endpoint the replica has never seen.
+- **A delete too large to stage**: a kind-scoped delete whose candidates, with their edges, could
+  stage more than the larger of 65,536 entries and a sixteenth of the view's nodes plus edges
+  ([§12.1](#121-record-the-keys-then-read-back-the-truth)). Read-back records this one itself,
+  before it re-reads anything.
 - **Outcomes that are not known**: a commit that fails after the write's code succeeded and wrote
   something, a `Run` or `WipeGraph` whose commit fails, a delete-by-kinds error that may have been
   reported after the delete took effect, a failed batch `CreateNodes`, and a batch whose code
@@ -3322,7 +3404,8 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
 
 Ordinary BloodHound use (ingest, analysis, tagging, browsing) does not trigger fallback; the
 end-to-end test asserts exactly one full load, at startup, across an install, an ingest and an
-analysis run ([§16.3](#163-the-blind-spot-and-the-end-to-end-test)).
+analysis run ([§16.3](#163-the-blind-spot-and-the-end-to-end-test)). Deleting most of the collected
+data does, by the bound above.
 
 Recovery retries after 100 ms, doubling up to 30 s between attempts; a load refused by the memory
 limit waits 10 minutes, and so does a load that panicked (`loadRetryDelayAfter`), because a panic
@@ -3412,9 +3495,14 @@ back, or a crash at the wrong moment could leave a change in the database with n
 counter. It runs on the write path's own small pool ([§5.2](#52-registration-and-open)), because
 the write usually holds a connection from BloodHound's pool already: drawing a second one from that
 pool made writers wait on each other once it was saturated, failing every write that had a
-deadline (and losing trust in the counter) and hanging those that had none. Each bump returns a
-unique, strictly increasing number that belongs to that write. A write that turns out to have had
-no effect is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
+deadline (and losing trust in the counter) and hanging those that had none. It does not run on the
+write's own context either, but on one that keeps the context's values and drops its cancellation
+and deadline, under a bound of 5 s of its own (`bumpWatermarkTimeout`): a write whose caller has
+gone away, such as an API client that disconnected or an analysis sink that was aborted, cannot
+land, and failing its bump on that context counted as a real failure
+([§13.3](#133-when-a-bump-fails)) for a write that did nothing. Each bump returns a unique,
+strictly increasing number that belongs to that write. A write that turns out to have had no effect
+is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
 
 The engine tracks two things in memory:
 
@@ -3465,9 +3553,9 @@ also reads PostgreSQL's kind table and merges it into the file's ([§14.3](#143-
 
 ### 13.3 When a bump fails
 
-If the increment itself fails (for example, the database briefly refuses the `UPDATE`), the write
-still goes ahead: a failed bump never blocks BloodHound. But that write will reach PostgreSQL
-uncounted, so the engine:
+If the increment itself fails (for example, the database briefly refuses the `UPDATE`, or does not
+answer it within its 5 s bound), the write still goes ahead: a failed bump never blocks BloodHound.
+But that write will reach PostgreSQL uncounted, so the engine:
 
 1. logs `bloodtrail: watermark bump failed`;
 2. **deletes the snapshot file** (`snapshot file invalidated`), since its stamp would otherwise
@@ -3632,7 +3720,8 @@ Every applied write adds a segment, and reading through segments costs time prop
 total size on each new view, so they must periodically be folded back into a fresh base.
 
 - **Too many segments.** When a view has more than 32 segments, `Apply` immediately replaces them
-  with one merged segment over the same base. This only bounds the *number* of segments.
+  with one merged segment over the same base, and warms the new view before publishing it, as it
+  does every view it publishes. This only bounds the *number* of segments.
 - **Too much change.** When the segments together describe more than `BLOODTRAIL_COMPACT_ENTRIES`
   changed entries (default 65,536) or more than `BLOODTRAIL_COMPACT_BYTES` (default 512 MiB), a
   background goroutine runs `Fold(base, segments)` ([§6.7](#67-fold)) outside the lock. Writes keep
@@ -3843,7 +3932,8 @@ equals its stamp" would almost never succeed. Instead:
   them as a contradiction, not a gap).
 - **Replay.** Once covered, the buffered writes are replayed onto the file's replica in number
   order, using the same read-back and segment-building code as ordinary write-through, and the
-  result is published as one view (`snapshot file loaded`, with a `replayed_writes` count). Number
+  result is warmed, as every view write-through publishes is, and published as one view
+  (`snapshot file loaded`, with a `replayed_writes` count). Number
   order is the order in which the writes *started*, not the order in which they committed, and it
   does not matter: read-back always returns PostgreSQL's *current* state for each key, and a
   kind-scoped delete is read back too, through the candidates the view being replayed onto holds
@@ -3951,7 +4041,11 @@ against: for a full load, the new base; for each applied write, the warmed view.
 figure includes those helpers, about 8 bytes per node plus a few bits per node and per base edge
 above the base's, a limit should leave at least that margin above the base estimate BloodTrail logs,
 or the first write after a load will switch the engine to fallback. Adopting a compaction and
-merging the segment stack are not checked against the limit.
+merging the segment stack are not checked against the limit. An applied write is compared only
+after its segment is built, which takes several times the memory the segment ends up holding, so
+the one write that can be arbitrarily large, a kind-scoped delete, is capped before anything is
+built: past the staging bound it is a fallback, whatever the limit
+([§12.1](#121-record-the-keys-then-read-back-the-truth)).
 
 ### 15.3 Sizing a container
 
@@ -4591,7 +4685,9 @@ in the [README](README.md).
   ordinary outcome of a node that was never created, and a fallback would rebuild the replica after
   every failed ingest batch carrying relationship upserts. So an upsert of one of those two shapes
   that committed cleanly inside a batch that later failed is skipped with the rest of that batch,
-  and its edge stays out of the replica until a later write names it or a reload brings it in. That
+  and its edge stays out of the replica until a later write names it or a full load from
+  PostgreSQL brings it in. With a snapshot directory configured a restart does not, because the
+  replica saved at shutdown, edge still missing, is the snapshot file the next startup adopts. That
   skip is not narrowed further on purpose: read-back can see that a failed batch committed
   something, never which of its keys that something was, and a failed batch routinely lands earlier
   chunks while the endpoint it cannot name belongs to one still buffered, so every narrowing
@@ -4744,6 +4840,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `BloodTrail driver active` (no prefix) | Info | The driver opened; its `mode` is logged before the startup self-check, so a later rejection shows only as the Error below ([§5.2](#52-registration-and-open)) |
 | `dawgs version not recognised, engine disabled` | Error | Logged by `Open` when the engine is configured on: the linked DAWGS version (`dawgs`, empty when the build information names none) is not in the engine's dialect table, so the engine is off and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup self-check, run before the first load, found the linked DAWGS (`dawgs`) behaving unlike its dialect (`dialect`), each finding in `mismatches`, so the engine is off for good and every query goes to PostgreSQL ([§5.2](#52-registration-and-open)) |
+| `dawgs self-check could not run, will retry` | Warn | A run of the startup self-check had a probe that could not reach PostgreSQL, and no mismatch; it runs again, `attempt` of `attempts`, and the last attempt rejects ([§5.2](#52-registration-and-open)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
 | `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |

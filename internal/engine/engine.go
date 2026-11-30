@@ -130,6 +130,14 @@ type Engine struct {
 	// bounds the probes at 30 s, and so the wait.
 	dialectMu sync.Mutex
 
+	// dialectCheckFailures counts the runs of the self-check that ended
+	// without a verdict because a probe could not run (confirmDialect);
+	// guarded by dialectMu. dialectCheckAttemptsOverride replaces
+	// dialectCheckAttempts as the limit on them when positive; only a test
+	// sets it.
+	dialectCheckFailures         int
+	dialectCheckAttemptsOverride int
+
 	// applyMu serializes Apply calls with each other and with a rebuild's
 	// own publish step (adoptRebuiltView), so that two writes can never
 	// derive Views from the same base and drop one another's delta, and a
@@ -276,6 +284,10 @@ type Engine struct {
 	// draw a second connection from e.pool while their caller holds one
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
+
+	// readBackTimeout overrides applyReadBackTimeout (apply.go), the bound
+	// on Apply's read-back, when positive. Only a test sets it.
+	readBackTimeout time.Duration
 
 	// watermarkRebaseMu makes a rebuild's adoption and the ledger rebase
 	// that goes with it one step to a convergence read
@@ -696,14 +708,30 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	}
 	e.overBudget.Store(false)
 
-	// An adopted snapshot also rebases the watermark ledger to the counter
-	// its load read (adoptRebuiltViewAndRebase, watermark.go).
-	if !e.adoptRebuiltViewAndRebase(ctx, snapshot.NewView(snap), epoch, settledGen, loaded) {
+	notAdopted := func() (bool, error) {
 		e.cfg.Log.DebugContext(ctx, "bloodtrail: snapshot rebuild not adopted: a write was applied while it loaded",
 			slog.String("trigger", trigger),
 			slog.Duration("duration", time.Since(start)),
 		)
 		return false, nil
+	}
+
+	// The warm below runs outside applyMu (warmNewBase), so a write can land
+	// during it and make the adoption discard the load anyway -- the same
+	// window a long load already has. Checking the epoch first, one atomic
+	// read, keeps that window from also covering a load an Apply has
+	// overtaken already: warming one would be seconds of work the adoption
+	// throws away. adoptRebuiltView still checks under the lock, which is
+	// what makes the adoption sound.
+	if e.applyEpoch.Load() != epoch {
+		return notAdopted()
+	}
+	warmNewBase(snap)
+
+	// An adopted snapshot also rebases the watermark ledger to the counter
+	// its load read (adoptRebuiltViewAndRebase, watermark.go).
+	if !e.adoptRebuiltViewAndRebase(ctx, snapshot.NewView(snap), epoch, settledGen, loaded) {
+		return notAdopted()
 	}
 
 	e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot rebuilt",
@@ -766,8 +794,10 @@ func (e *Engine) adoptRebuiltView(ctx context.Context, view *snapshot.View, epoc
 	if e.applyEpoch.Load() != epoch {
 		return false
 	}
-	// Build the derived read indexes now, on the write path, rather than
-	// leaving them for whichever query arrives first -- see Snapshot.Warm.
+	// The derived read indexes are built before the base is published,
+	// rather than left for whichever query arrives first -- see
+	// Snapshot.Warm. rebuildOnce has built them already, outside this lock
+	// (warmNewBase), so this finds them done.
 	view.Base().Warm()
 	e.snap.Store(view)
 	e.resolvedDirtyGen.Store(maxWatermark(e.resolvedDirtyGen.Load(), settledGen))

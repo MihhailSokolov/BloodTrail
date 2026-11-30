@@ -411,24 +411,58 @@ const selectWatermarkCounterSQL = `select counter from bloodtrail_watermark wher
 // ResolveAbandonedWrite, for one known to have produced no committed effect
 // at all) -- see its own doc.
 //
+// The UPDATE runs on context.WithoutCancel(ctx) under bumpWatermarkTimeout,
+// not on ctx itself: see that constant's doc.
+//
 // Returns ErrWatermarkUnavailable, without ever touching inflightBumps or
 // reaching the pool at all, when e.pool is nil. Any other error is the pg
-// round trip itself failing (an unreachable database, say); either way,
-// the caller's own contract (ensureBumped) is to never let this block the
-// write it was about to guard.
+// round trip itself failing (an unreachable database, or one that did not
+// answer within bumpWatermarkTimeout); either way, the caller's own
+// contract (ensureBumped) is to never let this block the write it was about
+// to guard.
 func (e *Engine) BumpWatermark(ctx context.Context) (uint64, error) {
 	if e.pool == nil {
 		return 0, ErrWatermarkUnavailable
 	}
 
+	// Not on ctx: see bumpWatermarkTimeout.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bumpWatermarkTimeout)
+	defer cancel()
+
 	e.inflightBumps.Add(1)
 	var counter uint64
-	if err := e.writePool.get(e.pool, e.cfg.Log).QueryRow(ctx, bumpWatermarkSQL).Scan(&counter); err != nil {
+	if err := e.writePool.db(e.pool, e.cfg.Log).QueryRow(ctx, bumpWatermarkSQL).Scan(&counter); err != nil {
 		e.inflightBumps.Add(-1)
 		return 0, fmt.Errorf("engine: BumpWatermark: %w", err)
 	}
 	return counter, nil
 }
+
+// bumpWatermarkTimeout bounds BumpWatermark's UPDATE, which runs on a
+// context of its own rather than on its caller's: context.WithoutCancel of
+// it, under this bound.
+//
+// A bump that fails is a genuine watermark failure (NoteWatermarkBumpFailure):
+// the snapshot file is deleted, a trust generation opens and a rebuild is
+// requested, because the write it guards may reach PostgreSQL uncounted. A
+// caller whose context is cancelled at the bump is not that: the bump runs
+// at the write's first mutating call, and a write whose context is already
+// cancelled cannot land, so failing its bump on that context cost a deleted
+// file and a full load at the next boot for a write that provably did
+// nothing. Run to completion instead, the bump succeeds and its write
+// resolves as abandoned, counter only (ResolveAbandonedWrite, or Apply for a
+// batch, which applies what it flushed). A bump that really fails, or does
+// not finish within this bound, is still a failure.
+//
+// The UPDATE touches one row, so the only things it can wait on are that
+// row's lock, which a concurrent bump holds for one autocommit statement,
+// and a connection of the write path's pool, whose read-back statements
+// hold one for one statement each. Five seconds is far beyond either, the
+// same bound the engine's other single-statement reads use
+// (startStateTimeout), and short enough that a write whose caller has a
+// deadline of its own is not held long past it by a database that stopped
+// answering.
+const bumpWatermarkTimeout = 5 * time.Second
 
 // ReadWatermark reads the pg watermark counter's current value without
 // bumping it: watermarkConverged's own live check, and a future

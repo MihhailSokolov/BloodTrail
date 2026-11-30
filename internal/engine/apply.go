@@ -42,6 +42,69 @@ const (
 // for that one).
 const triggerFallback = "fallback"
 
+// applyReadBackTimeout bounds Apply's read-back, which runs on a context of
+// the engine's own rather than on the caller's: context.WithoutCancel of
+// it, under this bound.
+//
+// Apply is only ever called once its write's outcome is known -- committed,
+// or for a failed batch, durable as far as it flushed -- so what the
+// read-back has to find out does not depend on the caller still waiting.
+// A caller whose context ends after the write is the ordinary case:
+// BloodHound's analysis cancels a sink's context to abort it after earlier
+// chunks have flushed (FilteredRelationshipSink.Abort), a client disconnects
+// from an API request, and SIGTERM cancels everything mid-ingest. On that
+// context the read-back's first query failed, and a failed read-back is a
+// fallback: a full rebuild, about 50 s at five million nodes with every
+// query declined meanwhile, for a write whose effect could simply have been
+// read. Values of ctx, such as a trace, still reach the read-back.
+//
+// A read-back that fails for a reason of its own still falls back. The bound
+// is what replaces the caller's deadline as the limit on how long the
+// read-back may hold applyMu, which every other write waits on: two
+// minutes, more than twice the longest full load measured (43 to 51 s on
+// five million nodes and 49 million edges), so a read-back still running
+// then is better replaced by the fallback's rebuild, and far beyond what the
+// read-back of any one write needs, a delete's candidates being bounded
+// (candidateStagingBound).
+const applyReadBackTimeout = 2 * time.Minute
+
+// shutdownReadBackGrace is how much longer Apply's read-back may run once the
+// engine starts stopping (bgCtx cancelled, by Stop), whatever is left of
+// applyReadBackTimeout.
+//
+// The shutdown save (Driver.Close: Stop, then the save) takes applyMu, so it
+// waits for a read-back still running. Against a PostgreSQL that stopped
+// answering, the read-back's own two-minute bound held shutdown for two
+// minutes -- far past Docker's default ten-second stop grace period, after
+// which the process is killed anyway. Five seconds is the bound the shutdown
+// save gives its own PostgreSQL reads (snapshotSaveTimeout, driver.go), and
+// ample for a read-back of a write whose database still answers. A read-back cut short
+// here is an error like any other, so a fallback, and the save then skips,
+// as it does for any fallback at shutdown; the next boot loads from
+// PostgreSQL. A caller's cancellation alone still never cuts it short.
+const shutdownReadBackGrace = 5 * time.Second
+
+// cutShortAtShutdown arranges for cancel to run shutdownReadBackGrace after
+// the engine starts stopping, or that long from now if it already has, and
+// returns the function that disarms it. An engine with no background context
+// (one a test built without New) never stops, so there is nothing to arm.
+func (e *Engine) cutShortAtShutdown(cancel context.CancelFunc) (disarm func() bool) {
+	if e.bgCtx == nil {
+		return func() bool { return false }
+	}
+	return context.AfterFunc(e.bgCtx, func() {
+		time.AfterFunc(shutdownReadBackGrace, cancel)
+	})
+}
+
+// applyReadBackBound is applyReadBackTimeout, or the engine's test override.
+func (e *Engine) applyReadBackBound() time.Duration {
+	if e.readBackTimeout > 0 {
+		return e.readBackTimeout
+	}
+	return applyReadBackTimeout
+}
+
 // fallbackRetryInterval and fallbackRetryMax bound the fallback recovery
 // goroutine's retry cadence (shared with Start's boot-load goroutine,
 // boot.go): the first retry after a failed (or not-adopted) rebuild waits
@@ -109,9 +172,10 @@ const (
 //     grown past cfg.CompactEntries/CompactBytes (maintainAfterPublish).
 //
 // Safe for concurrent use. A caller that has no ctx of its own may pass
-// context.Background(); ctx bounds the read-back queries only. A panic
-// anywhere in the sequence enters fallback instead of reaching the caller
-// (fallBackOnApplyPanic).
+// context.Background(). ctx's values reach the read-back, its cancellation
+// and deadline do not: the read-back runs under a bound of the engine's own
+// (applyReadBackTimeout). A panic anywhere in the sequence enters fallback
+// instead of reaching the caller (fallBackOnApplyPanic).
 //
 // Watermark bookkeeping (watermark.go) is folded into this same sequence,
 // deliberately unconditional on everything below: both of its steps run on
@@ -228,16 +292,22 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		return
 	}
 
-	rb, err := e.readBack(ctx, current, cs)
+	// Not on ctx: see applyReadBackTimeout. Cut short once the engine is
+	// stopping: see shutdownReadBackGrace.
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), e.applyReadBackBound())
+	stopShutdownWatch := e.cutShortAtShutdown(cancelRead)
+	rb, err := e.readBack(readCtx, current, cs)
+	stopShutdownWatch()
+	cancelRead()
 	if err != nil {
 		e.enterFallback(ctx, fmt.Sprintf("read-back failed: %v", err))
 		return
 	}
-	// Read-back can record a fallback of its own, for the one key shape it
-	// cannot name and must not skip (readBack's "The one fallback this
-	// records"). Re-checked here rather than folded into the error above
-	// because it is not a failure: the queries all succeeded, and what they
-	// came back with is simply not expressible as a delta.
+	// Read-back can record a fallback of its own, for the shapes it cannot
+	// name, or cannot stage, and must not skip (readBack's "The fallbacks
+	// this records"). Re-checked here rather than folded into the error
+	// above because it is not a failure: the queries all succeeded, and what
+	// they came back with is simply not expressible as a delta.
 	if hasFallback, reasons := cs.HasFallback(); hasFallback {
 		e.enterFallback(ctx, strings.Join(reasons, "; "))
 		return
@@ -500,10 +570,72 @@ func tombstoneAbsentTriple(b *snapshot.SegmentBuilder, view *snapshot.View, trip
 //
 // Enumeration touches only the View, in memory, once per Apply that carries
 // a criteria or an absent objectid -- never a query's read path.
+//
+// Unlike every other key read-back stages, the candidates are not bounded by
+// the write: one DeleteNodesByKinds call names the whole graph if its kinds
+// cover it. So enumeration counts what the candidates can stage and stops
+// once that passes a limit (candidateStagingBound), and readBack records a
+// fallback for the write instead of reading them back (over).
 type viewCandidates struct {
 	view  *snapshot.View
 	nodes *snapshot.Bitset // dense node ids; nil until the first candidate
 	edges []uint64         // edge ids, each at most once
+
+	// entries is how many segment entries the candidates so far can stage:
+	// one per candidate, plus each candidate node's edges, which a
+	// tombstone of the node cascades to (tombstoneNodeWithCascade). A
+	// node's edges are counted as the cascade would walk them, through the
+	// overlay: the lengths of its View.OutSlices and View.InSlices, which are
+	// the base CSR's own slices for a node the delta does not touch, and the
+	// merged adjacency View.Warm materializes for one it does or added --
+	// so counting costs no walk of the edges on a published View, which
+	// Apply has warmed, and at most that one materialization on a View the
+	// boot replay is still building. An edge between two candidates is
+	// counted at both ends, so this is an upper bound on what the cascade
+	// stages.
+	entries int
+	// limit is the most entries the candidates may stage; 0 is no limit.
+	limit int
+	// over records that entries passed limit. Enumeration stops there, so
+	// the candidates are then incomplete and must not be read back.
+	over bool
+}
+
+// candidateStagingFloor and candidateStagingShare set
+// candidateStagingBound, the most segment entries one write's View
+// candidates may stage before readBack falls back instead
+// (candidateStagingFallback): the larger of candidateStagingFloor and
+// 1/candidateStagingShare of the View's nodes plus edges.
+//
+// Staging costs far more memory per entry than the replica holds per
+// element. A DeleteNodesByKinds that removed 40,000 nodes and their
+// 1,000,000 edges grew the heap by 403 MiB in one Apply -- about 390 bytes
+// per entry, through the read-back's results, the segment builder's maps,
+// the built segment and the warmed View -- against the 32 MiB the replica
+// itself took, and all of it is allocated before BLOODTRAIL_MEMORY_LIMIT is
+// consulted, under applyMu. Capping the entries at a sixteenth of the
+// graph's elements holds that transient to about 25 bytes per element,
+// below the 28 bytes per edge and 52 per node the replica itself costs, so
+// the spike stays inside the headroom a container sized at three times the
+// replica has. A delete that large is one of BloodHound's bulk deletions of
+// collected data (datapipe's DeleteCollectedGraphData), rare and
+// user-initiated, and what it leaves behind is a full load of a smaller
+// graph, which the fallback's rebuild performs; a staged delta that size
+// would trigger a compaction, a rebuild of the base, anyway.
+//
+// The floor keeps a small graph from falling back on every kind-scoped
+// delete. It is the compaction threshold's default, a delta size the engine
+// already carries between two compactions, and costs at most about 25 MiB
+// to stage.
+const (
+	candidateStagingFloor = DefaultCompactEntries
+	candidateStagingShare = 16
+)
+
+// candidateStagingBound is the staging limit for view's candidates; see
+// candidateStagingFloor.
+func candidateStagingBound(view *snapshot.View) int {
+	return max(candidateStagingFloor, (view.NodeCount()+view.EdgeCount())/candidateStagingShare)
 }
 
 // collectViewCandidates enumerates view's candidates for one write: the
@@ -512,8 +644,11 @@ type viewCandidates struct {
 // the criteria's kind names through view's kind table and criteriaKinds
 // (resolveCriteriaKinds' id->name result). Its one error is
 // addNodeKindCriteria's unresolvable exclusion.
-func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string) (*viewCandidates, error) {
-	c := &viewCandidates{view: view}
+//
+// Enumeration stops once the candidates can stage more than limit segment
+// entries (0 is no limit), and the result then reports over.
+func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string, limit int) (*viewCandidates, error) {
+	c := &viewCandidates{view: view, limit: limit}
 	for _, objectID := range absentObjectIDs {
 		c.addObjectID(objectID)
 	}
@@ -528,12 +663,39 @@ func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindI
 	return c, nil
 }
 
-// addNode marks dense node n as a candidate.
+// addNode marks dense node n as a candidate, and charges it and its edges
+// (entries). A node already marked costs nothing again.
 func (c *viewCandidates) addNode(n snapshot.NodeID) {
+	if c.over {
+		return
+	}
 	if c.nodes == nil {
 		c.nodes = snapshot.NewBitset(c.view.NodeCount())
 	}
+	if c.nodes.Has(n) {
+		return
+	}
 	c.nodes.Set(n)
+	out, _, _ := c.view.OutSlices(n)
+	in, _, _ := c.view.InSlices(n)
+	c.charge(1 + len(out) + len(in))
+}
+
+// addEdge marks edge id as a candidate; the caller names each edge once.
+func (c *viewCandidates) addEdge(id uint64) {
+	if c.over {
+		return
+	}
+	c.edges = append(c.edges, id)
+	c.charge(1)
+}
+
+// charge adds entries to the count, and sets over once it passes limit.
+func (c *viewCandidates) charge(entries int) {
+	c.entries += entries
+	if c.limit > 0 && c.entries > c.limit {
+		c.over = true
+	}
 }
 
 // nodeIDs returns every candidate node's database id, each once.
@@ -615,17 +777,20 @@ func (c *viewCandidates) addNodeKindCriteria(lookup kindLookup, criteria NodeKin
 			return true
 		}
 		c.addNode(n)
-		return true
+		return !c.over
 	}
 
 	if len(criteria.Include) > 0 {
 		for _, kindID := range include {
+			if c.over {
+				break
+			}
 			c.view.NodesOfKind(kindID).Iterate(consider)
 		}
 		return nil
 	}
 
-	for n := 0; n < c.view.NodeCount(); n++ {
+	for n := 0; n < c.view.NodeCount() && !c.over; n++ {
 		consider(snapshot.NodeID(n))
 	}
 	return nil
@@ -675,21 +840,24 @@ func (c *viewCandidates) addEdgeKindCriteria(lookup kindLookup, criteria []graph
 
 	decided := make(map[uint64]struct{})
 	segments := c.view.Segments()
-	for i := len(segments) - 1; i >= 0; i-- {
+	for i := len(segments) - 1; i >= 0 && !c.over; i-- {
 		segments[i].IterEdges(func(id uint64, st snapshot.EdgeSegState) bool {
 			if _, ok := decided[id]; ok {
 				return true
 			}
 			decided[id] = struct{}{}
 			if !st.Tombstoned && mask.Has(st.Kind) {
-				c.edges = append(c.edges, id)
+				c.addEdge(id)
 			}
-			return true
+			return !c.over
 		})
 	}
 
 	base := c.view.Base()
 	for slot, kind := range base.OutKinds {
+		if c.over {
+			return
+		}
 		if !mask.Has(kind) {
 			continue
 		}
@@ -697,7 +865,7 @@ func (c *viewCandidates) addEdgeKindCriteria(lookup kindLookup, criteria []graph
 		if _, ok := decided[id]; ok {
 			continue
 		}
-		c.edges = append(c.edges, id)
+		c.addEdge(id)
 	}
 }
 
