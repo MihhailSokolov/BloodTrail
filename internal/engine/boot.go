@@ -650,9 +650,11 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 var readSnapshotFile = snapshot.ReadSnapshotFile
 
 // warmSnapshotFile is adoptSnapshotFileAttempt's warm-up of the file-loaded
-// base (snapshot.Snapshot.Warm), a variable only so that a test can make the
-// file-boot attempt panic in the other window than readSnapshotFile's: with
-// applyMu held, after the replay and before the view is published.
+// base (snapshot.Snapshot.Warm), which finds the work done: the caller,
+// adoptSnapshotFileView, warmed the base before taking applyMu
+// (warmNewBase). A variable only so that a test can make the file-boot
+// attempt panic in the other window than readSnapshotFile's: with applyMu
+// held, after the replay and before the view is published.
 var warmSnapshotFile = (*snapshot.Snapshot).Warm
 
 // bootGapSettleTimeout and bootGapSettleRetryInterval pace the settle-wait
@@ -809,6 +811,11 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 	}
 
 	fileWatermark := stamp.Watermark
+
+	// Outside applyMu, which every write arriving during the boot takes, and
+	// before the settle-wait's clock starts: see warmNewBase. The attempt's
+	// own warm (warmSnapshotFile) then finds the work done.
+	warmNewBase(snap)
 
 	start := time.Now()
 	deadline := start.Add(bootGapSettleTimeout)
@@ -1011,8 +1018,10 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 		}
 	}
 
-	// Build the derived read indexes now, on the write path, rather than
-	// leaving them for whichever query arrives first -- see Snapshot.Warm.
+	// The derived read indexes are built before the view is published,
+	// rather than left for whichever query arrives first -- see
+	// Snapshot.Warm. adoptSnapshotFileView built them before taking this
+	// lock (warmNewBase), so this finds them done.
 	warmSnapshotFile(view.Base())
 	// The view accounts for every value up to the frozen target: the file
 	// through its stamp, the replay above it. The ledger learns that before

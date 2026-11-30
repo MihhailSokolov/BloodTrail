@@ -1266,7 +1266,7 @@ always re-checked, but must never omit one. None is stored in the snapshot file.
 | Distinct-value count | [`valueindex.go`](internal/engine/snapshot/valueindex.go) | How many different text values a property has (the count stops early at a cap) | Lazily, memoized | Deciding whether to evaluate a regular expression once per distinct value |
 | Value shape | [`valueshape.go`](internal/engine/snapshot/valueshape.go) | Whether any node carries the property as something other than text (or other than a list of text) | Lazily, per property | Guarding the text-based anchors (below) |
 | Number spellings | [`valueshape.go`](internal/engine/snapshot/valueshape.go), [`props.go`](internal/engine/snapshot/props.go) | Whether any number the property holds, as its value or inside a list or object, is stored in a non-canonical spelling (`View.NumbersCanonical`) | **Eagerly** for a new base (one pass over the property store), and once per segment when it is built | Declining every read of such a property ([§11.2](#112-matching-dawgss-semantics)) |
-| Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, whenever a new base is adopted (`Snapshot.Warm`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
+| Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, for every new base before it is adopted, outside the publishing lock (`Snapshot.Warm` through `warmNewBase`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
 
 **Why the value-shape guard exists.** The string index only contains nodes whose value *is* text.
 But DAWGS v0.x evaluates `STARTS WITH`, `CONTAINS`, `IN [...]` and similar on the *text form* of any
@@ -1499,7 +1499,11 @@ away a good load; it never publishes a stale one. Under a stream of writes that 
 long as a load takes (a long ingest, say), every load is discarded, and a FALLBACK lasts until the
 writes pause: every query is still answered correctly, by PostgreSQL, at the cost of repeated full
 loads. An adopted load also brings the watermark bookkeeping up to the counter it read
-(`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)).
+(`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)). The new base's eager index
+([§6.3](#63-read-indexes-that-postgresql-does-not-have)) is built before the lock is taken
+(`warmNewBase`), as it is for a compaction's fold and a snapshot file: it reads every edge (351 ms
+measured at 3 million edges, so seconds at 49 million), and under the lock every write would wait
+for it.
 
 **A panicking load.** The load runs on a background goroutine that no request could recover a
 panic for, so a panic there once ended the process, and a panic that depended on the data ended
