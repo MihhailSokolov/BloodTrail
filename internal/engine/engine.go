@@ -130,6 +130,14 @@ type Engine struct {
 	// bounds the probes at 30 s, and so the wait.
 	dialectMu sync.Mutex
 
+	// dialectCheckFailures counts the runs of the self-check that ended
+	// without a verdict because a probe could not run (confirmDialect);
+	// guarded by dialectMu. dialectCheckAttemptsOverride replaces
+	// dialectCheckAttempts as the limit on them when positive; only a test
+	// sets it.
+	dialectCheckFailures         int
+	dialectCheckAttemptsOverride int
+
 	// applyMu serializes Apply calls with each other and with a rebuild's
 	// own publish step (adoptRebuiltView), so that two writes can never
 	// derive Views from the same base and drop one another's delta, and a

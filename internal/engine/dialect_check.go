@@ -4,8 +4,10 @@
 // (package dialect) picks the rule set from the linked dawgs version's name;
 // these probes look at the behaviour itself, through PostgreSQL and dawgs'
 // own translator, and report every place it disagrees with the dialect the
-// table picked. Every load runs it first, once (confirmDialect), and any
-// disagreement turns the engine off for good (rejectDialect). The probes
+// table picked. Every load runs it first, until it has a verdict
+// (confirmDialect), and any disagreement turns the engine off for good
+// (rejectDialect); a probe that cannot run is retried a bounded number of
+// times before it counts as one (dialectCheckAttempts). The probes
 // tell the two rule sets apart, so a table entry that names the wrong one
 // of the two costs speed, never a wrong answer. They do not check every
 // rule: that a version behaves as its rule set says in everything else is
@@ -30,10 +32,24 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
-// dialectCheckTimeout bounds the whole self-check, so a PostgreSQL that does
-// not answer cannot park the boot load: a probe still waiting when it expires
-// fails, which turns the engine off.
+// dialectCheckTimeout bounds one run of the self-check, so a PostgreSQL that
+// does not answer cannot park the boot load: a probe still waiting when it
+// expires fails, which leaves the check without a verdict (confirmDialect).
+// It is also the longest a concurrent caller waits on dialectMu.
 const dialectCheckTimeout = 30 * time.Second
+
+// dialectCheckAttempts is how many runs of the self-check may end without a
+// verdict, because a probe could not run, before the dialect is rejected
+// anyway. A probe that cannot run says nothing about the dialect -- a reset
+// connection, a pool BloodHound saturated during startup, a PostgreSQL
+// restarting -- so rejecting on the first such run turned the engine off
+// until the next restart for a moment's outage. The boot load retries on the
+// same doubling backoff its loads use (fallbackRetryInterval up to
+// fallbackRetryMax), so ten runs wait about 50 s between them in all, plus
+// each run's own time: long enough for a connection to come back or a
+// restarting PostgreSQL to accept one, and a bound on how long an engine
+// that can never run a probe stays undecided.
+const dialectCheckAttempts = 10
 
 // The probes' names, as a mismatch reports them.
 const (
@@ -73,6 +89,10 @@ type dialectObservation struct {
 	probe    string
 	observed string
 	verdict  dialect.Dialect
+
+	// failed records that the probe could not run, so it observed nothing:
+	// observed then describes the error.
+	failed bool
 }
 
 // mismatch describes o for a check that expected want.
@@ -89,8 +109,10 @@ func (o dialectObservation) mismatch(want dialect.Dialect) string {
 //
 // The value probes read through pgDriver, so it must be the driver the
 // engine compares against, on BloodHound's own pool. A probe that cannot run
-// (PostgreSQL unreachable, the deadline passed) is a mismatch too: a dialect
-// that cannot be confirmed is not served.
+// (PostgreSQL unreachable, the deadline passed) is reported too: a dialect
+// that cannot be confirmed is not served. The engine itself tells the two
+// apart (judgeDialect): it retries a run whose only reports are probes that
+// could not run (confirmDialect).
 func CheckDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) (mismatches []string) {
 	for _, o := range observeDialect(ctx, pgDriver, d) {
 		if o.verdict != d {
@@ -98,6 +120,22 @@ func CheckDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect) (
 		}
 	}
 	return mismatches
+}
+
+// judgeDialect splits observations against d into genuine mismatches --
+// probes that ran and saw something other than d's rules -- and failures,
+// probes that could not run. Both are described as CheckDialect describes
+// them.
+func judgeDialect(observations []dialectObservation, d dialect.Dialect) (mismatches, failures []string) {
+	for _, o := range observations {
+		switch {
+		case o.failed:
+			failures = append(failures, o.mismatch(d))
+		case o.verdict != d:
+			mismatches = append(mismatches, o.mismatch(d))
+		}
+	}
+	return mismatches, failures
 }
 
 // The values of Engine.dialectState.
@@ -113,8 +151,8 @@ var (
 	// without probing. Its text names both.
 	errDialectRejected = errors.New("engine: the dawgs dialect is rejected: an unrecognised dawgs version, or a failed startup self-check")
 	// errDialectUnconfirmed is a load's refusal while the self-check has no
-	// verdict yet: the default graph has not resolved, or the check was
-	// cancelled.
+	// verdict yet: the default graph has not resolved, the check was
+	// cancelled, or a probe could not run.
 	errDialectUnconfirmed = errors.New("engine: the dawgs dialect is not confirmed yet")
 )
 
@@ -126,10 +164,18 @@ var (
 //   - while the default graph is unresolved there is no verdict: dawgs v1.0
 //     cannot run the value probes before its schema exists, and the default
 //     graph resolving is the sign that it does (runBootLoad's doc);
-//   - otherwise CheckDialect runs. No mismatch confirms; a mismatch, a probe
-//     that could not run included, rejects (rejectDialect) -- unless ctx was
-//     cancelled, in which case the check decided nothing and a later load
-//     runs it again.
+//   - otherwise the probes run (observeDialect). No mismatch confirms, and a
+//     probe that ran and saw another rule set's behaviour, or neither's,
+//     rejects (rejectDialect) -- unless ctx was cancelled, in which case the
+//     check decided nothing and a later load runs it again;
+//   - a probe that could not run, with no mismatch beside it, is no verdict
+//     either: it says nothing about the dialect. It is logged at Warn and
+//     counted, and the caller retries -- the boot load on its backoff
+//     (runBootLoad), the fallback recovery on its own -- until a verdict or
+//     dialectCheckAttempts such runs, and the last of those rejects.
+//
+// Each call holds dialectMu for one run of the probes at most, which
+// dialectCheckTimeout bounds; the retries wait outside it.
 func (e *Engine) confirmDialect(ctx context.Context) bool {
 	if state := e.dialectState.Load(); state != dialectPending {
 		return state == dialectConfirmed
@@ -147,17 +193,39 @@ func (e *Engine) confirmDialect(ctx context.Context) bool {
 	if !e.defaultGraphResolved() {
 		return false
 	}
-	mismatches := CheckDialect(ctx, e.pgDriver, e.cfg.Dialect)
+	mismatches, failures := judgeDialect(observeDialect(ctx, e.pgDriver, e.cfg.Dialect), e.cfg.Dialect)
 	switch {
-	case len(mismatches) == 0:
+	case len(mismatches) == 0 && len(failures) == 0:
 		e.dialectState.Store(dialectConfirmed)
 		return true
 	case ctx.Err() != nil:
 		return false
-	default:
-		e.rejectDialect(ctx, mismatches)
+	case len(mismatches) > 0:
+		e.rejectDialect(ctx, append(mismatches, failures...))
 		return false
 	}
+
+	e.dialectCheckFailures++
+	attempts := e.dialectCheckAttemptLimit()
+	if e.dialectCheckFailures >= attempts {
+		e.rejectDialect(ctx, failures)
+		return false
+	}
+	e.cfg.Log.WarnContext(ctx, "bloodtrail: dawgs self-check could not run, will retry",
+		slog.Int("attempt", e.dialectCheckFailures),
+		slog.Int("attempts", attempts),
+		slog.String("errors", strings.Join(failures, "; ")),
+	)
+	return false
+}
+
+// dialectCheckAttemptLimit is dialectCheckAttempts, or the engine's test
+// override.
+func (e *Engine) dialectCheckAttemptLimit() int {
+	if e.dialectCheckAttemptsOverride > 0 {
+		return e.dialectCheckAttemptsOverride
+	}
+	return dialectCheckAttempts
 }
 
 // dialectRefusal is the error a load returns when confirmDialect says no.
@@ -207,8 +275,8 @@ func observeDialect(ctx context.Context, pgDriver *pg.Driver, d dialect.Dialect)
 	if integer, text, err := probeJSONValues(ctx, pgDriver); err != nil {
 		failed := fmt.Sprintf("an error (%v)", err)
 		observations = append(observations,
-			dialectObservation{probe: probeJSONInteger, observed: failed},
-			dialectObservation{probe: probeJSONText, observed: failed},
+			dialectObservation{probe: probeJSONInteger, observed: failed, failed: true},
+			dialectObservation{probe: probeJSONText, observed: failed, failed: true},
 		)
 	} else {
 		observations = append(observations, classifyJSONInteger(integer), classifyJSONText(text))
@@ -269,7 +337,7 @@ func observeCompare(ctx context.Context, d dialect.Dialect) dialectObservation {
 	names, err := translatedFunctionNames(ctx, dialectCompareCypher, d)
 	switch {
 	case err != nil:
-		o.observed = fmt.Sprintf("an error (%v)", err)
+		o.observed, o.failed = fmt.Sprintf("an error (%v)", err), true
 	case slices.Contains(names, "cypher_compare"):
 		o.observed, o.verdict = "a cypher_compare call", dialect.V1
 	default:
@@ -289,7 +357,7 @@ func observeAllShortest(ctx context.Context, d dialect.Dialect) dialectObservati
 	o := dialectObservation{probe: probeAllShortest}
 	names, err := translatedFunctionNames(ctx, dialectAllShortestCypher, d)
 	if err != nil {
-		o.observed = fmt.Sprintf("an error (%v)", err)
+		o.observed, o.failed = fmt.Sprintf("an error (%v)", err), true
 		return o
 	}
 

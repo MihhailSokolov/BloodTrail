@@ -206,7 +206,8 @@ func (e *Engine) CloseWritePool() {
 // Start's own claimRebuildLoop call has won the single rebuild-loop gate
 // (fallbackRebuilding): once the default graph has resolved it runs the
 // startup self-check (confirmDialect), ending the loop -- claim released,
-// nothing loaded -- on a rejected dialect or a Stop during the check; then
+// nothing loaded -- on a rejected dialect or a Stop during the check, and
+// running it again after a backoff while a probe cannot run; then
 // it makes one attempt to load a local snapshot file (tryLoadSnapshotFile)
 // and otherwise keeps calling rebuildOnce, labeled triggerStartup, until one
 // is actually adopted, then hands off to
@@ -296,6 +297,7 @@ func (e *Engine) CloseWritePool() {
 // before any load attempt, so a Stop during startup still exits promptly.
 func (e *Engine) runBootLoad(ctx context.Context) {
 	backoff := fallbackRetryInterval
+	dialectBackoff := fallbackRetryInterval
 	fileTried := false
 
 	for {
@@ -331,12 +333,28 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 
 		// The startup self-check, now that the default graph has resolved
 		// and before either load (confirmDialect; both loads would run it
-		// too). false is a rejected dialect, which never loads, or a Stop
-		// during the check, which leaves it pending for whatever loads next:
-		// either way this loop is done.
+		// too). false is a rejected dialect, which never loads and ends this
+		// loop; a Stop during the check, which leaves it pending for whatever
+		// loads next and ends this loop too; or a probe that could not run,
+		// which is no verdict, so the check runs again after a backoff of its
+		// own -- confirmDialect bounds how many times (dialectCheckAttempts).
 		if !e.confirmDialect(e.bgCtx) {
-			e.fallbackRebuilding.Store(false)
-			return
+			if e.dialectOff() {
+				e.fallbackRebuilding.Store(false)
+				return
+			}
+			var wait time.Duration
+			wait, dialectBackoff = fallbackRetryDelay(false, dialectBackoff)
+			select {
+			case <-ctx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-e.bgCtx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-time.After(wait):
+			}
+			continue
 		}
 
 		if !fileTried {

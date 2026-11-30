@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,10 +165,14 @@ func newDialectCheckEngine(pgDriver *pg.Driver, pool *pgxpool.Pool, d dialect.Di
 	return New(pgDriver, pool, Config{Enabled: true, Dialect: d, SnapshotDir: dir, Log: logger}), buf
 }
 
-// TestBootLoadRejectsTheDialectWhenAProbeErrors: once the default graph exists, a probe that
-// cannot run is a verdict, not a reason to wait. The boot load rejects the dialect, logs it once,
-// and stops: no load, no retry, and the rebuild-loop claim is released.
-func TestBootLoadRejectsTheDialectWhenAProbeErrors(t *testing.T) {
+// dialectRetryMessage is what each run of the self-check that a probe could not finish logs.
+const dialectRetryMessage = "bloodtrail: dawgs self-check could not run, will retry"
+
+// TestBootLoadRejectsTheDialectWhenProbesKeepErroring: once the default graph exists, a probe
+// that cannot run is no verdict, so the boot load runs the check again on its backoff -- but only
+// a bounded number of times. When every run errors, the last one rejects the dialect, logs it
+// once, and the boot load stops: no load, and the rebuild-loop claim is released.
+func TestBootLoadRejectsTheDialectWhenProbesKeepErroring(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
 	graphtest.OpenPG(t, dsn)
@@ -186,21 +192,26 @@ func TestBootLoadRejectsTheDialectWhenAProbeErrors(t *testing.T) {
 	// The driver keeps its resolved default graph; every statement now fails.
 	pool.Close()
 
+	const attempts = 3
 	eng, buf := newDialectCheckEngine(pgDriver, pool, graphtest.TestDialect(), "")
+	eng.dialectCheckAttemptsOverride = attempts
 	eng.Start(ctx)
 	defer stopEngineAndCloseWritePool(eng)
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for !eng.dialectOff() {
 		if time.Now().After(deadline) {
-			t.Fatalf("the dialect was not rejected within 10s\nlog:\n%s", buf.String())
+			t.Fatalf("the dialect was not rejected within 30s\nlog:\n%s", buf.String())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Ten of the boot load's shortest retry intervals: a retry would have shown by now.
+	// Ten of the boot load's shortest retry intervals: another run would have shown by now.
 	time.Sleep(10 * fallbackRetryInterval)
 
 	logged := buf.String()
+	if n := strings.Count(logged, dialectRetryMessage); n != attempts-1 {
+		t.Fatalf("want %d runs logged as retried before the last one rejected, got %d:\n%s", attempts-1, n, logged)
+	}
 	if n := strings.Count(logged, dialectMismatchMessage); n != 1 || !strings.Contains(logged, "observed an error (") {
 		t.Fatalf("want exactly one rejection naming the probe error, got %d:\n%s", n, logged)
 	}
@@ -212,6 +223,65 @@ func TestBootLoadRejectsTheDialectWhenAProbeErrors(t *testing.T) {
 	}
 	if view, _ := eng.Fresh(); view != nil {
 		t.Fatal("a replica was published after the rejection")
+	}
+}
+
+// TestBootLoadRetriesTheDialectCheckAfterAProbeError: a probe that cannot run because PostgreSQL
+// refuses connections for a moment -- a reset, a restart -- must not turn the engine off. The
+// boot load runs the check again, and once PostgreSQL answers it confirms the dialect and loads.
+func TestBootLoadRetriesTheDialectCheckAfterAProbeError(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	graphtest.OpenPG(t, dsn)
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	var refusing atomic.Bool
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if refusing.Load() {
+			return nil, errors.New("connection refused (injected by the test)")
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
+	}
+	pool, err := pg.NewPool(cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	pgDriver := pg.NewDriver(size.Gibibyte, pool)
+	if err := pgDriver.SetDefaultGraph(ctx, graph.Graph{Name: graphtest.GraphName}); err != nil {
+		t.Fatalf("set default graph: %v", err)
+	}
+	pool.Reset()
+	refusing.Store(true)
+
+	eng, buf := newDialectCheckEngine(pgDriver, pool, graphtest.TestDialect(), "")
+	eng.Start(ctx)
+	defer stopEngineAndCloseWritePool(eng)
+
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(buf.String(), dialectRetryMessage) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the check never ran into the refused connection within 30s\nlog:\n%s", buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if eng.dialectOff() {
+		t.Fatalf("one refused connection rejected the dialect:\n%s", buf.String())
+	}
+	refusing.Store(false)
+
+	for eng.dialectState.Load() != dialectConfirmed || eng.snap.Load() == nil {
+		if eng.dialectOff() || time.Now().After(deadline) {
+			t.Fatalf("the dialect was not confirmed and loaded once PostgreSQL answered (state %d)\nlog:\n%s", eng.dialectState.Load(), buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(buf.String(), dialectMismatchMessage) {
+		t.Fatalf("a rejection was logged:\n%s", buf.String())
 	}
 }
 
