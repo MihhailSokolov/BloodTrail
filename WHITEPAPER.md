@@ -2990,7 +2990,10 @@ on whether the write that recorded it got as far as creating the row.
 `readBack` ([`readback.go`](internal/engine/readback.go)) runs these queries after commit, on the
 write path's own pool ([§5.2](#52-registration-and-open)): a mid-batch `Commit` applies while its
 batch still holds a connection from BloodHound's pool, and a second connection from that pool is
-what saturated writers once waited on each other for.
+what saturated writers once waited on each other for. `$1` is the driver's current default graph,
+and a read-back whose default graph is not the one the view holds is an error, so a fallback: its
+rows belong to another replica. Switching the default graph through the driver records a fallback
+anyway ([§12.5](#125-fallback)); this check does not depend on that.
 
 ```sql
 -- nodes by id, in chunks of 50,000

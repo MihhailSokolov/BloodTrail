@@ -379,6 +379,14 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		return nil, fmt.Errorf("engine: readBack: no default graph is set")
 	}
 	graphID := graphModel.ID
+	// The rows read here are layered onto view, which holds one graph, its
+	// base's. A default graph that has moved away from it would stage another
+	// graph's rows into this replica, so that is an error, and a fallback,
+	// instead. Driver.SetDefaultGraph already records a fallback for the
+	// switch itself; this holds whatever else could make the two differ.
+	if view != nil && graphID != view.Base().GraphID {
+		return nil, fmt.Errorf("engine: readBack: the default graph is %d, the view's is %d", graphID, view.Base().GraphID)
+	}
 
 	result := &readbackResult{}
 	nodesByID := make(map[uint64]nodeState)
