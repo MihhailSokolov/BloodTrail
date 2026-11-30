@@ -1740,7 +1740,9 @@ three strategies:
 
 BloodHound's pathfinding asks about one start and one end, so it always uses strategy A. The Cypher
 interpreter may raise both budgets for a single query when its own remaining work budget
-([§11.9](#119-budgets)) comfortably covers the extra searches; this matters on small graphs.
+([§11.9](#119-budgets)) comfortably covers the extra searches; this matters on small graphs. The
+two budgets only choose a strategy; for a Cypher query, what bounds the strategy that runs is the
+work limit ([§9.4](#94-limits-and-engineering-details)).
 
 **Strategy A, phase 1: find the distance.** A forward search from the start and a backward search
 from the end alternate; each step expands whichever frontier is currently smaller, by one whole
@@ -1871,7 +1873,10 @@ reported as a path to itself, matching BloodHound's own filter.
   from its parallel fan-out until its merge finishes. A query whose buffers alone do not fit
   declines (`too_large`) rather than allocating them. Nothing accounted for that set before, and
   a caller that raises `SideBudget` from its own work budget ([§11.9](#119-budgets)) scales it:
-  at the interpreter's default work budget, up to roughly 1.3 GB on a sparse graph.
+  at the interpreter's default work budget, up to roughly 1.3 GB on a sparse graph. A caller can
+  also cap the reservation on its own (`Query.ScratchLimit`), which the interpreter does because
+  it sizes the memory limit for output, by path length, and the buffers do not grow with path
+  length ([§11.7](#117-executing-the-pattern)).
 
   The reservation is `5 × node count × small-side size` bytes, so two numbers follow for a very
   large graph. At the default `SideBudget` of 16 it reaches a 1 GiB `GraphQueryMemoryLimit` at
@@ -1885,6 +1890,18 @@ reported as a path to itself, matching BloodHound's own filter.
   `InSlices`, [§6.5](#65-the-view-a-base-plus-deltas)) rather than through a callback. A comment in
   the code records that routing the loop through a helper that took a callback made the common path
   40% slower (37 ms → 52 ms on the same pre-built query).
+- **Work limit.** `Query.WorkLimit` bounds the work a search does, in the unit of the Cypher
+  interpreter's work budget ([§11.9](#119-budgets)): one per node expanded plus one per adjacency
+  slot inspected there, one per node an enumeration pops, one per pair strategy A considers and one
+  per distance lookup a merge makes. A search past it stops at its next check (the end of a BFS
+  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails
+  (`ErrWorkLimit`); `AllShortestPathsCounted` reports the work done either way. The interpreter
+  passes the work its query has left and charges what the search reports. Builder pathfinding
+  passes no limit, as it has no work budget. The pair and side budgets do not bound work, only
+  which strategy runs: a pair costs up to three whole-graph searches (the bidirectional search,
+  then a search from each end capped at the distance). Before the limit, nothing a search did
+  reached the interpreter's budget, and strategy A at its default of 4,096 pairs could walk
+  hundreds of times that budget on a large graph and still answer.
 - **Cancellation inside the search.** `Query.Ctx` carries the request's context into the search:
   `AllShortestPaths` refuses to start once it is done, and a search already running stops at its
   next check — once per (root, terminal) pair in strategy A, once per small-side BFS run in strategy
@@ -1892,10 +1909,11 @@ reported as a path to itself, matching BloodHound's own filter.
   check per node or per edge: that is the steady-state overlay read path, so the granularity bounds
   a cancelled search at one full BFS instead.
 
-**Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`, `Query`, `Mode`
-(`ModeOne`, `ModeAllPerPair`, `ModeAll`), `shortestLevel`, `Endpoint`, `MaxDepth`,
-`MaxRepresentableDepth`, `PairBudget`, `SideBudget`, `strategyPairs`, `strategySmallSide`,
-`cancelCheck`, `memBudget`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
+**Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`,
+`AllShortestPathsCounted`, `Query`, `Mode` (`ModeOne`, `ModeAllPerPair`, `ModeAll`),
+`shortestLevel`, `Endpoint`, `MaxDepth`, `MaxRepresentableDepth`, `PairBudget`, `SideBudget`,
+`strategyPairs`, `strategySmallSide`, `cancelCheck`, `memBudget`, `searchWork`, `workTally`,
+`ErrWorkLimit`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
 [`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `pairShortest`, `pairEnumerate`,
 `enumerate`, `frame`. [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
 [`engine.go`](internal/engine/engine.go):
@@ -2643,12 +2661,23 @@ order they were written, missed an overlap, and served a query PostgreSQL reject
 PostgreSQL may evaluate its check before the start's conditions have narrowed the starts
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), the engine also declines when a node that matches
 only the *kinds* of one side lies in the other side's set and has an edge the search would walk
-from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour, which depends
-on its plan: on small test graphs it has raised the error over edges the search never walks,
-naming nodes that were not starts at all. A sound rule would decline the pre-built "Shortest paths
-to Domain Admins from Kerberoastable users" on any real Active Directory graph, so it is not
-applied: where PostgreSQL answers such a query, BloodTrail's answer is the same, but on some plans
-PostgreSQL raises the error for a query BloodTrail answers.
+from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS
+v0.x (v0.8.0 through v0.9.3), whose check reads only the edge: does it leave an end node? A plan
+that scans the pattern's edges before joining the starts therefore raises the error for any edge
+of the pattern's kinds that leaves an end node, naming a node that is no start at all. Whether
+PostgreSQL picks that plan depends on the tables, so on a large graph the error can come and go
+with the plan; on small graphs it picks it every time, and there a query whose end kind has such an
+edge fails on every run, with no endpoint shared at all. Under v0.x BloodTrail answers such a
+query with what v0.x's own search gives on a plan that does not trip that check: v0.x's answers,
+so `allShortestPaths` keeps the overall-shortest mode and nothing goes past 15 steps. A test pins
+that answer with hand-computed rows on every release
+(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 also requires the edge
+to leave a start, so it answers those queries, and for a `shortestPath` whose paths are within 15
+steps its answer is the same: v1.0 is the independent reference for that case, and the test
+compares BloodTrail with it wherever PostgreSQL answers. A sound rule would decline the pre-built
+"Shortest paths to Domain Admins from Kerberoastable users" on any real Active Directory graph,
+where the end groups have outgoing edges, so it is not applied: under DAWGS v0.x BloodTrail answers
+such a query where PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
 
 With an explicit `s <> t`, overlapping sets still decline in two modes whose answer the shared nodes
 decide. In the overall-shortest `allShortestPaths` mode, PostgreSQL's search keeps no record of
@@ -2670,8 +2699,10 @@ broad rule stands. Declining is always safe.
 
 The search's row and memory limits are derived from the remaining work budget, capped by the
 live-row budget ([§11.9](#119-budgets)); finding more paths than affordable declines the query
-rather than truncating it. When the search itself enforces every remaining condition, the query's
-own `LIMIT` is also passed into it (below).
+rather than truncating it. The remaining work budget is also the search's work limit, and the work
+the search reports is charged to the query ([§9.4](#94-limits-and-engineering-details)), so a
+search that walks more of the graph than the query can afford declines (`budget`). When the search
+itself enforces every remaining condition, the query's own `LIMIT` is also passed into it (below).
 
 The live-row cap is what keeps those two limits honest. The set of paths the search returns is
 converted row by row, and that conversion refuses any set larger than `maxCypherLiveRows`, so a
@@ -2690,7 +2721,16 @@ an explicit deep range keeps its proportional room — a flat ceiling tight enou
 15 would have refused one that works today. The depth is reckoned at no more than 127 steps
 (`MaxRepresentableDepth`), the longest path the search returns. That is also what an unbounded
 pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
-2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach.
+2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach. Strategy B's
+search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room under DAWGS
+v1.0, because they cost the same whatever the paths' length: their reservation is also capped
+(`Query.ScratchLimit`, `shortestPathScratchLimit`) at the byte limit for paths of 15 steps, the
+room an unbounded pattern has under DAWGS v0.x, or of the pattern's own bound when that is
+shallower. Neither the clamp nor an explicit deep bound buys the buffers more; at the production
+budgets either used to admit up to about 1.3 GB of them. Under v0.x the cap is the byte limit
+itself, so nothing changed there. Before, the same budgets on the same sparse graph declined 25 MB
+of buffers under v0.x and allocated them under v1.0, where the clamp's room meant the reservation
+refused nothing.
 
 None of the pre-built queries in BloodHound v9.10.1 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two
@@ -2749,7 +2789,11 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
   does enforce `s <> t` itself). Before this was made precise, both routes stopped after `LIMIT`
   rows of which the `WHERE` clause then dropped some, and returned fewer rows than PostgreSQL:
   `(t:Group)<-[:MemberOf*1..]-(a) WHERE (a:User OR a:Computer) … LIMIT 5` counted a nested group
-  toward the five and returned four.
+  toward the five and returned four. The reverse walk also needs its pattern to be the only
+  connected piece of its query part, as the batch driver does: under DAWGS v1.0 the
+  comma-separated patterns of one `MATCH` never share a relationship, so the join with another
+  piece drops rows the walk produced. A walk that stopped at `LIMIT` rows, all of them through the
+  other pattern's one edge, returned none where PostgreSQL returned the limit.
 - **Fast paths.** `MATCH (u:User) RETURN count(u)` is answered from the kind bitset's member count.
   `RETURN DISTINCT` over a simple scan streams distinct values chunk by chunk, applying `WHERE` and
   charging the row budget per distinct value, so `RETURN DISTINCT u.enabled` over hundreds of
@@ -2760,7 +2804,7 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 | Budget | Value | What it bounds |
 |---|---|---|
 | Result rows (`maxCypherRows`) | 100,000 | Rows in the final answer |
-| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced; checked every 1,024 units, a check that also stops a request whose context was cancelled |
+| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced, inside the shortest-path search too ([§9.4](#94-limits-and-engineering-details)); checked every 1,024 units, a check that also stops a request whose context was cancelled |
 | Live rows (`maxCypherLiveRows`) | 2,000,000 | The largest intermediate row set held at once; this is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
 
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
@@ -4385,13 +4429,20 @@ in the [README](README.md).
   graphs, and a query naming a kind that no row carries yet and the replica has not learned (a
   failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
   these rules decline more than strictly necessary, by design.
-- **A plan-dependent PostgreSQL error.** For a `shortestPath` without `s <> t`, whether PostgreSQL
-  raises its shared-endpoint error can depend on its query plan, more widely than BloodTrail's
-  decline rule covers; where PostgreSQL answers, the answers agree, but on some plans PostgreSQL
-  fails a query BloodTrail answers ([§11.7](#117-executing-the-pattern)). The same holds for a
-  condition that fails on a row BloodTrail never examines, because no candidate source proposes it
-  (a node of another kind, say): PostgreSQL may evaluate the condition there and fail the query,
-  depending on its plan ([§11.4](#114-components-and-anchors)).
+- **Plan-dependent PostgreSQL errors.** For a `shortestPath` without `s <> t`, DAWGS v0.x (v0.8.0
+  through v0.9.3) checks for a start that is also an end with a test that reads only the edge, so
+  whether PostgreSQL raises the error (22023) depends on its query plan, and it raises it more
+  widely than BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where
+  it fails, BloodTrail still answers, with what v0.x's own search gives on a plan that does not
+  trip the check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also
+  DAWGS v1.0's answer, since v1.0 restricts the check to edges leaving a start and answers, and
+  v1.0 is the independent reference a test compares it with. On a small graph the failing plan is
+  the one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
+  whenever an end node has an outgoing edge of the pattern's kinds
+  ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
+  BloodTrail never examines, because no candidate source proposes it (a node of another kind, say):
+  PostgreSQL may evaluate the condition there and fail the query, depending on its plan
+  ([§11.4](#114-components-and-anchors)).
 - **Traversal budgets under DAWGS v1.0.** v1.0 has no depth cap; instead PostgreSQL refuses a query
   whose traversal admits more states, or more estimated bytes, than a budget allows (SQLSTATE
   `54000`, "DAWGS traversal resource limit exceeded"). A variable-length pattern with no upper bound

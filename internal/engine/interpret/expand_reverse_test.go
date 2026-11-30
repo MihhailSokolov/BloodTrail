@@ -1442,3 +1442,89 @@ func TestTrailWalkSkipsDeadEndNeighbours(t *testing.T) {
 			len(rs.Rows), groups-1)
 	}
 }
+
+// TestVarLengthReverseCapWaitsForSiblingComponents pins that the reverse
+// walk's LIMIT cap is taken only when the walk's component is the Part's only
+// one.
+//
+// Under dialect.V1 every comma-separated pattern of one MATCH shares an
+// EdgeScope, so the join that merges a sibling component drops each pair
+// whose rows use one edge. A walk that stopped at LIMIT rows does not know
+// which of its rows that join will keep. Here the sibling's one row uses
+// H->G, and the walk from G meets H's subtree first: every one of those
+// trails uses H->G. A walk capped at LIMIT handed the join nothing it could
+// keep and served no rows, where PostgreSQL returns LIMIT of v1..v3.
+func TestVarLengthReverseCapWaitsForSiblingComponents(t *testing.T) {
+	const (
+		kiGroup   snapshot.KindID = 1
+		kiUser    snapshot.KindID = 2
+		kiSpecial snapshot.KindID = 3
+		keMem     snapshot.KindID = 10
+	)
+	kinds := map[snapshot.KindID]string{kiGroup: "Group", kiUser: "User", kiSpecial: "Special", keMem: "MemberOf"}
+
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	var id, eid uint64
+	node := func(name string, ks ...snapshot.KindID) uint64 {
+		id++
+		nodes = append(nodes, execNodeSpec{id, ks, map[string]any{"name": name}})
+		return id
+	}
+	edge := func(from, to uint64) {
+		eid++
+		edges = append(edges, execEdgeSpec{eid, from, to, keMem})
+	}
+	g := node("G", kiGroup)
+	for i := 1; i <= 3; i++ {
+		edge(node(fmt.Sprintf("v%d", i), kiUser), g)
+	}
+	h := node("H", kiGroup, kiSpecial)
+	edge(h, g)
+	for i := 1; i <= 20; i++ {
+		edge(node(fmt.Sprintf("u%d", i), kiUser), h)
+	}
+	snap := buildExecSnapshot(t, kinds, nodes, edges)
+
+	const base = `MATCH (a:Special)-[:MemberOf]->(b), (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN u`
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		env := &Env{Dialect: d, Snap: snap}
+		q := planUnder(t, snap, d, base)
+		var step *Step
+		for i := range q.Parts[0].Chains {
+			if q.Parts[0].Chains[i].Range != nil {
+				step = &q.Parts[0].Chains[i]
+			}
+		}
+		if step == nil || !varLengthReverseEligible(env, &q.Parts[0], step) {
+			t.Fatalf("%s: fixture must exercise the reverse route", d)
+		}
+
+		full, err := Execute(env, q, generousBudget)
+		if err != nil {
+			t.Fatalf("%s: unlimited: %v", d, err)
+		}
+		for _, limit := range []int{1, 2, 3} {
+			query := fmt.Sprintf("%s LIMIT %d", base, limit)
+			rs, err := Execute(env, planUnder(t, snap, d, query), generousBudget)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", d, query, err)
+			}
+			want := min(limit, len(full.Rows))
+			if len(rs.Rows) != want {
+				t.Errorf("%s: %s: got %d rows, want %d of the unlimited answer's %d",
+					d, query, len(rs.Rows), want, len(full.Rows))
+			}
+			pool := map[string]int{}
+			for _, k := range rowKeys(full.Rows) {
+				pool[k]++
+			}
+			for _, k := range rowKeys(rs.Rows) {
+				if pool[k] == 0 {
+					t.Errorf("%s: %s: row %s is not in the unlimited answer", d, query, k)
+				}
+				pool[k]--
+			}
+		}
+	}
+}

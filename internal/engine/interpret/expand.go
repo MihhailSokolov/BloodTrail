@@ -144,6 +144,7 @@ package interpret
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -957,8 +958,24 @@ func expandVarLengthComponentReverse(env *Env, meter *workMeter, part *Part, ste
 // residual and keeps the cap off. With no residual filter, the first N rows
 // are as good an answer as any other N -- the same latitude an unordered
 // LIMIT already gives every other path in this package.
+//
+// The walk's component must also be the Part's only one, the rule the
+// chunked LIMIT driver applies too (limitEligibleComponent). A WHERE is not
+// the only thing downstream that can reject a row: under dialect.V1 the
+// comma-separated patterns of one MATCH share an EdgeScope, so the join that
+// merges a sibling component drops every pair whose rows use one edge
+// (sharesScopedEdge), and which trails it drops depends on the sibling's
+// rows, which this walk never sees. Capped at LIMIT, a walk whose first
+// trails all ran through the sibling's edge handed the join nothing it could
+// keep, and the query served no rows where PostgreSQL returns LIMIT of them.
+// Under Legacy a scope never spans two components, but a sibling with no
+// rows empties the answer anyway and one with rows multiplies it, so the
+// cap buys little there and is not worth a dialect split.
 func reverseTrailRowCap(meter *workMeter, part *Part, step *Step) int {
 	if !meter.limitTargetSet || meter.limitTarget <= 0 {
+		return 0
+	}
+	if len(groupComponents(part)) != 1 {
 		return 0
 	}
 	if !noResidualWhere(part, step, enforcedConjuncts{fromPredicates: true, toPredicates: true}) {
@@ -1424,7 +1441,14 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		if rowCap <= 0 {
 			return nil, ErrBudget
 		}
-		q.Limit = int(shortestPathLimit(int64(rowCap)+1, meter, part, step, enforcedConjuncts{
+		// The search's own traversal is work like any other walk's, so it
+		// runs within what the query has left and is charged below. Before,
+		// nothing reached the meter but the rows: PairBudget and SideBudget
+		// decide only whether a strategy is tried, and strategy A at its
+		// default of 4096 pairs walked hundreds of times MaxWork on a large
+		// graph, served, with the meter none the wiser.
+		q.WorkLimit = meter.budget.MaxWork - meter.work
+		q.Limit = int(shortestPathLimit(rowCapPlusOne(rowCap), meter, part, step, enforcedConjuncts{
 			fromPredicates: rootsEnforced,
 			toPredicates:   terminalsEnforced,
 			// traverse drops the self-pair itself (ExcludeSelf, above)
@@ -1432,13 +1456,19 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			endpointInequality: step.HasExplicitEndpointInequality,
 		}))
 		q.MemoryLimit = memLimit
+		q.ScratchLimit = shortestPathScratchLimit(env.Dialect, rowCap, maxDepth)
 	}
 
-	dense, err := traverse.AllShortestPaths(env.Snap, q)
+	dense, work, err := traverse.AllShortestPathsCounted(env.Snap, q)
 	if err != nil {
-		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrMemoryLimit) {
+		// ErrWorkLimit wraps ErrTooLarge; it is named for the reader.
+		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrWorkLimit) ||
+			errors.Is(err, traverse.ErrMemoryLimit) {
 			return nil, ErrBudget
 		}
+		return nil, err
+	}
+	if err := meter.spend(work); err != nil {
 		return nil, err
 	}
 	if !unbounded && len(dense) > rowCap {
@@ -1621,12 +1651,62 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		rowCap = live
 	}
 
-	// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
-	// (expandShortestPathComponent never passes zero; it declines a bound
-	// that is not positive), and no deeper than MaxRepresentableDepth, since
-	// no path traverse returns is longer than that whatever the bound (it
-	// declines a search that would need more). The bound of an unbounded
-	// pattern under V1, math.MaxInt32, is no path length at all.
+	return rowCap, shortestPathBytes(rowCap, maxDepth), false
+}
+
+// shortestPathScratchLimit is the traverse.Query.ScratchLimit for a component
+// whose shortestPathBudget is rowCap and whose hop bound is maxDepth: the room
+// strategy B's distance buffers may reserve.
+//
+// The buffers are 5 bytes per node of the whole snapshot per small-side
+// node, however long the paths, while memLimit is sized for output, by the
+// deepest path the query can return. Under dawgs v1.0 that depth is the
+// 127-hop clamp for an unbounded pattern, and an explicit `*1..N` can ask
+// for as much: 6.6 times the room the same budgets give a path of 15 hops,
+// so on a sparse graph the reservation refused nothing -- at the production
+// budgets, up to about 1.3 GB of buffers. So under dialect.V1 the buffers
+// get the room of a path of at most traverse.MaxDepth hops, the bound an
+// unbounded pattern has under dawgs v0.x, or of the pattern's own bound when
+// that is shallower. Path output keeps the bound's own room (memLimit).
+//
+// Under dialect.Legacy this is exactly memLimit, as it has always been: the
+// reservation is taken before any output exists, so a scratch cap equal to
+// the memory limit refuses precisely what the memory limit alone did.
+func shortestPathScratchLimit(d dialect.Dialect, rowCap, maxDepth int) uint64 {
+	if d == dialect.V1 && maxDepth > traverse.MaxDepth {
+		maxDepth = traverse.MaxDepth
+	}
+	return shortestPathBytes(rowCap, maxDepth)
+}
+
+// rowCapPlusOne is rowCap+1, the enumeration cutoff shortestPathLimit narrows
+// from, saturating at math.MaxInt64: with no live-row cap rowCap is the whole
+// remaining work, and at math.MaxInt64 the plain sum wrapped negative, which
+// traverse reads as no Limit and shortestPathLimit as no room for the query's
+// own LIMIT -- so that LIMIT stopped being pushed into the search.
+func rowCapPlusOne(rowCap int) int64 {
+	if int64(rowCap) == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(rowCap) + 1
+}
+
+// shortestPathBytes is what rowCap+1 paths of at most maxDepth hops are
+// charged by traverse's memBudget (bfs.go's enumerate/pairEnumerate: 12
+// bytes per node plus 48 per path).
+//
+// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
+// (expandShortestPathComponent never passes zero; it declines a bound that
+// is not positive), and no deeper than MaxRepresentableDepth, since no path
+// traverse returns is longer than that whatever the bound (it declines a
+// search that would need more). The bound of an unbounded pattern under V1,
+// math.MaxInt32, is no path length at all.
+//
+// The product saturates at math.MaxUint64 rather than wrapping: with no
+// live-row cap, rowCap is the remaining work, and a work budget near
+// math.MaxInt64 wrapped it -- to zero, which traverse reads as no limit at
+// all, or to a few hundred bytes, which declines everything.
+func shortestPathBytes(rowCap, maxDepth int) uint64 {
 	depth := maxDepth
 	if depth <= 0 {
 		depth = traverse.MaxDepth
@@ -1635,8 +1715,11 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		depth = traverse.MaxRepresentableDepth
 	}
 	bytesPerPath := uint64(depth+1)*12 + 48
-
-	return rowCap, uint64(rowCap+1) * bytesPerPath, false
+	paths := uint64(rowCap) + 1
+	if paths > math.MaxUint64/bytesPerPath {
+		return math.MaxUint64
+	}
+	return paths * bytesPerPath
 }
 
 // shortestPathLimit resolves the traverse.Query.Limit value for one
@@ -1745,28 +1828,30 @@ func shortestPathLimit(rowCapPlusOne int64, meter *workMeter, part *Part, step *
 //
 // The per-run cost estimate is snap.NodeCount()+snap.EdgeCount() work
 // units: a single strategySmallSide BFS run visits at most every node and
-// every directed edge once (bfsFrom's own worst case), the same
-// adjacency-slot-inspection unit meter.spend already charges elsewhere in
-// this package, so remaining MaxWork divided by that estimate is a
-// unit-correct bound on how many such runs the query's own budget can
-// afford.
+// every directed edge once (bfsFrom's own worst case), in the unit traverse
+// counts its work in and meter.spend charges everywhere else in this
+// package, so remaining MaxWork divided by that estimate is how many such
+// runs the query's own budget can afford. strategyPairs' per-pair cost is
+// estimated the same way, which is looser than it looks: pairShortest
+// (bfs.go) runs a bidirectional meet-in-the-middle search (phase 1, worst
+// case comparable to one full BFS) and then, once the distance is known, two
+// more depth-capped BFS runs (phase 2) -- up to about three full-graph BFS
+// runs a pair.
 //
-// strategyPairs' own per-pair cost is reused for PairBudget from the exact
-// same estimate, but that reuse is looser than a literal reading of "one
-// full-graph BFS" would suggest -- pairShortest (bfs.go) runs a bounded
-// bidirectional meet-in-the-middle search (phase 1, worst case comparable
-// to one full BFS) and then, once the distance is known, TWO more full,
-// depth-capped bfsFrom calls to populate both distance buffers for
-// enumeration (phase 2) -- roughly 2-4x one full-graph BFS worst case
-// overall, not the <=1x this comment previously (incorrectly) claimed. The
-// arithmetic below is unchanged by this correction: PairBudget is still
-// only ever widened past traverse's own package default, never narrowed,
-// so nothing here regresses today's behavior -- but "safely bounds" is too
-// strong a claim for what is actually a same-order-of-magnitude estimate,
-// not a tight one; a query whose real per-pair cost sits at the upper end
-// of that 2-4x range can still spend a small multiple of the override this
-// function computes before meter.spend's own accounting (the actual
-// enforcement mechanism) catches up.
+// Neither override bounds anything; they only decide which strategy is
+// tried. What bounds the search is traverse.Query.WorkLimit, which
+// expandShortestPathComponent sets to the same remaining MaxWork: traverse
+// counts every node it expands and every adjacency slot it inspects, stops
+// at its next check once past the limit (ErrWorkLimit, so ErrBudget here),
+// and reports what it did, which the meter is then charged. Before that
+// limit existed, nothing the search did reached the meter, and the floors
+// below let strategy A search its default of 4096 pairs over any graph --
+// hundreds of times MaxWork on a large one, served. That is also why the
+// floors stay: narrowing PairBudget to the whole-graph runs MaxWork affords
+// (about 80 on a graph of a million nodes) would decline every multi-pair
+// query whose searches are local and cheap, which the work limit serves, in
+// exchange only for declining an expensive one before its work rather than
+// at the limit.
 func strategyBudgetOverrides(meter *workMeter, snap *snapshot.View) (sideBudget, pairBudget int) {
 	if meter.budget.MaxWork <= 0 {
 		return 0, 0

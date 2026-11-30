@@ -121,13 +121,13 @@ func TestEnumerateAllocatesWithinTheAccountedCharge(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, source, sink := buildLayeredFixture(t, tc.layers, tc.width)
 			sc := newScratch(s.NodeCount())
-			bfsFrom(s, sink, false, nil, MaxDepth, sc)
+			bfsFrom(s, sink, false, nil, MaxDepth, sc, nil)
 
 			budget := &memBudget{}
 			acc := &pathSink{}
 			var out []Path
 			allocated := allocatedBytes(func() {
-				if err := enumerate(s, source, sc, nil, 0, budget, acc, true); err != nil {
+				if err := enumerate(s, source, sc, nil, 0, budget, acc, true, nil); err != nil {
 					t.Fatalf("enumerate: %v", err)
 				}
 				out = acc.paths()
@@ -187,13 +187,13 @@ func TestEnumerateReservesNothingForPathsItDoesNotFind(t *testing.T) {
 	s := buildFixture(t)
 	kinds := maskOf(3, 1, 2)
 	sc := newScratch(s.NodeCount())
-	bfsFrom(s, 6, false, kinds, MaxDepth, sc)
+	bfsFrom(s, 6, false, kinds, MaxDepth, sc, nil)
 
 	budget := &memBudget{}
 	acc := &pathSink{}
 	var out []Path
 	allocated := allocatedBytes(func() {
-		if err := enumerate(s, 0, sc, kinds, productionRowCap, budget, acc, true); err != nil {
+		if err := enumerate(s, 0, sc, kinds, productionRowCap, budget, acc, true, nil); err != nil {
 			t.Fatalf("enumerate: %v", err)
 		}
 		out = acc.paths()
@@ -332,10 +332,10 @@ func TestEnumerateMatchesTheReferenceWalkAfterFlattening(t *testing.T) {
 		t.Run(fmt.Sprintf("layers=%d/width=%d", tc.layers, tc.width), func(t *testing.T) {
 			s, source, sink := buildLayeredFixture(t, tc.layers, tc.width)
 			sc := newScratch(s.NodeCount())
-			bfsFrom(s, sink, false, nil, MaxDepth, sc)
+			bfsFrom(s, sink, false, nil, MaxDepth, sc, nil)
 
 			acc := &pathSink{}
-			if err := enumerate(s, source, sc, nil, 0, &memBudget{}, acc, true); err != nil {
+			if err := enumerate(s, source, sc, nil, 0, &memBudget{}, acc, true, nil); err != nil {
 				t.Fatalf("enumerate: %v", err)
 			}
 			got := acc.paths()
