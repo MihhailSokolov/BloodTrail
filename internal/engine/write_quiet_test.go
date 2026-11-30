@@ -211,3 +211,26 @@ func TestDeclineWriteOpenLogsTheStuckWritePath(t *testing.T) {
 		t.Fatalf("the Warn does not report the write in flight:\n%s", buf.String())
 	}
 }
+
+// TestDeclineWriteOpenNeverReportsAnUnderflowedCount pins the unsettled
+// count the Warn reports when its reads tear: loadWritePathState reads
+// dirtyGen before settledDirtyGen, so a bump failure recorded and settled
+// between the two reads leaves settled one ahead of dirty. The count must
+// read 0 then, not the uint64 the subtraction wraps to.
+func TestDeclineWriteOpenNeverReportsAnUnderflowedCount(t *testing.T) {
+	var buf bytes.Buffer
+	e := New(nil, nil, Config{Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	e.inflightBumps.Add(1)
+	// The torn read: a failure dirty missed, which settled had already seen.
+	e.settledDirtyGen.Store(1)
+
+	e.declineWriteOpen(context.Background())
+	e.writeOpenWatch.since = e.writeOpenWatch.since.Add(-writeOpenStuckAfter)
+	e.declineWriteOpen(context.Background())
+	if !strings.Contains(buf.String(), "level=WARN") {
+		t.Fatalf("no Warn:\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "unsettled_bump_failures=0 ") {
+		t.Fatalf("the Warn does not report 0 unsettled failures:\n%s", buf.String())
+	}
+}

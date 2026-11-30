@@ -1309,7 +1309,10 @@ func mentionsShortestPath(text string) bool {
 //     decline "multi_graph".
 //     Under dialect.V1, also decline "shortest_semantics" in a read
 //     transaction PostgreSQL refuses shortest paths in
-//     (shortestPathTxStable).
+//     (shortestPathTxStable). Then decline "hydration" (declineWriteOpen)
+//     if a write was open when snap was captured (writeQuiet, sampled just
+//     before serveState), before any endpoint is resolved: step 6's guard
+//     would refuse whatever path the search found.
 //  2. Resolve pq.Start/pq.End into traverse.Endpoint values (decline
 //     "unresolvable" on error, including an e.mapKind failure for a
 //     Kinds-constrained endpoint -- see resolveKindsEndpoint's doc).
@@ -1343,6 +1346,8 @@ func mentionsShortestPath(text string) bool {
 // "hydration" when a write may have committed in PostgreSQL without being in
 // snap: one open when snap was captured (writeQuiet, sampled just before
 // it), or one opened or applied since (stillQuiet, after the hydration).
+// The first is known before any work, so step 1 declines on it already, for
+// every request, an answer with no path and no criteria endpoint included.
 func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq recognize.PathQuery) (graph.PathSet, bool) {
 	if err := ctx.Err(); err != nil {
 		e.decline(ctx, reasonError, err)

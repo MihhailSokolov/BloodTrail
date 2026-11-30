@@ -3088,10 +3088,10 @@ The candidates are the one thing read-back stages that the write itself does not
 `DeleteNodesByKinds` names the whole graph if its kinds cover it, and every deleted node also stages
 a tombstone for each of its edges. Staging costs about 390 bytes an entry, through the read-back's
 results, the segment builder, the segment and the warmed view, against the 28 bytes per edge and 52
-per node the replica takes ([§15.1](#151-cost-per-element)): deleting 40,000 nodes and their million
-edges grew the heap by 403 MiB in one apply beside a 32 MiB replica, all of it before the memory
-limit was consulted. So enumeration counts what the candidates can stage, one entry each plus a
-candidate node's edges as the cascade would find them, the delta's included (the lengths of the
+per node the replica takes ([§15.1](#151-cost-per-element)): deleting 40,000 nodes and their
+million edges grew the heap by 403 MiB in one apply beside a 32 MiB replica, all of it before the
+memory limit was consulted. So enumeration counts what the candidates can stage, one entry each plus
+a candidate node's edges as the cascade would find them, the delta's included (the lengths of the
 view's adjacency slices, already built for a published view, so the count walks no edge), and stops
 once that passes the larger of 65,536 and a sixteenth of the view's nodes plus edges
 (`candidateStagingBound`). Read-back then re-reads and stages nothing and records a fallback, and
@@ -4525,8 +4525,8 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
    It keeps a symbolic link, but not extended attributes or ACLs; a hard link to it is lost, because
    the new file takes the name and the other name keeps the old contents; and a `.env` that is
    itself a mount point cannot be replaced. Then set the `database_switch` row, **end the watermark
-   lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's own Compose
-   file is never edited.
+   lineage** ([§13.5](#135-the-lineage)), and run `docker compose up -d`. The operator's own
+   Compose file is never edited.
 5. **Verify.** Check that the driver setting BloodHound will read (the `database_switch` row, else
    the service's `bhe_graph_driver`) names `bloodtrail`, wait for the container's *current* run to
    log `BloodTrail driver active` (an earlier run's line does not count), and wait for

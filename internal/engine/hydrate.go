@@ -162,6 +162,18 @@ type writePathState struct {
 	epoch, inflight, dirty, settled uint64
 }
 
+// unsettledFailures is how many bump failures had not settled when s was
+// read: dirty less settled. The two are read one after the other, dirty
+// first, so a failure recorded and settled between the reads leaves settled
+// ahead of dirty; that reads as none, never as the uint64 the subtraction
+// would wrap to.
+func (s writePathState) unsettledFailures() uint64 {
+	if s.settled >= s.dirty {
+		return 0
+	}
+	return s.dirty - s.settled
+}
+
 func (e *Engine) loadWritePathState() writePathState {
 	return writePathState{
 		epoch:    e.applyEpoch.Load(),
@@ -227,7 +239,7 @@ func (e *Engine) declineWriteOpen(ctx context.Context) {
 		slog.Duration("unchanged_for", stuckFor),
 		slog.Uint64("declines", declines),
 		slog.Uint64("writes_in_flight", state.inflight),
-		slog.Uint64("unsettled_bump_failures", state.dirty-state.settled),
+		slog.Uint64("unsettled_bump_failures", state.unsettledFailures()),
 		slog.Uint64("apply_epoch", state.epoch),
 		slog.String("consequence", "answers holding edges or paths go to PostgreSQL until a write resolves; a count stuck above zero with no write running means a write was never resolved"),
 	)
