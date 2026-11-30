@@ -133,6 +133,32 @@ func waitForBootLoad(t *testing.T, d *bloodtrail.Driver) {
 	}
 }
 
+// waitForRebuildLoop blocks until d's engine serves again, which it does
+// once the rebuild loop that is running has adopted a snapshot, ending that
+// loop: Open's boot load, which a fallback's recovery joins rather than
+// starting a second loop, or that recovery, started by a write the engine
+// cannot replay (an unfiltered delete, ClearGraph). Call it before a
+// RebuildNow whose View the answers that follow must come from: a loop still
+// running when RebuildNow returns adopts a View of its own afterwards,
+// replacing the one a query has captured, and the engine declines an answer
+// it completes from PostgreSQL across a View change (stillQuiet). The
+// deadline is generous because the loop backs off between refused adoptions,
+// from 100 ms up to 30 s.
+func waitForRebuildLoop(t *testing.T, d *bloodtrail.Driver) {
+	t.Helper()
+
+	deadline := time.Now().Add(time.Minute)
+	for {
+		if _, fresh := bloodtrail.TestingEngine(d).Fresh(); fresh {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the engine's rebuild loop did not adopt a snapshot within a minute")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // waitForBootRebuildCounted blocks until d's engine has counted at least one
 // PostgreSQL rebuild, which is strictly LATER than waitForBootLoad's own
 // condition and is what a test comparing against a RebuildCount baseline -- or

@@ -237,14 +237,12 @@ func TestBloodTrailMatchesPostgresDriver(t *testing.T) {
 	// prove nothing -- exactly the weakness the 2026-09-13 sweep flagged in
 	// this file. Rebuild deterministically and require SERVING.
 	//
-	// The rebuild loop already running finishes first: Open's boot load,
-	// which waits for the default graph AssertSchema creates, and which the
-	// fallback's recovery joins rather than starting a second loop. Until
-	// that loop has adopted a View, which ends it, it can adopt one after
-	// RebuildNow's and replace the View a query below has captured, and the
-	// engine declines an answer it completes from PostgreSQL across a View
-	// change (stillQuiet): the first query then went to PostgreSQL.
-	waitForBootLoad(t, d)
+	// The rebuild loop already running finishes first (waitForRebuildLoop):
+	// Open's boot load, which waits for the default graph AssertSchema
+	// creates, and which the fallback's recovery joins. Left running, it
+	// adopted its own View after RebuildNow's, and the first query, which
+	// needs PostgreSQL's rows, declined.
+	waitForRebuildLoop(t, d)
 	if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual_test"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}

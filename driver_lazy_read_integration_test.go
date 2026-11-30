@@ -107,19 +107,27 @@ func openLazyReadDriver(tb testing.TB, dsn string) (*Driver, *pgxpool.Pool) {
 	}); err != nil {
 		tb.Fatalf("seed: %v", err)
 	}
-	if err := d.engine.RebuildNow(ctx, "lazy_read_test"); err != nil {
-		tb.Fatalf("RebuildNow: %v", err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	// The rebuild loop Open started (the boot load, which the wipe's
+	// fallback recovery joins) adopts first, ending it: still running, it
+	// would load from pool while the tests below count pool acquisitions,
+	// and adopt a View after RebuildNow's.
+	deadline := time.Now().Add(time.Minute)
 	for {
 		if _, serving := d.engine.Fresh(); serving {
-			return d, pool
+			break
 		}
 		if time.Now().After(deadline) {
-			tb.Fatal("the engine is not serving 10s after a rebuild")
+			tb.Fatal("the engine's rebuild loop did not adopt a snapshot within a minute")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if err := d.engine.RebuildNow(ctx, "lazy_read_test"); err != nil {
+		tb.Fatalf("RebuildNow: %v", err)
+	}
+	if _, serving := d.engine.Fresh(); !serving {
+		tb.Fatal("the engine is not serving after a rebuild")
+	}
+	return d, pool
 }
 
 // lazyReadCount is a builder count of lazyReadKind, which the engine serves.
