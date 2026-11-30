@@ -2907,6 +2907,21 @@ more rows than PostgreSQL deleted costs only extra re-reads. Enumerating the can
 view's kind bitsets (or every node for an empty `include`) or the edge-kind column once, inside
 `Apply`; it never touches a query's read path, and the re-reads go 50,000 ids per round trip.
 
+The candidates are the one thing read-back stages that the write itself does not bound: one
+`DeleteNodesByKinds` names the whole graph if its kinds cover it, and every deleted node also stages
+a tombstone for each of its edges. Staging costs about 390 bytes an entry, through the read-back's
+results, the segment builder, the segment and the warmed view, against the 28 bytes per edge and 52
+per node the replica takes ([§15.1](#151-cost-per-element)): deleting 40,000 nodes and their million
+edges grew the heap by 403 MiB in one apply beside a 32 MiB replica, all of it before the memory
+limit was consulted. So enumeration counts what the candidates can stage, one entry each plus a
+candidate node's edges, and stops once that passes the larger of 65,536 and a sixteenth of the
+view's nodes plus edges (`candidateStagingBound`). Read-back then re-reads and stages nothing and
+records a fallback, and the reload loads what PostgreSQL still holds. Below the bound the transient
+stays under about 25 bytes per element of the graph, less than the replica's own size. A delete that
+large is one of BloodHound's bulk deletions of collected data, rare and started by a user, and it
+leaves a smaller graph to load; staged, it would have triggered a compaction, a rebuild of the base,
+anyway (`TestKindDeleteOfMostOfTheGraphFallsBackInsteadOfStagingIt`).
+
 The criteria must also name kinds the way PostgreSQL does. The replica learns kind names when its
 base is built (or adopted from a snapshot file, [§14.3](#143-boot)) and from the rows that writes
 bring back, but PostgreSQL can know more: an OpenGraph
@@ -3189,6 +3204,10 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   endpoint objectids matches no row in PostgreSQL and names no node the view holds either. Read-back
   records this one itself, after its queries have all succeeded ([§12.3](#123-reading-back)); it
   takes a re-key racing an endpoint the replica has never seen.
+- **A delete too large to stage**: a kind-scoped delete whose candidates, with their edges, could
+  stage more than the larger of 65,536 entries and a sixteenth of the view's nodes plus edges
+  ([§12.1](#121-record-the-keys-then-read-back-the-truth)). Read-back records this one itself,
+  before it re-reads anything.
 - **Outcomes that are not known**: a commit that fails after the write's code succeeded and wrote
   something, a `Run` or `WipeGraph` whose commit fails, a delete-by-kinds error that may have been
   reported after the delete took effect, a failed batch `CreateNodes`, and a batch whose code
@@ -3202,7 +3221,8 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
 
 Ordinary BloodHound use (ingest, analysis, tagging, browsing) does not trigger fallback; the
 end-to-end test asserts exactly one full load, at startup, across an install, an ingest and an
-analysis run ([§16.3](#163-the-blind-spot-and-the-end-to-end-test)).
+analysis run ([§16.3](#163-the-blind-spot-and-the-end-to-end-test)). Deleting most of the collected
+data does, by the bound above.
 
 Recovery retries after 100 ms, doubling up to 30 s between attempts; a load refused by the memory
 limit waits 10 minutes, and so does a load that panicked (`loadRetryDelayAfter`), because a panic

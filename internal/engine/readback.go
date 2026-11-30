@@ -76,6 +76,15 @@ const unresolvableOIDEndpointFallback = "read-back: both objectid-keyed endpoint
 // is a race.
 const edgeFanoutCapFallback = "read-back: an objectid-keyed edge's one nameable endpoint carries more edges of that kind than read-back will scan"
 
+// candidateStagingFallback is the ChangeSet fallback reason readBack records
+// when the View rows a write may have removed without naming them -- a
+// kind-scoped delete's matches, and the nodes under an objectid found on no
+// row -- could stage more segment entries than candidateStagingBound allows:
+// a delete of most of the graph, whose delta would take several times the
+// replica's memory to build. The rebuild the fallback starts loads what
+// PostgreSQL still holds instead.
+const candidateStagingFallback = "read-back: the rows a delete may have removed are too many to stage as a delta"
+
 // unresolvedTripleKind marks an absentTriples entry whose kind name never
 // resolved to a KindID at all -- the same sentinel dawgs' own
 // SchemaManager.MapKind returns (drivers/pg/manager.go) for a kind it does
@@ -280,9 +289,19 @@ type readbackResult struct {
 //
 // # The fallbacks this records
 //
-// This method MUTATES cs in two cases, and every caller must re-check
-// cs.HasFallback() after it returns. Both come from (5)'s second pass, and
-// both are gated on the write NOT having failed (cs.WriteIncomplete()):
+// This method MUTATES cs in three cases, and every caller must re-check
+// cs.HasFallback() after it returns.
+//
+// The first is candidateStagingFallback: the View candidates could stage
+// more segment entries than candidateStagingBound allows. The candidates are
+// then neither re-read nor staged, and the result is empty: the write is a
+// delete of most of the graph, and the rebuild the fallback starts loads the
+// little PostgreSQL still holds for less memory than the delta would take.
+// It is not gated on the write's outcome: a delta that size cannot be built
+// whatever the write reported.
+//
+// The other two come from (5)'s second pass, and both are gated on the
+// write NOT having failed (cs.WriteIncomplete()):
 //
 //   - unresolvableOIDEndpointFallback, for a triple NEITHER of whose
 //     endpoint objectids is named by (2) or by view (rekeyedTripleKeys'
@@ -494,9 +513,16 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 				absentObjectIDs = append(absentObjectIDs, oid)
 			}
 		}
-		candidates, err := collectViewCandidates(view, criteriaKinds, cs, absentObjectIDs)
+		candidates, err := collectViewCandidates(view, criteriaKinds, cs, absentObjectIDs, candidateStagingBound(view))
 		if err != nil {
 			return nil, err
+		}
+		if candidates.over {
+			// Too many to stage (candidateStagingBound), whatever the
+			// write reported: nothing is read back or staged, and the
+			// rebuild the fallback starts loads PostgreSQL's own state.
+			cs.RecordFallback(candidateStagingFallback)
+			return &readbackResult{}, nil
 		}
 
 		result.absentNodeIDs, err = rereadByID(candidates.nodeIDs(), nodesByID, result.absentNodeIDs,

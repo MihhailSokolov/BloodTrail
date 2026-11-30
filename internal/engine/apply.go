@@ -233,11 +233,11 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		e.enterFallback(ctx, fmt.Sprintf("read-back failed: %v", err))
 		return
 	}
-	// Read-back can record a fallback of its own, for the one key shape it
-	// cannot name and must not skip (readBack's "The one fallback this
-	// records"). Re-checked here rather than folded into the error above
-	// because it is not a failure: the queries all succeeded, and what they
-	// came back with is simply not expressible as a delta.
+	// Read-back can record a fallback of its own, for the shapes it cannot
+	// name, or cannot stage, and must not skip (readBack's "The fallbacks
+	// this records"). Re-checked here rather than folded into the error
+	// above because it is not a failure: the queries all succeeded, and what
+	// they came back with is simply not expressible as a delta.
 	if hasFallback, reasons := cs.HasFallback(); hasFallback {
 		e.enterFallback(ctx, strings.Join(reasons, "; "))
 		return
@@ -500,10 +500,68 @@ func tombstoneAbsentTriple(b *snapshot.SegmentBuilder, view *snapshot.View, trip
 //
 // Enumeration touches only the View, in memory, once per Apply that carries
 // a criteria or an absent objectid -- never a query's read path.
+//
+// Unlike every other key read-back stages, the candidates are not bounded by
+// the write: one DeleteNodesByKinds call names the whole graph if its kinds
+// cover it. So enumeration counts what the candidates can stage and stops
+// once that passes a limit (candidateStagingBound), and readBack records a
+// fallback for the write instead of reading them back (over).
 type viewCandidates struct {
 	view  *snapshot.View
 	nodes *snapshot.Bitset // dense node ids; nil until the first candidate
 	edges []uint64         // edge ids, each at most once
+
+	// entries is how many segment entries the candidates so far can stage:
+	// one per candidate, plus each candidate node's edges, which a
+	// tombstone of the node cascades to (tombstoneNodeWithCascade). A
+	// node's edges are counted by its base degree (View.DegreeHint): exact
+	// without an overlay, and close to it with one, whose own edges are
+	// bounded by the compaction threshold. An edge between two candidates is
+	// counted at both ends, so this is an upper bound on what the cascade
+	// stages.
+	entries int
+	// limit is the most entries the candidates may stage; 0 is no limit.
+	limit int
+	// over records that entries passed limit. Enumeration stops there, so
+	// the candidates are then incomplete and must not be read back.
+	over bool
+}
+
+// candidateStagingFloor and candidateStagingShare set
+// candidateStagingBound, the most segment entries one write's View
+// candidates may stage before readBack falls back instead
+// (candidateStagingFallback): the larger of candidateStagingFloor and
+// 1/candidateStagingShare of the View's nodes plus edges.
+//
+// Staging costs far more memory per entry than the replica holds per
+// element. A DeleteNodesByKinds that removed 40,000 nodes and their
+// 1,000,000 edges grew the heap by 403 MiB in one Apply -- about 390 bytes
+// per entry, through the read-back's results, the segment builder's maps,
+// the built segment and the warmed View -- against the 32 MiB the replica
+// itself took, and all of it is allocated before BLOODTRAIL_MEMORY_LIMIT is
+// consulted, under applyMu. Capping the entries at a sixteenth of the
+// graph's elements holds that transient to about 25 bytes per element,
+// below the 28 bytes per edge and 52 per node the replica itself costs, so
+// the spike stays inside the headroom a container sized at three times the
+// replica has. A delete that large is one of BloodHound's bulk deletions of
+// collected data (datapipe's DeleteCollectedGraphData), rare and
+// user-initiated, and what it leaves behind is a full load of a smaller
+// graph, which the fallback's rebuild performs; a staged delta that size
+// would trigger a compaction, a rebuild of the base, anyway.
+//
+// The floor keeps a small graph from falling back on every kind-scoped
+// delete. It is the compaction threshold's default, a delta size the engine
+// already carries between two compactions, and costs at most about 25 MiB
+// to stage.
+const (
+	candidateStagingFloor = DefaultCompactEntries
+	candidateStagingShare = 16
+)
+
+// candidateStagingBound is the staging limit for view's candidates; see
+// candidateStagingFloor.
+func candidateStagingBound(view *snapshot.View) int {
+	return max(candidateStagingFloor, (view.NodeCount()+view.EdgeCount())/candidateStagingShare)
 }
 
 // collectViewCandidates enumerates view's candidates for one write: the
@@ -512,8 +570,11 @@ type viewCandidates struct {
 // the criteria's kind names through view's kind table and criteriaKinds
 // (resolveCriteriaKinds' id->name result). Its one error is
 // addNodeKindCriteria's unresolvable exclusion.
-func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string) (*viewCandidates, error) {
-	c := &viewCandidates{view: view}
+//
+// Enumeration stops once the candidates can stage more than limit segment
+// entries (0 is no limit), and the result then reports over.
+func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string, limit int) (*viewCandidates, error) {
+	c := &viewCandidates{view: view, limit: limit}
 	for _, objectID := range absentObjectIDs {
 		c.addObjectID(objectID)
 	}
@@ -528,12 +589,37 @@ func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindI
 	return c, nil
 }
 
-// addNode marks dense node n as a candidate.
+// addNode marks dense node n as a candidate, and charges it and its edges
+// (entries). A node already marked costs nothing again.
 func (c *viewCandidates) addNode(n snapshot.NodeID) {
+	if c.over {
+		return
+	}
 	if c.nodes == nil {
 		c.nodes = snapshot.NewBitset(c.view.NodeCount())
 	}
+	if c.nodes.Has(n) {
+		return
+	}
 	c.nodes.Set(n)
+	c.charge(1 + c.view.DegreeHint(n, true) + c.view.DegreeHint(n, false))
+}
+
+// addEdge marks edge id as a candidate; the caller names each edge once.
+func (c *viewCandidates) addEdge(id uint64) {
+	if c.over {
+		return
+	}
+	c.edges = append(c.edges, id)
+	c.charge(1)
+}
+
+// charge adds entries to the count, and sets over once it passes limit.
+func (c *viewCandidates) charge(entries int) {
+	c.entries += entries
+	if c.limit > 0 && c.entries > c.limit {
+		c.over = true
+	}
 }
 
 // nodeIDs returns every candidate node's database id, each once.
@@ -615,17 +701,20 @@ func (c *viewCandidates) addNodeKindCriteria(lookup kindLookup, criteria NodeKin
 			return true
 		}
 		c.addNode(n)
-		return true
+		return !c.over
 	}
 
 	if len(criteria.Include) > 0 {
 		for _, kindID := range include {
+			if c.over {
+				break
+			}
 			c.view.NodesOfKind(kindID).Iterate(consider)
 		}
 		return nil
 	}
 
-	for n := 0; n < c.view.NodeCount(); n++ {
+	for n := 0; n < c.view.NodeCount() && !c.over; n++ {
 		consider(snapshot.NodeID(n))
 	}
 	return nil
@@ -675,21 +764,24 @@ func (c *viewCandidates) addEdgeKindCriteria(lookup kindLookup, criteria []graph
 
 	decided := make(map[uint64]struct{})
 	segments := c.view.Segments()
-	for i := len(segments) - 1; i >= 0; i-- {
+	for i := len(segments) - 1; i >= 0 && !c.over; i-- {
 		segments[i].IterEdges(func(id uint64, st snapshot.EdgeSegState) bool {
 			if _, ok := decided[id]; ok {
 				return true
 			}
 			decided[id] = struct{}{}
 			if !st.Tombstoned && mask.Has(st.Kind) {
-				c.edges = append(c.edges, id)
+				c.addEdge(id)
 			}
-			return true
+			return !c.over
 		})
 	}
 
 	base := c.view.Base()
 	for slot, kind := range base.OutKinds {
+		if c.over {
+			return
+		}
 		if !mask.Has(kind) {
 			continue
 		}
@@ -697,7 +789,7 @@ func (c *viewCandidates) addEdgeKindCriteria(lookup kindLookup, criteria []graph
 		if _, ok := decided[id]; ok {
 			continue
 		}
-		c.edges = append(c.edges, id)
+		c.addEdge(id)
 	}
 }
 

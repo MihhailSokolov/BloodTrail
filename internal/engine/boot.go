@@ -982,8 +982,8 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 			reject("boot write replay failed", slog.Any("error", err))
 			return 0, adoptAttemptRejected, 0
 		}
-		// A fallback read-back recorded on the way (readBack's "The one
-		// fallback this records") rejects the file, as every other doubt
+		// A fallback read-back recorded on the way (readBack's "The
+		// fallbacks this records") rejects the file, as every other doubt
 		// does: the buffer's own observe already poisoned anything that
 		// arrived carrying a fallback, so a fallback here is one this replay
 		// just learned about, and a view published without it would be
