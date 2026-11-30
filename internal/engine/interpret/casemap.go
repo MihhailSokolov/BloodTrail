@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -39,9 +41,10 @@ const (
 	// provider, a libc locale or C library version not vetted).
 	CaseMappingASCII
 	// CaseMappingUnicode serves Go's mapping wherever every character of
-	// the argument and of the result was assigned by Unicode 14.0
-	// (caseMappingVettedRanges): a vetted libc UTF-8 ctype on a C library
-	// whose tables are no older than that and no newer than Go's.
+	// the argument and of the result was assigned by Unicode 14.0, and the
+	// argument holds none whose mapping changed after it
+	// (caseMappingServed): a vetted libc UTF-8 ctype on a C library whose
+	// tables are no older than Unicode 14.0 and no newer than 17.0.
 	CaseMappingUnicode
 )
 
@@ -66,27 +69,59 @@ var ErrCaseMapping = fmt.Errorf("%w: a case mapping the database's ctype may com
 // caseMappingServed reports whether Go's mapping out of in is what
 // PostgreSQL computes under verdict m.
 //
-// Under CaseMappingUnicode the cutoff is Unicode 14.0, the tables of glibc
-// 2.35 and 2.36 -- Debian bookworm's, under BloodHound's postgres:16 image.
-// glibc 2.41 (Debian trixie, postgres:18) has Unicode 16.0, and Go 1.27 has
-// Unicode 17.0. Between 14.0 and 17.0 no character assigned by 14.0 changed
-// its simple case mapping to another character assigned by 14.0: the four
-// that changed at all gained a mapping to a character assigned later
-// (U+019B and U+0264 in 16.0, U+A7D3 and U+A7D5 in 17.0). So checking the
-// result as well as the argument against the 14.0 repertoire leaves exactly
-// the mappings every one of those tables agrees on. A character unassigned
-// in 14.0 is refused too, as an argument, since a newer table may map it.
-// Checked against PostgreSQL 18 on glibc 2.41 over every code point: Go
-// differs on 28 characters, and this refuses each of them.
+// Under CaseMappingUnicode the repertoire is Unicode 14.0, and it does not
+// depend on the Go release the engine is built with. Three sets of tables
+// meet here: the database's C library (glibc 2.35 and 2.36 have Unicode
+// 14.0, glibc 2.41, under the postgres:18 image BloodHound's compose file
+// names, has 16.0; a custom PostgreSQL may run an older one), Go's (Go 1.26,
+// which go.mod names and BloodHound's v9.6 and v9.7 images build with, has
+// Unicode 15.0; Go 1.27 has 17.0), and the vetted range of the startup
+// check. Between Unicode 14.0 and 17.0, upper and lower alike, the simple
+// case mapping of exactly four characters assigned by 14.0 changed: U+019B
+// and U+0264 gained an uppercase in 16.0, U+A7D3 and U+A7D5 in 17.0, each a
+// character assigned after 14.0. Every other 14.0 character maps the same
+// under every one of those tables. So an argument is served when it holds
+// none of the four (caseMappingUnstable) and only characters assigned by
+// 14.0, and Go's result only characters assigned by 14.0 -- which also
+// refuses the four's new mappings, should a later table carry one. A
+// character unassigned in 14.0 is refused, as a newer table may map it.
+// Against PostgreSQL 18 on glibc 2.41, over every code point, Go 1.26's
+// lower or upper differs on 54 characters and Go 1.27's on 56, and this
+// refuses each of them. Go's own tables must be 14.0 or newer (goCaseTablesVetted); built
+// with older ones, the verdict serves ASCII only.
 func caseMappingServed(m CaseMapping, in, out string) bool {
-	switch m {
-	case CaseMappingASCII:
+	switch {
+	case m == CaseMappingASCII, m == CaseMappingUnicode && !goCaseTablesVetted:
 		return isASCII(in)
-	case CaseMappingUnicode:
-		return isASCII(in) || (inCaseMappingVettedRanges(in) && inCaseMappingVettedRanges(out))
+	case m == CaseMappingUnicode:
+		return isASCII(in) || (inCaseMappingVettedRanges(in, true) && inCaseMappingVettedRanges(out, false))
 	default:
 		return false
 	}
+}
+
+// caseMappingUnstable holds the characters assigned by Unicode 14.0 whose
+// simple case mapping changed in a later version up to 17.0 (UnicodeData.txt
+// of 14.0 against 15.0, 15.1, 16.0 and 17.0): which of them a database and
+// Go map depends on both versions, so none is served as an argument.
+var caseMappingUnstable = map[rune]bool{
+	0x019B: true, // λ with stroke: uppercase U+A7DC since 16.0
+	0x0264: true, // rams horn: uppercase U+A7CB since 16.0
+	0xA7D3: true, // double thorn: uppercase U+A7D2 since 17.0
+	0xA7D5: true, // double wynn: uppercase U+A7D4 since 17.0
+}
+
+// goCaseTablesVetted is whether the Go release this binary is built with has
+// Unicode 14.0 tables or newer (unicode.Version), the oldest the Unicode
+// verdict's repertoire assumes.
+var goCaseTablesVetted = unicodeVersionAtLeast(unicode.Version, 14)
+
+// unicodeVersionAtLeast reports whether version ("15.0.0") has a major
+// number of at least major. A version it cannot read is not.
+func unicodeVersionAtLeast(version string, major int) bool {
+	head, _, _ := strings.Cut(version, ".")
+	n, err := strconv.Atoi(head)
+	return err == nil && n >= major
 }
 
 // caseMappedQuery reports whether q maps case anywhere: a toLower() or
@@ -114,14 +149,15 @@ func caseMappedQuery(q *cypher.RegularQuery, regexes map[string]*regexp.Regexp) 
 }
 
 // inCaseMappingVettedRanges reports whether every character of s was
-// assigned by Unicode 14.0. s comes from a JSON value or a Cypher literal,
-// so it is valid UTF-8; a byte that is not is refused.
-func inCaseMappingVettedRanges(s string) bool {
+// assigned by Unicode 14.0, and, for an argument, is not one whose mapping
+// changed since (caseMappingUnstable). s comes from a JSON value or a Cypher
+// literal, so it is valid UTF-8; a byte that is not is refused.
+func inCaseMappingVettedRanges(s string, argument bool) bool {
 	for _, r := range s {
 		if r < utf8.RuneSelf {
 			continue
 		}
-		if r == utf8.RuneError {
+		if r == utf8.RuneError || (argument && caseMappingUnstable[r]) {
 			return false
 		}
 		i := sort.Search(len(caseMappingVettedRanges), func(i int) bool {

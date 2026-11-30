@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/specterops/dawgs/cypher/frontend"
 
@@ -15,9 +16,12 @@ import (
 
 // TestCaseMappingServed pins which of Go's case mappings each verdict
 // vouches for. ASCII maps alike under every ctype but a Turkic one;
-// CaseMappingUnicode adds every character Unicode 14.0 assigned, as long as
-// Go's result is one too: U+019B and U+0264 gained an uppercase in Unicode
-// 16.0 and U+A7D3 in 17.0, which older C libraries do not map.
+// CaseMappingUnicode adds every character Unicode 14.0 assigned, except the
+// four whose mapping changed after it: U+019B and U+0264 gained an
+// uppercase in Unicode 16.0, U+A7D3 and U+A7D5 in 17.0. Those are refused
+// as arguments in either direction, so the answer does not depend on which
+// of those versions the Go release building the engine has (Go 1.26 has
+// Unicode 15.0 and leaves them unmapped; Go 1.27 has 17.0).
 func TestCaseMappingServed(t *testing.T) {
 	for _, tc := range []struct {
 		in             string
@@ -31,11 +35,14 @@ func TestCaseMappingServed(t *testing.T) {
 		{"ǅ", true, false, true},
 		{"İ", false, false, true},
 		{"ⰯⱟꟀꟁ", false, false, true}, // Unicode 14.0 pairs
-		{"ƛ", true, false, false},    // upper is U+A7DC, Unicode 16.0
-		{"ƛ", false, false, true},    // lower is itself
-		{"ɤ", true, false, false},    // upper is U+A7CB, Unicode 16.0
-		{"ꟓ", true, false, false},    // upper is U+A7D2, Unicode 17.0
-		{"Ƛ", false, false, false},   // assigned in 16.0
+		{"ƛ", true, false, false},    // upper is U+A7DC since Unicode 16.0
+		{"ƛ", false, false, false},   // lower is itself, but the character changed
+		{"ɤ", true, false, false},    // upper is U+A7CB since Unicode 16.0
+		{"ɤ", false, false, false},
+		{"ꟓ", true, false, false}, // upper is U+A7D2 since Unicode 17.0
+		{"ꟕ", true, false, false}, // upper is U+A7D4 since Unicode 17.0
+		{"aƛ", false, false, false},
+		{"Ƛ", false, false, false}, // assigned in 16.0
 		{"\U0001e030", false, false, false},
 		{"\U0010ffff", false, false, true}, // private use, identity everywhere
 	} {
@@ -92,7 +99,7 @@ func TestCaseMappingFollowsTheVerdict(t *testing.T) {
 		{`MATCH (n:U) WHERE n.s = 'zz' AND toLower(n.s) = 'zz' RETURN n.s`, false, true, true},
 		{`MATCH (n:U) WHERE n.s = 'zz' AND n.s =~ '(?i)zz' RETURN n.s`, false, true, true},
 		{`MATCH (n:U) WHERE n.s = 'IIS' RETURN toLower(n.t) AS t`, false, false, true},
-		{`MATCH (n:U) WHERE n.s = 'wise' RETURN toLower(n.t) AS t`, false, false, true},
+		{`MATCH (n:U) WHERE n.s = 'wise' RETURN toLower(n.t) AS t`, false, false, false},
 		{`MATCH (n:U) WHERE n.s = 'wise' RETURN toUpper(n.t) AS t`, false, false, false},
 		{`MATCH (n:U) WHERE n.s =~ 'II.*' RETURN n.s`, true, true, true},
 	} {
@@ -109,6 +116,28 @@ func TestCaseMappingFollowsTheVerdict(t *testing.T) {
 			case !v.want && !errors.Is(err, ErrCollation):
 				t.Errorf("%s: %s: ErrCaseMapping does not wrap ErrCollation", v.m, tc.query)
 			}
+		}
+	}
+}
+
+// TestCaseMappingRepertoireIsToolchainIndependent pins that the Unicode
+// verdict serves a mapping only where every Go release this module can be
+// built with agrees: none of the refused characters is mapped by one and
+// not by another, so whatever Go maps them to, they are refused.
+func TestCaseMappingRepertoireIsToolchainIndependent(t *testing.T) {
+	if !goCaseTablesVetted {
+		t.Fatalf("Go's Unicode tables are %s, older than the 14.0 the verdict assumes", unicode.Version)
+	}
+	for r := range caseMappingUnstable {
+		for _, out := range []string{strings.ToLower(string(r)), strings.ToUpper(string(r))} {
+			if caseMappingServed(CaseMappingUnicode, string(r), out) {
+				t.Errorf("U+%04X -> %q is served; its mapping depends on the Unicode version", r, out)
+			}
+		}
+	}
+	for version, want := range map[string]bool{"13.0.0": false, "14.0.0": true, "15.0.0": true, "17.0.0": true, "": false, "x": false} {
+		if got := unicodeVersionAtLeast(version, 14); got != want {
+			t.Errorf("unicodeVersionAtLeast(%q, 14) = %v, want %v", version, got, want)
 		}
 	}
 }

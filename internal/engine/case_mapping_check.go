@@ -66,8 +66,9 @@ const caseMappingSample = "ÀÉÎÕÜàéîõüßẞÿŸİıǅΑΣάσςЖжԱա
 
 // caseMappingProbeSQL asks PostgreSQL to map the ASCII alphabet both ways,
 // to match ASCII letters case-insensitively in a regular expression, and to
-// map caseMappingSample. A Turkic locale fails the first two: it lowers `I`
-// to `ı`, and its regular expressions match `i` with `İ` and not with `I`.
+// map caseMappingSample. A Turkic locale fails the first: it lowers `I` to
+// `ı`. The second asks directly whether `(?i)` pairs ASCII letters as Go
+// does, whatever rules PostgreSQL's regular expressions apply to them.
 const caseMappingProbeSQL = `select lower('ABCDEFGHIJKLMNOPQRSTUVWXYZ'), upper('abcdefghijklmnopqrstuvwxyz'),
 'I' ~ '(?i)i' and 'i' ~ '(?i)I' and 'Q' ~ '(?i)q' and not 'İ' ~ '(?i)i' and not 'ı' ~ '(?i)I',
 lower('` + caseMappingSample + `'), upper('` + caseMappingSample + `')`
@@ -81,12 +82,17 @@ var caseMappingVettedCtype = regexp.MustCompile(`^en_[A-Z]{2}\.(?i:utf-?8)$`)
 // caseMappingGlibcVetted reports whether version is a glibc whose Unicode
 // tables are no older than Unicode 14.0, the repertoire the interpreter serves
 // (caseMappingServed), and no newer than the newest checked against Go's
-// mapping code point by code point: glibc 2.35 and 2.36 have Unicode 14.0
-// (2.36 is Debian bookworm's, under BloodHound's postgres:16 image), and
-// glibc 2.41 (Debian trixie, postgres:18) has Unicode 16.0. An older glibc
+// mapping code point by code point: glibc 2.35 and 2.36 have Unicode 14.0,
+// and glibc 2.41 has Unicode 16.0 -- the Debian trixie glibc of the
+// postgres:18 image BloodHound's compose file names in v9.6.0 to v9.10.1.
+// The 14.0 floor is for PostgreSQL run elsewhere on an older distribution,
+// and for the engine's own build: Go 1.26 has Unicode 15.0. An older glibc
 // lacks mappings Unicode 13.0 and 14.0 added; a newer one may map characters
-// Go's Unicode 17.0 tables do not, so both are served for ASCII only until
-// they have been checked.
+// no Go release's tables do yet, so both are served for ASCII only until
+// they have been checked. PostgreSQL 14 cannot report the version
+// (pg_database_collation_actual_version arrived in 15), nor can a C library
+// other than glibc (musl, in the alpine images), nor the C.UTF-8 ctype, which
+// PostgreSQL gives no version: all of them get ASCII.
 func caseMappingGlibcVetted(version string) bool {
 	major, minor, ok := strings.Cut(strings.TrimSpace(version), ".")
 	if !ok {
