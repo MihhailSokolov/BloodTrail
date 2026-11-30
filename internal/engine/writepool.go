@@ -120,12 +120,12 @@ func (w *writePathPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool 
 // the pool get returns for PostgreSQL to plan it for its actual parameters
 // every time (planSafeExecMode). On this pool that is the connections' own
 // default already; on main it usually is not, so every statement sent
-// through the result carries it (writePathDB.Query) rather than main's
+// through the result carries it (planSafeDB.Query) rather than main's
 // configuration being changed for BloodHound's own statements. The zero
-// writePathDB, for a nil main, holds no pool.
-func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) writePathDB {
+// planSafeDB, for a nil main, holds no pool.
+func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 	if main == nil {
-		return writePathDB{}
+		return planSafeDB{}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -155,34 +155,41 @@ func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) writePathDB {
 		}
 		w.pool, w.mode = pool, cfg.ConnConfig.DefaultQueryExecMode
 	}
-	return writePathDB{pool: w.pool, mode: w.mode}
+	return planSafeDB{pool: w.pool, mode: w.mode}
 }
 
-// mainPoolDB is main with the exec mode db's statements need there.
-func mainPoolDB(main *pgxpool.Pool) writePathDB {
-	return writePathDB{pool: main, mode: planSafeExecMode(main.Config().ConnConfig)}
+// mainPoolDB is main with the exec mode a plan-safe statement needs there
+// (planSafeExecMode): where the write path's statements (db) and the
+// serving path's (serveReadPool.get) go when their own pool is closed or
+// cannot be created.
+func mainPoolDB(main *pgxpool.Pool) planSafeDB {
+	return planSafeDB{pool: main, mode: planSafeExecMode(main.Config().ConnConfig)}
 }
 
-// writePathDB is a pool and the exec mode every statement this package runs
-// on it is sent in (writePathPool.db).
-type writePathDB struct {
+// planSafeDB is a pool and the exec mode every statement this package runs
+// on it is sent in, so that PostgreSQL plans each for its actual parameters
+// every time (planSafeExecMode): the write path's own pool or the main pool
+// it falls back to (writePathPool.db), and likewise the serving path's
+// (serveReadPool.get). The zero planSafeDB holds no pool.
+type planSafeDB struct {
 	pool *pgxpool.Pool
 	mode pgx.QueryExecMode
 }
 
 // Query is pool.Query in db's exec mode.
-func (db writePathDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+func (db planSafeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	return db.pool.Query(ctx, sql, append([]any{db.mode}, args...)...)
 }
 
 // QueryRow is pool.QueryRow in db's exec mode.
-func (db writePathDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+func (db planSafeDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	return db.pool.QueryRow(ctx, sql, append([]any{db.mode}, args...)...)
 }
 
-// planSafeExecMode returns the exec mode a write-path statement runs in on
-// a connection configured by cc: cc's own default, unless that default is
-// pgx's QueryExecModeCacheStatement, which is replaced.
+// planSafeExecMode returns the exec mode a write-path or serving-path
+// statement runs in on a connection configured by cc: cc's own default,
+// unless that default is pgx's QueryExecModeCacheStatement, which is
+// replaced.
 //
 // QueryExecModeCacheStatement prepares each statement under a name and keeps
 // it for the life of the connection. Once PostgreSQL has planned a named
@@ -196,7 +203,10 @@ func (db writePathDB) QueryRow(ctx context.Context, sql string, args ...any) pgx
 // the edge table is smallest, and the cheapest plan for a small table is a
 // hash join that reads the whole partition: kept while the ingest grows the
 // table, it read 2.4 M edges for every 500-triple read-back batch, 1.3 s
-// against about 1 ms for the index lookup a fresh plan makes.
+// against about 1 ms for the index lookup a fresh plan makes. The serving
+// path's pool (serveReadPool) is as small and as long-lived, and a served
+// answer's hydration runs the same edge-batch statement and two lookups by
+// id, so its statements run in this mode too.
 //
 // The replacement sends every statement as the unnamed statement, which
 // PostgreSQL plans afresh for its parameters on each execution:

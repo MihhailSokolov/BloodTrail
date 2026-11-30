@@ -910,7 +910,7 @@ type kindCatalog interface {
 // the way the node and edge read-backs are: both are bounded by how many
 // kinds exist at all, and a kind id is a smallint.
 type pgKindCatalog struct {
-	db writePathDB
+	db planSafeDB
 }
 
 func (c pgKindCatalog) idsByName(ctx context.Context, names []string) (map[string]int16, error) {
@@ -1176,7 +1176,7 @@ func resolveKindIDs(ctx context.Context, catalog kindCatalog, view *snapshot.Vie
 // apart from absent, not to assume every named key still exists. The result
 // is sized for one chunk up front, not for every id: re-reading a mass
 // delete's candidates (rereadByID) names many ids of which few still exist.
-func readBackNodesByID(ctx context.Context, db writePathDB, graphID int32, ids []uint64) (map[uint64]nodeState, error) {
+func readBackNodesByID(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]nodeState, error) {
 	out := make(map[uint64]nodeState, min(len(ids), readbackNodeIDChunk))
 
 	for lo := 0; lo < len(ids); lo += readbackNodeIDChunk {
@@ -1194,7 +1194,7 @@ func readBackNodesByID(ctx context.Context, db writePathDB, graphID int32, ids [
 
 // readBackNodesByIDBatch runs one `id = ANY($2)` query over a single batch,
 // writing results into out.
-func readBackNodesByIDBatch(ctx context.Context, db writePathDB, graphID int32, batch []uint64, out map[uint64]nodeState) error {
+func readBackNodesByIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []uint64, out map[uint64]nodeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
@@ -1233,7 +1233,7 @@ func readBackNodesByIDBatch(ctx context.Context, db writePathDB, graphID int32, 
 // value(s) it actually carries, read out of the row's own decoded property
 // bag rather than assumed from which batch it was queried in (a single
 // batch can carry many distinct objectid values at once).
-func readBackNodesByObjectID(ctx context.Context, db writePathDB, graphID int32, objectIDs []string) ([]nodeState, map[string][]uint64, error) {
+func readBackNodesByObjectID(ctx context.Context, db planSafeDB, graphID int32, objectIDs []string) ([]nodeState, map[string][]uint64, error) {
 	var rows []nodeState
 	oidToIDs := make(map[string][]uint64)
 
@@ -1253,7 +1253,7 @@ func readBackNodesByObjectID(ctx context.Context, db writePathDB, graphID int32,
 // readBackNodesByObjectIDBatch runs one `properties->>'objectid' =
 // ANY($2::text[])` query over a single batch, appending every matching row
 // to *rows and indexing it into oidToIDs by its own decoded objectid value.
-func readBackNodesByObjectIDBatch(ctx context.Context, db writePathDB, graphID int32, batch []string, rows *[]nodeState, oidToIDs map[string][]uint64) error {
+func readBackNodesByObjectIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []string, rows *[]nodeState, oidToIDs map[string][]uint64) error {
 	r, err := db.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND properties->>'objectid' = ANY($2::text[])", graphID, batch)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query nodes by objectid: %w", err)
@@ -1313,7 +1313,7 @@ func objectIDFromProps(propsJSON []byte) (string, bool) {
 
 // readBackEdgesByID is readBackNodesByID's edge equivalent, over the `edge`
 // table's own id column.
-func readBackEdgesByID(ctx context.Context, db writePathDB, graphID int32, ids []uint64) (map[uint64]edgeState, error) {
+func readBackEdgesByID(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]edgeState, error) {
 	out := make(map[uint64]edgeState, min(len(ids), readbackNodeIDChunk))
 
 	for lo := 0; lo < len(ids); lo += readbackNodeIDChunk {
@@ -1331,7 +1331,7 @@ func readBackEdgesByID(ctx context.Context, db writePathDB, graphID int32, ids [
 
 // readBackEdgesByIDBatch runs one `id = ANY($2)` query over a single batch
 // of edge ids, writing results into out.
-func readBackEdgesByIDBatch(ctx context.Context, db writePathDB, graphID int32, batch []uint64, out map[uint64]edgeState) error {
+func readBackEdgesByIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []uint64, out map[uint64]edgeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
@@ -1366,7 +1366,7 @@ func readBackEdgesByIDBatch(ctx context.Context, db writePathDB, graphID int32, 
 // parameter budget applies), keyed by (start, end, kind). Unlike
 // hydrateEdges, a triple absent from the result is not an error -- the
 // caller reports it via absentTriples instead.
-func readBackEdgesByTriple(ctx context.Context, db writePathDB, graphID int32, keys []edgeKey) (map[edgeKey]edgeState, error) {
+func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, keys []edgeKey) (map[edgeKey]edgeState, error) {
 	out := make(map[edgeKey]edgeState, len(keys))
 
 	for lo := 0; lo < len(keys); lo += edgeBatchSize {
@@ -1387,7 +1387,7 @@ func readBackEdgesByTriple(ctx context.Context, db writePathDB, graphID int32, k
 // itself queries with, reused as-is rather than duplicated -- discarding the
 // properties column it also selects (read-back's edgeState carries no
 // properties; see its own doc for why).
-func readBackEdgeTripleBatch(ctx context.Context, db writePathDB, graphID int32, batch []edgeKey, out map[edgeKey]edgeState) error {
+func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, batch []edgeKey, out map[edgeKey]edgeState) error {
 	sql, args := edgeBatchQuery(graphID, batch)
 
 	rows, err := db.Query(ctx, sql, args...)
@@ -1454,7 +1454,7 @@ func readBackEdgeTripleBatch(ctx context.Context, db writePathDB, graphID int32,
 // The result is ordered by edge id, deduplicated by it: one edge can satisfy
 // two fan-outs at once (an endpoint that is some triple's start and
 // another's end).
-func readBackEdgesByEndpoint(ctx context.Context, db writePathDB, graphID int32, fanouts []endpointFanout) ([]edgeState, bool, error) {
+func readBackEdgesByEndpoint(ctx context.Context, db planSafeDB, graphID int32, fanouts []endpointFanout) ([]edgeState, bool, error) {
 	if len(fanouts) == 0 {
 		return nil, false, nil
 	}
@@ -1498,7 +1498,7 @@ func readBackEdgesByEndpoint(ctx context.Context, db writePathDB, graphID int32,
 // past the cap is what distinguishes "this fan-out fits" from "this fan-out
 // is over the cap", and no ORDER BY is needed for that, since which rows
 // come back is irrelevant to a fan-out that is going to be discarded.
-func readBackEdgeEndpointBatch(ctx context.Context, db writePathDB, graphID int32, side edgeEndpointSide, kindID int16, batch []uint64, out map[uint64]edgeState) error {
+func readBackEdgeEndpointBatch(ctx context.Context, db planSafeDB, graphID int32, side edgeEndpointSide, kindID int16, batch []uint64, out map[uint64]edgeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)

@@ -739,17 +739,17 @@ func init() { dawgs.Register(DriverName, Open) }
    opened on the first write and closed at shutdown after the snapshot file is saved, so that a
    write's counter increment and its read-back never need a second connection from BloodHound's pool
    while the write holds one ([§12.3](#123-reading-back), [§13.1](#131-the-counter)). The other is
-   for served reads
-   (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four connections, made from
-   the same configuration with DAWGS's connection setup kept, so that properties decode exactly as
-   in DAWGS's own reads, opened on the first served read that reads PostgreSQL and closed at
-   shutdown, so that a served read never needs a second connection from BloodHound's pool while its
-   read transaction holds one ([§8.4](#84-completing-the-answer)). A pool that cannot be created at
-   all is logged once at Warn and its statements fall back to BloodHound's pool, which is correct
-   but restores that wait, so the log line is the only warning an operator gets. The engine is also
-   told whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary
-   links (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the
-   build information). A test binary built by Go 1.26 lists no modules there, so when the build
+   for served reads (`serveReadPool` in [`servepool.go`](internal/engine/servepool.go)): four
+   connections, made from the same configuration with DAWGS's connection setup kept, so that
+   properties decode exactly as in DAWGS's own reads, and with statements sent unnamed too, opened
+   on the first served read that reads PostgreSQL and closed at shutdown, so that a served read
+   never needs a second connection from BloodHound's pool while its read transaction holds one
+   ([§8.4](#84-completing-the-answer)). A pool that cannot be created at all is logged once at Warn
+   and its statements fall back to BloodHound's pool, still sent unnamed, which is correct but
+   restores that wait, so the log line is the only warning an operator gets. The engine is also told
+   whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary links
+   (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the build
+   information). A test binary built by Go 1.26 lists no modules there, so when the build
    information names no DAWGS the version comes instead from the source path the binary records for
    a DAWGS function, `.../github.com/specterops/dawgs@<version>/...` in the module cache and under
    `-trimpath` alike (`SourcePathDawgsVersion`); a DAWGS replaced by a local directory, or vendored,
@@ -1727,22 +1727,22 @@ These rows are read from PostgreSQL as it stands when they are read, while the r
 comes from the view the query captured: a Cypher row's nodes, a path's topology. A write that
 commits in between, before its `Apply` has published a view holding it, would pair the two states: a
 row with `a.v = 1` from the view and `r.v = 2` from PostgreSQL, a combination PostgreSQL never held.
-So the engine samples the write path's counters just before it captures the view
-(`sampleWriteQuiet`) and checks them again once the rows are read (`stillQuiet`), and declines with
-reason `hydration` unless no write can have committed outside the view. Every write the driver makes
-is counted from before its first statement until its `Apply` has run: a bumped write in the
-in-flight count ([§13.1](#131-the-counter)), one whose bump failed in the gap between the failure
-and settlement generations ([§13.3](#133-when-a-bump-fails)). `Apply` retires it, increments the
-apply epoch and publishes, all under `applyMu`. The answer is served only if no write was open when
-the view was captured, and, read under `applyMu` (taken only if free) after the rows: none has
-opened or failed its bump since, no `Apply` has run, the engine is still SERVING and the view is
-still the current one. A write open at capture may have committed already, or may commit before the
-rows are read; one opened later has either not been applied, and still counts, or has, and moved the
-epoch; and an `Apply` already under way at capture has finished by the second check, so it has
-published a new view or left SERVING. One other path retires a write: `ResolveAbandonedWrite`,
-outside `applyMu` and without moving the epoch. That is sound only because it is reserved for writes
-that committed nothing, which is the same premise the replica itself rests on, so the check relies
-on the driver's calls to it being right: a transaction whose delegate failed or panicked
+So the engine samples the write path's counters (`sampleWriteQuiet`) just before it captures the
+view, checks them again once the rows are read (`stillQuiet`), and declines with reason `hydration`
+unless no write can have committed outside the view. Every write the driver makes is counted from
+before its first statement until its `Apply` has run: a bumped write in the in-flight count
+([§13.1](#131-the-counter)), one whose bump failed in the gap between the failure and settlement
+generations ([§13.3](#133-when-a-bump-fails)). `Apply` retires it, increments the apply epoch and
+publishes, all under `applyMu`. The answer is served only if no write was open when the view was
+captured, and, read under `applyMu` (taken only if free) after the rows: none has opened or failed
+its bump since, no `Apply` has run, the engine is still SERVING and the view is still the current
+one. A write open at capture may have committed already, or may commit before the rows are read; one
+opened later has either not been applied, and still counts, or has, and moved the epoch; and an
+`Apply` already under way at capture has finished by the second check, so it has published a new
+view or left SERVING. One other path retires a write: `ResolveAbandonedWrite`, outside `applyMu` and
+without moving the epoch. That is sound only because it is reserved for writes that committed
+nothing, which is the same premise the replica itself rests on, so the check relies on the driver's
+calls to it being right: a transaction whose delegate failed or panicked
 (`resolveWriteTransactionFailure`, `settleWriteTransactionPanic`), an overridden method that failed
 before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph`, and a delete that
 provably never reached PostgreSQL (`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
@@ -1772,6 +1772,14 @@ a hydration names its kinds only once its node and edge queries have returned th
 read may hold a connection of BloodHound's pool while it waits for one of the serving pool, never
 the other way round, so the two cannot wait on each other. A burst of served reads queues for the
 serving pool's four connections instead.
+
+Every statement on the serving pool is sent as PostgreSQL's unnamed statement, planned afresh for
+its parameters on each execution, exactly as read-back's are ([§12.3](#123-reading-back)): the
+pool's connections are as long-lived as the write path's, and the triple query above is read-back's
+own, so a generic plan PostgreSQL settled on while the graph was small would read the whole
+partition for every batch once the graph had grown. A statement that falls back to BloodHound's pool
+carries that mode itself (`planSafeDB`;
+`TestServedHydrationNeverRunsAGenericPlanCachedOnASmallTable`).
 
 **Code.** [`engine.go`](internal/engine/engine.go): `Engine`, `serveState`, `servableView`, the
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
@@ -3187,9 +3195,11 @@ about five times as long as stock BloodHound's; how much of that it accounts for
 re-measured. Parsing every execution costs about half a millisecond a batch. The write path's pool
 has that mode as its connections' default, and a statement that falls back to BloodHound's pool
 carries it itself, so BloodHound's own statements are unchanged
-(`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). A server-side `plan_cache_mode`
-would do the same, but as a connection parameter it fails every connection made through a pooler
-that refuses unknown startup parameters.
+(`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). The serving path's pool sends the
+statements that complete a served answer, the triple query among them, the same way
+([§8.4](#84-completing-the-answer)). A server-side `plan_cache_mode` would do the same, but as a
+connection parameter it fails every connection made through a pooler that refuses unknown startup
+parameters.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten

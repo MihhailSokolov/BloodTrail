@@ -179,7 +179,7 @@ func TestServedReadsNeverWaitOnTheMainPool(t *testing.T) {
 			sampled = make(chan struct{})
 			failed  atomic.Int32
 		)
-		readPool := eng.servePool()
+		readPool := eng.servePool().pool
 		if readPool == pool {
 			t.Fatal("served reads run on the main pool")
 		}

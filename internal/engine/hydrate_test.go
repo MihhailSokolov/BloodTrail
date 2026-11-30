@@ -8,8 +8,8 @@ import (
 )
 
 // TestHydrateEdgePropsByIDEmptyNoQuery checks that an empty ids slice
-// short-circuits before ever touching the pool: passing a nil *pgxpool.Pool
-// here would panic on any real query, so a nil error together with a
+// short-circuits before ever touching the pool: passing a planSafeDB with no
+// pool here would panic on any real query, so a nil error together with a
 // non-nil, empty map proves no query was attempted.
 //
 // This lives outside the integration build tag deliberately:
@@ -21,7 +21,7 @@ import (
 // dead code. This mirrors the identical fix for edgePropsBatchSize
 // (serve_cypher_test.go's TestCypherBudgetConstants).
 func TestHydrateEdgePropsByIDEmptyNoQuery(t *testing.T) {
-	got, err := hydrateEdgePropsByID(context.Background(), nil, 1, nil)
+	got, err := hydrateEdgePropsByID(context.Background(), planSafeDB{}, 1, nil)
 	if err != nil {
 		t.Fatalf("hydrateEdgePropsByID(nil pool, empty ids): %v", err)
 	}

@@ -449,11 +449,11 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 		return kinds, nil
 	}
 
-	pool := e.servePool()
-	if pool == nil {
+	db := e.servePool()
+	if db.pool == nil {
 		return nil, fmt.Errorf("engine: kindNamesByID: kind ids %v are not in the view, and there is no pool to read the kind table on", missing)
 	}
-	names, _, err := readKindTable(ctx, pool, "SELECT id, name FROM kind WHERE id = ANY($1::int2[])", missing)
+	names, _, err := readKindTable(ctx, db, "SELECT id, name FROM kind WHERE id = ANY($1::int2[])", missing)
 	if err != nil {
 		return nil, fmt.Errorf("engine: kindNamesByID: %w", err)
 	}
@@ -483,11 +483,11 @@ func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, erro
 		}
 	}
 
-	pool := e.servePool()
-	if pool == nil {
+	db := e.servePool()
+	if db.pool == nil {
 		return 0, fmt.Errorf("engine: kindIDByName: kind %q is not in the view, and there is no pool to read the kind table on", name)
 	}
-	_, ids, err := readKindTable(ctx, pool, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", []string{name})
+	_, ids, err := readKindTable(ctx, db, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", []string{name})
 	if err != nil {
 		return 0, fmt.Errorf("engine: kindIDByName: %w", err)
 	}

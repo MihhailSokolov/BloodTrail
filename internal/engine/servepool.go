@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 )
@@ -67,7 +68,12 @@ const (
 // as the PostgreSQL answer it stands in for. The release and close hooks
 // are dropped: the release hook would destroy a connection made before the
 // schema existed, and dawgs v1.0's close hook belongs to the main pool's own
-// connection bookkeeping.
+// connection bookkeeping. Like the write path's pool, its connections send
+// every statement unnamed (planSafeExecMode), and a statement that falls
+// back to the main pool carries that mode itself (planSafeDB): its four
+// connections live as long, and a hydration runs read-back's edge-batch
+// statement and two lookups by id, which a plan PostgreSQL cached while the
+// graph was small would turn into scans of the whole partition.
 //
 // Closed by CloseServeReadPool (Driver.Close); from then on get hands out
 // the main pool again, which is what a served read racing shutdown used
@@ -79,25 +85,30 @@ type serveReadPool struct {
 	pool   *pgxpool.Pool
 	closed bool
 
+	// mode is pool's connections' default exec mode (planSafeExecMode),
+	// set together with pool.
+	mode pgx.QueryExecMode
+
 	// warned records that the creation failure below has been logged once,
 	// so a pool that cannot be created does not log on every served read.
 	// Creation is still retried on every get.
 	warned bool
 }
 
-// get returns the pool a serving-path read runs on: this one, created on
-// first use, or main when it is closed or cannot be created. nil when main
-// is. The first creation failure is logged at Warn: falling back to main
-// restores the wait this type exists to remove.
-func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool {
+// get returns the pool a serving-path read runs on, with the exec mode its
+// statements are sent in there (planSafeDB): this pool, created on first
+// use, or main when it is closed or cannot be created. It holds no pool when
+// main is nil. The first creation failure is logged at Warn: falling back to
+// main restores the wait this type exists to remove.
+func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 	if main == nil {
-		return nil
+		return planSafeDB{}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return main
+		return mainPoolDB(main)
 	}
 	if p.pool == nil {
 		cfg := main.Config()
@@ -108,6 +119,7 @@ func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool 
 		cfg.AfterConnect = pg.AfterPooledConnectionEstablished
 		cfg.AfterRelease = nil
 		cfg.BeforeClose = nil
+		cfg.ConnConfig.DefaultQueryExecMode = planSafeExecMode(cfg.ConnConfig)
 		pool, err := newServeReadPool(context.Background(), cfg)
 		if err != nil {
 			if log != nil && !p.warned {
@@ -117,11 +129,11 @@ func (p *serveReadPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool 
 					slog.Any("error", err),
 				)
 			}
-			return main
+			return mainPoolDB(main)
 		}
-		p.pool = pool
+		p.pool, p.mode = pool, cfg.ConnConfig.DefaultQueryExecMode
 	}
-	return p.pool
+	return planSafeDB{pool: p.pool, mode: p.mode}
 }
 
 // close closes the pool, without waiting for a statement still running on
@@ -138,8 +150,9 @@ func (p *serveReadPool) close() {
 }
 
 // servePool returns the pool the serving path's own PostgreSQL reads run on
-// (serveReadPool): nil only for an engine with no pool at all.
-func (e *Engine) servePool() *pgxpool.Pool {
+// (serveReadPool), with the exec mode they are sent in there: no pool only
+// for an engine with no pool at all.
+func (e *Engine) servePool() planSafeDB {
 	return e.readPool.get(e.pool, e.cfg.Log)
 }
 
@@ -153,13 +166,13 @@ func (e *Engine) CloseServeReadPool() {
 	e.readPool.close()
 }
 
-// readKindTable runs one kind-table lookup on pool for the serving path --
+// readKindTable runs one kind-table lookup on db for the serving path --
 // sql selects (id, name) rows filtered by arg -- and returns the rows it
 // found both ways round. A name or id the table holds no row for is simply
 // absent; a failed query is an error. Read-back's own lookups
 // (pgKindCatalog) run the same two statements on the write path's pool.
-func readKindTable(ctx context.Context, pool *pgxpool.Pool, sql string, arg any) (map[int16]string, map[string]int16, error) {
-	rows, err := pool.Query(ctx, sql, arg)
+func readKindTable(ctx context.Context, db planSafeDB, sql string, arg any) (map[int16]string, map[string]int16, error) {
+	rows, err := db.Query(ctx, sql, arg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query the kind table: %w", err)
 	}

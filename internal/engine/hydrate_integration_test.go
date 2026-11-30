@@ -94,7 +94,7 @@ func TestHydratePaths(t *testing.T) {
 
 	path := chainPath(t, snap, ids)
 
-	paths, err := hydratePaths(ctx, pool, pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), []traverse.Path{path})
+	paths, err := hydratePaths(ctx, mainPoolDB(pool), pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), []traverse.Path{path})
 	if err != nil {
 		t.Fatalf("hydratePaths: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestHydratePathsMissingNode(t *testing.T) {
 		t.Fatalf("delete node c1: %v", err)
 	}
 
-	if _, err := hydratePaths(ctx, pool, pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), []traverse.Path{path}); err == nil {
+	if _, err := hydratePaths(ctx, mainPoolDB(pool), pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), []traverse.Path{path}); err == nil {
 		t.Fatalf("hydratePaths: expected an error for a path referencing a node deleted since the snapshot was loaded")
 	}
 }
@@ -253,7 +253,7 @@ func TestHydratePathsEdgeBatchBoundary(t *testing.T) {
 		}
 	}
 
-	got, err := hydratePaths(ctx, pool, pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), paths)
+	got, err := hydratePaths(ctx, mainPoolDB(pool), pgDriver.KindMapper().MapKindIDs, snapshot.NewView(snap), paths)
 	if err != nil {
 		t.Fatalf("hydratePaths: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestHydrateEdgePropsByID(t *testing.T) {
 	}
 
 	ids := []uint64{uint64(edgeIDs[0]), uint64(edgeIDs[1])}
-	got, err := hydrateEdgePropsByID(ctx, pool, snap.GraphID, ids)
+	got, err := hydrateEdgePropsByID(ctx, mainPoolDB(pool), snap.GraphID, ids)
 	if err != nil {
 		t.Fatalf("hydrateEdgePropsByID: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestHydrateEdgePropsByID(t *testing.T) {
 	}
 
 	dupIDs := []uint64{uint64(edgeIDs[0]), uint64(edgeIDs[0]), uint64(edgeIDs[1])}
-	gotDup, err := hydrateEdgePropsByID(ctx, pool, snap.GraphID, dupIDs)
+	gotDup, err := hydrateEdgePropsByID(ctx, mainPoolDB(pool), snap.GraphID, dupIDs)
 	if err != nil {
 		t.Fatalf("hydrateEdgePropsByID (duplicate ids): %v", err)
 	}
@@ -417,7 +417,7 @@ func TestHydrateEdgePropsByIDMissingID(t *testing.T) {
 
 	fabricatedID := uint64(edgeIDs[0]) + 1_000_000
 
-	_, err = hydrateEdgePropsByID(ctx, pool, snap.GraphID, []uint64{uint64(edgeIDs[0]), fabricatedID})
+	_, err = hydrateEdgePropsByID(ctx, mainPoolDB(pool), snap.GraphID, []uint64{uint64(edgeIDs[0]), fabricatedID})
 	if err == nil {
 		t.Fatalf("hydrateEdgePropsByID: expected an error for a fabricated edge id")
 	}
@@ -438,7 +438,7 @@ func TestHydrateEdgePropsByIDEmpty(t *testing.T) {
 	_, pool := graphtest.OpenPG(t, dsn)
 	pool.Close()
 
-	got, err := hydrateEdgePropsByID(ctx, pool, 1, nil)
+	got, err := hydrateEdgePropsByID(ctx, mainPoolDB(pool), 1, nil)
 	if err != nil {
 		t.Fatalf("hydrateEdgePropsByID(empty ids) on a closed pool: %v", err)
 	}
@@ -478,7 +478,7 @@ func TestHydrateEdgePropsByIDBatchBoundary(t *testing.T) {
 		ids[i] = uint64(id)
 	}
 
-	got, err := hydrateEdgePropsByIDBatched(ctx, pool, snap.GraphID, ids, testBatchSize)
+	got, err := hydrateEdgePropsByIDBatched(ctx, mainPoolDB(pool), snap.GraphID, ids, testBatchSize)
 	if err != nil {
 		t.Fatalf("hydrateEdgePropsByIDBatched: %v", err)
 	}

@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -249,8 +248,9 @@ type hydratedEdge struct {
 }
 
 // hydratePaths maps dense paths to graph.Path values with full nodes and
-// relationships fetched from PostgreSQL, on pool -- the serving path's own
-// (serveReadPool), never one the caller may already hold a connection of.
+// relationships fetched from PostgreSQL, on db -- the serving path's own
+// pool (serveReadPool), never one the caller may already hold a connection
+// of, with every statement sent unnamed (planSafeDB).
 // Node and edge kinds are named through kindNames and jsonb property columns
 // are carried through as map[string]any, matching what the pg driver itself
 // returns for the same entities.
@@ -264,19 +264,19 @@ type hydratedEdge struct {
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
 // as an error rather than silently dropped or substituted.
-func hydratePaths(ctx context.Context, pool *pgxpool.Pool, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+func hydratePaths(ctx context.Context, db planSafeDB, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
 
 	nodeIDs, edgeKeys := hydrationKeys(snap, paths)
 
-	nodeRows, err := hydrateNodes(ctx, pool, snap.Base().GraphID, nodeIDs)
+	nodeRows, err := hydrateNodes(ctx, db, snap.Base().GraphID, nodeIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	edgeRows, err := hydrateEdges(ctx, pool, snap.Base().GraphID, edgeKeys)
+	edgeRows, err := hydrateEdges(ctx, db, snap.Base().GraphID, edgeKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +375,7 @@ func nameHydratedKinds(ctx context.Context, kindNames kindNameResolver, nodeIDs 
 
 // hydrateNodes fetches every node in ids from graphID in one query, keyed by
 // database id, erroring if any requested id is missing from the result.
-func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []uint64) (map[uint64]hydratedNode, error) {
+func hydrateNodes(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]hydratedNode, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -385,7 +385,7 @@ func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []
 		queryIDs[i] = int64(id)
 	}
 
-	rows, err := pool.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
+	rows, err := db.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
 	if err != nil {
 		return nil, fmt.Errorf("engine: hydratePaths: query nodes: %w", err)
 	}
@@ -418,7 +418,7 @@ func hydrateNodes(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []
 // hydrateEdges fetches every edge in keys from graphID, in batches of at
 // most edgeBatchSize triples, keyed by (start, end, kind). It errors if any
 // requested triple is missing from the result.
-func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
+func hydrateEdges(ctx context.Context, db planSafeDB, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -431,7 +431,7 @@ func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, graphID int32, keys [
 			hi = len(keys)
 		}
 
-		if err := hydrateEdgeBatch(ctx, pool, graphID, keys[lo:hi], out); err != nil {
+		if err := hydrateEdgeBatch(ctx, db, graphID, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -445,10 +445,10 @@ func hydrateEdges(ctx context.Context, pool *pgxpool.Pool, graphID int32, keys [
 
 // hydrateEdgeBatch runs one edge query over a single batch (at most
 // edgeBatchSize triples), writing results into out.
-func hydrateEdgeBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
+func hydrateEdgeBatch(ctx context.Context, db planSafeDB, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
 	sql, args := edgeBatchQuery(graphID, batch)
 
-	rows, err := pool.Query(ctx, sql, args...)
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("engine: hydratePaths: query edges: %w", err)
 	}
@@ -486,15 +486,15 @@ func hydrateEdgeBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, ba
 // before any query is issued, so a caller (e.g. multiple paths sharing an
 // edge) never pays for or reports the same id twice. An empty ids returns an
 // empty, non-nil map without issuing any query.
-func hydrateEdgePropsByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []uint64) (map[uint64]*graph.Properties, error) {
-	return hydrateEdgePropsByIDBatched(ctx, pool, graphID, ids, edgePropsBatchSize)
+func hydrateEdgePropsByID(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]*graph.Properties, error) {
+	return hydrateEdgePropsByIDBatched(ctx, db, graphID, ids, edgePropsBatchSize)
 }
 
 // hydrateEdgePropsByIDBatched is hydrateEdgePropsByID's implementation with
 // an explicit batch size, split out so integration tests can exercise the
 // multi-batch path deterministically without seeding edgePropsBatchSize
 // (10_000) edges just to cross one batch boundary.
-func hydrateEdgePropsByIDBatched(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []uint64, batchSize int) (map[uint64]*graph.Properties, error) {
+func hydrateEdgePropsByIDBatched(ctx context.Context, db planSafeDB, graphID int32, ids []uint64, batchSize int) (map[uint64]*graph.Properties, error) {
 	uniqueIDs := dedupeUint64s(ids)
 	if len(uniqueIDs) == 0 {
 		return map[uint64]*graph.Properties{}, nil
@@ -508,7 +508,7 @@ func hydrateEdgePropsByIDBatched(ctx context.Context, pool *pgxpool.Pool, graphI
 			hi = len(uniqueIDs)
 		}
 
-		if err := hydrateEdgePropsBatch(ctx, pool, graphID, uniqueIDs[lo:hi], out); err != nil {
+		if err := hydrateEdgePropsBatch(ctx, db, graphID, uniqueIDs[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -524,13 +524,13 @@ func hydrateEdgePropsByIDBatched(ctx context.Context, pool *pgxpool.Pool, graphI
 
 // hydrateEdgePropsBatch runs one `id = ANY($2)` query over a single batch of
 // database edge ids, writing decoded properties into out keyed by id.
-func hydrateEdgePropsBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []uint64, out map[uint64]*graph.Properties) error {
+func hydrateEdgePropsBatch(ctx context.Context, db planSafeDB, graphID int32, batch []uint64, out map[uint64]*graph.Properties) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
 	}
 
-	rows, err := pool.Query(ctx, "SELECT id, properties FROM edge WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
+	rows, err := db.Query(ctx, "SELECT id, properties FROM edge WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
 	if err != nil {
 		return fmt.Errorf("engine: hydrateEdgePropsByID: query edge properties: %w", err)
 	}
