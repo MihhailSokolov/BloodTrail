@@ -3779,7 +3779,8 @@ equals its stamp" would almost never succeed. Instead:
   them as a contradiction, not a gap).
 - **Replay.** Once covered, the buffered writes are replayed onto the file's replica in number
   order, using the same read-back and segment-building code as ordinary write-through, and the
-  result is published as one view (`snapshot file loaded`, with a `replayed_writes` count). Number
+  result is warmed, as every view write-through publishes is, and published as one view
+  (`snapshot file loaded`, with a `replayed_writes` count). Number
   order is the order in which the writes *started*, not the order in which they committed, and it
   does not matter: read-back always returns PostgreSQL's *current* state for each key, and a
   kind-scoped delete is read back too, through the candidates the view being replayed onto holds

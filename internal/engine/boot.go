@@ -1039,8 +1039,13 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 	// The derived read indexes are built before the view is published,
 	// rather than left for whichever query arrives first -- see
 	// Snapshot.Warm. adoptSnapshotFileView built them before taking this
-	// lock (warmNewBase), so this finds them done.
+	// lock (warmNewBase), so this finds them done. A replay that staged
+	// segments makes the View an overlay, whose own projections depend on
+	// those segments and are built here, as Apply builds them for every View
+	// it publishes (View.Warm); the memory limit's estimate above builds
+	// them as a side effect, but only when a limit is set.
 	warmSnapshotFile(view.Base())
+	view.Warm()
 	// The view accounts for every value up to the frozen target: the file
 	// through its stamp, the replay above it. The ledger learns that before
 	// the view is published -- nothing between here and the Store can refuse
