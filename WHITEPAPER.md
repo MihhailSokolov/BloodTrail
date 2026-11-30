@@ -2195,8 +2195,10 @@ Go's, so a pattern containing any backslash, or any inline flag group other than
 a plain non-capturing group `(?:`, is declined at plan time (`PgRegexCompatible`). So are the
 constructs the two dialects read differently: POSIX bracket constructs (`[[:alpha:]]` follows the
 database's locale in PostgreSQL, where it matches `é`, and is ASCII in Go; `[[.a.]]` and `[[=a=]]`
-do not exist in Go); a repetition bound PostgreSQL rejects or reads differently (above 255, unclosed
-as in `a{1`, or zero-padded as in `a{01}`, a bound in PostgreSQL and literal text in Go); a
+do not exist in Go); a range followed by `-` and another member in a bracket expression
+(`[a-z0-9-.]`, `[A-Z0-9-_]`), which PostgreSQL rejects as an invalid range and Go reads with a
+literal `-` (`pgBracketEnd`); a repetition bound PostgreSQL rejects or reads differently (above 255,
+unclosed as in `a{1`, or zero-padded as in `a{01}`, a bound in PostgreSQL and literal text in Go); a
 quantifier directly after `^` or `$` (`^*a`, which Go accepts and PostgreSQL rejects); and, under
 `(?i)`, any non-ASCII text in the pattern, because PostgreSQL matches a character only against the
 pattern character's own upper and lower case, while Go uses Unicode's whole case-folding set (σ also

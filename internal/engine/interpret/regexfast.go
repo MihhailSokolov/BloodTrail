@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"strings"
+	"unicode/utf8"
 )
 
 // RegexMatcher is a compiled Cypher regex together with, when the pattern
@@ -489,7 +490,11 @@ func goRegexFor(pattern string) string {
 //     bracket expression. pg's character classes follow the database locale
 //     (`[[:alpha:]]` matches 'é'), Go's are ASCII-only, and Go has no
 //     collating elements or equivalence classes at all.
-//   - Every bound pg would read as one, read the same way by Go (pgBoundsAgree).
+//   - No range followed by `-` and another member, `[a-z0-9-.]`: pg rejects
+//     it ("invalid character range") and Go reads the `-` as a literal
+//     (pgBracketEnd).
+//   - Every bound pg would read as one, read the same way by Go
+//     (pgBracketsAndBoundsAgree).
 func PgRegexCompatible(pattern string) bool {
 	if strings.ContainsRune(pattern, '\\') {
 		return false
@@ -524,8 +529,9 @@ const pgMaxRepeat = 255
 //
 //   - Inside a bracket expression, `[:`, `[.` and `[=` open a POSIX class,
 //     collating element or equivalence class in pg, none of which Go reads
-//     the same way (see PgRegexCompatible). An unterminated bracket is an
-//     error in both.
+//     the same way (see PgRegexCompatible), and a range followed by `-` and
+//     another member is an error in pg (pgBracketEnd). An unterminated
+//     bracket is an error in both.
 //   - Outside one, a `{` followed by a digit is a bound in pg, which must be
 //     `{m}`, `{m,}` or `{m,n}` with counts of at most 255, or the pattern is
 //     an error there. Go reads a malformed one as literal text (`a{1`, `a{1,`,
@@ -548,19 +554,8 @@ func pgBracketsAndBoundsAgree(pattern string) bool {
 				}
 			}
 		case '[':
-			j := i + 1
-			if j < len(pattern) && pattern[j] == '^' {
-				j++
-			}
-			if j < len(pattern) && pattern[j] == ']' {
-				j++ // a leading ']' is a member, not the end
-			}
-			for ; j < len(pattern) && pattern[j] != ']'; j++ {
-				if pattern[j] == '[' && j+1 < len(pattern) && strings.IndexByte(":.=", pattern[j+1]) >= 0 {
-					return false
-				}
-			}
-			if j >= len(pattern) {
+			j, ok := pgBracketEnd(pattern, i)
+			if !ok {
 				return false
 			}
 			i = j
@@ -575,6 +570,60 @@ func pgBracketsAndBoundsAgree(pattern string) bool {
 		}
 	}
 	return true
+}
+
+// pgBracketEnd walks the bracket expression that opens at pattern[open] the
+// way PostgreSQL's lexer and brackpart() read it, and returns the index of
+// its closing `]`, or false where pg rejects it or reads it differently from
+// Go:
+//
+//   - `[:`, `[.` and `[=` open a POSIX class, collating element or
+//     equivalence class (see pgBracketsAndBoundsAgree);
+//   - an unterminated bracket is an error in both;
+//   - a `-` that starts a member is a range operator to pg unless it is the
+//     first member or the last (just before `]`), and a member cannot start
+//     with one: "invalid character range". That happens only right after a
+//     completed range -- `[a-c-e]`, `[a-z0-9-.]`, `[A-Z0-9-_]` -- which Go
+//     reads as the range, a literal `-` and the next member. A range ending
+//     in `-` (`[!--]`, `[%--a]`) or a range starting with one (`[--/]`), a
+//     trailing `-` after a range (`[a-c-]`) and a leading one (`[-a]`) are
+//     read alike by both.
+//
+// A leading `]` (after the `[` or `[^`) is a member, not the end, in both.
+// Members are whole characters: a multibyte endpoint of a range is one
+// member, as in pg.
+func pgBracketEnd(pattern string, open int) (int, bool) {
+	j := open + 1
+	if j < len(pattern) && pattern[j] == '^' {
+		j++
+	}
+	opensClass := func(at int) bool {
+		return pattern[at] == '[' && at+1 < len(pattern) && strings.IndexByte(":.=", pattern[at+1]) >= 0
+	}
+	for first := true; j < len(pattern); first = false {
+		c := pattern[j]
+		if c == ']' && !first {
+			return j, true
+		}
+		if opensClass(j) {
+			return 0, false
+		}
+		if c == '-' && !first && (j+1 >= len(pattern) || pattern[j+1] != ']') {
+			return 0, false // a range operator where a member must start
+		}
+		_, w := utf8.DecodeRuneInString(pattern[j:])
+		j += w
+		// A range: this member, `-`, and an endpoint that is not the `]`.
+		if j+1 < len(pattern) && pattern[j] == '-' && pattern[j+1] != ']' {
+			j++
+			if opensClass(j) {
+				return 0, false
+			}
+			_, w = utf8.DecodeRuneInString(pattern[j:])
+			j += w
+		}
+	}
+	return 0, false
 }
 
 // pgBoundLength reads the rest of a bound after its `{` -- `m}`, `m,}` or

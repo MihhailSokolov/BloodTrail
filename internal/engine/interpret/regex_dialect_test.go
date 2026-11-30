@@ -66,6 +66,54 @@ func TestPgRegexCompatibleRefusesDialectDifferences(t *testing.T) {
 	}
 }
 
+// TestPgRegexCompatibleRefusesRangeThenDash pins the decline of a bracket
+// expression in which a completed range is followed by `-` and another
+// member: PostgreSQL's lexer reads that `-` as a range operator where a
+// member must start and rejects the pattern ("invalid character range",
+// 2201B), while Go reads a literal `-`. The `-` placements both read alike
+// stay admitted: first, last, as a range's endpoint and as its start.
+func TestPgRegexCompatibleRefusesRangeThenDash(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		want    bool
+	}{
+		{`[a-c-e]`, false},
+		{`[a-z0-9-.]+`, false},
+		{`(?i)[a-z0-9-.]+`, false},
+		{`[A-Z0-9-_]+[.]CORP[.]LOCAL`, false},
+		{`[0-9-z]`, false},
+		{`[^a-c-e]`, false},
+		{`[a-a-a]`, false},
+		{`[*-+-,]`, false},
+		{`[]-a-c]`, false},
+		{`[--a-c]`, false},
+		{`[a-é-z]`, false},
+		{`x[a-c-e]y[a-z]`, false},
+
+		{`[a-z0-9-]`, true},
+		{`[-a]`, true},
+		{`[^-a]`, true},
+		{`[a-]`, true},
+		{`[a-c-]`, true},
+		{`[--/]`, true},
+		{`[!--]`, true},
+		{`[!---]`, true},
+		{`[%--a]`, true},
+		{`[%--a-c]`, true},
+		{`[]-a]`, true},
+		{`[^]-a]`, true},
+		{`[a-]]`, true},
+		{`[-]`, true},
+		{`[à-ÿ-]`, true},
+		{`[a-z][-a]`, true},
+		{`[a-z]-[0-9]`, true},
+	} {
+		if got := PgRegexCompatible(tc.pattern); got != tc.want {
+			t.Errorf("PgRegexCompatible(%q) = %v, want %v", tc.pattern, got, tc.want)
+		}
+	}
+}
+
 // TestRegexMatcherFoldsCaseAsPostgres checks the answers PostgreSQL gives
 // for the two non-ASCII runes Go's case folding maps onto ASCII letters.
 func TestRegexMatcherFoldsCaseAsPostgres(t *testing.T) {
