@@ -3090,7 +3090,11 @@ ingest batch carrying relationship upserts. So the driver marks a scope whose ba
 did. What remains is narrow: inside a batch that FAILED, a triple whose edge committed and whose
 both endpoints are unnameable -- or whose one nameable endpoint is a hub over the cap -- is skipped
 with the rest of that batch's keys, so such an edge stays out of the replica until a later write
-names it or a reload brings it in ([Section 19](#19-limitations)).
+names it or a full load from PostgreSQL brings it in ([Section 19](#19-limitations)). With a
+snapshot directory configured, a restart is not such a load: the shutdown save stamps the replica,
+edge still missing, with the watermark it has converged on, and the next startup adopts that file
+([§14.3](#143-boot)), so the edge stays missing across restarts until a fallback or a missing or
+refused snapshot file makes the engine load from PostgreSQL.
 
 That remainder stays, and the reason is worth stating, because it is also why finding the edge
 replaced inferring about it rather than joining it: the obvious narrowings do not survive contact
@@ -4433,7 +4437,9 @@ in the [README](README.md).
   ordinary outcome of a node that was never created, and a fallback would rebuild the replica after
   every failed ingest batch carrying relationship upserts. So an upsert of one of those two shapes
   that committed cleanly inside a batch that later failed is skipped with the rest of that batch,
-  and its edge stays out of the replica until a later write names it or a reload brings it in. That
+  and its edge stays out of the replica until a later write names it or a full load from
+  PostgreSQL brings it in. With a snapshot directory configured a restart does not, because the
+  replica saved at shutdown, edge still missing, is the snapshot file the next startup adopts. That
   skip is not narrowed further on purpose: read-back can see that a failed batch committed
   something, never which of its keys that something was, and a failed batch routinely lands earlier
   chunks while the endpoint it cannot name belongs to one still buffered, so every narrowing
