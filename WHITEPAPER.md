@@ -486,12 +486,12 @@ database.
 **Case mapping.** The same locale configuration decides what `toLower()` and `toUpper()` return:
 DAWGS writes them as PostgreSQL's `lower()` and `upper()`, which map by the database's *ctype* and
 locale provider. The `C` ctype maps only the ASCII letters. A Turkic locale lowers `I` to `ı` and
-raises `i` to `İ`, even in otherwise ASCII text, and under libc its case-insensitive regular
-expressions (`(?i)`) match `i` with `İ` rather than with `I`. ICU, and PostgreSQL 18's builtin
+raises `i` to `İ`, even in otherwise ASCII text. ICU, and PostgreSQL 18's builtin
 `PG_UNICODE_FAST`, apply full case mapping (`upper('ß')` is `SS`). A libc UTF-8 ctype such as
-`en_US.utf8`, the default of the `postgres` images BloodHound uses, maps character by character
-from the C library's Unicode tables, which differ by version: glibc 2.36 (Debian bookworm, under
-`postgres:16`) has Unicode 14.0, glibc 2.41 (Debian trixie, under `postgres:18`) Unicode 16.0.
+`en_US.utf8`, the default of the `postgres` images, maps character by character from the C
+library's Unicode tables, which differ by version: glibc 2.36 (Debian bookworm) has Unicode 14.0,
+glibc 2.41 (Debian trixie, under the `postgres:18` image BloodHound's compose file names) Unicode
+16.0. Go's own tables differ by release too: Go 1.26 has Unicode 15.0, Go 1.27 Unicode 17.0.
 Unicode adds case pairs in every version, some for characters that already existed (`ƛ` gained an
 uppercase in 16.0). So the database, not the Cypher, decides these answers, and BloodTrail reads
 which case it is in at startup ([§11.2](#112-matching-dawgss-semantics)).
@@ -2289,17 +2289,23 @@ scripts, and to match ASCII letters with `(?i)` (`checkCaseMapping`). The verdic
 (`interpret.CaseMapping`) is one of three:
 
 - **unicode**: a libc UTF-8 ctype for English (`en_US.utf8` and the like) on glibc 2.35 to 2.41,
-  which maps the sample as Go does. A mapping is served when every character of its argument and of
-  its result was assigned by Unicode 14.0 (`caseMappingServed`), the oldest tables among those
-  releases. Between Unicode 14.0 and 17.0, Go's version, no character of 14.0 changed its mapping to
-  another character of 14.0; the four that changed gained one to a newer character (U+019B, U+0264,
-  U+A7D3, U+A7D5), and checking the result refuses those. Compared with PostgreSQL 18 on glibc 2.41
-  over every code point, Go differs on 28 characters, all refused this way.
-- **ascii**: any other database whose ASCII letters map as in Go (the `C` ctype, ICU, the builtin
-  provider, other locales, other C library versions): a mapping is served only when its argument is
-  ASCII.
+  which maps the sample as Go does. A mapping is served when its argument holds only characters
+  Unicode 14.0 assigned, none of them one of the four whose mapping changed since, and Go's result
+  holds only characters 14.0 assigned (`caseMappingServed`). Every table involved -- glibc 2.35 to
+  2.41 (Unicode 14.0 to 16.0) and the Go release that built the engine (Unicode 15.0 in Go 1.26,
+  17.0 in Go 1.27) -- maps every other 14.0 character the same way: from Unicode 14.0 to 17.0,
+  upper and lower alike, only U+019B, U+0264, U+A7D3 and U+A7D5 changed, each gaining an uppercase
+  assigned later. Compared with PostgreSQL 18 on glibc 2.41 over every code point, Go 1.26 maps 54
+  characters differently and Go 1.27 56, all of them refused this way. A Go release with tables
+  older than Unicode 14.0 would serve ASCII only.
+- **ascii**: any other database whose ASCII letters map as in Go: the `C` ctype, ICU, the builtin
+  provider, other locales, and any C library the check cannot vet, which includes one it cannot
+  read a version for -- PostgreSQL 14 (`pg_database_collation_actual_version` arrived in 15), the
+  `C.UTF-8` ctype (which PostgreSQL gives no version) and the alpine images (musl). A mapping is
+  served only when its argument is ASCII.
 - **none**: a database whose ASCII letters map or match differently (a Turkic locale), or the check
-  could not run: a query that maps case anywhere, `(?i)` included, declines before it runs.
+  could not run (it logs a warning): a query that maps case anywhere, `(?i)` included, declines
+  before it runs, for the life of the process.
 
 A mapping outside the verdict fails the query with `ErrCaseMapping`, a collation refusal, and the
 query declines with reason `collation`. Only values the interpreter actually maps are checked, so

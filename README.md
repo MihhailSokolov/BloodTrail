@@ -419,8 +419,9 @@ Always answered by PostgreSQL (correct, just not faster):
   exactly, such as sorting text (collation) or returning a value PostgreSQL types as an
   exact decimal.
 - `toLower()`/`toUpper()` over non-ASCII text unless the database's ctype is a vetted libc
-  UTF-8 one (`en_US.utf8`, the `postgres` image's default, on glibc 2.35 to 2.41), and every
-  case mapping, `(?i)` included, on a Turkic locale.
+  UTF-8 one (`en_US.utf8`, the `postgres` image's default, on glibc 2.35 to 2.41, read on
+  PostgreSQL 15 or later), and every case mapping, `(?i)` included, on a Turkic locale or when
+  the startup check of the database's ctype could not run.
 - Builder queries that filter or project properties, that use `Offset` or `Limit`, or
   that sort by anything other than edge id.
 - Every query -- Cypher, builder and shortest path -- on a database that holds more than
