@@ -77,3 +77,56 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+// TestMigrateCancelsAMigrationItStopsWaitingFor pins that the migration is
+// cancelled on the server when the installer stops waiting for it -- past
+// --migration-timeout, or on Ctrl-C -- rather than left inserting into
+// PostgreSQL behind an install that has already reported failure. The cancel
+// is sent on a context of its own, since an interrupted one is already done.
+func TestMigrateCancelsAMigrationItStopsWaitingFor(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		ctx    func() (context.Context, context.CancelFunc)
+		expect string
+	}{
+		{"the timeout", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, "still"},
+		{"an interrupt", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}, "deadline"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var cancelled atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "PUT /pg-migration/neo-to-pg":
+					w.WriteHeader(http.StatusAccepted)
+				case "GET /pg-migration/status":
+					_, _ = w.Write([]byte(`{"state":"migrating"}`))
+				case "PUT /pg-migration/cancel":
+					cancelled.Store(true)
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			ctx, stop := c.ctx()
+			defer stop()
+			timeout := 20 * time.Millisecond
+			if c.name == "an interrupt" {
+				timeout = time.Hour
+			}
+			cl := Client{BaseURL: srv.URL, Transport: HTTPTransport{Client: srv.Client()}}
+			err := cl.MigrateNeoToPG(ctx, 5*time.Millisecond, timeout)
+			if err == nil || !contains(err.Error(), c.expect) {
+				t.Fatalf("expected the wait to fail (%s), got %v", c.expect, err)
+			}
+			if !cancelled.Load() {
+				t.Fatal("the migration was left running on the server")
+			}
+			if !contains(err.Error(), "cancelled") {
+				t.Errorf("the error does not say the migration was cancelled: %v", err)
+			}
+		})
+	}
+}

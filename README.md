@@ -232,7 +232,9 @@ it ran:
   at the port of its `bhe_metrics_port` setting (2112 by default), and asks it for the
   migrator's state before it changes anything. A `bloodhound` service with a
   `network_mode` (`host`, `none`, `service:...`), or a `bhe_metrics_port` on loopback,
-  cannot be reached that way, and the installer says so up front.
+  cannot be reached that way, and the installer says so up front. A migration still
+  running past `--migration-timeout`, or when you interrupt the installer, is cancelled
+  on the server.
 - **Run one BloodHound API server per database.** BloodTrail only sees writes made
   through its own driver. A write made directly against PostgreSQL (`psql`, a second,
   unpatched server) is invisible to the replica. A second BloodTrail server is detected:

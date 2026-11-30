@@ -4224,8 +4224,11 @@ directory under `TMPDIR` ([`internal/installer`](internal/installer)):
    existing PostgreSQL graph unless `--replace-postgres-graph` is given, which empties the graph
    tables and ends the watermark lineage in one transaction ([§13.5](#135-the-lineage)), and aborts
    if BloodHound restarted during the migration, if the Neo4j recount afterwards fails, if
-   PostgreSQL ends up with fewer nodes or edges than Neo4j, or if the logs show import errors. The
-   Neo4j password is passed through the process environment, never on a command line.
+   PostgreSQL ends up with fewer nodes or edges than Neo4j, or if the logs show import errors. A
+   migration the installer stops waiting for, past `--migration-timeout` or on an interrupt, is
+   cancelled on the server (`PUT /pg-migration/cancel`), which would otherwise go on inserting into
+   PostgreSQL. The Neo4j password is passed through the process environment, never on a command
+   line.
 4. **Switch.** Write `docker-compose.bloodtrail.yml` (the image, `bhe_graph_driver=bloodtrail` and a
    `stop_grace_period` of 120 s, for the shutdown save of [§14.2](#142-the-snapshot-file), unless
    the operator's own configuration gives the service at least that or a value the installer cannot
