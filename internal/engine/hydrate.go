@@ -94,12 +94,14 @@ func (e *Engine) sampleWriteQuiet() writeQuiet {
 // Soundness, for a write W through this driver whose rows a hydration
 // query read, so W committed before stillQuiet runs, and which view lacks.
 // W was counted open before its first statement, so before it committed.
-// If it was open when q was sampled, q.quiet is false. If it opened later,
-// then either its Apply has not run yet, so it still counts as open
-// (inflightBumps or dirtyGen differs), or its Apply has run, and ran after
-// q's applyEpoch read -- had it run before, it would have published W before
-// view was captured -- so applyEpoch differs; an Apply cannot be part-way
-// through, since applyMu is held. One more way to lack W: W's Apply was
+// If it was open when q was sampled, q.quiet is false. If it opened later
+// with a failed bump, dirtyGen differs. If it opened later with a bump,
+// either its Apply has not run yet, so it still counts in inflightBumps, or
+// its Apply has run, necessarily after q's applyEpoch read, so applyEpoch
+// differs; an Apply cannot be part-way through, since applyMu is held. If it
+// was applied in full before q was sampled, view (captured after) holds it,
+// unless that Apply left SERVING, which serveState refuses. One more way to
+// lack W: W's Apply was
 // already running when q was sampled, past retiring W. That Apply cannot
 // still be running (TryLock), so it has published a different View, or
 // left SERVING, or found nothing to apply. Writes from outside this driver
