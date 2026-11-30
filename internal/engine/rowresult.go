@@ -171,6 +171,11 @@ type rowResult struct {
 	cur   relEdge
 	valid bool
 
+	// done records that Next has returned false -- the scan is exhausted,
+	// the request was cancelled, or Close was called -- after which it
+	// returns false for good, as PostgreSQL's result does.
+	done bool
+
 	// err is the request's cancellation, once Next has stopped on one. It is
 	// the only error a rowResult can ever report; see Error.
 	err error
@@ -222,7 +227,7 @@ func rowKeys(proj recognize.RowProjection, d dialect.Dialect) []string {
 }
 
 // Next advances to the next matching relationship, reporting whether one
-// exists.
+// exists. Once it has returned false it keeps returning false.
 //
 // Every cancelCheckInterval rows it first consults the request's context and
 // stops there if it is done, recording the cancellation for Error(): unlike
@@ -230,19 +235,22 @@ func rowKeys(proj recognize.RowProjection, d dialect.Dialect) []string {
 // pulls, so nothing else would ever notice that the request behind it is
 // gone, and the rows would keep coming where PostgreSQL's cursor fails.
 func (r *rowResult) Next() bool {
+	if r.done {
+		return false
+	}
 	if r.ctx != nil {
 		if r.unchecked++; r.unchecked >= cancelCheckInterval {
 			r.unchecked = 0
 			if err := r.ctx.Err(); err != nil {
 				r.err = err
-				r.valid = false
+				r.valid, r.done = false, true
 				return false
 			}
 		}
 	}
 
 	edge, ok := r.it.next()
-	r.cur, r.valid = edge, ok
+	r.cur, r.valid, r.done = edge, ok, !ok
 	if ok {
 		r.keysRead = true
 	}
@@ -336,7 +344,10 @@ func (r *rowResult) Error() error {
 	return r.err
 }
 
-// Close is a no-op: a rowResult holds no external resource (cursor,
-// connection, file, goroutine) to release -- Next() reads directly off the
-// snapshot's already-resident CSR arrays via r.it.
-func (r *rowResult) Close() {}
+// Close ends the result: Next returns false from here on, as PostgreSQL's
+// result does once its rows are closed. A rowResult holds no external
+// resource (cursor, connection, file, goroutine) to release -- Next() reads
+// directly off the snapshot's already-resident CSR arrays via r.it.
+func (r *rowResult) Close() {
+	r.valid, r.done = false, true
+}

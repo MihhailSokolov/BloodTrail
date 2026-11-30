@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
 // TestRowResultMapperMapsPostgreSQLValueTypes pins that rowResult's Mapper
@@ -72,5 +75,74 @@ func TestRowResultKeysArePostgreSQLs(t *testing.T) {
 	}
 	if empty.Next() || empty.Keys() != nil {
 		t.Fatalf("an empty result's Keys() = %q after Next, want nil", empty.Keys())
+	}
+}
+
+// manyRelEdges returns n edges between dense nodes 0 and 1 of
+// buildNodeSpecSnapshot's snapshot, with ids 1..n.
+func manyRelEdges(n int) []relEdge {
+	edges := make([]relEdge, n)
+	for i := range edges {
+		edges[i] = relEdge{start: 0, end: 1, edgeID: uint64(i + 1)}
+	}
+	return edges
+}
+
+// TestRowResultStaysDoneAfterCancellation pins that once Next has stopped on
+// the request's cancellation it keeps returning false, as a PostgreSQL result
+// does once its Next has: a further call used to skip the batched check and
+// resume the scan, handing out rows while Error() reported the cancellation.
+func TestRowResultStaysDoneAfterCancellation(t *testing.T) {
+	snap := snapshot.NewView(buildNodeSpecSnapshot(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	r := newRowResult(ctx, snap, &sliceRelIter{edges: manyRelEdges(cancelCheckInterval * 3)}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
+	rows := 0
+	for r.Next() {
+		rows++
+	}
+	if !errors.Is(r.Error(), context.Canceled) {
+		t.Fatalf("Error() = %v after %d rows, want context.Canceled", r.Error(), rows)
+	}
+	for i := 0; i < cancelCheckInterval+1; i++ {
+		if r.Next() {
+			t.Fatalf("Next() returned true %d calls after it returned false on the cancellation (rows before the stop: %d)", i+1, rows)
+		}
+	}
+	if r.Values() != nil {
+		t.Fatalf("Values() = %v after the stop, want nil", r.Values())
+	}
+}
+
+// TestRowResultStaysDoneAfterExhaustion pins the same for a scan that ran
+// out of rows.
+func TestRowResultStaysDoneAfterExhaustion(t *testing.T) {
+	snap := snapshot.NewView(buildNodeSpecSnapshot(t))
+	r := newRowResult(context.Background(), snap, &sliceRelIter{edges: manyRelEdges(2)}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
+	for r.Next() {
+	}
+	if r.Next() || r.Next() {
+		t.Fatal("Next() returned true after the scan was exhausted")
+	}
+}
+
+// TestRowResultStopsAtClose pins that Close ends the result, as closing a
+// PostgreSQL result's rows does: Next returns false from then on.
+func TestRowResultStopsAtClose(t *testing.T) {
+	snap := snapshot.NewView(buildNodeSpecSnapshot(t))
+	r := newRowResult(context.Background(), snap, &sliceRelIter{edges: manyRelEdges(3)}, recognize.ProjectionStartEnd, nil, dialect.Legacy)
+	if !r.Next() {
+		t.Fatal("Next() = false on the first row")
+	}
+	r.Close()
+	if r.Next() {
+		t.Fatal("Next() returned true after Close")
+	}
+	if r.Values() != nil {
+		t.Fatalf("Values() = %v after Close, want nil", r.Values())
+	}
+	if r.Error() != nil {
+		t.Fatalf("Error() = %v after Close, want nil", r.Error())
 	}
 }
