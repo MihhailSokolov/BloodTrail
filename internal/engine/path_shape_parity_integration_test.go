@@ -631,3 +631,69 @@ func TestShortestPathKindLevelSelfEndpointMatchesOracle(t *testing.T) {
 	}
 	g.assertServesOracle(t, `MATCH p = shortestPath((x:ZA)-[:ZE*]->(y:ZB)) WHERE x.name = 'a' AND x <> y RETURN p`)
 }
+
+// assertLimitWithinOracle holds the engine to its contract for an unordered
+// LIMIT query: whatever it serves must be min(limit, |full|) rows, each one a
+// row of PostgreSQL's answer to full, the same query without the LIMIT. Which
+// rows survive an unordered LIMIT is not determined, so the rows are compared
+// by membership, not equality.
+func (g *pathParityGraph) assertLimitWithinOracle(t *testing.T, limited, full string, limit int) {
+	t.Helper()
+	served, got := g.engineRows(t, limited)
+	if !served {
+		t.Errorf("engine declined a shape it must serve\nquery: %s", limited)
+		return
+	}
+	want, oracleErr := g.oracleRows(t, full)
+	if oracleErr != nil {
+		t.Fatalf("PostgreSQL raises %v\nquery: %s", oracleErr, full)
+	}
+	pool := map[string]int{}
+	for _, r := range want {
+		pool[r]++
+	}
+	for _, r := range got {
+		if pool[r] == 0 {
+			t.Errorf("engine served row %q, not in PostgreSQL's unlimited answer %v\nquery: %s", r, want, limited)
+		}
+		pool[r]--
+	}
+	if wantN := min(limit, len(want)); len(got) != wantN {
+		t.Errorf("engine served %d rows %v, want %d of PostgreSQL's unlimited answer %v\nquery: %s",
+			len(got), got, wantN, want, limited)
+	}
+}
+
+// TestVarLengthReverseLimitWithSiblingPatternMatchesOracle: under dawgs v1.0
+// the comma-separated patterns of one MATCH keep their relationships
+// distinct, so the sibling pattern's one edge (H->G) rules out every trail
+// through it -- the 20 trails of H's subtree and H's own. A reverse walk from
+// G that stopped at the query's LIMIT met that subtree first and served no
+// rows; PostgreSQL returns LIMIT of v1..v3. Under dawgs v0.x nothing is
+// ruled out and the same rows must serve.
+func TestVarLengthReverseLimitWithSiblingPatternMatchesOracle(t *testing.T) {
+	fx := pathParityFixture{}
+	fx.nodes = append(fx.nodes, pathParityNode{name: "G", kinds: []string{"Group"}})
+	for i := 1; i <= 3; i++ {
+		fx.nodes = append(fx.nodes, pathParityNode{name: fmt.Sprintf("v%d", i), kinds: []string{"User"}})
+		fx.edges = append(fx.edges, pathParityEdge{fmt.Sprintf("v%d", i), "G", "MemberOf"})
+	}
+	fx.nodes = append(fx.nodes, pathParityNode{name: "H", kinds: []string{"Group", "Special"}})
+	fx.edges = append(fx.edges, pathParityEdge{"H", "G", "MemberOf"})
+	for i := 1; i <= 20; i++ {
+		fx.nodes = append(fx.nodes, pathParityNode{name: fmt.Sprintf("u%d", i), kinds: []string{"User"}})
+		fx.edges = append(fx.edges, pathParityEdge{fmt.Sprintf("u%d", i), "H", "MemberOf"})
+	}
+	g := seedPathParityGraph(t, fx)
+
+	for _, base := range []string{
+		`MATCH (a:Special)-[:MemberOf]->(b), (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN u`,
+		`MATCH (a:Special)-[:MemberOf]->(b), p = (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN p`,
+	} {
+		t.Run(base, func(t *testing.T) { g.assertServesOracle(t, base) })
+		for _, limit := range []int{1, 2, 3} {
+			query := fmt.Sprintf("%s LIMIT %d", base, limit)
+			t.Run(query, func(t *testing.T) { g.assertLimitWithinOracle(t, query, base, limit) })
+		}
+	}
+}

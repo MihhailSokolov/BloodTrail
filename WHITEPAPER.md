@@ -2749,7 +2749,11 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
   does enforce `s <> t` itself). Before this was made precise, both routes stopped after `LIMIT`
   rows of which the `WHERE` clause then dropped some, and returned fewer rows than PostgreSQL:
   `(t:Group)<-[:MemberOf*1..]-(a) WHERE (a:User OR a:Computer) … LIMIT 5` counted a nested group
-  toward the five and returned four.
+  toward the five and returned four. The reverse walk also needs its pattern to be the only
+  connected piece of its query part, as the batch driver does: under DAWGS v1.0 the
+  comma-separated patterns of one `MATCH` never share a relationship, so the join with another
+  piece drops rows the walk produced. A walk that stopped at `LIMIT` rows, all of them through the
+  other pattern's one edge, returned none where PostgreSQL returned the limit.
 - **Fast paths.** `MATCH (u:User) RETURN count(u)` is answered from the kind bitset's member count.
   `RETURN DISTINCT` over a simple scan streams distinct values chunk by chunk, applying `WHERE` and
   charging the row budget per distinct value, so `RETURN DISTINCT u.enabled` over hundreds of

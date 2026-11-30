@@ -957,8 +957,24 @@ func expandVarLengthComponentReverse(env *Env, meter *workMeter, part *Part, ste
 // residual and keeps the cap off. With no residual filter, the first N rows
 // are as good an answer as any other N -- the same latitude an unordered
 // LIMIT already gives every other path in this package.
+//
+// The walk's component must also be the Part's only one, the rule the
+// chunked LIMIT driver applies too (limitEligibleComponent). A WHERE is not
+// the only thing downstream that can reject a row: under dialect.V1 the
+// comma-separated patterns of one MATCH share an EdgeScope, so the join that
+// merges a sibling component drops every pair whose rows use one edge
+// (sharesScopedEdge), and which trails it drops depends on the sibling's
+// rows, which this walk never sees. Capped at LIMIT, a walk whose first
+// trails all ran through the sibling's edge handed the join nothing it could
+// keep, and the query served no rows where PostgreSQL returns LIMIT of them.
+// Under Legacy a scope never spans two components, but a sibling with no
+// rows empties the answer anyway and one with rows multiplies it, so the
+// cap buys little there and is not worth a dialect split.
 func reverseTrailRowCap(meter *workMeter, part *Part, step *Step) int {
 	if !meter.limitTargetSet || meter.limitTarget <= 0 {
+		return 0
+	}
+	if len(groupComponents(part)) != 1 {
 		return 0
 	}
 	if !noResidualWhere(part, step, enforcedConjuncts{fromPredicates: true, toPredicates: true}) {
