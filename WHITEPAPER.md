@@ -2307,8 +2307,10 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `REMOVE`) declines: the interpreter is read-only. `UNWIND` declines.
 - **Patterns.** Node kinds; inline literal property maps (`{name: 'x'}` becomes `n.name = 'x'`);
   edge kinds and alternations; directions; fixed and variable-length relationships; named paths
-  (`p = …`). An inbound arrow is normalized to an outbound step with a "reversed" flag, so returned
-  paths are flipped back to the written order. Undirected *variable-length* patterns decline (DAWGS
+  (`p = …`). A path name may be bound once: a second pattern that assigns the same name, in the
+  same `MATCH`, a later one or an `OPTIONAL MATCH`, declines, because DAWGS builds the path from the
+  pattern that assigns it last and never joins the two. An inbound arrow is normalized to an
+  outbound step with a "reversed" flag, so returned paths are flipped back to the written order. Undirected *variable-length* patterns decline (DAWGS
   rejects them). An undirected *fixed* step is served only as the first step of a pattern and
   between two different variables (`(a)--(b)`). DAWGS v0.x requires its two ends to differ, so a
   self-loop never matches it; v1.0 requires only that the edge join them in either direction, so a

@@ -1392,8 +1392,8 @@ func flattenTopLevelConjuncts(expr cypher.Expression) []cypher.Expression {
 
 // declareSymbol registers sym as kind, or -- if sym is already known within
 // this Part -- confirms it was declared with the *same* kind. This is what
-// implements "duplicate variable reuse... joins by identity" for node (and
-// path) variables: a node pattern variable bound more than once (e.g.
+// implements "duplicate variable reuse... joins by identity" for node
+// variables: a node pattern variable bound more than once (e.g.
 // `(a)-->(b), (b)-->(a)` reusing "a" and "b", or the same node pattern
 // appearing in two sequential MATCH clauses) is supported, with the
 // executor required to resolve every occurrence to the *same* concrete
@@ -1406,7 +1406,8 @@ func flattenTopLevelConjuncts(expr cypher.Expression) []cypher.Expression {
 // which rejects any second occurrence outright (this package implements no
 // general, name-driven relationship-identity join the way node reuse gets
 // -- see buildStep's doc, which also covers the narrower, closing-Step-only
-// edge-uniqueness check the executor does implement).
+// edge-uniqueness check the executor does implement). Nor to path
+// variables, which declarePathSymbol binds with the same outright rejection.
 func (pb *partBuilder) declareSymbol(sym string, kind symKind) bool {
 	if existing, ok := pb.known[sym]; ok {
 		return existing == kind
@@ -1425,6 +1426,23 @@ func (pb *partBuilder) declareEdgeSymbol(sym string) bool {
 		return false
 	}
 	pb.known[sym] = symEdge
+	return true
+}
+
+// declarePathSymbol registers sym as a named path variable, rejecting
+// outright if sym already names anything -- a node, an edge, or another path,
+// whether from an earlier pattern of the same MATCH, an earlier MATCH clause,
+// or the mandatory side of an OPTIONAL MATCH. A path is not an identity that
+// two patterns can join on: dawgs builds the path value from whichever
+// pattern assigns it last and never compares the two, so `p = A, p = B` (or
+// the same name in two clauses) is B's path, unjoined, where binding both
+// patterns' steps to one PathSym returned A's path, or A and B spliced into
+// one when they share a node.
+func (pb *partBuilder) declarePathSymbol(sym string) bool {
+	if _, exists := pb.known[sym]; exists {
+		return false
+	}
+	pb.known[sym] = symPath
 	return true
 }
 
@@ -1487,7 +1505,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 	pathSym := ""
 	if part.Variable != nil && part.Variable.Symbol != "" {
 		pathSym = part.Variable.Symbol
-		if !pb.declareSymbol(pathSym, symPath) {
+		if !pb.declarePathSymbol(pathSym) {
 			return false
 		}
 	}
@@ -1662,7 +1680,7 @@ func (pb *partBuilder) addShortestPathPart(part *cypher.PatternPart) bool {
 	pathSym := ""
 	if part.Variable != nil && part.Variable.Symbol != "" {
 		pathSym = part.Variable.Symbol
-		if !pb.declareSymbol(pathSym, symPath) {
+		if !pb.declarePathSymbol(pathSym) {
 			return false
 		}
 	}
