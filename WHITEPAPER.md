@@ -1967,7 +1967,9 @@ nested) whose every part is either:
   of these kinds" (PostgreSQL's array-overlap `&&`), while a Cypher `:Label` means "has *all*"
   (`@>`). Each matcher stays a separate constraint, because `Kind(A) AND Kind(B)` is not
   `KindIn(A, B)`;
-- **`id(n) = x`** or **`id(n) IN [...]`**. Id conditions are intersected.
+- **`id(n) = x`** or **`id(n) IN [...]`**. Id conditions are intersected. An id above the
+  largest `int8` (a negative id converted to `graph.ID`) declines the question, here and in a
+  relationship or shortest-path question alike: PostgreSQL's query cannot even be sent with it.
 
 Anything else declines the whole question: a property comparison, a negation, a disjunction, another
 variable, or an empty kind list (which PostgreSQL treats as "matches nothing"). The engine also

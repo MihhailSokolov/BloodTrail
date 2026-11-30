@@ -598,10 +598,16 @@ func idListFrom(expr cypher.Expression) ([]graph.ID, bool) {
 // literalToID), in case some encoding path boxes a slice as []any
 // element-by-element. Anything else, including a value that isn't a slice
 // at all or a []any with one unsupported element, fails outright rather
-// than returning a partial list.
+// than returning a partial list; so does a list holding one graph.ID or
+// uint64 above math.MaxInt64 (idFitsInt8).
 func idsFromValue(value any) ([]graph.ID, bool) {
 	switch v := value.(type) {
 	case []graph.ID:
+		for _, elem := range v {
+			if !idFitsInt8(uint64(elem)) {
+				return nil, false
+			}
+		}
 		return v, true
 
 	case []int64:
@@ -614,6 +620,9 @@ func idsFromValue(value any) ([]graph.ID, bool) {
 	case []uint64:
 		ids := make([]graph.ID, len(v))
 		for i, elem := range v {
+			if !idFitsInt8(elem) {
+				return nil, false
+			}
 			ids[i] = graph.ID(elem)
 		}
 		return ids, true
