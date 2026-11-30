@@ -631,16 +631,26 @@ api_ready
 
 # A rollback leaves the migrated graph in PostgreSQL: BloodHound's migrator
 # only inserts, so a second install would silently switch onto that stale copy
-# instead of migrating whatever Neo4j holds now.
+# instead of migrating whatever Neo4j holds now. BloodTrail ran against that
+# graph (its watermark table is there) and the first install's migration
+# completed (no migration marker is left), so the refusal names both ways
+# out: `rollback --keep-postgres` to keep the graph, --replace-postgres-graph
+# to migrate Neo4j again, which is the one taken below. The patterns are fixed
+# strings, and internal/installer's TestE2EChecksTheRefusalTheInstallerPrints
+# checks them against the refusal the installer prints in this state.
 echo "==> Refusing a second install onto the graph the first one left in PostgreSQL"
 if (cd "$ROOT" && go run ./cmd/bloodtrail install --compose-file "$WORK/docker-compose.yml" --image "$IMAGE" --migration-timeout 30m --yes) > "$WORK/second-install.log" 2>&1; then
   echo "the second install should have refused to migrate onto the existing PostgreSQL graph" >&2
   cat "$WORK/second-install.log" >&2
   exit 1
 fi
-grep -q "refusing to migrate on top of them" "$WORK/second-install.log"
+grep -qF "refusing to migrate on top of it" "$WORK/second-install.log"
+grep -qF "rollback --keep-postgres" "$WORK/second-install.log"
+grep -qF -e "--replace-postgres-graph" "$WORK/second-install.log"
 # The refused install took a backup and wrote its manifest before finding the
-# stale graph; rollback clears both without touching the deployment.
+# graph; rollback clears both without changing the deployment's driver or
+# image (it restarts the bloodhound service, whose container `up -d` leaves
+# running).
 (cd "$ROOT" && go run ./cmd/bloodtrail rollback --compose-file "$WORK/docker-compose.yml" --yes)
 
 echo "==> Reinstalling with --replace-postgres-graph"

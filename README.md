@@ -209,7 +209,17 @@ it ran:
   migration there. An install that migrates records in PostgreSQL that its migration
   has started, and clears that record only together with its switch to BloodTrail, so
   the record survives a rollback and keeps refusing. Roll back without
-  `--keep-postgres` then.
+  `--keep-postgres` then. If you know the record is stale because the PostgreSQL graph
+  is complete -- you restored it from a dump of a complete graph, say -- clear it, with
+  your own user and database if they differ:
+
+  ```sh
+  docker compose exec app-db psql -U bloodhound -d bloodhound -c 'delete from bloodtrail_migration'
+  ```
+
+  That is safe only for a graph you know to be whole: the record is all that stops
+  `--keep-postgres`, and a reinstall's refusal, from treating a half-filled graph as
+  the one BloodTrail kept.
 - **If you already rolled back the plain way**, the deployment is back on its Neo4j
   graph from before the install, and the reinstall refuses the PostgreSQL graph. When
   BloodTrail's watermark table is in the database and no migration into it is recorded
