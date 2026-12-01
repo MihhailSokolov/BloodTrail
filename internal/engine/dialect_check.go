@@ -45,13 +45,14 @@ import (
 const dialectCheckTimeout = 30 * time.Second
 
 // dialectCheckAttempts is how many runs of the self-check may end without a
-// verdict, because a probe could not reach PostgreSQL, before the dialect is
-// rejected anyway. Such a probe says nothing about the dialect -- a reset
-// connection, a pool BloodHound saturated during startup, a PostgreSQL
-// restarting (transientProbeError) -- so rejecting on the first such run
-// turned the engine off until the next restart for a moment's outage. The boot load retries on the
-// same doubling backoff its loads use (fallbackRetryInterval up to
-// fallbackRetryMax), so ten runs wait about 50 s between them in all, plus
+// verdict, because a probe hit an error a later run can get past
+// (transientProbeError), before the dialect is rejected anyway. Such an error
+// says nothing about the dialect -- a reset connection, a pool BloodHound
+// saturated during startup, a PostgreSQL restarting or out of connections --
+// so rejecting on the first such run turned the engine off until the next
+// restart for a moment's outage. The boot load retries on the same doubling
+// backoff its loads use (fallbackRetryInterval up to fallbackRetryMax), so
+// ten runs wait about 50 s between them in all, plus
 // each run's own time: long enough for a connection to come back or a
 // restarting PostgreSQL to accept one, and a bound on how long an engine
 // that can never run a probe stays undecided.

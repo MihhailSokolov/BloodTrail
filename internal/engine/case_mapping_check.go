@@ -133,8 +133,9 @@ func (o caseMappingObservation) verdict() interpret.CaseMapping {
 // published.
 //
 // A check that could not run for a reason a later run can get past
-// (transientProbeError: PostgreSQL unreachable, or answering with an error;
-// the check's own deadline) records nothing and returns that error, and
+// (transientProbeError: PostgreSQL unreachable, or answering with an error
+// that can clear; the check's own deadline) records nothing and returns that
+// error, and
 // confirmDialect runs the self-check again as it does for a probe that could
 // not run. Any other failure records CaseMappingNone and is logged
 // (giveUpCaseMapping): toLower(), toUpper() and `(?i)` then go to PostgreSQL

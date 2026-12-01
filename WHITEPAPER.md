@@ -3297,11 +3297,17 @@ again as the table grows, only replaced when something invalidates it, such as a
 write path's two long-lived connections it is made early in an ingest, while the edge table is small
 and a hash join that reads the whole partition is the cheapest plan; kept while the ingest grew the
 table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the index
-lookup a fresh plan makes takes about 1 ms. It was the dominant statement during an ingest that took
-about five times as long as stock BloodHound's; how much of that it accounts for is to be
-re-measured. Parsing every execution costs about half a millisecond a batch. The write path's pool
-has that mode as its connections' default, and a statement that falls back to BloodHound's pool
-carries it itself, so BloodHound's own statements are unchanged
+lookup a fresh plan makes on current statistics takes about 1 ms. Measured on the 1M-node graph,
+removing that plan barely changed the whole ingest: 837 s, against 852 s before the change (under
+BloodHound v9.9.0) and stock's 160-166 s. The fresh plan has a problem of its own while an upload
+runs. On statistics that lag behind the growing table, PostgreSQL probes each triple through the
+`(end_id, kind_id)` index rather than the unique key, so a batch of edges into a group as large as
+Domain Users reads all of the group's existing members once per triple, about 2.6 s a batch. That
+keeps the triple query the dominant statement of an ingest; once the statistics catch up, the same
+query takes the unique key, about 1-3 ms a batch. Parsing every execution costs about half a
+millisecond a batch. The write path's pool has that mode as its connections' default, and a
+statement that falls back to BloodHound's pool carries it itself, so BloodHound's own statements
+are unchanged
 (`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). The serving path's pool sends the
 statements that complete a served answer, the triple query among them, the same way
 ([§8.4](#84-completing-the-answer)). A server-side `plan_cache_mode` would do the same, but as a
@@ -3479,8 +3485,10 @@ the FALLBACK.
 writes with `BLOODTRAIL_ENGINE=off`, write-through added **19–34% to write time (about 25% in the
 middle of that range)** across the four runs that set and confirmed the benchmark's pass bar. The
 enforced bar is 60% (the measured worst case × about 1.75); a later validation run recorded 46%. In
-two whole-deployment runs recorded in `bench/shgen/README.md`, BloodHound's ingest took 23% and 30%
-longer with BloodTrail than with stock PostgreSQL.
+two whole-deployment runs recorded in `bench/shgen/README.md` in September 2026, BloodHound's ingest
+took 23% and 30% longer with BloodTrail than with stock PostgreSQL. Measured again in December 2026,
+on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160-166 s, about five
+times as long, most of it in the edge read-back's index choice ([§12.3](#123-reading-back)).
 
 ### 12.5 Fallback
 
