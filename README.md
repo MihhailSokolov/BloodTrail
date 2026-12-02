@@ -520,13 +520,14 @@ and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
   Every pre-built and selector query BloodHound v9.10.1 ships is in that subset, and the
   test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
-  graph. On a large graph, though, a shortest-path search beyond the engine's search
-  budgets goes to PostgreSQL. Today that is "Shortest paths to Tier Zero / High Value
-  targets" (both variants) and "Shortest paths to systems trusted for unconstrained
-  delegation", which search from every node to more targets than those budgets cover
-  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)). On a million-node graph BloodHound
-  v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about a minute,
-  or fails, as it does without BloodTrail.
+  graph. On a large graph, "Shortest paths to Tier Zero / High Value targets" (both
+  variants) and "Shortest paths to systems trusted for unconstrained delegation" search from
+  every node to more targets than one search per target can afford; the engine searches
+  those level by level until their `LIMIT` is reached, where it used to hand them to
+  PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)). On a
+  million-node graph BloodHound v9.9 answers them from PostgreSQL in under half a second;
+  v9.10.1 takes about a minute, or fails. A shortest-path search that outgrows the engine's
+  work budget still goes to PostgreSQL ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
 
 Always answered by PostgreSQL (correct, just not faster):
 

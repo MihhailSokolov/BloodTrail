@@ -2025,13 +2025,17 @@ func resolveEndpoint(env *Env, meter *workMeter, sym string, nc *NodeConstraint)
 			//     strategyPairs is never reachable for a bare-endpoint
 			//     query. On a small enough graph (root count * terminal
 			//     count within PairBudget) that used to mean served by
-			//     strategyPairs; now, with default budgets, it declines
-			//     ErrTooLarge, mapped by this package to ErrBudget. That
-			//     decline is safe -- the caller falls back to querying
-			//     PostgreSQL directly -- but it is a genuine, user-visible
-			//     change in which small-graph bare-endpoint queries the
-			//     in-memory path engine itself can still serve, not
-			//     something this comment gets to assert away.
+			//     strategyPairs; now, with default budgets and a terminal
+			//     side larger than SideBudget, a shortestPath goes to
+			//     strategyLevels (traverse's strategy D, which this
+			//     package's work limit makes available) and an
+			//     allShortestPaths declines ErrTooLarge, mapped by this
+			//     package to ErrBudget. That decline is safe -- the caller
+			//     falls back to querying PostgreSQL directly -- but it is
+			//     a genuine, user-visible change in which small-graph
+			//     bare-endpoint queries the in-memory path engine itself
+			//     can still serve, not something this comment gets to
+			//     assert away.
 			return traverse.Endpoint{}, enforced, nil
 		}
 		return traverse.Endpoint{Bits: kindsEndpointBitmap(env, nc.Kinds)}, enforced, nil
