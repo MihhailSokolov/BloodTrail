@@ -19,9 +19,9 @@ import (
 // edgeBatchSize caps how many (start_id, end_id, kind_id) triples one edge
 // lookup by triple (edgeTripleSQL) carries. The triples travel as three
 // array parameters, so the cap bounds the plan, not the parameters: at
-// about 8 a probe, 500 triples plan at about 4,000, far below the cost
-// (jit_above_cost, 100,000 by default) at which PostgreSQL compiles a plan
-// before running it, while keeping each round trip large.
+// about 8 to 20 a probe, 500 triples plan at 4,000 to 10,000, far below the
+// cost (jit_above_cost, 100,000 by default) at which PostgreSQL compiles a
+// plan before running it, while keeping each round trip large.
 const edgeBatchSize = 500
 
 // edgeKey identifies one edge by the (start, end, kind) triple the edge

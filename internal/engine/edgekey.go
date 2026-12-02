@@ -93,30 +93,30 @@ func (l edgeKeyLayout) known() bool {
 //     column, a ninth of the table a probe, and the (kind_id) index by one
 //     equality.
 //   - (start_id, end_id, kind_id), dawgs v0.8.0: equality on start_id and a
-//     pair of row comparisons on (end_id, kind_id), `>= (v.end_id,
-//     v.kind_id)` and `<=`. Plain equalities on two node columns would hand
-//     the (end_id, kind_id) and (start_id, kind_id) indexes v0.8.0 declares
-//     beside the key an equality and a range of their own, and on averages
-//     of about one row the tie would be back. A row comparison is usable
-//     only by an index holding its columns in its order: the unique key
-//     after start_id, the (end_id, kind_id) index only as a range on its
-//     first column, the (start_id, kind_id) index not at all (start_id
-//     alone, nine times the unique key's estimate). The scan starts at the
-//     triple; PostgreSQL before 18 stops a row comparison only on its first
-//     column, so it may read on through the same two nodes' edges of other
-//     kinds -- a handful, never a hub's. With one equality to estimate by
-//     instead of two, the probe looks dearer than in the form above, enough
-//     that on a table never analyzed PostgreSQL would rather hash the batch
-//     on start_id and scan the whole table, and a batch out of one node
-//     then compares each of that node's edges with every triple of the
-//     batch. So this form probes from a LATERAL subquery that OFFSET 0 keeps
-//     PostgreSQL from flattening into the join: a subquery that refers to
-//     the batch can only be joined to it by a nested loop, one probe a
-//     triple. OFFSET 0 limits nothing, so the rows are still all a triple
-//     matches.
+//     pair of row comparisons on (end_id, kind_id), `>= (v.end_id, v.kind_id)`
+//     and `<=`. Plain equalities on two node columns would hand the (end_id,
+//     kind_id) and (start_id, kind_id) indexes v0.8.0 declares beside the key
+//     an equality and a range of their own, and on averages of about one row
+//     the tie would be back. A row comparison is usable only by an index
+//     holding its columns in its order: the unique key after start_id, the
+//     (end_id, kind_id) index only as a range on its first column, the
+//     (start_id, kind_id) index not at all (start_id alone, nine times the
+//     unique key's estimate). The scan starts at the triple; PostgreSQL may
+//     end a scan on a row comparison only where its first column changes, so
+//     it may read on through the same two nodes' edges of other kinds -- a
+//     handful, never a hub's. With one equality to estimate by instead of two,
+//     the probe looks dearer than in the form above, enough that on a table
+//     never analyzed PostgreSQL would rather hash the batch on start_id and
+//     scan the whole table, and a batch out of one node then compares each of
+//     that node's edges with every triple of the batch. So this form probes
+//     from a LATERAL subquery that OFFSET 0 keeps PostgreSQL from flattening
+//     into the join: a subquery that refers to the batch can only be joined to
+//     it by a nested loop, one probe a triple. OFFSET 0 limits nothing, so the
+//     rows are still all a triple matches.
 //
-// Either way the unique key wins on estimates alone, and the plan stays
-// cheap enough (about 8 a probe) that PostgreSQL never JIT-compiles it.
+// Either way the unique key wins on estimates alone, and a batch's plan
+// stays cheap enough (about 8 a probe, at most about 20 in the second form)
+// that PostgreSQL never JIT-compiles it.
 //
 // The batch arrives as arrays rather than a VALUES list so that the text
 // never depends on the batch, and pgx's statement description cache answers
