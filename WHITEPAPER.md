@@ -873,7 +873,7 @@ rest pass straight through. BloodTrail overrides nine methods:
 |---|---|
 | `ReadTransaction` | Wraps each transaction so reads can be answered from memory, and opens PostgreSQL's only when a read needs it ([§5.4](#54-the-read-side)) |
 | `WriteTransaction`, `BatchOperation` | Wrap the transaction or batch in an *observer* that records what each write touched, then call `engine.Apply` ([§5.5](#55-the-write-side)) |
-| `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools and PostgreSQL |
+| `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools, the connection that holds a clean point's snapshot ([§8.4](#84-completing-the-answer)), and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
 
 `SetDefaultGraph` writes nothing to PostgreSQL, and every supported DAWGS version records a
@@ -1795,9 +1795,9 @@ calls to it being right: a transaction whose delegate failed or panicked
 (`resolveWriteTransactionFailure`, `settleWriteTransactionPanic`), an overridden method that failed
 before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph` or one that kept the
 default graph ([§5.3](#53-the-wrapper)), and a delete that provably never reached PostgreSQL
-(`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
-with a fallback instead. Writes made without BloodTrail are outside this check, as they are outside
-the replica ([Section 19](#19-limitations)).
+(`deleteNeverExecuted`); every ambiguous outcome goes to `Apply` with a fallback instead. Writes
+made without BloodTrail are outside this check, as they are outside the replica
+([Section 19](#19-limitations)).
 
 **Clean points.** That check alone declines nearly every such answer during an upload, which keeps a
 write open almost all the time. So the engine also captures, whenever it can, a PostgreSQL snapshot
@@ -3808,9 +3808,10 @@ background task loads a completely fresh replica ([Section
 adopted, and logs `bloodtrail: fallback exited`. The triggers are:
 
 - **Free-form or retargeted writes.** `Run`, `WipeGraph`, a `SetDefaultGraph` that changes the
-  default graph ([§5.3](#53-the-wrapper)); any `Raw` call in a write transaction; `WithGraph`
-  inside a write path (recorded on the call itself, whatever the target); a Cypher `Query` in a
-  write transaction that `cypherMutates` classifies as changing data.
+  default graph, or keeps one that no published view was loaded from ([§5.3](#53-the-wrapper));
+  any `Raw` call in a write transaction; `WithGraph` inside a write path (recorded on the call
+  itself, whatever the target); a Cypher `Query` in a write transaction that `cypherMutates`
+  classifies as changing data.
   That classifier uses DAWGS's default parser settings, which reject updating clauses, `$parameters`
   and procedure calls alike, so a parameterized read inside a *write* transaction is also classified
   as changing data. That errs on the safe side. A builder `Query` (or a node builder's `Fetch`)
@@ -3871,10 +3872,9 @@ trust generation or a request that arrived as it was leaving (`endSupersededLoop
 own still in flight is refused at adoption, under `applyMu`. A loop that ends by adopting its own
 load re-checks only the state and the generations, as before: a snapshot save's request counted
 after that load began is dropped, and costs that one save until the next refusal asks again.
-Before this, a loop
-running when a manual `RebuildNow` was adopted loaded the whole graph again and adopted a second
-time, replacing the View a query had captured -- or, under a stream of writes that kept refusing its
-loads, reloaded every 30 s for as long as they lasted
+Before this, a loop running when a manual `RebuildNow` was adopted loaded the whole graph again and
+adopted a second time, replacing the View a query had captured -- or, under a stream of writes that
+kept refusing its loads, reloaded every 30 s for as long as they lasted
 (`TestALoopsLoadIsNotAdoptedOnceAnotherAdoptionEndedTheFallback`,
 `TestALoopRefusedByWritesStopsOnceAnotherAdoptionEndedTheFallback`). Only tests and the path
 benchmark call `RebuildNow`; in production the loops are the only adopters.
@@ -5219,19 +5219,22 @@ in the [README](README.md).
   queries are beyond both on such a graph, each searching from every node: "Shortest paths to Tier
   Zero / High Value targets", in both variants, and "Shortest paths to systems trusted for
   unconstrained delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
-  [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect, and strategy D
-  now takes them. Under BloodHound v9.9.0 (DAWGS v0.9.3, which takes the `LIMIT` into its search and
-  stops at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s on that graph. Under v9.10.1 (DAWGS
-  v1.0.2, which finds every pair before applying the `LIMIT`, with no depth cap) it took up to about
-  a minute and then answered, or refused the query on its traversal budget (`54000`), which
-  BloodHound reports as an error: what it does without BloodTrail too. Strategy D still declines
-  where its search outgrows the work budget, or its answer the live-row budget: without their
-  `LIMIT`, these queries have far more pairs than that budget allows. Trying has a cost where the
-  `LIMIT` never fills: with a start set narrowed by a property (users of one name, say), most nodes
-  a search reaches are not starts, and strategy D can spend the whole work budget, 2²⁸ units, before
-  it declines to PostgreSQL. Its rounds cost up to one full search from each node it searches from
-  per hop to the farthest node that one reaches, plus one, on one thread: on a graph of a million
-  nodes, perhaps 1 to 2 seconds, where the same query used to go to PostgreSQL at once.
+  [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect. Strategy D is
+  designed to take them on such a graph, and serves them, against PostgreSQL, in the pre-built
+  corpus and the parity tests ([§16.2](#162-differential-tests-against-postgresql)); on a graph that
+  size it has not been measured yet. Under BloodHound v9.9.0 (DAWGS v0.9.3, which takes the `LIMIT`
+  into its search and stops at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s on that graph.
+  Under v9.10.1 (DAWGS v1.0.2, which finds every pair before applying the `LIMIT`, with no depth
+  cap) it took up to about a minute and then answered, or refused the query on its traversal budget
+  (`54000`), which BloodHound reports as an error: what it does without BloodTrail too. Strategy D
+  still declines where its search outgrows the work budget, or its answer the live-row budget:
+  without their `LIMIT`, these queries have far more pairs than that budget allows. Trying has a
+  cost where the `LIMIT` never fills: with a start set narrowed by a property (users of one name,
+  say), most nodes a search reaches are not starts, and strategy D can spend the whole work budget,
+  2²⁸ units, before it declines to PostgreSQL. Its rounds cost up to one full search from each node
+  it searches from per hop to the farthest node that one reaches, plus one, on one thread: on a
+  graph of a million nodes, perhaps 1 to 2 seconds, where the same query used to go to PostgreSQL at
+  once.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a
@@ -5381,6 +5384,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/changes.go`](internal/engine/changes.go), [`changes_scope.go`](internal/engine/changes_scope.go) | `ChangeSet` and `WriteScope`: what a write touched |
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
 | [`internal/engine/readback_identity.go`](internal/engine/readback_identity.go) | Reading back endpoints an upsert named by a property other than a plain objectid string: the comparison texts and arbiter-index probe PostgreSQL answers |
+| [`internal/engine/edgekey.go`](internal/engine/edgekey.go) | Looking edges up by (start, end, kind) for read-back and hydration: the statement, the unique key's layout read from the catalog, and the default graph's own edge partition |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
 | [`internal/engine/cleanpoint.go`](internal/engine/cleanpoint.go) | Clean points: the PostgreSQL snapshot held for the current view, and reads inside it |

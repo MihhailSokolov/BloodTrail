@@ -538,12 +538,14 @@ been open five minutes, as a long upload task can be
   test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
   graph. On a large graph, "Shortest paths to Tier Zero / High Value targets" (both
   variants) and "Shortest paths to systems trusted for unconstrained delegation" search from
-  every node to more targets than one search per target can afford; the engine searches
-  those level by level until their `LIMIT` is reached, where it used to hand them to
-  PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)). On a
-  million-node graph BloodHound v9.9 answers them from PostgreSQL in under half a second;
-  v9.10.1 takes about a minute, or fails. A shortest-path search that outgrows the engine's
-  work budget still goes to PostgreSQL ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
+  every node to more targets than one search per target can afford. For those the engine
+  now has a search that goes level by level until their `LIMIT` is reached, where it used
+  to hand them to PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)).
+  The test suite's differentials serve them that way, and the search is designed to answer
+  them on large graphs; on a million-node graph that has not been measured yet. There,
+  BloodHound v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about
+  a minute, or fails. A shortest-path search that outgrows the engine's work budget still
+  goes to PostgreSQL ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
 
 Always answered by PostgreSQL (correct, just not faster):
 

@@ -714,8 +714,9 @@ func (e *Engine) saveSnapshotWrite(ctx context.Context, path string, pending *pe
 // DIFFERENT thing. dirtyGen only advances on a genuine watermark BUMP
 // failure (NoteWatermarkBumpFailure); an ordinary ChangeSet fallback record
 // -- what Run and WipeGraph record on every successful call, and
-// SetDefaultGraph on one that changed the default graph (driver.go), and
-// what a read-back or segment-build failure records inside Apply itself --
+// SetDefaultGraph on one that changed the default graph or kept one no
+// published View was loaded from (driver.go), and what a read-back or
+// segment-build failure records inside Apply itself --
 // trips stateFallback via Apply's cs.HasFallback() branch while that SAME
 // write's own watermark bump, a completely ordinary success, still resolves
 // cleanly through AdvanceWatermark at the very top of Apply. So a graceful
