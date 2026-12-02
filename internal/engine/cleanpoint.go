@@ -533,6 +533,7 @@ func (e *Engine) completeFromPostgres(ctx context.Context, quiet writeQuiet, cp 
 		err := e.readInViewSnapshot(ctx, cp, read)
 		if err == nil {
 			e.cleanPointCounters.snapshotReads.Add(1)
+			e.cfg.Log.DebugContext(ctx, "bloodtrail: answer completed inside a clean point", slog.Bool("write_open", !e.writesQuiet()))
 			return true
 		}
 		if !errors.Is(err, errViewSnapshotRefused) {
