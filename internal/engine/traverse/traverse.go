@@ -823,7 +823,7 @@ func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, erro
 		return strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
 	case !termsUnconstrained && termCount <= sideBudget:
 		return strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
-	case q.Mode == ModeOne && q.WorkLimit > 0 && !(rootsUnconstrained && termsUnconstrained):
+	case q.Mode == ModeOne && q.WorkLimit > 0 && (!rootsUnconstrained || !termsUnconstrained):
 		seedRoots := !rootsUnconstrained && (termsUnconstrained || rootCount <= termCount)
 		return strategyLevels(s, q, kinds, maxDepth, budget, seedRoots, work)
 	default:
