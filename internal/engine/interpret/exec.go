@@ -41,6 +41,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
 
 // ErrBudget is returned by Execute when a query's row or work budget (see
@@ -154,6 +155,11 @@ type PathVal struct {
 type ResultSet struct {
 	Keys []string
 	Rows [][]OutVal
+
+	// ShortestPathStrategy names the strategy traverse ran for the query's
+	// shortestPath/allShortestPaths pattern, empty when it has none (or it
+	// never reached the search). The engine's served log line reports it.
+	ShortestPathStrategy traverse.Strategy
 }
 
 // --- work accounting ---------------------------------------------------
@@ -216,6 +222,16 @@ type workMeter struct {
 	// may not exceed MaxLiveRows. Held rows are never also in liveRows:
 	// holdRows moves them out of it.
 	heldRows int64
+
+	// shortestStrategy is the strategy the query's shortest-path search ran
+	// (expandShortestPathComponent), handed to ResultSet by Execute.
+	shortestStrategy traverse.Strategy
+}
+
+// ShortestPathStrategy is the strategy the query's shortest-path search ran,
+// empty when it ran none.
+func (m *workMeter) ShortestPathStrategy() traverse.Strategy {
+	return m.shortestStrategy
 }
 
 // observeRows reports the current size of a materialized intermediate row
@@ -395,7 +411,11 @@ func Execute(env *Env, q *Query, b Budgets) (*ResultSet, error) {
 	if err := meter.contextErr(); err != nil {
 		return nil, err
 	}
-	return runQuery(env, q, meter)
+	rs, err := runQuery(env, q, meter)
+	if rs != nil {
+		rs.ShortestPathStrategy = meter.shortestStrategy
+	}
+	return rs, err
 }
 
 // --- pattern matching: components and joins -------------------------------

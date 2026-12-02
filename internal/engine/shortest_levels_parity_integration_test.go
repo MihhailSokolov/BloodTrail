@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -66,7 +68,54 @@ func levelsPrebuilts(t *testing.T) []struct{ name, text string } {
 	return out
 }
 
+// levelsTierZeroNamed is how many nodes seedLevelsFixture names "T0-...": the
+// 25 tier-zero groups and the chain's end.
+const levelsTierZeroNamed = 26
+
 var levelsKindList = regexp.MustCompile(`\[:([A-Za-z0-9_|]+)\*1\.\.\]`)
+
+// levelsLog is a goroutine-safe log sink.
+type levelsLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *levelsLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *levelsLog) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Len()
+}
+
+func (l *levelsLog) since(offset int) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()[offset:]
+}
+
+var servedStrategyAttr = regexp.MustCompile(`strategy=(\S+)`)
+
+// servedStrategies lists, in order, the strategy each "cypher engine served"
+// line in logs names ("" for a line that names none).
+func servedStrategies(logs string) []string {
+	var out []string
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, cypherServedLogMessage) {
+			continue
+		}
+		strategy := ""
+		if m := servedStrategyAttr.FindStringSubmatch(line); m != nil {
+			strategy = m[1]
+		}
+		out = append(out, strategy)
+	}
+	return out
+}
 
 // levelsPath is one returned path: database ids of its nodes and edges.
 type levelsPath struct {
@@ -247,11 +296,13 @@ func seedLevelsFixture(t *testing.T, d *pg.Driver, admitted []string, ties bool)
 }
 
 // TestShortestPathLevelsMatchPostgreSQL compares strategy D (traverse's
-// strategyLevels, forced here by a strategy budget ceiling of one: the
+// strategyLevels, forced here by a strategy budget override of one: the
 // production budgets reach it only on graphs of about a million nodes) with
 // PostgreSQL, on the three shipped pre-built texts verbatim, under a range of
 // LIMITs and a depth bound, on a graph whose shortest paths are unique and
-// one full of ties. Every query must be served.
+// one full of ties, and on one text with a property condition on both ends,
+// which dawgs v0.x searches pair by pair. Every query must be served, and its
+// served line must name strategy D (strategy B for the reference runs).
 //
 //   - Without a LIMIT (or with one at least the answer's size), the answer is
 //     PostgreSQL's: the same pairs, and on the unique graph the same paths.
@@ -259,11 +310,13 @@ func seedLevelsFixture(t *testing.T, d *pg.Driver, admitted []string, ties bool)
 //     each a pair of PostgreSQL's unlimited answer at that pair's shortest
 //     length, its edges real and of admitted kinds.
 //   - Under dawgs v0.x, which pushes the LIMIT into its level-by-level
-//     harness, PostgreSQL's limited answer holds every pair shorter than the
-//     depth the cut falls in (asserted, to pin that premise), and so must the
-//     engine's, with the same count at every depth.
+//     unidirectional_sp_harness for the shipped texts, PostgreSQL's limited
+//     answer holds every pair shorter than the depth the cut falls in
+//     (asserted, to pin that premise), and so must the engine's, with the
+//     same count at every depth. The pair-filter text, which v0.x sends to
+//     bidirectional_sp_harness instead, is held to the LIMIT contract only.
 //   - Every pair gets the path strategy B gives it, when B answers the same
-//     query with the ceiling lifted.
+//     query with the override off.
 //
 // Under dawgs v1.0 it also shows the case the strategy exists for: stock
 // PostgreSQL refuses the unlimited Tier Zero query on a low traversal budget
@@ -296,7 +349,8 @@ func TestShortestPathLevelsMatchPostgreSQL(t *testing.T) {
 			}
 			seedLevelsFixture(t, pgDriver, admitted, ties)
 
-			eng := New(pgDriver, pool, Config{Enabled: true, Dialect: d, Log: testEngineLogger()})
+			logs := &levelsLog{}
+			eng := New(pgDriver, pool, Config{Enabled: true, Dialect: d, Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 			if err := eng.RebuildNow(ctx, "manual"); err != nil {
 				t.Fatalf("RebuildNow: %v", err)
 			}
@@ -313,10 +367,14 @@ func TestShortestPathLevelsMatchPostgreSQL(t *testing.T) {
 				}
 				return rows
 			}
-			engine := func(t *testing.T, query string, ceiling int) []levelsPath {
+			// engine serves query with the strategy budgets set to override
+			// (zero: the production budgets) and requires its served log line
+			// to name strategy want.
+			engine := func(t *testing.T, query string, override int, want string) []levelsPath {
 				t.Helper()
-				restore := interpret.SetStrategyBudgetCeilingForTest(ceiling)
+				restore := interpret.SetStrategyBudgetOverrideForTest(override)
 				defer restore()
+				before := logs.len()
 				var rows []levelsPath
 				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
 					result, served := eng.TryCypher(ctx, tx, query, nil)
@@ -327,7 +385,10 @@ func TestShortestPathLevelsMatchPostgreSQL(t *testing.T) {
 					rows, err = readLevelsPaths(result)
 					return err
 				}); err != nil {
-					t.Fatalf("engine %s (ceiling %d): %v", query, ceiling, err)
+					t.Fatalf("engine %s (override %d): %v", query, override, err)
+				}
+				if got := servedStrategies(logs.since(before)); len(got) != 1 || got[0] != want {
+					t.Fatalf("engine %s (override %d): served lines name strategies %v, want [%s]", query, override, got, want)
 				}
 				return rows
 			}
@@ -336,122 +397,149 @@ func TestShortestPathLevelsMatchPostgreSQL(t *testing.T) {
 			for _, k := range admitted {
 				isAdmitted[k] = true
 			}
+			// The cases: each shipped text, unbounded and `*1..3`; and one
+			// with a property condition on both ends, which dawgs v0.x
+			// searches pair by pair (bidirectional_sp_harness with a pair
+			// filter) and cuts its own way, so only the LIMIT contract
+			// holds there, not the per-depth one.
+			//
+			// refOverride is the strategy budget override under which
+			// strategy B answers the case on these small graphs, the
+			// reference each pair's path is compared with: the production
+			// budgets for the shipped texts; for the pair-filter text, whose
+			// both ends fit strategy A's lifted pair budget, a side budget
+			// of exactly its 26 ends.
+			type levelsCase struct {
+				name, text  string
+				fixedPrefix bool
+				refOverride int
+			}
+			var cases []levelsCase
 			for _, pb := range prebuilts {
-				for _, bounded := range []bool{false, true} {
-					text := pb.text
-					if bounded {
-						text = strings.Replace(text, "*1..]", "*1..3]", 1)
-					}
-					name := pb.name
-					if bounded {
-						name += " *1..3"
-					}
-					t.Run(name, func(t *testing.T) {
-						full := oracle(t, text)
-						want := map[string]levelsPath{}
-						var depths []int
-						for _, p := range full {
-							if _, dup := want[p.pair()]; dup {
-								t.Fatalf("PostgreSQL returned pair %s twice", p.pair())
-							}
-							want[p.pair()] = p
-							depths = append(depths, p.hops())
-						}
-						sort.Ints(depths)
-						if len(want) < 50 || depths[0] == depths[len(depths)-1] {
-							t.Fatalf("fixture: %d pairs at depths %v, want many at several depths", len(want), depths)
-						}
-
-						viaB := map[string]string{}
-						for _, p := range engine(t, text, 0) {
-							viaB[p.pair()] = p.sig()
-						}
-
-						limits := []int{0, 1, 7, len(want) - 1, len(want), len(want) + 1}
-						for i := 1; i < len(depths); i++ {
-							if depths[i] != depths[i-1] {
-								limits = append(limits, i, i+1)
-							}
-						}
-						for _, limit := range limits {
-							query := text
-							if limit > 0 {
-								query = fmt.Sprintf("%s LIMIT %d", text, limit)
-							}
-							got := engine(t, query, 1)
-							pgRows := oracle(t, query)
-							if len(got) != len(pgRows) {
-								t.Fatalf("LIMIT %d: engine %d rows, PostgreSQL %d", limit, len(got), len(pgRows))
-							}
-							cut := 0
-							if len(got) > 0 {
-								cut = depths[len(got)-1]
-							}
-							seen := map[string]bool{}
-							perDepth := map[int]int{}
-							for _, p := range got {
-								ref, ok := want[p.pair()]
-								if !ok {
-									t.Fatalf("LIMIT %d: pair %s is not in PostgreSQL's answer", limit, p.pair())
-								}
-								if seen[p.pair()] {
-									t.Fatalf("LIMIT %d: pair %s twice", limit, p.pair())
-								}
-								seen[p.pair()] = true
-								perDepth[p.hops()]++
-								if p.hops() != ref.hops() {
-									t.Fatalf("LIMIT %d: pair %s has %d hops, its shortest is %d", limit, p.pair(), p.hops(), ref.hops())
-								}
-								if !ties && p.sig() != ref.sig() {
-									t.Fatalf("LIMIT %d: pair %s path %s, PostgreSQL's (the only shortest) %s", limit, p.pair(), p.sig(), ref.sig())
-								}
-								if p.sig() != viaB[p.pair()] {
-									t.Fatalf("LIMIT %d: pair %s path %s, strategy B's %s", limit, p.pair(), p.sig(), viaB[p.pair()])
-								}
-								for _, k := range p.kinds {
-									if !isAdmitted[k] {
-										t.Fatalf("LIMIT %d: pair %s walks an edge of kind %s", limit, p.pair(), k)
-									}
-								}
-							}
-							for pair, ref := range want {
-								if ref.hops() < cut && !seen[pair] {
-									t.Fatalf("LIMIT %d: pair %s at depth %d missing below the cut at %d", limit, pair, ref.hops(), cut)
-								}
-								if ref.hops() > cut && seen[pair] {
-									t.Fatalf("LIMIT %d: pair %s at depth %d past the cut at %d", limit, pair, ref.hops(), cut)
-								}
-							}
-
-							pgPerDepth := map[int]int{}
-							pgBelow := 0
-							for _, p := range pgRows {
-								pgPerDepth[p.hops()]++
-								if p.hops() < cut {
-									pgBelow++
-								}
-							}
-							below := 0
-							for _, n := range depths[:len(got)] {
-								if n < cut {
-									below++
-								}
-							}
-							if d == dialect.Legacy {
-								if pgBelow != below {
-									t.Fatalf("LIMIT %d: PostgreSQL returned %d pairs below depth %d, the whole answer has %d: dawgs v0.x no longer pushes the LIMIT into its harness", limit, pgBelow, cut, below)
-								}
-								for depth, n := range pgPerDepth {
-									if perDepth[depth] != n {
-										t.Fatalf("LIMIT %d: %d engine rows at depth %d, PostgreSQL %d", limit, perDepth[depth], depth, n)
-									}
-								}
-							} else if pgBelow != below {
-								t.Logf("LIMIT %d: PostgreSQL kept %d of the %d pairs below depth %d (dawgs v1.0 keeps arbitrary rows)", limit, pgBelow, below, cut)
-							}
-						}
-					})
+				cases = append(cases,
+					levelsCase{pb.name, pb.text, true, 0},
+					levelsCase{pb.name + " *1..3", strings.Replace(pb.text, "*1..]", "*1..3]", 1), true, 0})
+			}
+			// From the agi Tier Zero text, whose end carries no kind.
+			var pairFilter string
+			for _, pb := range prebuilts {
+				if strings.Contains(pb.text, "admin_tier_0") {
+					where := pb.text[strings.Index(pb.text, "WHERE"):strings.Index(pb.text, "RETURN")]
+					pairFilter = strings.Replace(pb.text, where, "WHERE s.name STARTS WITH 'N-' AND t.name STARTS WITH 'T0-' AND s<>t\n", 1)
 				}
+			}
+			if !strings.Contains(pairFilter, "->(t))") || !strings.Contains(pairFilter, "STARTS WITH 'T0-'") {
+				t.Fatalf("could not build the pair-filter text: %q", pairFilter)
+			}
+			cases = append(cases, levelsCase{"both ends filtered", pairFilter, false, levelsTierZeroNamed})
+
+			for _, c := range cases {
+				text, fixedPrefix, refOverride := c.text, c.fixedPrefix, c.refOverride
+				t.Run(c.name, func(t *testing.T) {
+					full := oracle(t, text)
+					want := map[string]levelsPath{}
+					var depths []int
+					for _, p := range full {
+						if _, dup := want[p.pair()]; dup {
+							t.Fatalf("PostgreSQL returned pair %s twice", p.pair())
+						}
+						want[p.pair()] = p
+						depths = append(depths, p.hops())
+					}
+					sort.Ints(depths)
+					if len(want) < 50 || depths[0] == depths[len(depths)-1] {
+						t.Fatalf("fixture: %d pairs at depths %v, want many at several depths", len(want), depths)
+					}
+
+					viaB := map[string]string{}
+					for _, p := range engine(t, text, refOverride, "small_side") {
+						viaB[p.pair()] = p.sig()
+					}
+
+					limits := []int{0, 1, 7, len(want) - 1, len(want), len(want) + 1}
+					for i := 1; i < len(depths); i++ {
+						if depths[i] != depths[i-1] {
+							limits = append(limits, i, i+1)
+						}
+					}
+					for _, limit := range limits {
+						query := text
+						if limit > 0 {
+							query = fmt.Sprintf("%s LIMIT %d", text, limit)
+						}
+						got := engine(t, query, 1, "levels")
+						pgRows := oracle(t, query)
+						if len(got) != len(pgRows) {
+							t.Fatalf("LIMIT %d: engine %d rows, PostgreSQL %d", limit, len(got), len(pgRows))
+						}
+						cut := 0
+						if len(got) > 0 {
+							cut = depths[len(got)-1]
+						}
+						seen := map[string]bool{}
+						perDepth := map[int]int{}
+						for _, p := range got {
+							ref, ok := want[p.pair()]
+							if !ok {
+								t.Fatalf("LIMIT %d: pair %s is not in PostgreSQL's answer", limit, p.pair())
+							}
+							if seen[p.pair()] {
+								t.Fatalf("LIMIT %d: pair %s twice", limit, p.pair())
+							}
+							seen[p.pair()] = true
+							perDepth[p.hops()]++
+							if p.hops() != ref.hops() {
+								t.Fatalf("LIMIT %d: pair %s has %d hops, its shortest is %d", limit, p.pair(), p.hops(), ref.hops())
+							}
+							if !ties && p.sig() != ref.sig() {
+								t.Fatalf("LIMIT %d: pair %s path %s, PostgreSQL's (the only shortest) %s", limit, p.pair(), p.sig(), ref.sig())
+							}
+							if p.sig() != viaB[p.pair()] {
+								t.Fatalf("LIMIT %d: pair %s path %s, strategy B's %s", limit, p.pair(), p.sig(), viaB[p.pair()])
+							}
+							for _, k := range p.kinds {
+								if !isAdmitted[k] {
+									t.Fatalf("LIMIT %d: pair %s walks an edge of kind %s", limit, p.pair(), k)
+								}
+							}
+						}
+						for pair, ref := range want {
+							if ref.hops() < cut && !seen[pair] {
+								t.Fatalf("LIMIT %d: pair %s at depth %d missing below the cut at %d", limit, pair, ref.hops(), cut)
+							}
+							if ref.hops() > cut && seen[pair] {
+								t.Fatalf("LIMIT %d: pair %s at depth %d past the cut at %d", limit, pair, ref.hops(), cut)
+							}
+						}
+
+						pgPerDepth := map[int]int{}
+						pgBelow := 0
+						for _, p := range pgRows {
+							pgPerDepth[p.hops()]++
+							if p.hops() < cut {
+								pgBelow++
+							}
+						}
+						below := 0
+						for _, n := range depths[:len(got)] {
+							if n < cut {
+								below++
+							}
+						}
+						if d == dialect.Legacy && fixedPrefix {
+							if pgBelow != below {
+								t.Fatalf("LIMIT %d: PostgreSQL returned %d pairs below depth %d, the whole answer has %d: dawgs v0.x no longer pushes the LIMIT into its harness", limit, pgBelow, cut, below)
+							}
+							for depth, n := range pgPerDepth {
+								if perDepth[depth] != n {
+									t.Fatalf("LIMIT %d: %d engine rows at depth %d, PostgreSQL %d", limit, perDepth[depth], depth, n)
+								}
+							}
+						} else if pgBelow != below {
+							t.Logf("LIMIT %d: PostgreSQL kept %d of the %d pairs below depth %d (its harness keeps other rows; only the LIMIT contract holds)", limit, pgBelow, below, cut)
+						}
+					}
+				})
 			}
 
 			if d != dialect.V1 || ties {
@@ -485,10 +573,128 @@ func TestShortestPathLevelsMatchPostgreSQL(t *testing.T) {
 				if !errors.As(err, &pgErr) || pgErr.Code != "54000" {
 					t.Fatalf("stock PostgreSQL on a traversal budget of 50: %v, want SQLSTATE 54000", err)
 				}
-				if got := engine(t, text, 1); len(got) != len(oracle(t, text)) {
+				if got := engine(t, text, 1, "levels"); len(got) != len(oracle(t, text)) {
 					t.Fatalf("engine served %d rows, PostgreSQL with the budget lifted %d", len(got), len(oracle(t, text)))
 				}
 			})
 		})
+	}
+}
+
+// TestShortestPathLevelsRandomDifferential runs random shortestPath queries
+// through strategy D (forced by a strategy budget override of one) on the
+// random graphs of graphtest.LoadRandom -- 60 nodes of five kinds, 180 edges
+// of six, self-loops and parallel edges of different kinds included -- with
+// random start and end kinds (the start sometimes every node), random edge
+// kind subsets, an occasional depth bound and random LIMITs, against
+// PostgreSQL under the LIMIT contract: as many rows as PostgreSQL returns,
+// each a pair of its unlimited answer at that pair's shortest length, over
+// edges of the admitted kinds. Every query must be served.
+func TestShortestPathLevelsRandomDifferential(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	logs := &levelsLog{}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	defer interpret.SetStrategyBudgetOverrideForTest(1)()
+
+	byLevels, total := 0, 0
+	for seed := int64(1); seed <= 10; seed++ {
+		graphtest.WipeGraph(t, pgDriver)
+		graphtest.LoadRandom(t, pgDriver, seed)
+		if err := eng.RebuildNow(ctx, "manual"); err != nil {
+			t.Fatalf("seed %d: RebuildNow: %v", seed, err)
+		}
+		rng := rand.New(rand.NewSource(seed * 7919))
+		for q := 0; q < 8; q++ {
+			start := "(s)"
+			if rng.Intn(3) > 0 {
+				start = fmt.Sprintf("(s:%s)", graphtest.RandomNodeKinds[rng.Intn(len(graphtest.RandomNodeKinds))])
+			}
+			end := fmt.Sprintf("(t:%s)", graphtest.RandomNodeKinds[rng.Intn(len(graphtest.RandomNodeKinds))])
+			admitted := map[string]bool{}
+			var kinds []string
+			for _, i := range rng.Perm(len(graphtest.RandomEdgeKinds))[:1+rng.Intn(3)] {
+				k := graphtest.RandomEdgeKinds[i].String()
+				kinds = append(kinds, k)
+				admitted[k] = true
+			}
+			bound := "*1.."
+			if rng.Intn(4) == 0 {
+				bound = fmt.Sprintf("*1..%d", 2+rng.Intn(3))
+			}
+			text := fmt.Sprintf("MATCH p = shortestPath(%s-[:%s%s]->%s) WHERE s<>t RETURN p", start, strings.Join(kinds, "|"), bound, end)
+
+			var full []levelsPath
+			if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+				var err error
+				full, err = readLevelsPaths(tx.Query(text, map[string]any{}))
+				return err
+			}); err != nil {
+				t.Fatalf("seed %d: PostgreSQL %s: %v", seed, text, err)
+			}
+			want := map[string]int{}
+			for _, p := range full {
+				want[p.pair()] = p.hops()
+			}
+
+			for _, limit := range []int{0, 1, 3, 1 + rng.Intn(len(full)+1), len(full) + 1} {
+				query := text
+				if limit > 0 {
+					query = fmt.Sprintf("%s LIMIT %d", text, limit)
+				}
+				var pgRows, got []levelsPath
+				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+					var err error
+					pgRows, err = readLevelsPaths(tx.Query(query, map[string]any{}))
+					return err
+				}); err != nil {
+					t.Fatalf("seed %d: PostgreSQL %s: %v", seed, query, err)
+				}
+				before := logs.len()
+				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+					result, served := eng.TryCypher(ctx, tx, query, nil)
+					if !served {
+						return fmt.Errorf("declined")
+					}
+					var err error
+					got, err = readLevelsPaths(result)
+					return err
+				}); err != nil {
+					t.Fatalf("seed %d: engine %s: %v", seed, query, err)
+				}
+				strategies := servedStrategies(logs.since(before))
+				if len(strategies) != 1 {
+					t.Fatalf("seed %d: %s: served lines name %v, want one strategy", seed, query, strategies)
+				}
+				total++
+				if strategies[0] == "levels" {
+					byLevels++
+				}
+				if len(got) != len(pgRows) {
+					t.Fatalf("seed %d: %s: engine %d rows, PostgreSQL %d", seed, query, len(got), len(pgRows))
+				}
+				seen := map[string]bool{}
+				for _, p := range got {
+					hops, ok := want[p.pair()]
+					if !ok || hops != p.hops() {
+						t.Fatalf("seed %d: %s: pair %s with %d hops is not in PostgreSQL's unlimited answer (%d, %v)", seed, query, p.pair(), p.hops(), hops, ok)
+					}
+					if seen[p.pair()] {
+						t.Fatalf("seed %d: %s: pair %s twice", seed, query, p.pair())
+					}
+					seen[p.pair()] = true
+					for _, k := range p.kinds {
+						if !admitted[k] {
+							t.Fatalf("seed %d: %s: pair %s walks an edge of kind %s", seed, query, p.pair(), k)
+						}
+					}
+				}
+			}
+		}
+	}
+	t.Logf("strategy D served %d of %d queries; the rest had one node on a side", byLevels, total)
+	if byLevels*10 < total*8 {
+		t.Fatalf("strategy D served %d of %d queries, want at least 80%%", byLevels, total)
 	}
 }

@@ -1585,6 +1585,11 @@ func TestExpandShortestPathSideBudgetOverrideServesWideTerminalSet(t *testing.T)
 	snap, want := buildWideShortestPathSnapshot(t)
 
 	rs := mustExec(t, snap, `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`, generousBudget)
+	// Strategy D would answer this shape too; the point is that the lifted
+	// side budget lets strategy B take it.
+	if rs.ShortestPathStrategy != traverse.StrategySmallSide {
+		t.Fatalf("strategy %q, want %q: the override did not lift the side budget", rs.ShortestPathStrategy, traverse.StrategySmallSide)
+	}
 	got := pathSigsAtColumn(t, snap, rs, 0)
 	if len(got) != len(want) {
 		t.Fatalf("got %d paths, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
@@ -1615,6 +1620,9 @@ func TestExpandShortestPathSideBudgetOverrideDoesNotFireOnTightBudget(t *testing
 		t.Fatalf("strategyBudgetOverrides = (%d, %d) under the tight budget, want (0, 0)", side, pair)
 	}
 	rs := mustExec(t, snap, query, tight)
+	if rs.ShortestPathStrategy != traverse.StrategyLevels {
+		t.Fatalf("strategy %q, want %q", rs.ShortestPathStrategy, traverse.StrategyLevels)
+	}
 	got := pathSigsAtColumn(t, snap, rs, 0)
 	if len(got) != len(want) {
 		t.Fatalf("got %d paths, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)

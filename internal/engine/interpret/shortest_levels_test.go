@@ -12,6 +12,7 @@ import (
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
 
 // levelsFixture is a small BloodHound-shaped graph for the three shipped
@@ -146,6 +147,9 @@ func TestShortestPathLevelsServeTheTierZeroShapes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("generous budget (strategy B): %v", err)
 				}
+				if full.ShortestPathStrategy != traverse.StrategySmallSide {
+					t.Fatalf("generous budget ran strategy %q, want %q", full.ShortestPathStrategy, traverse.StrategySmallSide)
+				}
 				want := map[string]string{}
 				depth := map[string]int{}
 				var depths []int
@@ -173,6 +177,9 @@ func TestShortestPathLevelsServeTheTierZeroShapes(t *testing.T) {
 					rs, err := execIn(t, d, snap, query, tight)
 					if err != nil {
 						t.Fatalf("LIMIT %d under the tight budget: %v", limit, err)
+					}
+					if rs.ShortestPathStrategy != traverse.StrategyLevels {
+						t.Fatalf("LIMIT %d under the tight budget ran strategy %q, want %q", limit, rs.ShortestPathStrategy, traverse.StrategyLevels)
 					}
 					wantRows := len(want)
 					if limit > 0 && limit < wantRows {
@@ -225,6 +232,9 @@ func TestShortestPathLevelsDeclineAtTheRowCap(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s LIMIT 5: %v", shape.name, err)
 		}
+		if rs.ShortestPathStrategy != traverse.StrategyLevels {
+			t.Fatalf("%s LIMIT 5 ran strategy %q, want %q", shape.name, rs.ShortestPathStrategy, traverse.StrategyLevels)
+		}
 		if len(rs.Rows) != 5 {
 			t.Fatalf("%s LIMIT 5: %d rows, want 5", shape.name, len(rs.Rows))
 		}
@@ -232,19 +242,84 @@ func TestShortestPathLevelsDeclineAtTheRowCap(t *testing.T) {
 }
 
 // TestShortestPathLevelsWorkIsCharged: strategy D's search is charged to the
-// query's work budget like every other strategy's: one unit less than the
-// query costs declines it.
+// query's work budget like every other strategy's. On a fixture whose search
+// cost is known -- twenty targets, each at the end of its own three-hop
+// chain, every node a start -- the query costs at least what strategy D
+// reports for that search run on its own (traverse.AllShortestPathsReported
+// with the same endpoints), which is several times the rows' own charge; and
+// a budget one unit short of that search alone declines.
 func TestShortestPathLevelsWorkIsCharged(t *testing.T) {
-	snap := levelsFixture(t)
+	const (
+		kTarget snapshot.KindID = 1
+		kE      snapshot.KindID = 2
+		targets                 = 20
+		hops                    = 3
+	)
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	id := uint64(1)
+	for i := 0; i < targets; i++ {
+		target := id
+		nodes = append(nodes, execNodeSpec{id: target, kinds: []snapshot.KindID{kTarget}})
+		id++
+		next := target
+		for h := 0; h < hops; h++ {
+			nodes = append(nodes, execNodeSpec{id: id})
+			edges = append(edges, execEdgeSpec{id: 100000 + id, start: id, end: next, kind: kE})
+			next = id
+			id++
+		}
+	}
+	// Filler, so the budget of sixteen whole-graph searches below covers
+	// the whole query.
+	for i := 0; i < 2000; i++ {
+		nodes = append(nodes, execNodeSpec{id: id})
+		id++
+	}
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{kTarget: "Target", kE: "E"}, nodes, edges)
+	const query = `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`
+
+	tid, _ := snap.Kinds().ID("Target")
+	eid, _ := snap.Kinds().ID("E")
+	mask := snapshot.NewKindMask(snap.MaxKindID())
+	mask.Set(eid)
+	_, alone, err := traverse.AllShortestPathsReported(snap, traverse.Query{
+		Terminals:   traverse.Endpoint{Bits: snap.NodesOfKind(tid)},
+		Kinds:       mask,
+		Mode:        traverse.ModeOne,
+		ExcludeSelf: true,
+		MaxDepth:    traverse.MaxDepth,
+		PairBudget:  1,
+		SideBudget:  1,
+		WorkLimit:   1 << 30,
+	})
+	if err != nil || alone.Strategy != traverse.StrategyLevels {
+		t.Fatalf("the search on its own: strategy %q, err %v", alone.Strategy, err)
+	}
+	rows := int64(targets * hops)
+	if alone.Work < 4*rows {
+		t.Fatalf("fixture: the search costs %d, want several times the %d rows", alone.Work, rows)
+	}
+
+	// Sixteen whole-graph searches' worth: strategyBudgetOverrides lifts
+	// nothing, so neither strategy A nor B takes the query.
 	perRun := int64(snap.NodeCount() + snap.EdgeCount())
-	for _, shape := range levelsShapes {
-		query := shape.query + " LIMIT 3"
-		meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 16 * perRun, MaxLiveRows: 2_000_000}}
-		if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter); err != nil {
-			t.Fatalf("%s: %v", shape.name, err)
-		}
-		if _, err := execIn(t, dialect.Legacy, snap, query, Budgets{MaxRows: 100000, MaxWork: meter.work - 1, MaxLiveRows: 2_000_000}); !errors.Is(err, ErrBudget) {
-			t.Fatalf("%s with %d work, one short of its cost: err = %v, want ErrBudget", shape.name, meter.work-1, err)
-		}
+	meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 16 * perRun, MaxLiveRows: 2_000_000}}
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), meter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(rs.Rows)) != rows {
+		t.Fatalf("%d rows, want %d", len(rs.Rows), rows)
+	}
+	if meter.ShortestPathStrategy() != traverse.StrategyLevels {
+		t.Fatalf("strategy %q, want %q", meter.ShortestPathStrategy(), traverse.StrategyLevels)
+	}
+	if meter.work < alone.Work+rows {
+		t.Fatalf("the query was charged %d, less than its search (%d) plus its %d rows", meter.work, alone.Work, rows)
+	}
+
+	if _, err := execIn(t, dialect.Legacy, snap, query, Budgets{MaxRows: 100000, MaxWork: alone.Work - 1, MaxLiveRows: 2_000_000}); !errors.Is(err, ErrBudget) {
+		t.Fatalf("a budget one short of the search alone: err = %v, want ErrBudget", err)
 	}
 }

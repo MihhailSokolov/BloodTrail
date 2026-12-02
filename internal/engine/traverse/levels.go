@@ -101,29 +101,23 @@ func strategyLevels(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDept
 			}
 			kept = append(kept, seed)
 
-			if q.LimitIsCap {
-				found := 0
-				for _, x := range level {
-					if other.Has(x) {
-						found++
-					}
-				}
-				if err := tally.add(int64(len(level))); err != nil {
-					return finish(err)
-				}
-				if sink.n+found >= q.Limit {
-					return finish(ErrTooLarge)
-				}
-			}
+			// Keep the level's nodes of the other side, in place: level is
+			// this BFS's own slice, and its distances are already in sc.
+			// level never holds seed itself (depth 0), so no pair here is a
+			// node paired with itself, ExcludeSelf or not.
 			if err := tally.add(int64(len(level))); err != nil {
 				return finish(err)
 			}
-			// level never holds seed itself (depth 0), so no pair here is a
-			// node paired with itself, ExcludeSelf or not.
+			pairs := level[:0]
 			for _, x := range level {
-				if !other.Has(x) {
-					continue
+				if other.Has(x) {
+					pairs = append(pairs, x)
 				}
+			}
+			if q.LimitIsCap && sink.n+len(pairs) >= q.Limit {
+				return finish(ErrTooLarge)
+			}
+			for _, x := range pairs {
 				limit, done := pathCap(q.Limit, sink.n, true)
 				if done {
 					return finish(nil)

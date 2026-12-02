@@ -747,28 +747,59 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 }
 
 // AllShortestPathsCounted is AllShortestPaths, also reporting the work the
-// search did (Query.WorkLimit's unit), whether it succeeded or not. A
-// search whose work passed q.WorkLimit fails with ErrWorkLimit whatever its
-// strategy returned: the check below is the backstop that keeps a result a
-// search stopped short of, or finished only by running past the limit, from
-// ever being returned as an answer.
+// search did (Query.WorkLimit's unit), whether it succeeded or not. See
+// AllShortestPathsReported.
 func AllShortestPathsCounted(s *snapshot.View, q Query) ([]Path, int64, error) {
+	paths, report, err := AllShortestPathsReported(s, q)
+	return paths, report.Work, err
+}
+
+// Strategy names the strategy AllShortestPaths dispatched a query to, in the
+// words the engine's served log line uses for it.
+type Strategy string
+
+const (
+	// StrategyNone: the query declined before any strategy ran (ErrTooLarge
+	// from the dispatch itself, or a request already cancelled).
+	StrategyNone Strategy = ""
+	// StrategyPairs is strategy A (strategyPairs).
+	StrategyPairs Strategy = "pairs"
+	// StrategySmallSide is strategy B (strategySmallSide).
+	StrategySmallSide Strategy = "small_side"
+	// StrategyLevels is strategy D (strategyLevels).
+	StrategyLevels Strategy = "levels"
+)
+
+// Report is what a search says about itself besides its paths: the work it
+// did, in Query.WorkLimit's unit, and the strategy it ran. Both are set
+// whether the search succeeded or not.
+type Report struct {
+	Work     int64
+	Strategy Strategy
+}
+
+// AllShortestPathsReported is AllShortestPaths, also returning its Report.
+// A search whose work passed q.WorkLimit fails with ErrWorkLimit whatever
+// its strategy returned: the check below is the backstop that keeps a result
+// a search stopped short of, or finished only by running past the limit,
+// from ever being returned as an answer.
+func AllShortestPathsReported(s *snapshot.View, q Query) ([]Path, Report, error) {
 	work := &searchWork{limit: q.WorkLimit}
-	paths, err := allShortestPaths(s, q, work)
+	paths, strategy, err := allShortestPaths(s, q, work)
 	if err == nil {
 		err = work.err()
 	}
 	if errors.Is(err, ErrWorkLimit) {
 		paths = nil
 	}
-	return paths, work.total(), err
+	return paths, Report{Work: work.total(), Strategy: strategy}, err
 }
 
 // allShortestPaths is AllShortestPaths' strategy dispatch, counting into
-// work.
-func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, error) {
+// work and naming the strategy it ran.
+func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, Strategy, error) {
 	if err := (&cancelCheck{ctx: q.Ctx}).err(); err != nil {
-		return nil, err
+		return nil, StrategyNone, err
 	}
 
 	n := s.NodeCount()
@@ -818,16 +849,20 @@ func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, erro
 
 	switch {
 	case !rootsUnconstrained && !termsUnconstrained && int64(rootCount)*int64(termCount) <= pairBudget:
-		return strategyPairs(s, q, kinds, maxDepth, budget, work)
+		paths, err := strategyPairs(s, q, kinds, maxDepth, budget, work)
+		return paths, StrategyPairs, err
 	case !rootsUnconstrained && rootCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
+		paths, err := strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
+		return paths, StrategySmallSide, err
 	case !termsUnconstrained && termCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
+		paths, err := strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
+		return paths, StrategySmallSide, err
 	case q.Mode == ModeOne && q.WorkLimit > 0 && (!rootsUnconstrained || !termsUnconstrained):
 		seedRoots := !rootsUnconstrained && (termsUnconstrained || rootCount <= termCount)
-		return strategyLevels(s, q, kinds, maxDepth, budget, seedRoots, work)
+		paths, err := strategyLevels(s, q, kinds, maxDepth, budget, seedRoots, work)
+		return paths, StrategyLevels, err
 	default:
-		return nil, ErrTooLarge
+		return nil, StrategyNone, ErrTooLarge
 	}
 }
 

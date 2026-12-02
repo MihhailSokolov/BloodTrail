@@ -27,6 +27,18 @@ func levelsQuery(q Query) Query {
 	return q
 }
 
+// runLevels runs q, which must be dispatched to strategy D, and returns its
+// paths and error; it fails the test if the search reports any other
+// strategy.
+func runLevels(t *testing.T, s *snapshot.View, q Query) ([]Path, error) {
+	t.Helper()
+	paths, report, err := AllShortestPathsReported(s, q)
+	if report.Strategy != StrategyLevels {
+		t.Fatalf("strategy %q, want %q", report.Strategy, StrategyLevels)
+	}
+	return paths, err
+}
+
 type levelPair struct{ root, terminal snapshot.NodeID }
 
 // referencePairs is the answer a per-pair search gives, computed the slow
@@ -162,20 +174,88 @@ func randomEndpoint(rng *rand.Rand, n int, frac float64, allowUnconstrained bool
 	return Endpoint{Bits: bitsOf(n, ids...)}
 }
 
+// randomOverlay layers a delta segment over base, a random graph built by
+// buildRandomGraph (database ids 0..n-1): new nodes with edges to and from
+// the base, extra base-to-base edges, edges of kind 5, which the base never
+// holds, tombstoned nodes and tombstoned edges. The overlay is the steady
+// state of a live replica, so the strategy's reads must hold over it.
+func randomOverlay(t *testing.T, rng *rand.Rand, base *snapshot.View, n, baseEdges int) *snapshot.View {
+	t.Helper()
+	var sb snapshot.SegmentBuilder
+	for k := snapshot.KindID(1); k <= 5; k++ {
+		sb.AddKind(k, fmt.Sprintf("K%d", k))
+	}
+	edgeID := uint64(1_000_000)
+	edge := func(a, b uint64) {
+		edgeID++
+		sb.AddEdgeState(edgeID, a, b, snapshot.KindID(1+rng.Intn(5)))
+	}
+	added := 2 + rng.Intn(n/8+1)
+	for i := 0; i < added; i++ {
+		id := uint64(n + i)
+		if err := sb.AddNodeState(id, []snapshot.KindID{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		edge(id, uint64(rng.Intn(n)))
+		edge(uint64(rng.Intn(n)), id)
+	}
+	for i := 0; i < n/3; i++ {
+		edge(uint64(rng.Intn(n+added)), uint64(rng.Intn(n+added)))
+	}
+	for i := 0; i < 1+rng.Intn(4); i++ {
+		sb.TombstoneNode(uint64(rng.Intn(n)))
+	}
+	for i := 0; i < 1+baseEdges/20; i++ {
+		sb.TombstoneEdge(uint64(rng.Intn(baseEdges)))
+	}
+	view := base.WithSegment(sb.Build())
+	if !view.Overlay() {
+		t.Fatal("random overlay is not an overlay")
+	}
+	return view
+}
+
 // TestStrategyLevelsMatchesTheReference runs strategy D against the slow
 // reference on random graphs with self-loops, parallel edges and cycles,
-// with every endpoint form, three depth bounds and a range of LIMITs.
+// half of them under a random delta segment, with every endpoint form,
+// three depth bounds and a range of LIMITs. A third of the iterations give
+// the roots a handful of ids against a large terminal side, so the strategy
+// seeds from the roots and walks forward, and those are cut by LIMITs too.
 func TestStrategyLevelsMatchesTheReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261202))
-	for iter := 0; iter < 120; iter++ {
+	seededFromRoots := 0
+	for iter := 0; iter < 180; iter++ {
 		n := 40 + rng.Intn(80)
-		s := buildRandomGraph(t, rng, n, n+rng.Intn(3*n), 4)
-		var kinds *snapshot.KindMask
-		if rng.Intn(3) > 0 {
-			kinds = randomKindMask(rng, 4)
+		edges := n + rng.Intn(3*n)
+		s := buildRandomGraph(t, rng, n, edges, 4)
+		if iter%2 == 1 {
+			s = randomOverlay(t, rng, s, n, edges)
 		}
-		roots := randomEndpoint(rng, n, 0.6, true)
-		terminals := randomEndpoint(rng, n, 0.25, false)
+		total := s.NodeCount()
+		var kinds *snapshot.KindMask
+		switch rng.Intn(3) {
+		case 1:
+			kinds = randomKindMask(rng, 4)
+		case 2:
+			kinds = maskOf(s.MaxKindID(), snapshot.KindID(1+rng.Intn(4)), 5)
+		}
+		roots := randomEndpoint(rng, total, 0.6, true)
+		terminals := randomEndpoint(rng, total, 0.25, false)
+		if iter%3 == 2 {
+			// A few roots against most of the graph: the roots are the
+			// smaller constrained side, so the search seeds from them.
+			ids := map[snapshot.NodeID]bool{}
+			for len(ids) < 2+rng.Intn(4) {
+				ids[snapshot.NodeID(rng.Intn(total))] = true
+			}
+			roots = Endpoint{IDs: sortedIDs(ids)}
+			if rng.Intn(2) == 0 {
+				terminals = Endpoint{Bits: bitsOf(total, allNodes(total)...)}
+			} else {
+				terminals = randomEndpoint(rng, total, 0.8, false)
+			}
+			seededFromRoots++
+		}
 		maxDepth := []int{15, 3, math.MaxInt32}[rng.Intn(3)]
 		refDepth := maxDepth
 		if refDepth > MaxRepresentableDepth {
@@ -193,13 +273,25 @@ func TestStrategyLevelsMatchesTheReference(t *testing.T) {
 			}
 			name := fmt.Sprintf("iter%d/limit%d", iter, limit)
 			q := levelsQuery(Query{Roots: roots, Terminals: terminals, Kinds: kinds, ExcludeSelf: true, MaxDepth: maxDepth, Limit: limit})
-			got, err := AllShortestPaths(s, q)
+			got, err := runLevels(t, s, q)
 			if err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
 			checkLevelsAnswer(t, s, got, ref, kinds, limit)
 		}
 	}
+	if seededFromRoots < 50 {
+		t.Fatalf("only %d iterations seeded from the roots", seededFromRoots)
+	}
+}
+
+func sortedIDs(set map[snapshot.NodeID]bool) []snapshot.NodeID {
+	ids := make([]snapshot.NodeID, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
 }
 
 // TestStrategyLevelsPicksStrategyBsPathForEveryPair: strategy D chooses each
@@ -230,11 +322,14 @@ func TestStrategyLevelsPicksStrategyBsPathForEveryPair(t *testing.T) {
 		}
 		viaB.SideBudget = small.Count(n)
 		viaB.PairBudget = 1
-		want, err := AllShortestPaths(s, viaB)
+		want, report, err := AllShortestPathsReported(s, viaB)
 		if err != nil {
 			t.Fatalf("iter %d: strategy B: %v", iter, err)
 		}
-		got, err := AllShortestPaths(s, levelsQuery(Query{Roots: roots, Terminals: terminals, Kinds: kinds, ExcludeSelf: true, MaxDepth: MaxDepth}))
+		if report.Strategy != StrategySmallSide {
+			t.Fatalf("iter %d: reference ran strategy %q, want %q", iter, report.Strategy, StrategySmallSide)
+		}
+		got, err := runLevels(t, s, levelsQuery(Query{Roots: roots, Terminals: terminals, Kinds: kinds, ExcludeSelf: true, MaxDepth: MaxDepth}))
 		if err != nil {
 			t.Fatalf("iter %d: strategy D: %v", iter, err)
 		}
@@ -272,8 +367,22 @@ func TestStrategyLevelsDispatch(t *testing.T) {
 	s := buildFixture(t)
 	terms := Endpoint{IDs: []snapshot.NodeID{3, 6, 9}}
 
-	if _, err := AllShortestPaths(s, levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: MaxDepth})); err != nil {
+	if _, err := runLevels(t, s, levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: MaxDepth})); err != nil {
 		t.Fatalf("ModeOne with a work limit: %v, want an answer", err)
+	}
+
+	// Strategies A and B still come first, and say so.
+	for _, tc := range []struct {
+		name string
+		q    Query
+		want Strategy
+	}{
+		{"pairs", Query{Roots: Endpoint{IDs: []snapshot.NodeID{0}}, Terminals: terms, Mode: ModeOne, MaxDepth: MaxDepth, WorkLimit: 1 << 30}, StrategyPairs},
+		{"small side", Query{Terminals: terms, Mode: ModeOne, MaxDepth: MaxDepth, WorkLimit: 1 << 30}, StrategySmallSide},
+	} {
+		if _, report, err := AllShortestPathsReported(s, tc.q); err != nil || report.Strategy != tc.want {
+			t.Fatalf("%s: strategy %q, err %v; want %q", tc.name, report.Strategy, err, tc.want)
+		}
 	}
 
 	noWork := levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: MaxDepth})
@@ -343,7 +452,7 @@ func TestStrategyLevelsOverlay(t *testing.T) {
 	}
 	kinds := maskOf(view.MaxKindID(), kE, kDelta)
 	ref := referencePairs(view, Endpoint{}, terms, kinds, MaxDepth)
-	got, err := AllShortestPaths(view, levelsQuery(Query{Terminals: terms, Kinds: kinds, ExcludeSelf: true, MaxDepth: MaxDepth}))
+	got, err := runLevels(t, view, levelsQuery(Query{Terminals: terms, Kinds: kinds, ExcludeSelf: true, MaxDepth: MaxDepth}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,12 +487,12 @@ func TestStrategyLevelsDepthBeyondTheDistanceBuffer(t *testing.T) {
 	terms := Endpoint{IDs: []snapshot.NodeID{near, end}}
 
 	q := levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: math.MaxInt32})
-	if _, err := AllShortestPaths(s, q); !errors.Is(err, ErrTooLarge) {
+	if _, err := runLevels(t, s, q); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("unbounded search past depth 127: err = %v, want ErrTooLarge", err)
 	}
 
 	q.Limit = 2
-	got, err := AllShortestPaths(s, q)
+	got, err := runLevels(t, s, q)
 	if err != nil {
 		t.Fatalf("LIMIT 2, met at depth 1: %v", err)
 	}
@@ -392,7 +501,7 @@ func TestStrategyLevelsDepthBeyondTheDistanceBuffer(t *testing.T) {
 	}
 
 	q = levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: 15})
-	got, err = AllShortestPaths(s, q)
+	got, err = runLevels(t, s, q)
 	if err != nil {
 		t.Fatalf("bound 15: %v", err)
 	}
@@ -425,7 +534,7 @@ func TestStrategyLevelsLimits(t *testing.T) {
 	t.Run("memory limit", func(t *testing.T) {
 		q := levelsQuery(base)
 		q.MemoryLimit = scratchBytes(s.NodeCount()) + 100
-		if _, err := AllShortestPaths(s, q); !errors.Is(err, ErrMemoryLimit) {
+		if _, err := runLevels(t, s, q); !errors.Is(err, ErrMemoryLimit) {
 			t.Fatalf("err = %v, want ErrMemoryLimit", err)
 		}
 	})
@@ -433,7 +542,7 @@ func TestStrategyLevelsLimits(t *testing.T) {
 	t.Run("scratch does not fit", func(t *testing.T) {
 		q := levelsQuery(base)
 		q.MemoryLimit = 10
-		if _, err := AllShortestPaths(s, q); !errors.Is(err, ErrTooLarge) {
+		if _, err := runLevels(t, s, q); !errors.Is(err, ErrTooLarge) {
 			t.Fatalf("err = %v, want ErrTooLarge", err)
 		}
 	})
@@ -441,7 +550,7 @@ func TestStrategyLevelsLimits(t *testing.T) {
 	t.Run("cancelled while running", func(t *testing.T) {
 		q := levelsQuery(base)
 		q.Ctx = &traverseCancelAfter{Context: context.Background(), live: 3}
-		if _, err := AllShortestPaths(s, q); !errors.Is(err, context.Canceled) {
+		if _, err := runLevels(t, s, q); !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
 	})
@@ -468,7 +577,7 @@ func TestStrategyLevelsLimits(t *testing.T) {
 	t.Run("cap not reached", func(t *testing.T) {
 		q := levelsQuery(hub)
 		q.Limit, q.LimitIsCap = 41, true
-		paths, err := AllShortestPaths(s, q)
+		paths, err := runLevels(t, s, q)
 		if err != nil || len(paths) != 40 {
 			t.Fatalf("got %d paths, err %v; want all 40", len(paths), err)
 		}
@@ -482,12 +591,12 @@ func TestStrategyLevelsIsDeterministic(t *testing.T) {
 	s := buildRandomGraph(t, rng, 200, 700, 3)
 	terms := randomEndpoint(rng, 200, 0.2, false)
 	q := levelsQuery(Query{Terminals: terms, ExcludeSelf: true, MaxDepth: MaxDepth, Limit: 37})
-	first, err := AllShortestPaths(s, q)
+	first, err := runLevels(t, s, q)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
-		again, err := AllShortestPaths(s, q)
+		again, err := runLevels(t, s, q)
 		if err != nil {
 			t.Fatal(err)
 		}
