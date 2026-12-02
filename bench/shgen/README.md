@@ -212,7 +212,8 @@ engine-isolating baseline, speedups are relative to it.
   Analysis is unaffected (75.1 vs 75.2 s). That was September 2026: measured
   again in December 2026 under BloodHound v9.10.1, the 1M-node ingest took
   837 s against stock's 160-166 s, for the reason the top-level README gives
-  under "Expect ingest to take longer".
+  under "Expect ingest to take longer". With that read-back fixed, the same
+  ingest takes 297 s under v9.10.1 and 286 s under v9.9.0.
 - **The variable-length Cypher prebuilt was 84x SLOWER (2650 ms) when this
   table was first measured, and is 16.5 ms after the fix that measurement
   prompted.** Two independent blockers each forced BloodHound's most

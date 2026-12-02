@@ -3571,7 +3571,10 @@ on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160
 times as long, most of it in the edge read-back's index choice, which is no longer a near tie
 between the unique key and an index on one endpoint ([§12.3](#123-reading-back)). With the lookup's
 first form, a plain join, it took 722 s under BloodHound v9.10.1, two read-backs a run past their
-bound; the whole ingest has not been measured since the probe moved into a subquery.
+bound. With each triple probed on its own it takes 297 s under BloodHound v9.10.1, about 1.8 times
+stock, and 286 s in each of three runs under v9.9.0, where BloodTrail v0.2.2 took 593-608 s in three
+runs and 938-1,018 s in four, with no read-back past its bound. BloodHound moves an ingest from one
+stage to the next on its pipeline's tick, so these figures resolve to a few seconds.
 
 ### 12.5 Fallback
 

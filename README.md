@@ -379,8 +379,9 @@ it ran:
   group's existing members once per edge. That lookup now probes each edge on its own
   through the edge table's unique key, whatever PostgreSQL's statistics say, for every
   unique-key layout DAWGS has shipped (on any other, BloodTrail logs a warning and
-  keeps the old lookup; [WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)); the whole
-  ingest has not been measured since.
+  keeps the old lookup; [WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)). Measured
+  again on the same graph, ingest takes 297 s under BloodHound v9.10.1, about 1.8 times
+  stock's, and 286 s under v9.9.0, where BloodTrail v0.2.2 took 593-1,018 s.
 
 ### Set a memory target
 
