@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -668,4 +669,125 @@ func TestCleanPointPanicLeavesNoPair(t *testing.T) {
 	if f.eng.cleanPair.Load() != nil {
 		t.Fatal("a clean point survived the panic")
 	}
+}
+
+// TestCleanPointServesExactlyWhatPostgreSQLReturns: an answer completed
+// inside a clean point's snapshot is PostgreSQL's own answer -- rows, values,
+// Go types, column names -- exactly as one completed outside it. With no
+// write open the snapshot holds what PostgreSQL holds now, so the stock
+// driver's answer to the same query is the oracle.
+func TestCleanPointServesExactlyWhatPostgreSQLReturns(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+	before := f.eng.CleanPointStats().SnapshotReads
+
+	for _, q := range []string{
+		"MATCH (a:TornReadNode {name: 'a'})-[r:TornReadEdge]->(b) RETURN a, r, b",
+		"MATCH p = (a:TornReadNode {name: 'a'})-[:TornReadEdge*1..2]->(c) RETURN p",
+	} {
+		var served, oracle []string
+		if err := f.pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+			result, ok := f.eng.TryCypher(ctx, tx, q, nil)
+			if !ok {
+				return errors.New("declined")
+			}
+			var err error
+			if served, err = renderMappedRows(result); err != nil {
+				return err
+			}
+			oracle, err = renderMappedRows(tx.Query(q, map[string]any{}))
+			return err
+		}); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if fmt.Sprint(served) != fmt.Sprint(oracle) {
+			t.Fatalf("%s\nserved: %v\noracle: %v", q, served, oracle)
+		}
+	}
+
+	paths, ok := f.eng.TryAllShortestPaths(ctx, heldPoolTx{}, f.pathQuery())
+	if !ok || len(paths) != 1 {
+		t.Fatalf("TryAllShortestPaths = (%d paths, served %v), want one served", len(paths), ok)
+	}
+	oracle := oraclePathsByPair(t, ctx, f.pgDriver, []graph.ID{f.a.ID}, []graph.ID{f.c}, graph.Kinds{graph.StringKind("TornReadEdge")}, false)[[2]graph.ID{f.a.ID, f.c}]
+	if len(oracle) != 1 {
+		t.Fatalf("oracle has %d paths, want 1", len(oracle))
+	}
+	got, want := paths[0], oracle[0]
+	for i := range want.Nodes {
+		g, w := got.Nodes[i], want.Nodes[i]
+		if g.ID != w.ID || fmt.Sprint(g.Kinds) != fmt.Sprint(w.Kinds) || typedProperties(g.Properties) != typedProperties(w.Properties) {
+			t.Fatalf("node %d: served %d %v %s, PostgreSQL %d %v %s", i, g.ID, g.Kinds, typedProperties(g.Properties), w.ID, w.Kinds, typedProperties(w.Properties))
+		}
+	}
+	for i := range want.Edges {
+		g, w := got.Edges[i], want.Edges[i]
+		if g.ID != w.ID || g.StartID != w.StartID || g.EndID != w.EndID || g.Kind != w.Kind || typedProperties(g.Properties) != typedProperties(w.Properties) {
+			t.Fatalf("edge %d: served %d %v %s, PostgreSQL %d %v %s", i, g.ID, g.Kind, typedProperties(g.Properties), w.ID, w.Kind, typedProperties(w.Properties))
+		}
+	}
+
+	if got := f.eng.CleanPointStats().SnapshotReads - before; got != 3 {
+		t.Fatalf("%d answers read inside the snapshot, want all 3", got)
+	}
+}
+
+// typedProperties renders properties as sorted key=type:value pairs, so an
+// int64 and a float64 of the same value differ.
+func typedProperties(properties *graph.Properties) string {
+	if properties == nil {
+		return "{}"
+	}
+	keys := make([]string, 0, len(properties.Map))
+	for key := range properties.Map {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := "{"
+	for _, key := range keys {
+		out += fmt.Sprintf("%s=%T:%v ", key, properties.Map[key], properties.Map[key])
+	}
+	return out + "}"
+}
+
+// renderMappedRows renders each row of result the way a caller reads it,
+// through its Mapper: column names, then every node (id, kinds, properties
+// with their Go types), relationship (id, endpoints, kind, properties) and
+// path, in order. Rows are sorted.
+func renderMappedRows(result graph.Result) ([]string, error) {
+	defer result.Close()
+	var rows []string
+	for result.Next() {
+		row := fmt.Sprint(result.Keys())
+		for _, v := range result.Values() {
+			var (
+				path graph.Path
+				rel  graph.Relationship
+				node graph.Node
+			)
+			switch {
+			case result.Mapper().Map(v, &path) && len(path.Nodes) > 0:
+				row += "|path"
+				for _, n := range path.Nodes {
+					row += fmt.Sprintf(" node %d %v %s", n.ID, n.Kinds, typedProperties(n.Properties))
+				}
+				for _, e := range path.Edges {
+					row += fmt.Sprintf(" edge %d %d->%d %v %s", e.ID, e.StartID, e.EndID, e.Kind, typedProperties(e.Properties))
+				}
+			case result.Mapper().Map(v, &rel) && rel.StartID != rel.EndID:
+				row += fmt.Sprintf("|edge %d %d->%d %v %s", rel.ID, rel.StartID, rel.EndID, rel.Kind, typedProperties(rel.Properties))
+			case result.Mapper().Map(v, &node):
+				row += fmt.Sprintf("|node %d %v %s", node.ID, node.Kinds, typedProperties(node.Properties))
+			default:
+				row += fmt.Sprintf("|%T %v", v, v)
+			}
+		}
+		rows = append(rows, row)
+	}
+	if err := result.Error(); err != nil {
+		return nil, err
+	}
+	sort.Strings(rows)
+	return rows, nil
 }
