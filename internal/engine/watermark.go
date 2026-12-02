@@ -1094,10 +1094,16 @@ func (e *Engine) WatermarkTrusted(ctx context.Context) bool {
 // reason -- a Warn that cannot name this cause, and would be the only trace
 // of it.
 func (e *Engine) adoptRebuiltViewAndRebase(ctx context.Context, view *snapshot.View, epoch, settledGen uint64, loaded loadedWatermark) bool {
+	return e.adoptRebuiltViewAndRebaseFrom(ctx, view, rebuildStart{epoch: epoch, settledGen: settledGen}, loaded)
+}
+
+// adoptRebuiltViewAndRebaseFrom is adoptRebuiltViewAndRebase with everything
+// rebuildOnce read before its load (rebuildStart, engine.go).
+func (e *Engine) adoptRebuiltViewAndRebaseFrom(ctx context.Context, view *snapshot.View, pre rebuildStart, loaded loadedWatermark) bool {
 	e.watermarkRebaseMu.Lock()
 	defer e.watermarkRebaseMu.Unlock()
 
-	if !e.adoptRebuiltView(ctx, view, epoch, settledGen) {
+	if !e.adoptRebuiltViewFrom(ctx, view, pre) {
 		return false
 	}
 	if loaded.counterOK {

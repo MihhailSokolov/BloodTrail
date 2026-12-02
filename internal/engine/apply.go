@@ -914,7 +914,12 @@ func (e *Engine) enterFallback(ctx context.Context, reason string) {
 // will adopt a snapshot and end both jobs at once (adoptRebuiltView adopts,
 // and clears fallback, regardless of which trigger asked for the rebuild
 // that succeeds).
+//
+// Every call counts itself in rebuildRequests first, launch or not, so the
+// loop that is running knows a load beginning after this call is still
+// wanted (rebuildLoopNeeded).
 func (e *Engine) startFallbackRebuild() {
+	e.rebuildRequests.Add(1)
 	if !e.claimRebuildLoop() {
 		return
 	}
@@ -998,6 +1003,14 @@ func (e *Engine) claimRebuildLoop() bool {
 // call) ends the fallback too rather than leaving the engine declining
 // behind an already-trustworthy replica.
 //
+// The loop also ends once nothing needs it any more (rebuildLoopNeeded),
+// checked before each attempt and after one that was not adopted: another
+// adoption -- a manual RebuildNow -- can end the fallback and serve every
+// request while this loop loads, and without the check the loop would load
+// the whole graph again and adopt a second time, or, under a stream of
+// writes that keeps refusing its loads, reload on its backoff for as long as
+// the writes continue. That exit goes through endSupersededLoop.
+//
 // The adopted case hands off to finishFallbackRebuild rather than clearing
 // fallbackRebuilding itself -- see that function's doc for the stranding
 // race it closes. The other two return points (context cancelled, either at
@@ -1011,6 +1024,10 @@ func (e *Engine) runFallbackRebuild() {
 	for {
 		if e.bgCtx.Err() != nil {
 			e.fallbackRebuilding.Store(false)
+			return
+		}
+		if !e.rebuildLoopNeeded() {
+			e.endSupersededLoop()
 			return
 		}
 
@@ -1027,6 +1044,11 @@ func (e *Engine) runFallbackRebuild() {
 			// adoptRebuiltView already flipped the state back to serving and
 			// logged the "fallback exited" marker.
 			e.finishFallbackRebuild()
+			return
+		}
+		if !e.rebuildLoopNeeded() {
+			// Another adoption did this loop's job while it loaded.
+			e.endSupersededLoop()
 			return
 		}
 
@@ -1250,6 +1272,39 @@ func relaunchAfterAdoption(state int32, settledGen, resolvedGen uint64) relaunch
 		return relaunchTrust
 	}
 	return relaunchNone
+}
+
+// rebuildLoopNeeded reports whether a retry-until-adopted rebuild loop still
+// has a job: no view has been published yet (boot load), the engine is in
+// FALLBACK, a watermark trust generation is unresolved (relaunchAfterAdoption's
+// two conditions), or a request for a load (startFallbackRebuild) has not yet
+// been served by an adoption whose load began after it -- the one way to see
+// a request no serving state records, such as a snapshot save's
+// (saveSnapshotProbe, noteSkippedCompactionSave, persist.go).
+//
+// False means another adoption has already done the loop's job, typically a
+// manual RebuildNow: both loops then exit (endSupersededLoop), and a load of
+// theirs still in flight is refused at adoption (adoptRebuiltViewFrom). Each
+// read errs towards true when it races a change -- a request counted after
+// the read, a generation settled after it -- and those races are what
+// endSupersededLoop's own re-check covers.
+func (e *Engine) rebuildLoopNeeded() bool {
+	return e.snap.Load() == nil ||
+		relaunchAfterAdoption(e.state.Load(), e.settledDirtyGen.Load(), e.resolvedDirtyGen.Load()) != relaunchNone ||
+		e.rebuildRequests.Load() > e.rebuildRequestsServed.Load()
+}
+
+// endSupersededLoop is a rebuild loop's exit once rebuildLoopNeeded said no.
+// It releases the gate through finishFallbackRebuild, whose re-check
+// relaunches for a fallback or a trust generation that raced the exit, and
+// then makes the same check for a request: one counted after the loop's
+// last look lost its claim to this loop and would otherwise wait for nobody.
+func (e *Engine) endSupersededLoop() {
+	e.cfg.Log.DebugContext(e.bgCtx, "bloodtrail: rebuild loop ended: another adoption already did its job")
+	e.finishFallbackRebuild()
+	if e.rebuildRequests.Load() > e.rebuildRequestsServed.Load() {
+		e.startFallbackRebuild()
+	}
 }
 
 // fallbackBudgetRetryInterval is the recovery goroutine's retry cadence for

@@ -207,6 +207,18 @@ type Engine struct {
 	// production reads it; it exists purely for test observability.
 	rebuildLoopStarts atomic.Uint64
 
+	// rebuildRequests counts the requests for a fresh load from PostgreSQL:
+	// every startFallbackRebuild call (apply.go), whether it launches a loop
+	// or joins the one already running. rebuildRequestsServed is the largest
+	// value of it an adopted rebuild read before its load began, written only
+	// under applyMu (adoptRebuiltViewFrom). A request it covers was made
+	// before that load read PostgreSQL, so the adopted replica answers it.
+	// rebuildLoopNeeded (apply.go) compares the two: they are what tells a
+	// rebuild loop that a request no serving state records -- a snapshot
+	// save's (persist.go) -- is still waiting for a load.
+	rebuildRequests       atomic.Uint64
+	rebuildRequestsServed atomic.Uint64
+
 	// compacting is set while a background compaction (compact.go) is
 	// running, claimed via the same CAS pattern fallbackRebuilding uses but
 	// kept as its own, separate flag: a compaction and a fallback rebuild
@@ -671,6 +683,14 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	// rather than wrongly resolving a generation it does not contain. See
 	// WatermarkTrusted (watermark.go) for the whole argument.
 	settledGen := e.settledDirtyGen.Load()
+	// Read before the load begins too, so every request it counts was made
+	// before the load read PostgreSQL (rebuildRequestsServed's doc).
+	pre := rebuildStart{
+		epoch:      epoch,
+		settledGen: settledGen,
+		requests:   e.rebuildRequests.Load(),
+		fromLoop:   trigger == triggerStartup || trigger == triggerFallback,
+	}
 	// Deferred (not incremented up front) so that by the time a test
 	// observes rebuildAttempts advance, this call's logging decision
 	// (shouldLogRefusal or the InfoContext below) has already run --
@@ -722,6 +742,13 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 		)
 		return false, nil
 	}
+	superseded := func() (bool, error) {
+		e.cfg.Log.DebugContext(ctx, "bloodtrail: snapshot rebuild not adopted: another adoption already did its job",
+			slog.String("trigger", trigger),
+			slog.Duration("duration", time.Since(start)),
+		)
+		return false, nil
+	}
 
 	// The warm below runs outside applyMu (warmNewBase), so a write can land
 	// during it and make the adoption discard the load anyway -- the same
@@ -733,11 +760,19 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	if e.applyEpoch.Load() != epoch {
 		return notAdopted()
 	}
+	// A loop's load nothing needs any more is refused at adoption
+	// (adoptRebuiltViewFrom); skip the warm it would throw away too.
+	if pre.fromLoop && !e.rebuildLoopNeeded() {
+		return superseded()
+	}
 	warmNewBase(snap)
 
 	// An adopted snapshot also rebases the watermark ledger to the counter
 	// its load read (adoptRebuiltViewAndRebase, watermark.go).
-	if !e.adoptRebuiltViewAndRebase(ctx, snapshot.NewView(snap), epoch, settledGen, loaded) {
+	if !e.adoptRebuiltViewAndRebaseFrom(ctx, snapshot.NewView(snap), pre, loaded) {
+		if pre.fromLoop && !e.rebuildLoopNeeded() {
+			return superseded()
+		}
 		return notAdopted()
 	}
 
@@ -794,11 +829,38 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 // before a faster one from ever regressing it; every write to
 // resolvedDirtyGen happens here, under applyMu, so the load/store pair needs
 // no CAS loop of its own.
+//
+// A rebuild run by one of the two retry loops (pre.fromLoop) is refused, too,
+// once nothing needs it any more (rebuildLoopNeeded, apply.go): another
+// adoption -- a manual RebuildNow -- has already ended the fallback, resolved
+// the trust generations and served every request while it loaded. Adopting
+// it would only replace the View under a query that captured it. The check
+// runs under applyMu, where the state and the epoch cannot change under it.
 func (e *Engine) adoptRebuiltView(ctx context.Context, view *snapshot.View, epoch uint64, settledGen uint64) bool {
+	return e.adoptRebuiltViewFrom(ctx, view, rebuildStart{epoch: epoch, settledGen: settledGen})
+}
+
+// rebuildStart is what rebuildOnce reads before its load begins, for the
+// adoption to check against: applyEpoch and settledDirtyGen (adoptRebuiltView's
+// doc), rebuildRequests (rebuildRequestsServed's doc), and whether one of the
+// two retry loops runs the rebuild.
+type rebuildStart struct {
+	epoch      uint64
+	settledGen uint64
+	requests   uint64
+	fromLoop   bool
+}
+
+// adoptRebuiltViewFrom is adoptRebuiltView with everything rebuildOnce read
+// before its load; see adoptRebuiltView's doc.
+func (e *Engine) adoptRebuiltViewFrom(ctx context.Context, view *snapshot.View, pre rebuildStart) bool {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 
-	if e.applyEpoch.Load() != epoch {
+	if e.applyEpoch.Load() != pre.epoch {
+		return false
+	}
+	if pre.fromLoop && !e.rebuildLoopNeeded() {
 		return false
 	}
 	// The derived read indexes are built before the base is published,
@@ -807,7 +869,8 @@ func (e *Engine) adoptRebuiltView(ctx context.Context, view *snapshot.View, epoc
 	// (warmNewBase), so this finds them done.
 	view.Base().Warm()
 	e.snap.Store(view)
-	e.resolvedDirtyGen.Store(maxWatermark(e.resolvedDirtyGen.Load(), settledGen))
+	e.resolvedDirtyGen.Store(maxWatermark(e.resolvedDirtyGen.Load(), pre.settledGen))
+	e.rebuildRequestsServed.Store(maxWatermark(e.rebuildRequestsServed.Load(), pre.requests))
 
 	// A pg-loaded snapshot read post-write state, so whatever the boot gap
 	// buffer was still holding is already in this view -- disarm it rather

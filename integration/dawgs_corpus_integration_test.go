@@ -661,11 +661,10 @@ func TestDAWGSCorpus(t *testing.T) {
 			// started (see the package doc for why the two end up reading
 			// the same committed state either way, and why this call exists
 			// for determinism rather than to be the first thing that makes
-			// the engine servable here). That recovery is waited out first
-			// (waitForRebuildLoop): still running, it adopts a View of its
-			// own after RebuildNow's, and a case that completes its answer
-			// from PostgreSQL across that change declines.
-			waitForRebuildLoop(t, d)
+			// the engine servable here). That recovery may still be
+			// running: once this adoption has done its job the loop refuses
+			// its own load and exits, so no View change lands under the
+			// cases below.
 			if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual"); err != nil {
 				t.Fatalf("RebuildNow (dataset %q): %v", ds, err)
 			}
