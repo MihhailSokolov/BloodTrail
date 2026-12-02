@@ -59,7 +59,7 @@ func TestReadBack(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
 
-	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	pgDriver, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
 	rbNodeKind := graph.StringKind("RBNode")
@@ -136,7 +136,10 @@ func TestReadBack(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	e := New(pgDriver, pool, Config{Dialect: graphtest.TestDialect()})
+	// The engine's pool reports every statement the engine sends, on it and
+	// on the write path's own pool derived from it.
+	tracked, sent := tracedPool(t, dsn)
+	e := New(pgDriver, tracked, Config{Dialect: graphtest.TestDialect()})
 	if err := e.RebuildNow(ctx, "test"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -202,11 +205,11 @@ func TestReadBack(t *testing.T) {
 	// the layout read from the catalog, on the default graph's own partition
 	// (edgeTripleSQL).
 	assertEngineEdgeKeyLayout(t, e, true)
-	if graphModel, ok := pgDriver.DefaultGraph(); !ok {
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
 		t.Fatal("no default graph")
-	} else if lookup := e.edgeTripleLookup(ctx, mainPoolDB(pool), graphModel.ID); !lookup.readsPartition() || lookup.partition != graphModel.Partitions.Edge.Name {
-		t.Errorf("the engine looks graph %d's edges up with %+v, want its partition %q", graphModel.ID, lookup, graphModel.Partitions.Edge.Name)
 	}
+	assertTripleStatementsReadPartition(t, sent, graphModel.Partitions.Edge.Name)
 
 	// --- nodes ---
 	wantNodeIDs := map[uint64]struct{}{

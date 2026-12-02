@@ -3309,7 +3309,7 @@ table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch. 
 change (under BloodHound v9.9.0) and stock's 160-166 s, because a fresh plan had a problem of its
 own, the subject of the next paragraph. Parsing every execution cost about half a millisecond a
 batch for the 1,500-parameter statement the triple query used to be, and costs less for the
-four-parameter one above. The write path's pool has that mode as its connections' default, and a
+three-parameter one above. The write path's pool has that mode as its connections' default, and a
 statement that falls back to BloodHound's pool carries it itself, so BloodHound's own statements are
 unchanged (`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). The serving path's pool
 sends the statements that complete a served answer, the triple query among them, the same way
@@ -3352,36 +3352,43 @@ PostgreSQL the choice of join as well, and it lost that one. The unique key retu
 side, whenever that looks cheaper than probing, and a merge or hash join joins rows only by the
 equalities, leaving the bound on `end_id` a filter of the join. A batch that repeats one `(start_id,
 kind_id)` pair then compares every triple with every edge of that pair: on the 1M-node graph under
-BloodHound v9.9.0 and PostgreSQL 18, 24,999,000 rows removed for one fan-out batch early in the
-ingest (1.8 s) and 7.98 million a worker for a batch of the analysis phase's on about 1.8 million
-edges (0.8 s), and two read-backs a run past their two-minute bound, each a fallback. So the probe
-runs in a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL from flattening into the join: a
-subquery that refers to the batch can be joined to it only by a nested loop that runs it once a
-triple, whatever the statistics, and `OFFSET 0` limits nothing. Two more details keep the plan's
-estimate, which PostgreSQL compares with `jit_above_cost` before compiling a plan, at about 8 a
-probe. The subquery reads the graph's own partition, which holds exactly that graph's rows, so the
-probe binds no `graph_id`: `graph_id` is the key's last column, after the range on `end_id`, and to
-bound a scan by it PostgreSQL 18 prices a skip over the `end_id` values in that range, about 800 a
-probe at 35,000 distinct ends, enough to compile every batch; a key that puts `graph_id` before a
-triple column is not used. And `start_id` is bounded by a range of one value beside its equality,
-which the b-tree drops at execution but which keeps the estimate small when the statistics see one
-start, as they do for an ingest whose first edges all leave one node. Without the partition's name
-(a graph other than the driver's default) the probe reads `edge` filtered by `graph_id`: the same
-rows, at that estimate. A key the engine does not recognize keeps the three equalities, in a plain
-join, and logs a warning: with no index known to bound all three columns, probing triple by triple
-could mean one scan of the table a triple.
+BloodHound v9.9.0 and PostgreSQL 18, 24,999,000 rows removed for one fan-out batch while edges were
+being loaded (1.8 s), and in the analysis phase 7.98 million rows a worker for a batch on about 1.8
+million edges (0.8 s), where two read-backs a run (PostLocalGroups and User Role Assignments) passed
+their two-minute bound, each a fallback. So the probe runs in a `LATERAL` subquery that `OFFSET 0`
+keeps PostgreSQL from flattening into the join: a subquery that refers to the batch can be joined to
+it only by a nested loop that runs it once a triple, whatever the statistics, and `OFFSET 0` limits
+nothing. Two more details keep the plan's estimate, which PostgreSQL compares with `jit_above_cost`
+before compiling a plan, low: about 8 a probe on ordinary statistics. The subquery reads the graph's
+own partition, which holds exactly that graph's rows, so the probe binds no `graph_id`: `graph_id`
+is the key's last column, after the range on `end_id`, and to bound a scan by it PostgreSQL 18
+prices a skip over the `end_id` values in that range, hundreds to thousands a probe (783 on a test
+table, 1,913.81 on the benchmark's, both with about 35,000 distinct ends), enough to compile every
+batch; a key that puts `graph_id` before a triple column is not used. And `start_id` is bounded by a
+range of one value beside its equality, which the b-tree drops at execution but which keeps the
+estimate down when the statistics see one start, as they do for an ingest whose first edges all
+leave one node. Down, not flat: with one start in the statistics the estimate still grows with the
+table, though every probe stays one row and three to four blocks. On PostgreSQL 18 the v0.8.1+ form
+plans a 500-triple batch at 4,233 with 50,000 edges, 7,815 with 200,000 and 25,718 with a million;
+v0.8.0's at 28,300, 99,921 and 490,518, which compiles (11.5 ms a batch). The probe reads `edge`
+filtered by `graph_id` instead only when the partition's name is not known, a defensive path: the
+default graph never changes once set, and read-back and hydration both look up its edges
+(`defaultGraphPartition`). A key the engine does not recognize keeps the three equalities, in a
+plain join, and logs a warning: with no index known to bound all three columns, probing triple by
+triple could mean one scan of the table a triple.
 
 `TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey` loads the ingest's shape, a background,
 `ANALYZE`, then a hub of 75,000 edges in and one of 75,000 edges out that the statistics never saw,
 on the linked schema and on both key layouts. The old statement read 74,750 rows a probe for a batch
 into the hub, 1.8 s on PostgreSQL 18; on PostgreSQL 16, 17 and 18 every batch now reads about four
 blocks a probe through the unique key, 0.5-2.6 ms a batch, with no statistics, lagging ones and
-fresh ones alike. `TestEdgeTripleLookupProbesEveryTripleOnItsOwn` loads the two shapes that timed
-out, one node's 49,999 edges of one kind and 1.7 million edges in the proportions the analysis phase
-planned on, into both layouts. The plain join merges the first on PostgreSQL 16, 17 and 18
-(24,999,000 rows removed, 1.6-1.9 s) and hashes the second on 18 (0.28 s); the statement probes once
-a triple, three to four blocks a probe, 0.4-0.6 ms a batch, and still does with nested loops
-disabled, having no other plan.
+fresh ones alike. `TestEdgeTripleLookupProbesEveryTripleOnItsOwn` loads two shapes into both
+layouts: the fan-out batch's, one node's 49,999 edges of one kind, whose merge join the plain join
+reproduces on PostgreSQL 16, 17 and 18 (24,999,000 rows removed, 1.6-1.9 s); and 420 triples out of
+two nodes on 1.7 million edges in the analysis phase's proportions, where the plain join hashes on
+PostgreSQL 18 (87,780 rows removed, about 0.25 s) -- not the benchmark's parallel merge join, nor a
+timeout -- and probes on 16 and 17; the statement probes once a triple, three to four blocks a
+probe, 0.4-0.6 ms a batch, and still does with nested loops disabled, having no other plan.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten
@@ -3560,7 +3567,7 @@ took 23% and 30% longer with BloodTrail than with stock PostgreSQL. Measured aga
 on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160-166 s, about five
 times as long, most of it in the edge read-back's index choice, which is no longer a near tie
 between the unique key and an index on one endpoint ([§12.3](#123-reading-back)). With the lookup's
-first form, a plain join, it took 703 s under BloodHound v9.9.0, two read-backs a run past their
+first form, a plain join, it took 722 s under BloodHound v9.10.1, two read-backs a run past their
 bound; the whole ingest has not been measured since the probe moved into a subquery.
 
 ### 12.5 Fallback

@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/specterops/dawgs/drivers/pg/model"
 )
 
 var (
@@ -228,4 +230,34 @@ func TestEdgeKeyLayoutCache(t *testing.T) {
 			t.Errorf("got %v after %d detections, log %q; want unknown from one detection, no log", got, calls, log)
 		}
 	})
+}
+
+// TestDefaultGraphPartitionOnlyNamesTheDefaultGraphs pins the guard behind
+// Engine.edgeTripleLookup: the partition is named only for the driver's
+// default graph, and any other graph id -- or no default graph at all --
+// looks edges up in `edge` by graph_id instead.
+func TestDefaultGraphPartitionOnlyNamesTheDefaultGraphs(t *testing.T) {
+	defaultGraph := model.Graph{ID: 2, Name: "bloodhound", Partitions: model.GraphPartitions{Edge: model.GraphPartition{Name: "edge_2"}}}
+	tests := []struct {
+		name    string
+		ok      bool
+		graphID int32
+		want    string
+	}{
+		{"the default graph", true, 2, "edge_2"},
+		{"another graph", true, 3, ""},
+		{"no default graph", false, 2, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := defaultGraphPartition(defaultGraph, tt.ok, tt.graphID)
+			if got != tt.want {
+				t.Fatalf("defaultGraphPartition = %q, want %q", got, tt.want)
+			}
+			sql := edgeTripleSQL(edgeTripleLookup{layout: layoutV081, partition: got}, false)
+			if readsGraph := strings.Contains(sql, "FROM edge p WHERE p.graph_id = $1 AND "); readsGraph != (tt.want == "") {
+				t.Errorf("for graph %d the lookup reads %s", tt.graphID, sql)
+			}
+		})
+	}
 }

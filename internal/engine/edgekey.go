@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/specterops/dawgs/drivers/pg/model"
 )
 
 // edgeTripleColumn is one of the three `edge` columns an edge triple names.
@@ -138,7 +139,8 @@ func (l edgeTripleLookup) readsPartition() bool {
 //     handful, never a hub's.
 //
 // Two more things keep the plan's estimate, which PostgreSQL compares with
-// jit_above_cost before compiling the plan, at about 8 a probe:
+// jit_above_cost before compiling the plan, low -- about 8 a probe on
+// ordinary statistics:
 //
 //   - start_id (the key's first triple column, in every dawgs layout) is
 //     bounded by a range of one value beside its equality. When the
@@ -148,16 +150,23 @@ func (l edgeTripleLookup) readsPartition() bool {
 //     enough to compile (and, for v0.8.0's form, the (end_id, kind_id) index
 //     ties with the unique key). The range is estimated at that same fraction
 //     whatever the statistics; the b-tree drops it at execution, the equality
-//     implying it.
+//     implying it. That keeps the estimate down, not flat: with one start in
+//     the statistics it still grows with the table (on PostgreSQL 18, 4,233
+//     a batch at 50,000 edges, 7,815 at 200,000, 25,718 at a million for the
+//     v0.8.1+ form; 28,300, 99,921 and 490,518 for v0.8.0's, which
+//     compiles), while every probe stays one row and three to four blocks.
 //   - The statement reads the graph's own partition, so the probe binds no
 //     graph_id. graph_id is the unique key's last column, after the range on
 //     end_id, and to bound a scan by it PostgreSQL 18 prices skipping over
-//     the end_id values in that range: about 800 a probe at 35,000 distinct
-//     ends, which made the batch compile on every execution. A key whose
+//     the end_id values in that range: hundreds to thousands a probe (783 on
+//     a test table, 1,913.81 on the benchmark's, both with about 35,000
+//     distinct ends), which made the batch compile on every execution. A key whose
 //     graph_id comes before a triple column is not used at all
 //     (chooseEdgeKeyLayout), so leaving it unbound never costs a bound.
 //     Without the partition's name (lookup.partition ""), the probe reads
-//     `edge` filtered by graph_id: the same rows, at that estimate.
+//     `edge` filtered by graph_id: the same rows, at that estimate. That path
+//     is defensive (defaultGraphPartition): the default graph never changes
+//     once set, and both callers look its edges up.
 //
 // A key the engine does not recognize keeps three plain equalities in a
 // plain join: with no index known to bound all three columns, probing triple
@@ -367,11 +376,22 @@ func (c *edgeKeyLayoutCache) get(ctx context.Context, log *slog.Logger, detect f
 func (e *Engine) edgeTripleLookup(ctx context.Context, db planSafeDB, graphID int32) edgeTripleLookup {
 	lookup := edgeTripleLookup{layout: e.edgeKeyLayout(ctx, db)}
 	if e.pgDriver != nil {
-		if graphModel, ok := e.pgDriver.DefaultGraph(); ok && graphModel.ID == graphID {
-			lookup.partition = graphModel.Partitions.Edge.Name
-		}
+		graphModel, ok := e.pgDriver.DefaultGraph()
+		lookup.partition = defaultGraphPartition(graphModel, ok, graphID)
 	}
 	return lookup
+}
+
+// defaultGraphPartition is graphID's edge partition when graphID is the
+// driver's default graph (defaultGraph and ok as DefaultGraph returns them),
+// and "" otherwise, which sends the lookup to `edge` filtered by graph_id. A
+// default graph never changes once set and both callers ask for it, so ""
+// is a defensive answer, not a path either takes.
+func defaultGraphPartition(defaultGraph model.Graph, ok bool, graphID int32) string {
+	if !ok || defaultGraph.ID != graphID {
+		return ""
+	}
+	return defaultGraph.Partitions.Edge.Name
 }
 
 // edgeKeyLayout is the `edge` table's unique-key layout, read on db the

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -559,6 +560,72 @@ func assertEngineEdgeKeyLayout(t *testing.T, eng *Engine, want bool) {
 	}
 }
 
+// sqlCapture is a pgx tracer that keeps the text of every statement sent on
+// the connections it is configured on.
+type sqlCapture struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (c *sqlCapture) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sqls = append(c.sqls, data.SQL)
+	return ctx
+}
+
+func (c *sqlCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// statements returns every captured statement that starts with prefix.
+func (c *sqlCapture) statements(prefix string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, sql := range c.sqls {
+		if strings.HasPrefix(sql, prefix) {
+			out = append(out, sql)
+		}
+	}
+	return out
+}
+
+// tracedPool opens a pool the way dawgs does whose connections report every
+// statement to the returned capture -- and so do the write path's and the
+// serving path's own pools an engine built on it derives from its
+// configuration (writePathPool, serveReadPool), which carry its tracer.
+func tracedPool(t *testing.T, dsn string) (*pgxpool.Pool, *sqlCapture) {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	capture := &sqlCapture{}
+	cfg.ConnConfig.Tracer = capture
+	pool, err := pg.NewPool(cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool, capture
+}
+
+// assertTripleStatementsReadPartition requires the engine to have sent at
+// least one edge lookup by triple, and every one it sent to read partition
+// directly: what the engine's own call sites built, not what a test builds.
+func assertTripleStatementsReadPartition(t *testing.T, capture *sqlCapture, partition string) {
+	t.Helper()
+	sent := capture.statements(edgeTripleStatementPrefix)
+	if len(sent) == 0 {
+		t.Fatal("the engine sent no edge lookup by triple")
+	}
+	want := " FROM " + pgx.Identifier{partition}.Sanitize() + " p WHERE "
+	for _, sql := range sent {
+		if !strings.Contains(sql, want) {
+			t.Errorf("the engine looked edges up with\n%s\nwant it to read the partition %s", sql, partition)
+		}
+	}
+}
+
 // legacyEdgeBatchQuery is the statement edgeTripleSQL replaced, kept here
 // to show the plan it gets and to check the replacement returns its rows:
 // (start_id, end_id, kind_id) IN (VALUES ...), three equalities a triple.
@@ -730,24 +797,31 @@ func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, q queryRowe
 		nodeType, index, loops, (number("Shared Hit Blocks")+number("Shared Read Blocks"))/max(loops, 1), number("Actual Rows"), cost, ms)
 }
 
-// TestEdgeTripleLookupProbesEveryTripleOnItsOwn is the 1M-node ingest's
-// read-back timeouts, reproduced. Written as a plain join, the lookup let
-// PostgreSQL join the batch to the edge table by other means than probing
-// it triple by triple: by merging the two on (start_id, kind_id), the order
-// the unique key already returns rows in, or by hashing one of them. Either
-// way only the equalities join the rows, the one-value range on end_id is
-// left as a filter of the join, and a batch that repeats one (start_id,
-// kind_id) pair -- 500 triples out of one node, or 420 out of two -- compares
-// every triple with every edge of that pair: 24,999,000 rows removed for one
-// fan-out batch early in an ingest (1.8 s), 7.98 million a worker for a batch
-// of post-processing's on about 1.8 million edges (0.8 s), and two read-backs
-// past their two-minute bound a run.
+// TestEdgeTripleLookupProbesEveryTripleOnItsOwn covers the join method the
+// 1M-node ingest's lookup by triple lost. Written as a plain join, the
+// lookup let PostgreSQL join the batch to the edge table by other means than
+// probing it triple by triple: by merging the two on (start_id, kind_id),
+// the order the unique key already returns rows in, or by hashing one of
+// them. Either way only the equalities join the rows, the one-value range on
+// end_id is left as a filter of the join, and a batch that repeats one
+// (start_id, kind_id) pair compares every triple with every edge of that
+// pair. On the ingest that was a merge join removing 24,999,000 rows for one
+// fan-out batch while edges were being loaded (1.8 s, no timeout), and
+// parallel merge joins removing 7.98 million rows a worker for batches of the
+// analysis phase on about 1.8 million edges (0.8 s), where two read-backs a
+// run passed their two-minute bound.
 //
-// Both shapes are loaded into both unique-key layouts. The statement the
-// engine sends must probe once a triple, through the unique key, whatever
-// PostgreSQL would rather do; the plain join of the same predicates is
-// checked to merge or hash where the ingest showed it does, and, with nested
-// loops disabled, to stop probing, which the engine's statement cannot.
+// What it reproduces: the fan-out batch's merge join -- one node's 49,999
+// edges of one kind, 500 triples, 24,999,000 rows removed -- on PostgreSQL
+// 16, 17 and 18; and, for a batch of 420 triples out of two nodes on 1.7
+// million edges in the analysis phase's proportions, a hash join on
+// PostgreSQL 18 (87,780 rows removed, about 0.25 s), not the benchmark's
+// parallel merge join; 16 and 17 probe that one. Both shapes are loaded into
+// both unique-key layouts. The statement the engine sends must probe once a
+// triple, through the unique key, whatever PostgreSQL would rather do, and
+// still does with nested loops disabled, where the plain join of the same
+// predicates must stop probing; the plain join's own plan is logged, with a
+// loud canary where it no longer reproduces the ingest's.
 func TestEdgeTripleLookupProbesEveryTripleOnItsOwn(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
@@ -819,11 +893,13 @@ func TestEdgeTripleLookupProbesEveryTripleOnItsOwn(t *testing.T) {
 
 // checkShape requires the engine's statement to probe once a triple
 // through the unique key (checkPlan) and to return the edges an independent
-// query finds (checkRows); requires the plain join of the same predicates
-// to join the batch some other way when plainJoins (for the layout whose
-// statement it was, dawgs v0.8.1+'s), and logs its plan otherwise; and runs
-// both again with nested loops disabled, where the plain join must stop
-// probing and the engine's statement, which has no other plan, must not.
+// query finds (checkRows); logs the plan the plain join of the same
+// predicates gets, loudly when plainJoins (for the layout whose statement it
+// was, dawgs v0.8.1+'s) and it no longer joins the batch some other way --
+// a canary on the fixture, not a failure, since the engine does not send
+// that statement; and runs both again with nested loops disabled, where the
+// plain join must stop probing and the engine's statement, which has no
+// other plan, must not.
 func (fx tripleFixture) checkShape(t *testing.T, ctx context.Context, batch []edgeKey, plainJoins bool) {
 	t.Helper()
 	lookup := fx.lookup(t, ctx)
@@ -836,7 +912,10 @@ func (fx tripleFixture) checkShape(t *testing.T, ctx context.Context, batch []ed
 	scans, join := fx.plainJoinScans(t, ctx, fx.db, plainSQL, plainArgs)
 	t.Logf("the plain join: %s, the edge table scanned %.0f times for %d triples", join, scans, len(batch))
 	if plainJoins && fx.wantLayout == layoutV081 && scans == float64(len(batch)) {
-		t.Errorf("the plain join probed once a triple (%s), want the merge or hash join the ingest got", join)
+		// Not a failure: the engine no longer sends this statement, and
+		// which plan PostgreSQL gives it is the fixture's business, which a
+		// release of PostgreSQL may change without a line of ours changing.
+		t.Logf("FIXTURE CANARY: the plain join no longer merges or hashes on this server (%s); this case no longer reproduces the ingest's plan", join)
 	}
 
 	t.Run("with nested loops disabled", func(t *testing.T) {

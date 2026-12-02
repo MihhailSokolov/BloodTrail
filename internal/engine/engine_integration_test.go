@@ -103,7 +103,7 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
 
-	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	pgDriver, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
@@ -112,7 +112,10 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 	}
 
 	logs := &lockedBuffer{}
-	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	// The engine's pool reports every statement the engine sends, on it and
+	// on the serving path's own pool derived from it.
+	tracked, sent := tracedPool(t, dsn)
+	eng := New(pgDriver, tracked, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -309,6 +312,11 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 	}
 
 	assertEngineEdgeKeyLayout(t, eng, true)
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	assertTripleStatementsReadPartition(t, sent, graphModel.Partitions.Edge.Name)
 }
 
 // TestTryAllShortestPathsDeclinesInFallback covers the one condition that
