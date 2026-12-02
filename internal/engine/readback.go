@@ -104,7 +104,7 @@ const unresolvedTripleKind int16 = -1
 // shape hydrateNodes' own row scan uses (kindIDs straight off the kind_ids
 // column, propsJSON the jsonb column's wire bytes, undecoded) -- read-back
 // hands the applier raw material to build a delta segment from, rather than
-// a fully hydrated graph.Node the way hydratePaths' callers need.
+// a fully hydrated graph.Node the way a served path needs (pathRows.assemble).
 type nodeState struct {
 	id        uint64
 	kindIDs   []int16

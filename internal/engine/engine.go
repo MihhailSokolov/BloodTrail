@@ -392,7 +392,7 @@ type Engine struct {
 	// New default (e.kindNamesByID) as mapKind above, just for the opposite
 	// direction -- needed by the builder's kind listings (TryNodeFetchKinds,
 	// TryRelFetchKinds, TryRelQueryRows) and by path hydration
-	// (servePathQuery's hydratePaths) to name the kinds they return. Takes
+	// (servePathQuery's pathRows.assemble) to name the kinds they return. Takes
 	// the serving request's own ctx so a PostgreSQL round trip behind a
 	// served answer honors the caller's deadline/cancellation.
 	mapKindNames func(ctx context.Context, ids []snapshot.KindID) (graph.Kinds, error)

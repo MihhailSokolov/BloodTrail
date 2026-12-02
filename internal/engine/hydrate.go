@@ -404,7 +404,7 @@ func nameHydratedKinds(ctx context.Context, kindNames kindNameResolver, nodeIDs 
 
 	names, err := resolveKindNameMap(ctx, ids, kindNames)
 	if err != nil {
-		return nil, fmt.Errorf("engine: hydratePaths: map kinds: %w", err)
+		return nil, fmt.Errorf("engine: assemble: map kinds: %w", err)
 	}
 	return names, nil
 }
@@ -423,7 +423,7 @@ func hydrateNodes(ctx context.Context, db planSafeDB, graphID int32, ids []uint6
 
 	rows, err := db.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
 	if err != nil {
-		return nil, fmt.Errorf("engine: hydratePaths: query nodes: %w", err)
+		return nil, fmt.Errorf("engine: readPathRows: query nodes: %w", err)
 	}
 	defer rows.Close()
 
@@ -435,17 +435,17 @@ func hydrateNodes(ctx context.Context, db planSafeDB, graphID int32, ids []uint6
 			row     hydratedNode
 		)
 		if err := rows.Scan(&id, &kindIDs, &row.properties); err != nil {
-			return nil, fmt.Errorf("engine: hydratePaths: scan node: %w", err)
+			return nil, fmt.Errorf("engine: readPathRows: scan node: %w", err)
 		}
 		row.kindIDs = kindIDs
 		out[uint64(id)] = row
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("engine: hydratePaths: node rows: %w", err)
+		return nil, fmt.Errorf("engine: readPathRows: node rows: %w", err)
 	}
 
 	if len(out) != len(ids) {
-		return nil, fmt.Errorf("engine: hydratePaths: %d of %d requested nodes not found in the database (deleted since the snapshot was loaded)", len(ids)-len(out), len(ids))
+		return nil, fmt.Errorf("engine: readPathRows: %d of %d requested nodes not found in the database (deleted since the snapshot was loaded)", len(ids)-len(out), len(ids))
 	}
 
 	return out, nil
@@ -474,7 +474,7 @@ func hydrateEdges(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, g
 	}
 
 	if len(out) != len(keys) {
-		return nil, fmt.Errorf("engine: hydratePaths: %d of %d requested edges not found in the database (deleted since the snapshot was loaded)", len(keys)-len(out), len(keys))
+		return nil, fmt.Errorf("engine: readPathRows: %d of %d requested edges not found in the database (deleted since the snapshot was loaded)", len(keys)-len(out), len(keys))
 	}
 
 	return out, nil
@@ -485,7 +485,7 @@ func hydrateEdges(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, g
 func hydrateEdgeBatch(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
 	rows, err := db.Query(ctx, edgeTripleSQL(lookup, true), edgeTripleArgs(lookup, graphID, batch)...)
 	if err != nil {
-		return fmt.Errorf("engine: hydratePaths: query edges: %w", err)
+		return fmt.Errorf("engine: readPathRows: query edges: %w", err)
 	}
 	defer rows.Close()
 
@@ -496,14 +496,14 @@ func hydrateEdgeBatch(ctx context.Context, db planSafeDB, lookup edgeTripleLooku
 			properties     map[string]any
 		)
 		if err := rows.Scan(&id, &start, &end, &kind, &properties); err != nil {
-			return fmt.Errorf("engine: hydratePaths: scan edge: %w", err)
+			return fmt.Errorf("engine: readPathRows: scan edge: %w", err)
 		}
 
 		key := edgeKey{start: uint64(start), end: uint64(end), kind: kind}
 		out[key] = hydratedEdge{id: uint64(id), start: uint64(start), end: uint64(end), kind: kind, properties: properties}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("engine: hydratePaths: edge rows: %w", err)
+		return fmt.Errorf("engine: readPathRows: edge rows: %w", err)
 	}
 
 	return nil
@@ -625,7 +625,7 @@ func assemblePath(snap *snapshot.View, p traverse.Path, nodes map[uint64]*graph.
 		id := snap.GraphID(dense)
 		node, ok := nodes[id]
 		if !ok {
-			return graph.Path{}, fmt.Errorf("engine: hydratePaths: node %d missing from hydrated set", id)
+			return graph.Path{}, fmt.Errorf("engine: assemble: node %d missing from hydrated set", id)
 		}
 		gp.Nodes[i] = node
 	}
@@ -634,7 +634,7 @@ func assemblePath(snap *snapshot.View, p traverse.Path, nodes map[uint64]*graph.
 		key := edgeKey{start: snap.GraphID(p.Nodes[i]), end: snap.GraphID(p.Nodes[i+1]), kind: kind}
 		edge, ok := edges[key]
 		if !ok {
-			return graph.Path{}, fmt.Errorf("engine: hydratePaths: edge (%d, %d, kind %d) missing from hydrated set", key.start, key.end, key.kind)
+			return graph.Path{}, fmt.Errorf("engine: assemble: edge (%d, %d, kind %d) missing from hydrated set", key.start, key.end, key.kind)
 		}
 		gp.Edges[i] = edge
 	}

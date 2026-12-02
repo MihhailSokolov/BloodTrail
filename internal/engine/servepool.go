@@ -37,7 +37,7 @@ const (
 )
 
 // serveReadPool is the small pool the serving path's own PostgreSQL reads
-// run on: the rows that complete a served answer (hydratePaths,
+// run on: the rows that complete a served answer (readPathRows,
 // hydrateEdgePropsByID) and the kind-table lookups for a kind the serving
 // View does not name (kindNamesByID, kindIDByName). Every one of them runs
 // inside a served read, and a served read's caller may already hold a

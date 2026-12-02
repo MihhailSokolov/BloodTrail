@@ -2324,8 +2324,8 @@ var errConvertPathEdgeNotFound = errors.New("interpret: convertPath: no forward-
 // per hop) into a *PathVal (a node sequence plus one EdgeRef per hop),
 // resolving each hop's forward-CSR slot by scanning the source node's own
 // Out() segment for a target/kind match. The database's edge table enforces
-// uniqueness on (start_id, end_id, kind_id) (see hydrate.go's hydratePaths
-// doc comment on edgeKey), so in a real snapshot at most one forward-CSR slot
+// uniqueness on (start_id, end_id, kind_id) (see hydrate.go's doc comment
+// on edgeKey), so in a real snapshot at most one forward-CSR slot
 // can ever match a given hop -- the first match found is therefore *the*
 // edge, not merely *an* edge, for every snapshot this package actually
 // serves queries against. Only a hand-built test snapshot could stage two
