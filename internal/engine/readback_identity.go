@@ -234,7 +234,9 @@ func readBackNodesByIdentityBatch(ctx context.Context, db planSafeDB, graphID in
 // endpoint-keyed fan-out on it (readBackEdgesByEndpoint); neither, or one
 // with an unresolved kind -- counted in unnameable, which readBack turns into
 // a fallback for a write that completed cleanly and skips for one that did
-// not. No View lookup is involved: the View indexes no property but objectid.
+// not. The View is not consulted, as rekeyedTripleKeys consults it for an
+// objectid: an endpoint PostgreSQL does not name is found through the other
+// endpoint's fan-out, never through what the replica happens to hold.
 func identityTripleKeys(identToIDs map[NodeIdentity][]uint64, resolvedTripleKinds map[string]int16, triples []EdgeTripleIdentityRef,
 	pending map[edgeKey]struct{}, absentTriples map[tripleKey]struct{}) (fanouts []endpointFanout, unnameable int) {
 	grouped := make(map[fanoutGroup]map[uint64]struct{})

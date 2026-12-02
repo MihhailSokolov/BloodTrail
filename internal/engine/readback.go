@@ -266,7 +266,8 @@ type readbackResult struct {
 //     triples then take (5)'s three answers (identityTripleKeys): both
 //     endpoints resolved join the first batch pass, one resolved is a
 //     fan-out, neither is unnameable (unresolvableIdentityEndpointFallback,
-//     gated like (5)'s). The View plays no part: it indexes no other property.
+//     gated like (5)'s). The View is not consulted: an endpoint PostgreSQL
+//     does not name is found through the other endpoint's fan-out.
 //
 // Then the candidates (viewCandidates): the View rows cs's write may have
 // removed without naming them by key -- every node or edge a kind-scoped

@@ -483,6 +483,7 @@ set or BloodHound's own log level is debug.
 | `write-through apply panicked` / `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | An engine bug, logged with its stack; the engine entered fallback (reason `apply panicked: ...` and so on) and keeps retrying the rebuild. A snapshot file whose boot panicked is deleted. Please report it |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted (`trigger`: `startup` or `fallback`) |
 | `snapshot rebuild not adopted: a write was applied while it loaded` | Debug | A load was discarded and will be retried |
+| `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A rebuild loop's load, or the loop itself, was no longer needed: another rebuild had already been adopted |
 | `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
 | `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried |

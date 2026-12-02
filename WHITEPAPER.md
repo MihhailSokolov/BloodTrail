@@ -863,10 +863,19 @@ rest pass straight through. BloodTrail overrides nine methods:
 | `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
 
-`SetDefaultGraph` is a precaution: every supported DAWGS version records a driver's default graph
-once and ignores a later one, so on a driver the engine serves from it changes nothing, and its
-override costs one rebuild. For the same reason `AssertSchema`, which also names a default graph,
-is left alone: it sets the default graph only the first time, before any replica is loaded.
+`SetDefaultGraph` writes nothing to PostgreSQL, and every supported DAWGS version records a
+driver's default graph once and ignores a later one; no replica is loaded before the first one is
+set. So a successful call either names the first default graph or leaves the one there was in
+place, and the override settles it as a write with no effect when the default graph afterwards is
+that one and any published view was loaded from it (`defaultGraphKept`,
+`Engine.ViewGraphMatches`). That matters at startup: BloodHound with its migrations disabled names
+its default graph this way at every start instead of asserting the schema, and when the override
+recorded a fallback for it, the startup refused its snapshot file and rebuilt the replica every
+time ([§14.3](#143-boot)). A call that did change the default graph, which only a DAWGS honouring a
+second call could make, still records a fallback. For the same reason `AssertSchema`, which also
+names a default graph, is left alone: it sets the default graph only the first time, before any
+replica is loaded (`TestAssertSchemaCannotRetargetTheDefaultGraph`,
+`TestSetDefaultGraphCannotRetargetTheDefaultGraph`).
 
 The last row needs one more word of explanation. Go embedding has no "virtual dispatch": when the
 embedded PostgreSQL driver's `Run` calls its own `WriteTransaction`, it calls the PostgreSQL
@@ -1059,7 +1068,7 @@ happens when something fails depends on whether the failed write might have reac
 | `BatchOperation` | — (always applied: DAWGS's batch commits in chunks, so earlier chunks may be durable, and read-back reads whatever was committed; the error is recorded on the scope all the same, for the one key shape whose meaning depends on it, [§12.2](#122-what-the-observers-record)) | — |
 | `Run`, `WipeGraph` | Any error before the commit step (connection, BEGIN, the statement, the truncate) | An error from the COMMIT itself |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | A connection error, or the delete's own up-front refusal of an unknown kind to exclude | Anything else: these deletes run as a single auto-committed statement, and an error can be reported after the delete has already taken effect |
-| `SetDefaultGraph` | Every error (it cannot have written anything) | — |
+| `SetDefaultGraph` | Every error (it cannot have written anything), and a success that kept the default graph ([§5.3](#53-the-wrapper)) | A success that changed the default graph |
 
 "Nothing happened" still settles the watermark bookkeeping (`ResolveAbandonedWrite`, [Section
 13](#13-the-watermark)). "It may have landed" records a fallback, so the engine rebuilds and learns
@@ -1587,7 +1596,9 @@ meantime, the load might be missing it, so it is discarded and retried. This occ
 away a good load; it never publishes a stale one. Under a stream of writes that never pauses for as
 long as a load takes (a long ingest, say), every load is discarded, and a FALLBACK lasts until the
 writes pause: every query is still answered correctly, by PostgreSQL, at the cost of repeated full
-loads. An adopted load also brings the watermark bookkeeping up to the counter it read
+loads. A load one of the two retry loops runs is also discarded once another adoption has already
+done its job ([§12.5](#125-fallback)), rather than replacing that View with a second one. An
+adopted load also brings the watermark bookkeeping up to the counter it read
 (`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)). The new base's eager index
 ([§6.3](#63-read-indexes-that-postgresql-does-not-have)) is built before the lock is taken
 (`warmNewBase`), as it is for a compaction's fold and a snapshot file: it reads every edge (351 ms
@@ -3158,7 +3169,8 @@ failures. BloodTrail avoids that entirely:
 
 1. While a write runs, its observer records only **which keys it touched**: node ids, node
    objectids, edge ids, and edges identified by (start id, end id, kind) or by (start objectid, end
-   objectid, kind).
+   objectid, kind) -- or, for an upsert whose endpoints are not both plain objectid strings, by
+   one identity property and value per endpoint ([§12.3](#123-reading-back)).
 2. After PostgreSQL commits, the engine **reads those keys back** from PostgreSQL on a separate
    connection, which sees only committed data.
 3. A key whose row exists becomes an **upsert** carrying its complete post-commit state. A key whose
@@ -3239,9 +3251,10 @@ in a way that may have taken effect records a fallback instead ([§5.5](#55-the-
 | Batch `DeleteNode`, `DeleteRelationship`, `UpdateNodes` | The ids |
 | Batch `UpdateNodeBy` (ingest's node upsert) | The `objectid`, if the identity properties are exactly `["objectid"]`; otherwise a fallback |
 | Batch `CreateRelationship`, `CreateRelationshipByIDs` | The (start, end, kind) triple; a batch insert does not return the new id |
-| Batch `UpdateRelationshipBy` (ingest's edge upsert) | The (start objectid, end objectid, kind) triple and both objectids, if both endpoints are identified by exactly `["objectid"]`; otherwise a fallback |
+| Batch `UpdateRelationshipBy` (ingest's edge upsert) | The (start objectid, end objectid, kind) triple and both objectids, if both endpoints are identified by exactly `["objectid"]` with a string value; otherwise, if each endpoint is identified by one property with a plain lowercase name and a value JSON can encode, the triple and both endpoints as identity keys ([§12.3](#123-reading-back)); otherwise, or if the edge carries identity properties of its own, a fallback |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | The criteria (after success) |
-| `Run`, `WipeGraph`, `SetDefaultGraph`, `Raw`, `WithGraph`, data-changing Cypher in a write transaction | A fallback |
+| `Run`, `WipeGraph`, `Raw`, `WithGraph`, data-changing Cypher in a write transaction | A fallback |
+| `SetDefaultGraph` | Nothing, if the default graph afterwards is the first one or the one before it, and any view was loaded from it; otherwise a fallback ([§5.3](#53-the-wrapper)) |
 | Any write made through a *read* transaction ([§5.4](#54-the-read-side)) | A fallback |
 
 Recording a key *before* the write runs is safe even if the write then fails, because read-back
@@ -3265,7 +3278,7 @@ write path's own pool ([§5.2](#52-registration-and-open)): a mid-batch `Commit`
 batch still holds a connection from BloodHound's pool, and a second connection from that pool is
 what saturated writers once waited on each other for. `$1` is the driver's current default graph,
 and a read-back whose default graph is not the one the view holds is an error, so a fallback: its
-rows belong to another replica. Switching the default graph through the driver records a fallback
+rows belong to another replica. Changing the default graph through the driver records a fallback
 anyway ([§12.5](#125-fallback)); this check does not depend on that.
 
 ```sql
@@ -3400,6 +3413,48 @@ the edge is served (`TestPartiallyCommittedFailedBatchEdgeIsFoundByItsEndpoint`)
 sides -- a fan-out of exactly 5,000 edges read and staged, one more falling back -- are a test too
 (`TestEdgeFanoutCapFallsBackRatherThanStagingAPartialSet`).
 
+**Endpoints named by another property.** BloodHound upserts a group member SharpHound could not
+resolve to a SID (a `DN=` member) with its start identified by `distinguishedname`, not `objectid`,
+and the identity values it puts into both endpoints' properties are the structs it parsed the
+member into, not strings. The observer records such an endpoint as an *identity key*: one property
+name, restricted to plain lowercase identifiers because it is written into the SQL below as a
+literal, and the value as DAWGS encodes it into the row (`nodeUpsertIdentityFor`,
+`RecordEdgeTripleByIdentity`). Read-back resolves it by asking PostgreSQL two questions before it
+looks anything up (`readBackNodesByIdentity`):
+
+```sql
+-- the text properties->>'k' yields for each value, computed by PostgreSQL
+SELECT u.v::jsonb #>> '{}' FROM unnest($1::text[]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord
+-- could DAWGS's upsert by this property have touched a node at all? (planned, never executed)
+EXPLAIN (COSTS OFF) INSERT INTO "node_<graph id>" (graph_id, kind_ids, properties)
+       VALUES (0, '{}', '{}') ON CONFLICT ((properties->>'k')) DO NOTHING
+-- only if it could: the nodes, through that same unique index
+SELECT id, kind_ids, properties, properties->>'k' FROM node WHERE graph_id = $1
+       AND properties->>'k' = ANY($2::text[])
+```
+
+The first is what lets a struct value be compared at all: jsonb renders an object in a canonical
+form of its own, which no Go encoder promises to match, so the engine does not try. The second is
+DAWGS's own upsert statement, an `INSERT ... ON CONFLICT` on that expression
+(`identityConflictTarget`, pinned against each DAWGS build by
+`TestIdentityArbiterProbesDawgsOwnUpsert`): PostgreSQL plans it only when a unique index matches
+the conflict target and refuses it with `42P10` otherwise, before touching a row. So a property no
+unique index covers names no node the write touched, and is never looked up -- which is what keeps
+it from scanning the node table under `applyMu`. Nothing indexes `distinguishedname`; on a
+1,000,000-node partition (1.4 GB) the direct lookup was a parallel sequential scan of about 1.3 GB,
+93-165 ms per apply, while the probed path resolves a `DN=` member's two identities in 1-1.5 ms
+(`identityArbiter`). With an arbiter index, each value matches at most one row, and a batch that
+returns more is an error. The triples then get the objectid path's answers
+(`identityTripleKeys`): both endpoints resolved are queried by key in the first pass, one resolved
+is an endpoint fan-out merged with the others, and neither falls back for a clean commit
+(`unresolvableIdentityEndpointFallback`) and is skipped for a failed one. The View is not consulted:
+an endpoint PostgreSQL does not name is found through the other endpoint's fan-out, never through
+what the replica happens to hold. DAWGS does not in fact execute BloodHound's upsert of such a
+member -- it rejects the struct identity, or the mix of identity properties in one flush, before
+any SQL, and the batch reports an error -- so in practice read-back finds nothing to stage for it,
+which is exactly what PostgreSQL holds; recording a fallback for it instead rebuilt the whole
+replica after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`).
+
 Kind names and kind ids are resolved on this same pool, out of the kind table itself (`kindCatalog`,
 `pgKindCatalog`), rather than through DAWGS's kind mapper. That mapper answers from an in-process
 cache, but a name or id the cache lacks makes DAWGS v0.x re-read the whole kind table through a
@@ -3498,9 +3553,10 @@ background task loads a completely fresh replica ([Section
 7](#7-loading-the-replica-from-postgresql)). The engine returns to SERVING the moment that load is
 adopted, and logs `bloodtrail: fallback exited`. The triggers are:
 
-- **Free-form or retargeted writes.** `Run`, `WipeGraph`, `SetDefaultGraph`; any `Raw` call in a
-  write transaction; `WithGraph` inside a write path (recorded on the call itself, whatever the
-  target); a Cypher `Query` in a write transaction that `cypherMutates` classifies as changing data.
+- **Free-form or retargeted writes.** `Run`, `WipeGraph`, a `SetDefaultGraph` that changes the
+  default graph ([§5.3](#53-the-wrapper)); any `Raw` call in a write transaction; `WithGraph`
+  inside a write path (recorded on the call itself, whatever the target); a Cypher `Query` in a
+  write transaction that `cypherMutates` classifies as changing data.
   That classifier uses DAWGS's default parser settings, which reject updating clauses, `$parameters`
   and procedure calls alike, so a parameterized read inside a *write* transaction is also classified
   as changing data. That errs on the safe side. A builder `Query` (or a node builder's `Fetch`)
@@ -3510,11 +3566,15 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   purely by edge kind; and a kind-only relationship delete that failed in PostgreSQL.
 - **Ingest-shaped batch writes with no usable key**: a batch `CreateNode` with neither an id nor a
   text objectid; an `UpdateNodeBy` identified by anything other than exactly `objectid`; an
-  `UpdateRelationshipBy` whose endpoints are not both identified that way. BloodHound's ingest keys
-  its upserts by `objectid`, so in practice these do not occur; but an upstream change in how ingest
-  identifies objects would route writes here, safely but slowly.
+  `UpdateRelationshipBy` whose endpoints are not each identified by one property with a plain
+  lowercase name and a value JSON can encode, or whose edge carries identity properties of its own.
+  BloodHound's ingest keys its upserts by `objectid`, and its one other shape, a group member it
+  could not resolve, is read back by identity ([§12.3](#123-reading-back)), so in practice these do
+  not occur; but an upstream change in how ingest identifies objects would route writes here,
+  safely but slowly.
 - **A key read-back cannot resolve**: an `UpdateRelationshipBy` that committed cleanly, one of whose
-  endpoint objectids matches no row in PostgreSQL and names no node the view holds either. Read-back
+  endpoint objectids (or identities) matches no row in PostgreSQL and names no node the view holds
+  either. Read-back
   records this one itself, after its queries have all succeeded ([§12.3](#123-reading-back)); it
   takes a re-key racing an endpoint the replica has never seen.
 - **A delete too large to stage**: a kind-scoped delete whose candidates, with their edges, could
@@ -3547,15 +3607,30 @@ parsing and staging are where the data is touched. Neither case advances the dou
 the fast retry is back for whatever outcome comes next. The startup load and fallback recovery
 share one flag, so at most one retry-until-adopted loop runs at a time; when a loop finishes it
 re-checks the state, so a write that re-entered FALLBACK just as a load was adopted is not left
-stranded.
+stranded. A loop also ends once another adoption has done its job (`rebuildLoopNeeded`): a view is
+published, the engine serves, the watermark trust generations agree, and every request for a load
+(`startFallbackRebuild` counts them, `rebuildRequests`) has been served by an adoption whose load
+began after it -- the last because a snapshot save asks for a rebuild while the engine serves, a
+request no serving state records ([§14.2](#142-the-snapshot-file)). It checks before each attempt
+and after one that was not adopted, exits through the same re-check (`endSupersededLoop`), and a
+load of its own still in flight is refused at adoption, under `applyMu`. Before this, a loop
+running when a manual `RebuildNow` was adopted loaded the whole graph again and adopted a second
+time, replacing the View a query had captured -- or, under a stream of writes that kept refusing its
+loads, reloaded every 30 s for as long as they lasted
+(`TestALoopsLoadIsNotAdoptedOnceAnotherAdoptionEndedTheFallback`,
+`TestALoopRefusedByWritesStopsOnceAnotherAdoptionEndedTheFallback`). Only tests and the path
+benchmark call `RebuildNow`; in production the loops are the only adopters.
 
 **Code.** [`apply.go`](internal/engine/apply.go): `Apply`, `fallBackOnApplyPanic`,
 `buildApplySegment`, `kindLookup`, `tombstoneNodeWithCascade`, `viewCandidates`,
-`collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`.
+`collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`,
+`rebuildLoopNeeded`, `endSupersededLoop`.
 [`changes.go`](internal/engine/changes.go) (`ChangeSet`),
 [`changes_scope.go`](internal/engine/changes_scope.go) (`WriteScope`),
 [`readback.go`](internal/engine/readback.go) (`readBack`, `rereadByID`, `resolveCriteriaKinds`,
-`resolveKindIDs`, `resolveUnknownKinds`, `kindCatalog`, `pgKindCatalog`).
+`resolveKindIDs`, `resolveUnknownKinds`, `kindCatalog`, `pgKindCatalog`),
+[`readback_identity.go`](internal/engine/readback_identity.go) (`readBackNodesByIdentity`,
+`identityArbiter`, `identityComparisonTexts`, `identityTripleKeys`).
 [`write_observer.go`](write_observer.go): what each observer records
 (`recordBatchCreateNodeIdentity`, `recordNodeUpsertIdentity`, `recordRelationshipUpsertIdentity`,
 `nodeIDsFromCriteria`, `relationshipDeleteScope`, `edgeKindsFromCriteria`, `cypherMutates`).
@@ -4003,7 +4078,11 @@ At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.
 
 1. **Wait for the default graph.** `Open` must return before BloodHound can call `AssertSchema`, and
    only `AssertSchema` establishes the default graph, so every startup polls briefly (every 100 ms,
-   logged as `boot load waiting for the default graph`).
+   logged as `boot load waiting for the default graph`). With its migrations disabled, BloodHound
+   names the default graph with `SetDefaultGraph` instead; that call writes nothing and replaces no
+   replica, so it settles as a write with no effect ([§5.3](#53-the-wrapper)), recorded in the boot
+   buffer below by its counter alone. Recording a fallback for it, as the driver once did, rejected
+   the file on every such start (`TestOpenWithMigrationsDisabledLoadsSnapshotFile`).
 2. **Confirm the dialect.** The startup self-check ([§5.2](#52-registration-and-open)) runs now
    that DAWGS's schema exists, unless a load already decided it. A rejection turns the engine off
    for good and ends the goroutine before anything is loaded.
@@ -4204,7 +4283,7 @@ project checks that in four layers.
 
 ### 16.1 Unit tests
 
-About 1,270 unit tests in 192 files cover every component on its own: the data structures (including
+About 1,290 unit tests in 195 files cover every component on its own: the data structures (including
 randomized tests that compare the overlay fast paths with a slow, obviously correct walk, edge by
 edge, and folded bases with the layered views they came from), the search engine (bidirectional
 search checked against brute force, the depth ceiling, buffer reuse), the recognizers, the
@@ -4214,7 +4293,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (299 tests in 121 files, behind the `integration` build tag) runs against a
+The integration suite (304 tests in 123 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,
@@ -4985,6 +5064,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | A background load, the boot's attempt to start from the snapshot file, or a compaction panicked (with `panic` and `stack`); the engine enters FALLBACK with reason `snapshot rebuild panicked: …` / `snapshot file boot panicked: …` / `compaction panicked: …` and keeps retrying the load. The file whose boot panicked is deleted |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted; `trigger` is `startup`, `fallback` or `manual` |
 | `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited to once per 10 minutes |
+| `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A retry loop's load, or the loop itself, was no longer needed, because another rebuild had been adopted (`rebuildLoopNeeded`, [§12.5](#125-fallback)) |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
 | `snapshot file loaded` / `rejected` / `written` | Info | The file was used (with `replayed_writes` and `lineage`) / not used (with `reason`, or `error` for an unreadable or older-version file) / saved (with `watermark`, `lineage`, `node_id_seq`, `edge_id_seq`) |
 | `snapshot file rejected`, reason `watermark lineage changed since the file was written` | Info | The file names another lineage than PostgreSQL's. Expected on the first boot after `bloodtrail install`, and against a different or reset database |
@@ -5026,6 +5106,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/background_panic.go`](internal/engine/background_panic.go) | Recovering a panic in a background rebuild, the snapshot-file boot or compaction into FALLBACK |
 | [`internal/engine/changes.go`](internal/engine/changes.go), [`changes_scope.go`](internal/engine/changes_scope.go) | `ChangeSet` and `WriteScope`: what a write touched |
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
+| [`internal/engine/readback_identity.go`](internal/engine/readback_identity.go) | Reading back endpoints an upsert named by a property other than a plain objectid string: the comparison texts and arbiter-index probe PostgreSQL answers |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
