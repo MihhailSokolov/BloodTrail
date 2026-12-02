@@ -2269,7 +2269,10 @@ their floats.
   stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and
   `[9007199254740993]` that exact integer. A node holding a number stored in a non-canonical
   spelling as a value declines (`number_spelling`): v1.0 returns 9007199254740993 exactly, and the
-  replica holds only its `float64`.
+  replica holds only its `float64`. Text with no number in it skips the spelling decoder, since
+  there is nothing for it to type: an empty list, which nearly every user carries, costs nothing,
+  and a list of text one plain decode. Each scalar number is typed as the bag is read, once. So a
+  node costs fewer allocations to return under v1.0 than under v0.x.
 - **Arithmetic in `RETURN`** is `float8` in PostgreSQL, so an integral result stays a float.
 - **An object column** follows v1.0's mapper: an object with an integer `id`, an empty `kind_ids`
   list and a `properties` object is a node (`mapJSONNodeCompositeV1`), and a list of them under

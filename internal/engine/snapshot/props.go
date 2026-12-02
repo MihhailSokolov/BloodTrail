@@ -146,21 +146,23 @@ func (p *PropStore) NodeMap(n NodeID) map[string]any {
 }
 
 // nodeMapExact is View.PropNodeMapExact over the base store.
-func (p *PropStore) nodeMapExact(n NodeID, decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+func (p *PropStore) nodeMapExact(n NodeID, decodeJSON func([]byte) (any, error), number func(float64) any) (map[string]any, bool) {
 	lo, hi := p.nodeOffsets[n], p.nodeOffsets[n+1]
-	return propMapExact(p.entries[lo:hi], p.names, p.arena, p.decode, decodeJSON)
+	return propMapExact(p.entries[lo:hi], p.names, p.arena, p.decode, decodeJSON, number)
 }
 
 // propMapExact builds the bag View.PropNodeMapExact describes from one
 // node's entries. names and arena are those of the store the entries come
 // from, and decode is that store's own decoder, for every value but a list,
-// an object, or a number stored in a non-canonical spelling.
-func propMapExact(entries []propEntry, names []string, arena []byte, decode func(propEntry) any, decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+// an object, or a number.
+func propMapExact(entries []propEntry, names []string, arena []byte, decode func(propEntry) any, decodeJSON func([]byte) (any, error), number func(float64) any) (map[string]any, bool) {
 	m := make(map[string]any, len(entries))
 	for _, e := range entries {
 		switch e.kind {
 		case propKindNumberNonCanonical:
 			return nil, false
+		case propKindNumber:
+			m[names[e.prop]] = number(e.num)
 		case propKindArray, propKindObject:
 			v, err := decodeJSON(arena[e.ref : e.ref+e.len])
 			if err != nil {
