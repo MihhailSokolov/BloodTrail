@@ -129,7 +129,9 @@ func (e *Engine) sampleWriteQuiet() writeQuiet {
 //
 // The price is declining an answer that needs PostgreSQL's rows whenever a
 // write is in flight; one that needs none -- most Cypher answers holding no
-// edge -- is served from the View alone and never asks.
+// edge -- is served from the View alone and never asks. An answer whose
+// View has a clean point reads its rows inside that point's snapshot instead
+// and needs neither check (cleanpoint.go, completeFromPostgres).
 func (e *Engine) stillQuiet(q writeQuiet, view *snapshot.View) bool {
 	if !q.quiet {
 		return false
@@ -186,12 +188,13 @@ func (e *Engine) loadWritePathState() writePathState {
 }
 
 // writeOpenWatch makes a write path that stays "open" visible. The guard
-// declines any answer that needs PostgreSQL's rows while a write is open,
-// so a bump nothing ever resolves (an orphaned inflightBumps entry), a bump
-// failure nothing ever settles, or an Apply that never returns would stop
-// all such serving silently and for good: every one of those declines is a
-// Debug line. It is consulted only on that decline path, never on a served
-// read.
+// declines any answer that needs PostgreSQL's rows while a write is open
+// (and its View has no clean point, which no Apply makes while a write is
+// open), so a bump nothing ever resolves (an orphaned inflightBumps entry),
+// a bump failure nothing ever settles, or an Apply that never returns would
+// stop all such serving silently and for good: every one of those declines
+// is a Debug line. It is consulted only on that decline path, never on a
+// served read.
 type writeOpenWatch struct {
 	mu sync.Mutex
 
@@ -261,42 +264,59 @@ type hydratedEdge struct {
 	properties     map[string]any
 }
 
-// hydratePaths maps dense paths to graph.Path values with full nodes and
-// relationships fetched from PostgreSQL, on db -- the serving path's own
+// pathRows is every row a shortest-path answer is completed with: the
+// database node ids and edge triples its paths reference, each in
+// first-seen order (hydrationKeys), and those nodes' and edges' rows.
+type pathRows struct {
+	nodeIDs  []uint64
+	edgeKeys []edgeKey
+	nodes    map[uint64]hydratedNode
+	edges    map[edgeKey]hydratedEdge
+}
+
+// readPathRows reads, on db, the full node and relationship rows that dense
+// paths reference (hydrateNodes, hydrateEdges): on the serving path's own
 // pool (serveReadPool), never one the caller may already hold a connection
-// of, with every statement sent unnamed (planSafeDB). lookup is how the edge
-// lookup by triple reads the graph's edges (edgeTripleSQL).
-// Node and edge kinds are named through kindNames and jsonb property columns
-// are carried through as map[string]any, matching what the pg driver itself
-// returns for the same entities.
-//
-// The kinds are named once, for every row, after the node and edge queries
-// have returned their connections (nameHydratedKinds). Naming can reach
-// PostgreSQL (kindNamesByID reads the kind table for an id the View lacks),
-// and doing that while a result set still held its connection would hold
-// one connection of the pool while waiting for another.
+// of, or on that pool's connection inside a clean point's snapshot
+// (readInViewSnapshot), with every statement sent unnamed (planSafeDB).
+// lookup is how the edge lookup by triple reads the graph's edges
+// (edgeTripleSQL); the caller asks for it on db, so inside a snapshot its
+// one catalog read, when the layout is not cached yet, runs there too.
+// jsonb property columns are carried through as map[string]any, matching
+// what the pg driver itself returns for the same entities.
 //
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
 // as an error rather than silently dropped or substituted.
-func hydratePaths(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
-
+//
+// The rows' kinds are named afterwards, once for every row, by
+// pathRows.assemble, after these queries have returned their connection
+// (nameHydratedKinds). Naming can reach PostgreSQL (kindNamesByID reads the
+// kind table for an id the View lacks), and doing that while a result set or
+// a snapshot's transaction still held its connection would hold one
+// connection of the pool while waiting for another.
+func readPathRows(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, snap *snapshot.View, paths []traverse.Path) (pathRows, error) {
 	nodeIDs, edgeKeys := hydrationKeys(snap, paths)
 
 	nodeRows, err := hydrateNodes(ctx, db, snap.Base().GraphID, nodeIDs)
 	if err != nil {
-		return nil, err
+		return pathRows{}, err
 	}
 
 	edgeRows, err := hydrateEdges(ctx, db, lookup, snap.Base().GraphID, edgeKeys)
 	if err != nil {
-		return nil, err
+		return pathRows{}, err
 	}
 
-	names, err := nameHydratedKinds(ctx, kindNames, nodeIDs, nodeRows, edgeKeys)
+	return pathRows{nodeIDs: nodeIDs, edgeKeys: edgeKeys, nodes: nodeRows, edges: edgeRows}, nil
+}
+
+// assemble names the rows' kinds through kindNames and builds paths' graph
+// values from them, with full nodes and relationships.
+func (r pathRows) assemble(ctx context.Context, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+	nodeRows, edgeRows := r.nodes, r.edges
+
+	names, err := nameHydratedKinds(ctx, kindNames, r.nodeIDs, nodeRows, r.edgeKeys)
 	if err != nil {
 		return nil, err
 	}

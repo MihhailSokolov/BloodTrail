@@ -52,13 +52,16 @@ const (
 // Nothing that runs on this pool ever waits for a connection of
 // BloodHound's pool, or for anything else, while it holds one of this
 // pool's: each statement takes a connection, reads its rows and gives it
-// back before the next one runs, and the one thing that can reach
-// PostgreSQL after a hydration's queries (naming kinds the View lacks) runs
-// only once they have returned their connections. A served read can hold a
-// connection of BloodHound's pool while it waits here, and never the other
-// way round, so the two pools cannot form a wait cycle. The write path has
-// a pool of its own (writePathPool), so served reads and writes never queue
-// for each other's connections either.
+// back before the next one runs -- or, for a read inside a clean point's
+// snapshot (readInViewSnapshot), the read's statements run one after another
+// on the one connection it holds for its transaction -- and the one thing
+// that can reach PostgreSQL after a hydration's queries (naming kinds the
+// View lacks) runs only once they have returned their connection. A served
+// read holds at most one of this pool's connections at a time. It can hold
+// a connection of BloodHound's pool while it waits here, and never the
+// other way round, so the two pools cannot form a wait cycle. The write
+// path has a pool of its own (writePathPool), so served reads and writes
+// never queue for each other's connections either.
 //
 // Created from the main pool's own configuration on first use. Unlike the
 // write path's pool it keeps dawgs' connection setup
@@ -164,9 +167,12 @@ func (e *Engine) servePool() planSafeDB {
 // without waiting for a statement still running on it: a served read that
 // races the shutdown past this point completes its answer on the main pool,
 // and one already reading on this pool can fail and decline, which hands it
-// to PostgreSQL. Driver.Close calls it once the engine is stopped.
+// to PostgreSQL. It closes the clean point's exporter first
+// (closeSnapshotExporter), so no snapshot is held past it and no later
+// Apply makes one. Driver.Close calls it once the engine is stopped.
 // Idempotent.
 func (e *Engine) CloseServeReadPool() {
+	e.closeSnapshotExporter()
 	e.readPool.close()
 }
 

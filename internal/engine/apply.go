@@ -205,6 +205,9 @@ const (
 // generations, so no Apply call has to reason about whether some other
 // write's failure has been made good yet.
 func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
+	// Before applyMu: the clean point's connection is made here, if it is
+	// needed, so connecting never holds up another write (prepareCleanPoint).
+	e.prepareCleanPoint(ctx)
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	// Deferred after the unlock, so it runs first, still under applyMu, as
@@ -264,6 +267,7 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		// A write that touched nothing this package tracks (e.g. a
 		// transaction that only read). There is nothing to publish, and
 		// publishing an empty segment would only grow the segment stack.
+		e.markCleanPoint(ctx)
 		return
 	}
 
@@ -352,6 +356,10 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 	// compaction -- see compact.go's maintainAfterPublish for why both need
 	// to run inside this same critical section.
 	e.maintainAfterPublish(ctx, newView)
+
+	// Last, so a collapse above is the View paired. Called here and at the
+	// empty-write return only, never deferred: see markCleanPoint.
+	e.markCleanPoint(ctx)
 }
 
 // fallBackOnApplyPanic, deferred by Apply, turns a panic anywhere in Apply
@@ -900,6 +908,7 @@ func kindsIntersect(have, want []snapshot.KindID) bool {
 // Callers hold applyMu; nothing here acquires it (the rebuild goroutine
 // acquires it later, on its own, when it publishes).
 func (e *Engine) enterFallback(ctx context.Context, reason string) {
+	e.withdrawCleanPoints()
 	if e.state.CompareAndSwap(stateServing, stateFallback) {
 		e.cfg.Log.WarnContext(ctx, "bloodtrail: fallback entered", slog.String("reason", reason))
 	}
