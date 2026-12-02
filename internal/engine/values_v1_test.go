@@ -23,10 +23,11 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
-// TestNormalizeNumbersV1 pins the value rule for numbers the interpreter
-// already holds as float64: an integral value inside int64's range becomes
-// int64, recursively through lists and maps; a fractional value, or an
-// integral one beyond int64 (spec 6.3), stays float64.
+// TestNormalizeNumbersV1 pins the rule for numbers the interpreter already
+// holds as float64: an integral value whose canonical spelling is an int64
+// becomes that int64, recursively through lists and maps; a fractional
+// value, or an integral one spelled beyond int64 (spec 6.3) -- -2^63 is
+// spelled -9223372036854776000 -- stays float64.
 func TestNormalizeNumbersV1(t *testing.T) {
 	twoTo63 := math.Ldexp(1, 63)
 	for _, tc := range []struct {
@@ -39,7 +40,7 @@ func TestNormalizeNumbersV1(t *testing.T) {
 		{1.5, 1.5},
 		{-0.5, -0.5},
 		{float64(9007199254740992), int64(9007199254740992)},
-		{-twoTo63, int64(math.MinInt64)},
+		{-twoTo63, -twoTo63},
 		{twoTo63, twoTo63},
 		{float64(1e19), float64(1e19)},
 		{"[1]", "[1]"},
@@ -278,6 +279,52 @@ func TestMaterializeNodeV1(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestNumberBoundariesV1 pins the edges of dialect.V1's integer range on
+// every path a number takes out of the engine. 2^63-1024 is the largest
+// float64 below 2^63, and its canonical spelling is 9223372036854775000,
+// which dawgs v1.0 reads as that int64, not as the float64's own value
+// 9223372036854774784; -2^64 is integral but outside int64, so it stays a
+// float64. As a scalar property the replica types it from its canonical
+// spelling (normalizeNumberV1), inside a list by its stored spelling
+// (jsonNumberV1), and the two agree. Under Legacy both are float64.
+func TestNumberBoundariesV1(t *testing.T) {
+	top, low := math.Ldexp(1, 63)-1024, -math.Ldexp(1, 64)
+	for _, tc := range []struct {
+		in   float64
+		want any
+	}{
+		{top, int64(9223372036854775000)},
+		{low, low},
+		{math.Ldexp(1, 53), int64(9007199254740992)},
+		{math.Ldexp(1, 53) + 2, int64(9007199254740994)},
+		{math.Ldexp(1, 60), int64(1152921504606847000)},
+		{-math.Ldexp(1, 62), int64(-4611686018427388000)},
+		{-math.Ldexp(1, 63), -math.Ldexp(1, 63)},
+	} {
+		if got := normalizeNumberV1(tc.in); got != tc.want {
+			t.Errorf("normalizeNumberV1(%v) = %#v, want %#v", tc.in, got, tc.want)
+		}
+	}
+	got, err := decodeJSONV1([]byte(`[9223372036854775000, -18446744073709552000]`))
+	if err != nil || !reflect.DeepEqual(got, []any{int64(9223372036854775000), low}) {
+		t.Errorf("decodeJSONV1 = %#v, %v; want [int64(9223372036854775000) float64(%v)]", got, err, low)
+	}
+
+	const bag = `{"top":9223372036854775000,"low":-18446744073709552000,"l":[9223372036854775000, -18446744073709552000]}`
+	want := map[dialect.Dialect]map[string]any{
+		dialect.V1:     {"top": int64(9223372036854775000), "low": low, "l": []any{int64(9223372036854775000), low}},
+		dialect.Legacy: {"top": top, "low": low, "l": []any{top, low}},
+	}
+	for _, d := range []dialect.Dialect{dialect.V1, dialect.Legacy} {
+		t.Run(d.String(), func(t *testing.T) {
+			e, logs := v1ValuesEngine(t, snapshot.NewView(v1ValuesBase(t, bag)), d)
+			if got := servedNodeProps(t, e, logs)[1]; !reflect.DeepEqual(got, want[d]) {
+				t.Errorf("node = %#v\nwant %#v", got, want[d])
+			}
+		})
 	}
 }
 
