@@ -324,7 +324,9 @@ func (fx tripleFixture) batches() map[string][]edgeKey {
 
 // checkAllBatches checks, for every batch, the plans of read-back's and
 // hydration's statements (checkPlan) and the rows both functions return
-// (checkRows); then a read-back of 1,201 triples, three batches; and logs
+// (checkRows); then a read-back of 1,201 triples, more than two batches'
+// worth, whose rows must all come back (completeness across batch
+// boundaries, not the split itself, which nothing here observes); and logs
 // the plan the replaced statement gets for the fan-in batch, for the record
 // (a cost tie, so not asserted).
 func (fx tripleFixture) checkAllBatches(t *testing.T, ctx context.Context) {
@@ -479,6 +481,26 @@ func detectedEdgeKeyLayout(t *testing.T, ctx context.Context, db planSafeDB) edg
 		t.Fatalf("detect the edge table's unique key: layout %v, found %v, %v", layout, found, err)
 	}
 	return layout
+}
+
+// assertEngineEdgeKeyLayout checks the engine's own lookups by triple
+// against the layout cache they read through (Engine.edgeKeyLayout):
+// before them (want false) the engine has read no layout; after them (want
+// true) it holds a usable one. A call site that passed the zero layout
+// instead of asking would leave the cache empty, and send the three-equality
+// form that probes hubs, with every row still correct -- the regression no
+// result check can see.
+func assertEngineEdgeKeyLayout(t *testing.T, eng *Engine, want bool) {
+	t.Helper()
+	layout := eng.edgeKeys.layout.Load()
+	switch {
+	case !want && layout != nil:
+		t.Fatalf("the engine read the edge key layout %v before any lookup by triple", *layout)
+	case want && layout == nil:
+		t.Fatal("the engine looked edges up by triple without reading the edge table's unique-key layout")
+	case want && !layout.known():
+		t.Fatalf("the engine read the edge key layout %v, want a usable one", *layout)
+	}
 }
 
 // legacyEdgeBatchQuery is the statement edgeTripleSQL replaced, kept here

@@ -117,6 +117,11 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 		t.Fatalf("RebuildNow: %v", err)
 	}
 
+	// Every served answer below hydrates its edges by triple, through the
+	// layout the engine reads from the catalog (edgeTripleSQL); nothing has
+	// asked for it yet.
+	assertEngineEdgeKeyLayout(t, eng, false)
+
 	cases := []diffCase{
 		{
 			name: "chain, explicit ids, ModeAll",
@@ -302,6 +307,8 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 			}
 		})
 	}
+
+	assertEngineEdgeKeyLayout(t, eng, true)
 }
 
 // TestTryAllShortestPathsDeclinesInFallback covers the one condition that

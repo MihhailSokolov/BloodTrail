@@ -193,10 +193,14 @@ func TestReadBack(t *testing.T) {
 	cs.RecordEdgeTripleByObjectID("n1-oid", "dup-oid", rbEdgeKind)
 	cs.RecordEdgeTripleByObjectID("n1-oid", "dup-oid", rbEdgeKind) // recorded twice: dedup must hold
 
+	assertEngineEdgeKeyLayout(t, e, false)
 	got, err := e.readBack(ctx, e.snap.Load(), cs)
 	if err != nil {
 		t.Fatalf("readBack: %v", err)
 	}
+	// The triples were looked up through the edge table's unique key, in
+	// the layout read from the catalog (edgeTripleSQL).
+	assertEngineEdgeKeyLayout(t, e, true)
 
 	// --- nodes ---
 	wantNodeIDs := map[uint64]struct{}{
