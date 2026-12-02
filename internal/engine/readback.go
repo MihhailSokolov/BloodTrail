@@ -498,8 +498,13 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 	}
 
 	// The unique key's column order, which the triple statement bounds its
-	// probes by (edgeTripleSQL); read once, then kept.
-	edgeKeys := e.edgeKeyLayout(ctx, pool)
+	// probes by (edgeTripleSQL); read once, then kept, and only asked for
+	// when there is a triple to look up: now, or in step 5's second pass,
+	// whose keys come from the deferred triples alone.
+	var edgeKeys edgeKeyLayout
+	if len(pendingKeys) > 0 || len(deferredOIDTriples) > 0 {
+		edgeKeys = e.edgeKeyLayout(ctx, pool)
+	}
 
 	foundTriples, err := readBackEdgesByTriple(ctx, pool, graphID, edgeKeys, pendingKeys)
 	if err != nil {

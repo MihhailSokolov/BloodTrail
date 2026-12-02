@@ -1490,7 +1490,11 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 	// from PostgreSQL.
 	readsPG = readsPG || len(dense) > 0
 	db := e.servePool()
-	hydrated, err := hydratePaths(ctx, db, e.edgeKeyLayout(ctx, db), e.mapKindNames, snap, dense)
+	var layout edgeKeyLayout
+	if len(dense) > 0 {
+		layout = e.edgeKeyLayout(ctx, db)
+	}
+	hydrated, err := hydratePaths(ctx, db, layout, e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
 		return nil, false
