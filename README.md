@@ -267,9 +267,11 @@ it ran:
   reads use while writes run, idle in a read-only transaction for at most five minutes at
   a time. Allow for up to seven connections beyond BloodHound's pool when sizing
   PostgreSQL's `max_connections`, and give that connection no
-  `idle_in_transaction_session_timeout` shorter than five minutes: a shorter one is safe
-  but makes those reads go to PostgreSQL sooner
-  ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
+  `idle_in_transaction_session_timeout` shorter than five minutes. A shorter one is safe,
+  but each time it ends that connection, answers holding edges or paths go to PostgreSQL
+  for the rest of the upload task under way, and, when the write at the end of that task
+  is the first to find the connection dead, for the whole of the next task too: its
+  `Apply` makes no snapshot ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
   not in `docker-compose.bloodtrail.yml`: install rewrites that file and rollback
@@ -480,7 +482,7 @@ set or BloodHound's own log level is debug.
 | `path engine served` | Info | A shortest-path request was answered from memory |
 | `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
-| `could not export a PostgreSQL snapshot for served reads` | Warn | Logged once until an export succeeds: PostgreSQL or a connection pooler refused the snapshot that lets answers holding edges or paths be served while writes run, so those answers go to PostgreSQL while a write is open ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | At most once every 30 seconds: PostgreSQL or a connection pooler refused, or closed, the connection holding the snapshot that lets answers holding edges or paths be served while writes run, so those answers go to PostgreSQL while a write is open until it is back ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |

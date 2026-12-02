@@ -761,8 +761,8 @@ func init() { dawgs.Register(DriverName, Open) }
    and its statements fall back to BloodHound's pool, still sent unnamed, which is correct but
    restores that wait, so the log line is the only warning an operator gets. One more connection of
    its own, made from the same configuration, holds the PostgreSQL snapshot of the engine's current
-   clean point ([§8.4](#84-completing-the-answer)); it is made before the first `Apply` that can use
-   it, outside `applyMu`, and is closed at shutdown with the serving pool. The engine is also told
+   clean point ([§8.4](#84-completing-the-answer)); it is made at the start of any `Apply` that
+   finds none open, outside `applyMu`, and is closed at shutdown. The engine is also told
    whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary links
    (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the build
    information). A test binary built by Go 1.26 lists no modules there, so when the build
@@ -1806,32 +1806,40 @@ an `Apply` that panics has already retired a write it never applied
 ([§12.4](#124-apply-step-by-step)), so its write path would read as quiet.
 
 Everything PostgreSQL or a connection pooler refuses fails closed. A connection or an export that is
-refused makes no pair, is logged once at Warn, and is not tried again for 30 seconds; a connection
-that has exported before and then fails is replaced at the next `Apply`. A read whose import is
-refused because an `Apply` that published nothing replaced its clean point meanwhile retries once on
-the replacement, which is paired with the same view and so holds the same state. Any other import
-that fails -- the exporting transaction has ended, the import reached a backend of another server, a
-pooler in statement mode refuses transactions -- sends the read down the check above, which declines
-while a write is open, and withdraws the pair, unless the read failed because its own request was
-cancelled. Withdrawing a pair only stops new reads from using it; one a read already holds stays
-true, since neither the view nor the snapshot can change.
+refused makes no pair and is not tried again for 30 seconds; a connection that has exported before
+and then fails is replaced at the next `Apply`, and the `Apply` that found it failing makes no clean
+point. Either is logged at Warn at most once every 30 seconds, and at Debug otherwise. A read whose
+import is refused because an `Apply` that published nothing replaced its clean point meanwhile
+retries once on the replacement, which is paired with the same view and so holds the same state. Any
+other import that fails sends the read down the check above, which declines while a write is open,
+and stops new reads from using the pair, unless the read failed because its own request was
+cancelled. Its snapshot's transaction is ended at once as well only when PostgreSQL says the
+snapshot no longer exists (`snapshotGone`): its exporting transaction or backend has ended, or the
+import reached another server, which PostgreSQL reports the same way. A refusal that is the read's
+own -- a connection of the serving pool that has failed, a pooler refusing transactions -- leaves
+the snapshot to reads that already hold the pair, until rotation, the idle close or the cap ends it.
+A pair a read holds stays true, since neither the view nor the snapshot can change.
 
 A held snapshot holds back vacuum's horizon, and a `REINDEX CONCURRENTLY` (DAWGS v1.0.2's
 `OptimizeStorage`) or `CREATE INDEX CONCURRENTLY` waits for every snapshot older than its own, so
 the exporter never holds one long: every `Apply` ends the previous one, one held 30 seconds with no
 write open and no `Apply` running is ended (the check above serves then), and none is held past five
 minutes (`cleanPointReapDecision`). An `Apply` that ends with another write open makes no clean
-point, and ends one whose view it replaced; one that published nothing keeps the current one. Every
-other publication of a view -- a segment-stack collapse, a background compaction, a reload's or the
-snapshot file's adoption -- and entering FALLBACK withdraw the clean point and release its snapshot
-(`withdrawCleanPoints`). The exporter is a connection of its own, never one of BloodHound's pool,
-the write path's or the serving pool's, because it is held for as long as its snapshot; its
-statements take no lock on any table and wait for nothing but PostgreSQL. A clean point costs one
-round trip at the end of an `Apply`, under `applyMu`, bounded by one second (`cleanPointIOBound`).
-The exporter's connection is made before the `Apply` takes `applyMu` (`prepareCleanPoint`), bounded
-by five seconds, so a slow connect delays only the write whose `Apply` needed it, never the others.
-A read inside a clean point costs two round trips more than a read outside, and holds one connection
-of the serving pool for its statements and nothing else.
+point, and ends one whose view it replaced; one that published nothing keeps the current one. A
+background compaction's publication, a reload's adoption and entering FALLBACK withdraw the clean
+point and release its snapshot (`withdrawCleanPoints`); a segment-stack collapse leaves it to the
+`markCleanPoint` that follows it in the same `Apply`, and the snapshot file is adopted only while
+there is no view, so no clean point. The exporter is a connection of its own, never one of
+BloodHound's pool, the write path's or the serving pool's, because it is held for as long as its
+snapshot; its statements take no lock on any table and wait for nothing but PostgreSQL. The export
+is one round trip at the end of an `Apply`, under `applyMu`, bounded by one second
+(`cleanPointIOBound`). The bound covers that round trip, not everything `markCleanPoint` can wait
+for: it can also end a snapshot it can no longer pair, or wait while the reaper or a withdrawal's
+release ends one, each one more round trip bounded the same way. The exporter's connection is made
+before the `Apply` takes `applyMu` (`prepareCleanPoint`), bounded by five seconds, so a slow connect
+delays only the write whose `Apply` needed it, never the others. A read inside a clean point costs
+two round trips more than a read outside, and holds one connection of the serving pool for its
+statements and nothing else.
 
 What remains of the cost: an answer that needs these rows still goes to PostgreSQL while a write is
 open and its view has no clean point. That is the case for the first write after an idle spell, once
@@ -3539,7 +3547,7 @@ the engine to FALLBACK.
 13. **Publish** the view with one atomic pointer store, and log `bloodtrail: write-through applied`.
 14. **Maintenance**: merge the segment stack if it has more than 32 segments, and start a background
     compaction if the delta has grown large ([§14.1](#141-compaction)).
-15.  **Clean point**: if no write is open, export a PostgreSQL snapshot and pair it with the view
+15. **Clean point**: if no write is open, export a PostgreSQL snapshot and pair it with the view
     now current ([§8.4](#84-completing-the-answer)). A write that touched nothing returns at step 6
     through this step too. The connection the snapshot is exported on is made, when one is needed,
     before step 1 and outside `applyMu`.
@@ -5078,9 +5086,9 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |
 | `the write path's own connection pool could not be created` | Warn | Logged once; watermark bumps and read-backs run on BloodHound's pool instead, where a write holding a connection can wait on another's ([§5.2](#52-registration-and-open)) |
 | `served reads that need PostgreSQL rows keep declining: the write path has looked open, unchanged, for a long time` | Warn | At most once a minute, after five minutes in which no write applied or resolved while answers holding edges or paths declined (`unchanged_for`, `declines`, `writes_in_flight`, `unsettled_bump_failures`, `apply_epoch`); a count stuck above zero with no write running means a write was never resolved, and such answers go to PostgreSQL until it is resolved or the process restarts ([§8.4](#84-completing-the-answer)) |
-| `could not export a PostgreSQL snapshot for served reads` | Warn | Logged once until an export succeeds; retried after an `Apply`, at most every 30 seconds. Answers that need PostgreSQL's rows decline while a write is open, as they would with no clean point ([§8.4](#84-completing-the-answer)) |
-| `clean point made` / `clean point export failed` / `clean point snapshot refused` | Debug | A snapshot was exported and paired with the view (`duration`, the cost at the end of that `Apply`) / an export failed after the first, Warn-level one / a read's import was refused and it took the check instead ([§8.4](#84-completing-the-answer)) |
-| `answer completed inside a clean point` | Debug | A served answer read its PostgreSQL rows inside a clean point's snapshot; `write_open` is whether a write was open when it finished, in which case the check alone could not have served it ([§8.4](#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | At most once every 30 seconds, at Debug otherwise (`clean point export failed`): a connection or export was refused, and is retried after 30 seconds, or a connection that had exported was lost, and is replaced at the next `Apply`, the one that found it making no clean point. Answers that need PostgreSQL's rows decline while a write is open and no snapshot is held ([§8.4](#84-completing-the-answer)) |
+| `clean point made` / `clean point export failed` / `clean point snapshot refused` | Debug | A snapshot was exported and paired with the view (`duration`, the cost at the end of that `Apply`) / a connection or export failed within 30 seconds of the last Warn-level line / a read's import was refused and it took the check instead ([§8.4](#84-completing-the-answer)) |
+| `answer completed inside a clean point` | Debug | A served answer read its PostgreSQL rows inside a clean point's snapshot; `write_open` is whether a write was open when it finished ([§8.4](#84-completing-the-answer)) |
 | `the serving path's own connection pool could not be created` | Warn | Logged once; served reads complete their answers on BloodHound's pool instead, where a read holding a connection can wait on another's ([§8.4](#84-completing-the-answer)) |
 | `watermark lineage DDL failed; no snapshot file will be written or adopted` | Warn | The `lineage` column could not be added; the counter still works |
 | `could not read the watermark lineage; no snapshot file will be written from this rebuild` | Warn | A full load could not read the lineage; its replica is used but never saved |
