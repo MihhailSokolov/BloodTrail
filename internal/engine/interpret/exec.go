@@ -158,7 +158,9 @@ type ResultSet struct {
 
 	// ShortestPathStrategy names the strategy traverse ran for the query's
 	// shortestPath/allShortestPaths pattern, empty when it has none (or it
-	// never reached the search). The engine's served log line reports it.
+	// never reached the search). A query Plan accepts has at most one such
+	// pattern (countShortestSteps), run once, so this is its search's
+	// strategy. The engine's served log line reports it.
 	ShortestPathStrategy traverse.Strategy
 }
 

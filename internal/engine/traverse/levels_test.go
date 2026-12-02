@@ -254,6 +254,10 @@ func TestStrategyLevelsMatchesTheReference(t *testing.T) {
 			} else {
 				terminals = randomEndpoint(rng, total, 0.8, false)
 			}
+		}
+		// The direction allShortestPaths dispatches strategy D in: from
+		// the roots when they are the smaller constrained side.
+		if !roots.Unconstrained() && (terminals.Unconstrained() || roots.Count(total) <= terminals.Count(total)) {
 			seededFromRoots++
 		}
 		maxDepth := []int{15, 3, math.MaxInt32}[rng.Intn(3)]
