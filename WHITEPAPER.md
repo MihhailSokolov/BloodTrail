@@ -3099,6 +3099,17 @@ unknown kind, rather than returning an empty kind list, which DAWGS's "has all o
 would treat as matching every node. If translation fails, the query goes to PostgreSQL, which then
 reports the same error it always would.
 
+Translating costs tens to hundreds of microseconds a query, more under DAWGS v1.0, and BloodHound
+sends the same texts again and again, so what `TryCypher` reads off a translation is kept, per
+query text, in a cache of 512 entries (`gateCache`, [`gate_cache.go`](internal/engine/gate_cache.go);
+a text over 8 KiB is translated every time). DAWGS's translator depends on the parsed query, the
+graph id, the translation options and the kind mapper's answers, and on nothing else: none of the
+translators of the releases BloodTrail runs on keeps state between calls or reads the request's
+context. So the cache key is the text, the dialect, the graph id and, under `legacy`, the optimizer
+setting, and each entry also records every kind name the translator asked for and the id it was
+given. A cached entry is reused only while each of those names still resolves to the same id in the
+view the query runs on; a kind added, renamed or moved translates the query afresh.
+
 The gate proves that DAWGS can **translate** a query, and tells which `allShortestPaths` answer
 PostgreSQL would give. It does not prove that PostgreSQL would run the SQL without an error: some
 translations fail only when executed (`(n.p) = 1` compares text with a number), which is why the
@@ -3149,7 +3160,8 @@ budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
 `mapCypherJSONObjectValue`. [`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`,
 `decodeJSONV1`, `materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
 [`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`,
-`translatedOrderFollowsAliases`.
+`translatedOrderFollowsAliases`. [`gate_cache.go`](internal/engine/gate_cache.go): `gateCache`,
+`translateForVerdict`.
 [`gate.go`](internal/engine/gate.go): `translateGate`, `textTranslationOptions`, `harnessSemantics`,
 `snapshotKindMapper`.
 
@@ -5049,6 +5061,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
+| [`internal/engine/gate_cache.go`](internal/engine/gate_cache.go) | Reusing a query text's gate verdict while every input of its translation is unchanged |
 | [`internal/engine/serve_builder.go`](internal/engine/serve_builder.go) | Query-builder serving |
 | [`internal/engine/serve_cypher.go`](internal/engine/serve_cypher.go) | Cypher budgets, result building, column typing |
 | [`internal/engine/values_v1.go`](internal/engine/values_v1.go) | The DAWGS v1.0 value rules: number types, decoding stored JSON by spelling, the v1.0 object mapper |

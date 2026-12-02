@@ -15,7 +15,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/cypher/frontend"
-	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
@@ -95,6 +94,10 @@ type Engine struct {
 	pgDriver *pg.Driver
 	pool     *pgxpool.Pool
 	cfg      Config
+
+	// gate caches what TryCypher reads off a query's translation
+	// (gate_cache.go).
+	gate gateCache
 
 	snap atomic.Pointer[snapshot.View]
 
@@ -1058,7 +1061,10 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //  6. snap.MultiGraph -- decline reasonMultiGraph.
 //
 //  7. translateGate(ctx, cypher.Copy(rq), snap, cfg.Dialect) not ok -- decline
-//     reasonTranslateGate. For a query that plans an allShortestPaths()
+//     reasonTranslateGate. The verdict, and what the steps below read off
+//     the translation, is cached per query text and reused while every
+//     input of the translation is unchanged (gateCache, gate_cache.go). For
+//     a query that plans an allShortestPaths()
 //     step, the same translation also says how PostgreSQL resolves it
 //     (harnessSemantics), which the interpreter must follow
 //     (Env.AllShortestPerPair); a translation with no asp harness, or with
@@ -1172,9 +1178,15 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	// A fresh copy, never rq itself -- see this method's own step 7 doc.
-	translation, translated := translateGate(ctx, cypher.Copy[*cypher.RegularQuery](rq), snap, e.cfg.Dialect)
-	if !translated {
+	// The gate translates a fresh copy, never rq itself -- see this
+	// method's own step 7 doc -- or reuses the verdict of an earlier
+	// translation with the same inputs (gate_cache.go).
+	verdict := e.gate.gateVerdictFor(ctx, text, rq, snap, e.cfg.Dialect, gateQuestion{
+		allShortest: q.HasAllShortestPaths(),
+		columns:     len(q.Returning.Items),
+		orderChecks: q.OrderAliasesV1,
+	})
+	if !verdict.translated {
 		e.decline(ctx, reasonTranslateGate, nil)
 		return nil, false
 	}
@@ -1184,7 +1196,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 	perPair := false
 	if q.HasAllShortestPaths() {
-		switch harnessSemantics(translation.Statement, e.cfg.Dialect) {
+		switch verdict.semantics {
 		case allShortestOverall:
 		case allShortestPerPair:
 			perPair = true
@@ -1195,13 +1207,12 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 	var columnNames []string
 	if e.cfg.Dialect == dialect.V1 {
-		names, named := translatedColumnNames(translation.Statement, len(q.Returning.Items))
-		if !named {
+		if !verdict.namesOK {
 			e.decline(ctx, reasonColumnNames, nil)
 			return nil, false
 		}
-		columnNames = names
-		if len(q.OrderAliasesV1) > 0 && !translatedOrderFollowsAliases(translation.Statement, q.OrderAliasesV1) {
+		columnNames = verdict.columnNames
+		if !verdict.orderOK {
 			e.decline(ctx, reasonSortKey, nil)
 			return nil, false
 		}
