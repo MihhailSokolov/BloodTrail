@@ -1807,9 +1807,10 @@ an `Apply` that panics has already retired a write it never applied
 Everything PostgreSQL or a connection pooler refuses fails closed. An export that fails makes no
 pair, is logged once at Warn, and is not tried again for 30 seconds. An import that fails -- the
 exporting transaction has ended, the import reached a backend of another server, a pooler in
-statement mode refuses transactions -- withdraws the pair and sends the read down the check above,
-which declines while a write is open. Withdrawing a pair only stops new reads from using it; one a
-read already holds stays true, since neither the view nor the snapshot can change.
+statement mode refuses transactions -- sends the read down the check above, which declines while a
+write is open, and withdraws the pair, unless the read failed because its own request was cancelled.
+Withdrawing a pair only stops new reads from using it; one a read already holds stays true, since
+neither the view nor the snapshot can change.
 
 A held snapshot holds back vacuum's horizon, and a `REINDEX CONCURRENTLY` (DAWGS v1.0.2's
 `OptimizeStorage`) or `CREATE INDEX CONCURRENTLY` waits for every snapshot older than its own, so
