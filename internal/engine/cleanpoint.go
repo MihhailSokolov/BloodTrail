@@ -542,10 +542,14 @@ func (e *Engine) completeFromPostgres(ctx context.Context, quiet writeQuiet, cp 
 		}
 		e.cleanPointCounters.refused.Add(1)
 		e.cfg.Log.DebugContext(ctx, "bloodtrail: clean point snapshot refused", slog.Any("error", err))
-		// Withdrawn only if it is still the current pair: one already
-		// replaced was refused because its exporter moved on, which is
-		// expected, while a current one refused will be refused again.
-		e.cleanPair.CompareAndSwap(cp, nil)
+		// Withdrawn only if it is still the current pair, and the read's
+		// own request is still live: one already replaced was refused
+		// because its exporter moved on, which is expected, and a request
+		// cancelled meanwhile failed for its own reason; a current one
+		// refused for a live request will be refused again.
+		if ctx.Err() == nil {
+			e.cleanPair.CompareAndSwap(cp, nil)
+		}
 	}
 	if !quiet.quiet {
 		e.declineWriteOpen(ctx)

@@ -1338,9 +1338,10 @@ func mentionsShortestPath(text string) bool {
 //     transaction PostgreSQL refuses shortest paths in
 //     (shortestPathTxStable). Then decline "hydration" (declineWriteOpen)
 //     if a write was open when snap was captured (writeQuiet, sampled just
-//     before serveState) and snap has no clean point (cleanpoint.go), or
-//     the query has a criteria endpoint, before any endpoint is resolved:
-//     step 6's guard would refuse whatever path the search found.
+//     before serveState) and the answer cannot use a clean point -- snap
+//     has none (cleanpoint.go), or the query has a criteria endpoint --
+//     before any endpoint is resolved: step 6's guard would refuse whatever
+//     path the search found.
 //  2. Resolve pq.Start/pq.End into traverse.Endpoint values (decline
 //     "unresolvable" on error, including an e.mapKind failure for a
 //     Kinds-constrained endpoint -- see resolveKindsEndpoint's doc).

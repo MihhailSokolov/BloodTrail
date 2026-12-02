@@ -791,3 +791,23 @@ func renderMappedRows(result graph.Result) ([]string, error) {
 	sort.Strings(rows)
 	return rows, nil
 }
+
+// TestCleanPointACancelledReadKeepsThePair: a read whose own request is
+// cancelled before its snapshot import fails for its own reason, not the
+// snapshot's, so it leaves the clean point for every other read.
+func TestCleanPointACancelledReadKeepsThePair(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	rctx, cancel := context.WithCancel(ctx)
+	withWriteAfterExecute(t, cancel)
+	if _, served := f.eng.TryCypher(rctx, nil, "MATCH (a:TornReadNode {name: 'a'})-[r:TornReadEdge]->(b) RETURN a, r", nil); served {
+		t.Fatal("served a request cancelled before its rows were read")
+	}
+	if !pairedNow(f.eng) {
+		t.Fatal("a cancelled request withdrew the clean point")
+	}
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row after the cancelled one", served, nodeV, relV, 1)
+}
