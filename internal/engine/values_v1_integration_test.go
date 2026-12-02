@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/graph"
@@ -424,5 +426,120 @@ func TestV1IntegersPast2To53MatchPostgreSQL(t *testing.T) {
 	}
 	if graphtest.TestDialect() == dialect.V1 && want["top"]["x"] != any(int64(9223372036854775000)) {
 		t.Errorf("PostgreSQL gives %#v for top, not int64(9223372036854775000): the fixture no longer shows this case", want["top"]["x"])
+	}
+}
+
+// TestV1IntegersPastInt64AreTheSpecDeviation pins spec 6.3's one deliberate
+// difference from dawgs v1.0. An integral number whose canonical spelling is
+// an integer token beyond int64 -- -2^63, spelled -9223372036854776000 (until
+// this rule read the spelling it came back as int64(math.MinInt64)), 1e20
+// and -2^64 -- makes dawgs v1.0 fail the query ("JSON integer outside signed
+// 64-bit range", internal/jsonutil/numbers.go), whether the number is a
+// scalar, a list element or part of a node returned whole. The engine
+// answers with the float64, as dawgs v0.x does. If dawgs ever answers these
+// queries itself, the engine's float64 is a different answer and this test
+// says so. Under Legacy both give the float64.
+func TestV1IntegersPastInt64AreTheSpecDeviation(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	kind := graph.StringKind("V1PastInt64")
+	values := map[string]struct {
+		spelling string
+		want     float64
+	}{
+		"minInt64": {"-9223372036854776000", -math.Ldexp(1, 63)},
+		"e20":      {"100000000000000000000", 1e20},
+		"negTwo64": {"-18446744073709552000", -math.Ldexp(1, 64)},
+	}
+	ids := map[string]graph.ID{}
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for name := range values {
+			n, err := tx.CreateNode(graph.NewProperties().Set("name", name), kind)
+			if err != nil {
+				return err
+			}
+			ids[name] = n.ID
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// dawgs v1.0 refuses to write such a number, so it is written with SQL,
+	// as it reaches a v1.0 database: from an older writer or from SQL.
+	for name, v := range values {
+		bag := fmt.Sprintf(`{"x": %s, "l": [%s]}`, v.spelling, v.spelling)
+		if _, err := pool.Exec(ctx, `update node set properties = properties || $1::jsonb where id = $2`, bag, int64(ids[name])); err != nil {
+			t.Fatalf("set %s: %v", name, err)
+		}
+	}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+
+	// run reads every value of every row, through the engine or PostgreSQL.
+	run := func(t *testing.T, engine bool, query string) (rows [][]any, served bool, err error) {
+		t.Helper()
+		if txErr := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+			var result graph.Result
+			if engine {
+				if result, served = eng.TryCypher(ctx, tx, query, nil); !served {
+					return nil
+				}
+			} else {
+				result = tx.Query(query, map[string]any{})
+			}
+			defer result.Close()
+			for result.Next() {
+				row := append([]any(nil), result.Values()...)
+				for i, v := range row {
+					var node graph.Node
+					if _, isScalar := v.(float64); !isScalar && result.Mapper().Map(v, &node) && node.Properties != nil {
+						row[i] = node.Properties.Map
+					}
+				}
+				rows = append(rows, row)
+			}
+			err = result.Error()
+			return nil
+		}); txErr != nil {
+			t.Fatalf("ReadTransaction: %v", txErr)
+		}
+		return rows, served, err
+	}
+
+	v1 := graphtest.TestDialect() == dialect.V1
+	for name, v := range values {
+		for _, shape := range []struct {
+			query string
+			want  any
+		}{
+			{fmt.Sprintf(`MATCH (n:V1PastInt64) WHERE n.name = '%s' RETURN n.x`, name), v.want},
+			{fmt.Sprintf(`MATCH (n:V1PastInt64) WHERE n.name = '%s' RETURN n.l`, name), []any{v.want}},
+			{fmt.Sprintf(`MATCH (n:V1PastInt64) WHERE n.name = '%s' RETURN n`, name), map[string]any{"name": name, "x": v.want, "l": []any{v.want}}},
+		} {
+			t.Run(shape.query, func(t *testing.T) {
+				got, served, err := run(t, true, shape.query)
+				if !served || err != nil {
+					t.Fatalf("engine: served=%v err=%v; spec 6.3 serves the float64", served, err)
+				}
+				if len(got) != 1 || len(got[0]) != 1 || !reflect.DeepEqual(got[0][0], shape.want) {
+					t.Fatalf("engine served %#v, want %#v", got, shape.want)
+				}
+				want, _, err := run(t, false, shape.query)
+				if v1 {
+					if err == nil || !strings.Contains(err.Error(), "JSON integer outside signed 64-bit range") {
+						t.Fatalf("PostgreSQL through dawgs v1.0 gave %#v, %v; spec 6.3 expects it to fail the query with \"JSON integer outside signed 64-bit range\": if it now answers, the engine's float64 is a wrong serve", want, err)
+					}
+					return
+				}
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("engine served %#v, PostgreSQL returns %#v, %v", got, want, err)
+				}
+			})
+		}
 	}
 }

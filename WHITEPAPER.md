@@ -2281,8 +2281,11 @@ their floats.
 - **An object column** follows v1.0's mapper: an object with an integer `id`, an empty `kind_ids`
   list and a `properties` object is a node (`mapJSONNodeCompositeV1`), and a list of them under
   `nodes` makes a path of those nodes (`mapJSONPathCompositeV1`).
-- **An integer beyond 64 bits** fails the whole query in v1.0. BloodTrail returns it as a float, as
-  DAWGS v0.x did ([Section 19](#19-limitations)).
+- **An integer beyond 64 bits** fails the whole query in v1.0 ("JSON integer outside signed 64-bit
+  range"). BloodTrail returns it as a float, as DAWGS v0.x did ([Section 19](#19-limitations)).
+  What counts is the stored spelling: −2⁶³ is stored as −9223372036854776000, its canonical
+  spelling, which is beyond the 64-bit range, so it too comes back as a float (BloodTrail returned
+  the integer −9223372036854775808 for it before it read the spelling).
 - **`size()`** of a property is `cypher_size(...)::int8` in v1.0, so it comes back as a 64-bit
   integer, not v0.x's 32-bit one (`projectionValueKindsAs`). `cypher_size` also answers null for a
   JSON null and a character count for a text value, where v0.x fails both, and BloodTrail serves
@@ -4929,10 +4932,12 @@ in the [README](README.md).
   PostgreSQL refuses), even where no candidate would reach it; the empty list below is the one
   exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
-  `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
-  a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
-  serves the query it answers instead, with the number as a float, as DAWGS v0.x returned it
-  ([§11.2](#112-matching-dawgss-semantics)).
+  `RETURN n` for a node holding 10000000000000000000, or −9223372036854776000, the canonical
+  spelling of −2⁶³. Its property writes refuse such a number, but a database upgraded from an
+  earlier release, or written by SQL, can hold one. Where BloodTrail serves the query it answers
+  instead, with the number as a float, as DAWGS v0.x returned it
+  ([§11.2](#112-matching-dawgss-semantics)); a test pins both sides, so a DAWGS release that starts
+  answering these queries shows up as a difference.
 - **An empty list under DAWGS v1.0.** v1.0 writes `n IN []` for a node variable as an expression
   PostgreSQL cannot type, so the query fails (SQLSTATE `42P18`). BloodTrail answers it as DAWGS
   v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
