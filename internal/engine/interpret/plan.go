@@ -1901,7 +1901,8 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		// dialect.V1 serves exactly zero hops on a plain pattern; the
 		// shortest-path rule below still declines it. Every other zero
 		// bound declines under both dialects.
-		if max == 0 && !(pb.dialect == dialect.V1 && min == 0 && shortest == ShortestNone) {
+		exactlyZeroV1 := pb.dialect == dialect.V1 && min == 0 && shortest == ShortestNone
+		if max == 0 && !exactlyZeroV1 {
 			return Step{}, false
 		}
 		rng = &Range{Min: min, Max: max}
