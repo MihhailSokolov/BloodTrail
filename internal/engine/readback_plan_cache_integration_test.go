@@ -331,6 +331,22 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		on conflict do nothing`, graphID, lo, edgeKindID, nodes, fanout); err != nil {
 		t.Fatalf("seed edges: %v", err)
 	}
+	// And the node partition grows well past the nodes the edges join, so
+	// that once it is analyzed an index lookup is the only reasonable plan
+	// for a batch of node ids on every PostgreSQL. The batch below names
+	// about 550 nodes, and PostgreSQL 16 charges each element of an `id =
+	// ANY(...)` list an index descent of its own: on 20,000 nodes that priced
+	// the probes above reading the partition whole, and the fresh plan this
+	// test expects to look rows up in an index read them all instead. The
+	// probes' cost is bounded by the index and table pages they can touch,
+	// while the scan's grows with every row, so at twenty times the size the
+	// scan costs a few times what the probes do.
+	const fillerNodes = 400_000
+	if _, err := pool.Exec(ctx, `insert into node (graph_id, kind_ids, properties)
+		select $1, array[(select id from kind where name = $2)]::int2[], jsonb_build_object('objectid', 'plan-cache-filler-' || g)
+		from generate_series(1, $3::int) g`, graphID, nodeKind.String(), fillerNodes); err != nil {
+		t.Fatalf("seed filler nodes: %v", err)
+	}
 
 	// Hydrate a batch of each that the partitions now hold.
 	var (
