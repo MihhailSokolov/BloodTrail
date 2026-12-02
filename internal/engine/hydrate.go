@@ -263,9 +263,8 @@ type hydratedEdge struct {
 // hydratePaths maps dense paths to graph.Path values with full nodes and
 // relationships fetched from PostgreSQL, on db -- the serving path's own
 // pool (serveReadPool), never one the caller may already hold a connection
-// of, with every statement sent unnamed (planSafeDB). layout is the edge
-// table's unique-key layout the edge lookup bounds its probes by
-// (edgeTripleSQL).
+// of, with every statement sent unnamed (planSafeDB). lookup is how the edge
+// lookup by triple reads the graph's edges (edgeTripleSQL).
 // Node and edge kinds are named through kindNames and jsonb property columns
 // are carried through as map[string]any, matching what the pg driver itself
 // returns for the same entities.
@@ -279,7 +278,7 @@ type hydratedEdge struct {
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
 // as an error rather than silently dropped or substituted.
-func hydratePaths(ctx context.Context, db planSafeDB, layout edgeKeyLayout, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+func hydratePaths(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -291,7 +290,7 @@ func hydratePaths(ctx context.Context, db planSafeDB, layout edgeKeyLayout, kind
 		return nil, err
 	}
 
-	edgeRows, err := hydrateEdges(ctx, db, layout, snap.Base().GraphID, edgeKeys)
+	edgeRows, err := hydrateEdges(ctx, db, lookup, snap.Base().GraphID, edgeKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -432,9 +431,9 @@ func hydrateNodes(ctx context.Context, db planSafeDB, graphID int32, ids []uint6
 
 // hydrateEdges fetches every edge in keys from graphID, in batches of at
 // most edgeBatchSize triples, keyed by (start, end, kind), through
-// edgeTripleSQL bounded by layout. It errors if any requested triple is
+// edgeTripleSQL as lookup writes it. It errors if any requested triple is
 // missing from the result.
-func hydrateEdges(ctx context.Context, db planSafeDB, layout edgeKeyLayout, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
+func hydrateEdges(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -447,7 +446,7 @@ func hydrateEdges(ctx context.Context, db planSafeDB, layout edgeKeyLayout, grap
 			hi = len(keys)
 		}
 
-		if err := hydrateEdgeBatch(ctx, db, layout, graphID, keys[lo:hi], out); err != nil {
+		if err := hydrateEdgeBatch(ctx, db, lookup, graphID, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -461,8 +460,8 @@ func hydrateEdges(ctx context.Context, db planSafeDB, layout edgeKeyLayout, grap
 
 // hydrateEdgeBatch runs one edge query over a single batch (at most
 // edgeBatchSize triples), writing results into out.
-func hydrateEdgeBatch(ctx context.Context, db planSafeDB, layout edgeKeyLayout, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
-	rows, err := db.Query(ctx, edgeTripleSQL(layout, true), edgeTripleArgs(graphID, batch)...)
+func hydrateEdgeBatch(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
+	rows, err := db.Query(ctx, edgeTripleSQL(lookup, true), edgeTripleArgs(lookup, graphID, batch)...)
 	if err != nil {
 		return fmt.Errorf("engine: hydratePaths: query edges: %w", err)
 	}
