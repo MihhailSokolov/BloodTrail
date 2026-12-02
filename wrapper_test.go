@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
@@ -1404,6 +1405,10 @@ func (f *fakePGBackend) WriteTransaction(_ context.Context, txDelegate graph.Tra
 
 func (f *fakePGBackend) SetDefaultGraph(context.Context, graph.Graph) error {
 	return f.setDefaultGraphErr
+}
+
+func (f *fakePGBackend) DefaultGraph() (model.Graph, bool) {
+	return model.Graph{}, false
 }
 
 func (f *fakePGBackend) DeleteNodesByKinds(context.Context, graph.Kinds, graph.Kinds) error {

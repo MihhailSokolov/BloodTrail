@@ -70,8 +70,9 @@ var errWriteDuringHydration = errors.New("engine: a write may have committed out
 // package's callers getting that call right -- resolveWriteTransactionFailure
 // and settleWriteTransactionPanic (a delegate error or panic, rolled back),
 // settleOverrideWrite (an error before the commit step), SetDefaultGraph's
-// error branch (no write at all), and settleDeleteFailure's
-// deleteNeverExecuted (a delete that provably never reached PostgreSQL) --
+// error branch and a call that kept the default graph (no write at all), and
+// settleDeleteFailure's deleteNeverExecuted (a delete that provably never
+// reached PostgreSQL) --
 // as the replica itself already does: every ambiguous outcome goes to Apply
 // with a fallback instead.
 type writeQuiet struct {

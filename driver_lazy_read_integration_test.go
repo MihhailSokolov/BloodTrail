@@ -108,9 +108,9 @@ func openLazyReadDriver(tb testing.TB, dsn string) (*Driver, *pgxpool.Pool) {
 		tb.Fatalf("seed: %v", err)
 	}
 	// The rebuild loop Open started (the boot load, which the wipe's
-	// fallback recovery joins) adopts first, ending it: still running, it
-	// would load from pool while the tests below count pool acquisitions,
-	// and adopt a View after RebuildNow's.
+	// fallback recovery joins) adopts first, ending it: still running, a
+	// load of its own would take connections from pool while the tests
+	// below count pool acquisitions.
 	deadline := time.Now().Add(time.Minute)
 	for {
 		if _, serving := d.engine.Fresh(); serving {

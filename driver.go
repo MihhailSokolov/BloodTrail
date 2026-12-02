@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
@@ -119,6 +120,7 @@ type pgBackend interface {
 	ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error
 	WriteTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error
 	SetDefaultGraph(ctx context.Context, graphSchema graph.Graph) error
+	DefaultGraph() (model.Graph, bool)
 	DeleteNodesByKinds(ctx context.Context, includeAny graph.Kinds, excludeAny graph.Kinds) error
 	DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kinds) error
 }
@@ -959,22 +961,32 @@ func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.
 // pg.Driver.SetDefaultGraph resolves internally to the *pg.Driver's own
 // ReadTransaction (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a
 // concrete, same-package call that never reaches this package's own
-// WriteTransaction override. Every supported dawgs version records a
-// driver's default graph once and ignores a later one
-// (SchemaManager.setDefaultGraph), and the engine only ever serves from a
-// driver whose default graph is set, so today the call changes nothing the
-// replica mirrors; the fallback below is a precaution against a dawgs that
-// honoured it, at the cost of one rebuild.
+// WriteTransaction override.
 //
-// A ChangeSet fallback is recorded, exactly like Run/WipeGraph (so Apply
-// rebuilds rather than guesses): retargeting the default graph changes
+// The call writes nothing to PostgreSQL. Every supported dawgs version
+// records a driver's default graph once and ignores a later one
+// (SchemaManager.setDefaultGraph), and no replica is loaded before one is
+// set, so a successful call either set the first default graph or left the
+// one there was in place: it changes nothing the replica mirrors. That is
+// what BloodHound's own call does -- it names its default graph this way at
+// every start with its migrations disabled, instead of asserting the
+// schema. So when the default graph after the call is the one before it, or
+// the first one (defaultGraphKept), and any published view is of that graph
+// (Engine.ViewGraphMatches), the call settles as a write with no effect
+// (resolveAbandonedWrite): no Apply, so it neither poisons the boot write
+// buffer nor costs the snapshot file at startup. Recording a fallback here
+// rejected the file and paid a full rebuild on every such start.
+//
+// Anything else -- a dawgs that honoured a retarget, or a view of another
+// graph -- records a ChangeSet fallback, exactly like Run/WipeGraph (so
+// Apply rebuilds rather than guesses): retargeting the default graph changes
 // which nodes, edges, and kinds "the graph" even refers to, which is
 // outside anything this package's write tracking (write_observer.go's
 // WriteScope/ChangeSet) reasons about -- the same "outside what tracking
 // can reason about" call observingTransaction.WithGraph and
 // observingBatch.WithGraph (write_observer.go) already make for a
 // mid-transaction graph retarget. ensureBumped runs first, as Run's doc
-// describes.
+// describes, whichever way the call settles.
 //
 // Unlike Run and WipeGraph, EVERY error here proves the call had no effect,
 // so resolveAbandonedWrite settles all of them: the call's only effect is
@@ -1002,15 +1014,31 @@ func (d *Driver) SetDefaultGraph(ctx context.Context, graphSchema graph.Graph) e
 		}
 	}()
 
+	before, hadBefore := d.backend().DefaultGraph()
 	err := d.backend().SetDefaultGraph(ctx, graphSchema)
 	returned = true
 	if err != nil {
 		resolveAbandonedWrite(ctx, d.engine, scope)
 		return err
 	}
+	if after, hasAfter := d.backend().DefaultGraph(); defaultGraphKept(before, hadBefore, after, hasAfter) && d.engine.ViewGraphMatches(after.ID) {
+		resolveAbandonedWrite(ctx, d.engine, scope)
+		return nil
+	}
 	scope.Changes().RecordFallback(fallbackReason)
 	d.engine.Apply(ctx, scope)
 	return nil
+}
+
+// defaultGraphKept reports whether a successful SetDefaultGraph left the
+// driver on a default graph no replica can have been loaded from some other
+// graph than: it set the first one (before it there was none, and no load
+// runs without one), or it left the one there was in place. Every supported
+// dawgs makes the default immutable once set (SchemaManager.setDefaultGraph),
+// so this is what a real call always reports; a dawgs that honoured a
+// retarget reports false, and SetDefaultGraph falls back.
+func defaultGraphKept(before model.Graph, hadBefore bool, after model.Graph, hasAfter bool) bool {
+	return hasAfter && (!hadBefore || before.ID == after.ID)
 }
 
 // DeleteNodesByKinds deletes nodes through the embedded PostgreSQL driver
