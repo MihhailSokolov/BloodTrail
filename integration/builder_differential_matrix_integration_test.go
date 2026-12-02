@@ -1344,8 +1344,11 @@ func runBuilderInIDsEndIDCase(t *testing.T, ctx context.Context, d *bloodtrail.D
 	served("FetchTriples", func() { checkRelFetchTriples(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
 	served("FetchKinds", func() { checkRelFetchKinds(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
 	served("pair rows", func() { checkPairRows(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
-	// Only the inbound projection: a step projection needs its anchored side, and the end ids are the
-	// anchor here (an outbound read has no start id, so the engine declines it as a projection
-	// mismatch, by design).
+	// Only the inbound projection must serve: a step projection needs its anchored side, and the end
+	// ids are the anchor here (an outbound read has no start id, so the engine declines it as a
+	// projection mismatch, by design).
 	served("inbound step rows", func() { checkStepRows(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit, false) })
+	// The outbound read may decline, but whatever bt answers must be the oracle's rows, which
+	// checkStepRows compares whether the engine served them or PostgreSQL did.
+	checkStepRows(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit, true)
 }

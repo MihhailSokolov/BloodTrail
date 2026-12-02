@@ -505,6 +505,63 @@ func TestPushedPatternPredicateEdgeScanIsMetered(t *testing.T) {
 	}
 }
 
+// TestBoundPatternPredicateEdgeScanIsMetered: a pattern predicate whose two
+// endpoints are both bound probes one (src, dst) pair with hasAdjacentEdge,
+// which walks src's outgoing edges and charges each one examined -- on a base
+// view and on an overlay alike, the two branches it takes. 60 users with 60
+// edges each to other nodes make `NOT (u)-[:R]->(g)` against one group scan
+// 3,600 edges: past a 2,000-unit budget, and served in full within a generous
+// one.
+func TestBoundPatternPredicateEdgeScanIsMetered(t *testing.T) {
+	const (
+		user  snapshot.KindID = 1
+		other snapshot.KindID = 2
+		group snapshot.KindID = 3
+		rel   snapshot.KindID = 4
+	)
+	var (
+		nodes []execNodeSpec
+		edges []execEdgeSpec
+	)
+	const users, degree = 60, 60
+	for u := 0; u < users; u++ {
+		nodes = append(nodes, execNodeSpec{uint64(u + 1), []snapshot.KindID{user}, map[string]any{}})
+	}
+	for o := 0; o < degree; o++ {
+		nodes = append(nodes, execNodeSpec{uint64(1000 + o), []snapshot.KindID{other}, map[string]any{}})
+	}
+	nodes = append(nodes, execNodeSpec{5000, []snapshot.KindID{group}, map[string]any{}})
+	id := uint64(10000)
+	for u := 0; u < users; u++ {
+		for o := 0; o < degree; o++ {
+			edges = append(edges, execEdgeSpec{id, uint64(u + 1), uint64(1000 + o), rel})
+			id++
+		}
+	}
+	kinds := map[snapshot.KindID]string{user: "User", other: "Other", group: "Group", rel: "R"}
+	base := buildExecSnapshot(t, kinds, nodes, edges)
+	var seg snapshot.SegmentBuilder
+	seg.AddEdgeState(99999, 1000, 1001, rel)
+	overlay := buildExecSnapshot(t, kinds, nodes, edges).WithSegment(seg.Build())
+	if !overlay.Overlay() {
+		t.Fatal("the overlay view has no delta: its branch would go untested")
+	}
+	const query = `MATCH (u:User), (g:Group) WHERE NOT (u)-[:R]->(g) RETURN u, g`
+	small := Budgets{MaxRows: 10000, MaxWork: 2000}
+
+	for name, snap := range map[string]*snapshot.View{"base": base, "overlay": overlay} {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			q := planUnder(t, snap, d, query)
+			if _, err := Execute(&Env{Dialect: d, Snap: snap}, q, small); !errors.Is(err, ErrBudget) {
+				t.Fatalf("%s/%v: got %v, want ErrBudget (3,600 edge visits charged)", name, d, err)
+			}
+			if rs, err := Execute(&Env{Dialect: d, Snap: snap}, q, generousBudget); err != nil || len(rs.Rows) != users {
+				t.Fatalf("%s/%v generous budget: %v rows, %v; want %d rows", name, d, rowCount(rs), err, users)
+			}
+		}
+	}
+}
+
 func rowCount(rs *ResultSet) int {
 	if rs == nil {
 		return 0
