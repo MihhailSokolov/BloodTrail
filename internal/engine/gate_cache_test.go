@@ -104,7 +104,7 @@ func TestGateVerdictCacheMatchesTranslation(t *testing.T) {
 		question := gateQuestion{allShortest: strings.Contains(strings.ToLower(text), "allshortestpaths"), columns: 1}
 		for _, name := range order {
 			view := views[name]
-			want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, d, question)
+			want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, d, textTranslationOptions(d), question)
 			for pass := 0; pass < 2; pass++ {
 				if got := cache.gateVerdictFor(ctx, text, rq, view, d, question); !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s, pass %d: cached verdict %+v, a fresh translation gives %+v\nquery: %s", name, pass, got, want, text)
@@ -141,7 +141,7 @@ func TestGateVerdictCacheFollowsTheOptimizerSetting(t *testing.T) {
 					continue
 				}
 				question := gateQuestion{allShortest: strings.Contains(strings.ToLower(text), "allshortestpaths"), columns: 1}
-				want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, d, question)
+				want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, d, textTranslationOptions(d), question)
 				if got := cache.gateVerdictFor(ctx, text, rq, view, d, question); !reflect.DeepEqual(got, want) {
 					t.Fatalf("optimizer %v, %v: cached verdict %+v, a fresh translation gives %+v\nquery: %s", setting, d, got, want, text)
 				}
@@ -176,7 +176,7 @@ func TestGateVerdictCacheChecksTheQuestion(t *testing.T) {
 		{columns: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "h"}}},
 		{columns: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
 	} {
-		want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, dialect.V1, question)
+		want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, dialect.V1, textTranslationOptions(dialect.V1), question)
 		if got := cache.gateVerdictFor(ctx, text, rq, view, dialect.V1, question); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%+v: cached verdict %+v, a fresh translation gives %+v", question, got, want)
 		}
@@ -259,4 +259,45 @@ func TestGateVerdictCacheIsSafeForConcurrentUse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestGateVerdictReadsTheOptimizerSettingOnce: under dialect.Legacy the key
+// and the translation must both come from one read of the pg driver's
+// optimizer setting. Read twice, a SetOptimizedTranslation landing between
+// the reads would file a verdict translated under one setting under the key
+// of the other. The setting here flips on every read; one read per miss, and
+// the entry's key names the mode the translation ran with.
+func TestGateVerdictReadsTheOptimizerSettingOnce(t *testing.T) {
+	reads := 0
+	previous := optimizedTranslationEnabled
+	optimizedTranslationEnabled = func() bool {
+		reads++
+		return reads%2 == 1
+	}
+	t.Cleanup(func() { optimizedTranslationEnabled = previous })
+
+	b := snapshot.NewBuilder(1)
+	b.SetKinds(map[snapshot.KindID]string{1: "User"})
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	view := snapshot.NewView(snap)
+	const text = `MATCH (n:User) RETURN count(n)`
+	rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+	if err != nil {
+		t.Fatalf("ParseCypher: %v", err)
+	}
+	var cache gateCache
+	cache.gateVerdictFor(context.Background(), text, rq, view, dialect.Legacy, gateQuestion{columns: 1})
+	if reads != 1 {
+		t.Fatalf("one miss read the optimizer setting %d times, want 1", reads)
+	}
+	if cache.len() != 1 {
+		t.Fatalf("cache holds %d verdicts, want 1", cache.len())
+	}
+	entry := cache.recency.Front().Value.(*gateEntry)
+	if want := textTranslationOptionsFor(dialect.Legacy, true).OptimizerMode; entry.key.optimizerMode != want {
+		t.Fatalf("entry keyed under optimizer mode %v, the translation ran under %v", entry.key.optimizerMode, want)
+	}
 }

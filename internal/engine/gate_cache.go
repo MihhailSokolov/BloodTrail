@@ -9,7 +9,7 @@ import (
 	"sync"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
-	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
@@ -29,8 +29,9 @@ import (
 //     binary links (frontend.ParseCypher holds no state across calls);
 //   - the graph id (the snapshot's Base().GraphID);
 //   - the translation options (textTranslationOptions): constant under
-//     dialect.V1, and under dialect.Legacy the driver's optimizer setting
-//     (pg.OptimizedTranslationEnabled), read again at every call;
+//     dialect.V1, and under dialect.Legacy set by the driver's optimizer
+//     setting (pg.OptimizedTranslationEnabled), which is read once per call
+//     and gives both the key and the translation;
 //   - the kind mapper's answers: the translator reaches the snapshot only
 //     through snapshotKindMapper.MapKinds, name by name.
 //
@@ -39,8 +40,8 @@ import (
 // packages hold no mutable package state (no sync or atomic state, no
 // setters, package variables only constant tables), and use the context only
 // to hand it to the kind mapper, never ctx.Value or ctx.Err. So the cache
-// key is the text, the dialect, the graph id and the optimizer setting, and
-// an entry also records every kind name the translator asked for with its
+// key is the text, the dialect, the graph id and the options' optimizer mode,
+// and an entry also records every kind name the translator asked for with its
 // answer; on a hit each name is resolved again against the View the query
 // runs on, and any different answer -- a kind added, renamed or given another
 // id -- translates afresh. What TryCypher asks of the translation (the
@@ -78,12 +79,13 @@ type gateVerdict struct {
 }
 
 // gateKey identifies the inputs of a translation other than the kind
-// mapper's answers (see this file's doc).
+// mapper's answers (see this file's doc). optimizerMode is the only part of
+// textTranslationOptions that varies within a dialect.
 type gateKey struct {
-	text      string
-	dialect   dialect.Dialect
-	graphID   int32
-	optimized bool
+	text          string
+	dialect       dialect.Dialect
+	graphID       int32
+	optimizerMode translate.OptimizerMode
 }
 
 // gateKindLookup is one kind name the translator asked the kind mapper
@@ -130,7 +132,9 @@ func (m *recordingKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds) (
 // still holds, else by translating a copy of rq (dawgs' optimizer can
 // modify the tree it is given) and caching the result.
 func (c *gateCache) gateVerdictFor(ctx context.Context, text string, rq *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect, question gateQuestion) gateVerdict {
-	key := gateKey{text: text, dialect: d, graphID: int32(snap.Base().GraphID), optimized: d == dialect.Legacy && pg.OptimizedTranslationEnabled()}
+	// One read of the options gives both the key and the translation.
+	options := textTranslationOptions(d)
+	key := gateKey{text: text, dialect: d, graphID: int32(snap.Base().GraphID), optimizerMode: options.OptimizerMode}
 	cacheable := len(text) <= maxGateCacheTextBytes
 	if cacheable {
 		if verdict, hit := c.lookup(key, question, snap.Kinds()); hit {
@@ -138,7 +142,7 @@ func (c *gateCache) gateVerdictFor(ctx context.Context, text string, rq *cypher.
 		}
 	}
 
-	verdict, lookups := translateForVerdict(ctx, cypher.Copy(rq), snap, d, question)
+	verdict, lookups := translateForVerdict(ctx, cypher.Copy(rq), snap, d, options, question)
 	if cacheable {
 		kept := verdict
 		kept.columnNames = append([]string(nil), verdict.columnNames...)
@@ -209,10 +213,10 @@ func lookupsHold(lookups []gateKindLookup, kinds *snapshot.KindTable) bool {
 	return true
 }
 
-// translateForVerdict translates rq through dawgs' own translator, as
-// translateGate does, recording the kind names it asks for, and answers
-// question from the translation.
-func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect, question gateQuestion) (verdict gateVerdict, lookups []gateKindLookup) {
+// translateForVerdict translates rq through dawgs' own translator with
+// options, as translateGate does with textTranslationOptions, recording the
+// kind names it asks for, and answers question from the translation.
+func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect, options translate.Options, question gateQuestion) (verdict gateVerdict, lookups []gateKindLookup) {
 	mapper := &recordingKindMapper{snapshotKindMapper: snapshotKindMapper{kinds: snap.Kinds()}}
 	defer func() {
 		// translateAsPG recovers a panic in the translator; this covers the
@@ -223,7 +227,7 @@ func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *sna
 		lookups = mapper.lookups
 	}()
 
-	translation, err := translateAsPG(ctx, rq, mapper, int32(snap.Base().GraphID), d)
+	translation, err := translateWithOptions(ctx, rq, mapper, int32(snap.Base().GraphID), options)
 	if err != nil {
 		return gateVerdict{}, nil
 	}
