@@ -1389,8 +1389,8 @@ func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, la
 // readBackEdgeTripleBatch runs edgeTripleSQL -- the statement hydrateEdges
 // queries with too -- over one batch, without the properties column:
 // read-back's edgeState carries no properties (see its own doc for why), and
-// without them the unique key, which includes the edge's id, covers every
-// column the statement reads.
+// without them the unique key dawgs v0.8.1 and later declare, which includes
+// the edge's id, covers every column the statement reads.
 func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, layout edgeKeyLayout, batch []edgeKey, out map[edgeKey]edgeState) error {
 	rows, err := db.Query(ctx, edgeTripleSQL(layout, false), edgeTripleArgs(graphID, batch)...)
 	if err != nil {
@@ -1437,10 +1437,12 @@ func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, 
 //	SELECT id, start_id, end_id, kind_id FROM edge
 //	 WHERE graph_id = $1 AND end_id = ANY($2) AND kind_id = $3 LIMIT $4
 //
-// dawgs' schema declares `edge (start_id, kind_id) include (id, end_id)` and
-// `edge (end_id, kind_id) include (id, start_id)` (query/sql/schema_up.sql),
-// so either side is an index-only scan on the graph's own partition, with
-// the four columns scanned here covered by the index.
+// dawgs' schema declares `edge (end_id, kind_id) include (id, start_id)`
+// and, for the start side, `edge (start_id, kind_id) include (id, end_id)`
+// in v0.8.0 and the unique key `(start_id, kind_id, end_id, graph_id)
+// include (id)` from v0.8.1 (query/sql/schema_up.sql), so either side is an
+// index-only scan on the graph's own partition, with the four columns
+// scanned here covered by the index.
 //
 // Ids are chunked at readbackNodeIDChunk like every other `= ANY($2)`
 // read-back query, and each chunk carries LIMIT readbackEdgeFanoutCap + 1

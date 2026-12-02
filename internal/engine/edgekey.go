@@ -68,11 +68,11 @@ func (l edgeKeyLayout) known() bool {
 // batch of edges into Domain Users probes a node with hundreds of thousands
 // of edges of that kind. Asked for three equalities, it then weighs the
 // unique key against the (end_id, kind_id) index on averages of about one
-// row each, a tie decided by the indexes' sizes; when the second wins, every
-// triple of a batch into a hub reads the hub's every edge (2.6 s a batch on
-// 100,000 Domain Users members, the dominant statement of an ingest), and a
-// batch out of a hub (an OU's Contains edges) is the same through any
-// start-led index.
+// row each, a near tie that small differences between the two decide; when
+// the second wins, every triple of a batch into a hub reads the hub's every
+// edge (2.6 s a batch on 100,000 Domain Users members, the dominant
+// statement of an ingest), and a batch out of a hub (an OU's Contains
+// edges) is the same through any start-led index.
 //
 // So the condition gives only the unique key something to bound its scan
 // with on all three columns, and every other index too little to compete.
@@ -169,7 +169,8 @@ func edgeTripleArgs(graphID int32, batch []edgeKey) []any {
 // edgeIndexCatalogQuery lists the indexes of the `edge` table the engine's
 // unqualified statements read -- dawgs' partitioned parent, whose indexes
 // every graph's partition carries -- with each index's key columns in key
-// order (INCLUDE columns left out; an expression column is '').
+// order (INCLUDE columns left out; an expression column is the empty
+// string).
 const edgeIndexCatalogQuery = `SELECT c.relname, i.indisunique, i.indisvalid, i.indpred IS NOT NULL, i.indexprs IS NOT NULL,
        ARRAY(SELECT coalesce(a.attname::text, '')
                FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)

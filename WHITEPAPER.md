@@ -1725,8 +1725,9 @@ needs one more trip to PostgreSQL ([`hydrate.go`](internal/engine/hydrate.go)):
 - **`FetchAllShortestPaths` answers** take only the topology from the replica, then fetch *both*
   nodes (id, kinds, properties; one query by id) and edges from PostgreSQL. The path engine records
   each step as (from, to, kind) rather than an edge id, and the edge table's unique constraint makes
-  that triple a key, so edges are fetched by triple, in batches of 500 triples (1,500 query
-  parameters).
+  that triple a key, so edges are fetched by triple, 500 triples a statement, with the statement
+  read-back uses, which probes every triple through that unique key
+  ([§12.3](#123-reading-back)).
 
 The kind ids those rows carry, and every kind a builder answer lists ([§10.2](#102-execution)), are
 named from the current view's kind table (`kindNamesByID`). PostgreSQL's `kind` table only ever
@@ -3276,9 +3277,12 @@ SELECT id, kind_ids, properties FROM node WHERE graph_id = $1
        AND properties->>'objectid' = ANY($2::text[])
 -- edges by id
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1 AND id = ANY($2)
--- edges by (start, end, kind), in batches of 500 triples
-SELECT id, start_id, end_id, kind_id, properties FROM edge WHERE graph_id = $1
-       AND (start_id, end_id, kind_id) IN (VALUES ($2::bigint, $3::bigint, $4::smallint), ...)
+-- edges by (start, end, kind), 500 triples a statement as three arrays; the condition follows
+-- the unique key's column order (below), this is DAWGS v0.8.1's and later
+SELECT e.id, e.start_id, e.end_id, e.kind_id
+  FROM unnest($2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id)
+  JOIN edge e ON e.graph_id = $1 AND e.start_id = v.start_id AND e.kind_id = v.kind_id
+             AND e.end_id >= v.end_id AND e.end_id <= v.end_id
 -- edges by ONE endpoint and kind, for a triple whose other endpoint cannot be named;
 -- $4 is 5,001, one past the fan-out cap (mirrored on start_id)
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1
@@ -3296,23 +3300,53 @@ custom plans did. That plan is costed for the table as it was when it was made, 
 again as the table grows, only replaced when something invalidates it, such as an `ANALYZE`. On the
 write path's two long-lived connections it is made early in an ingest, while the edge table is small
 and a hash join that reads the whole partition is the cheapest plan; kept while the ingest grew the
-table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch where the index
-lookup a fresh plan makes on current statistics takes about 1 ms. Measured on the 1M-node graph,
-removing that plan barely changed the whole ingest: 837 s, against 852 s before the change (under
-BloodHound v9.9.0) and stock's 160-166 s. The fresh plan has a problem of its own while an upload
-runs. On statistics that lag behind the growing table, PostgreSQL probes each triple through the
-`(end_id, kind_id)` index rather than the unique key, so a batch of edges into a group as large as
-Domain Users reads all of the group's existing members once per triple, about 2.6 s a batch. That
-keeps the triple query the dominant statement of an ingest; once the statistics catch up, the same
-query takes the unique key, about 1-3 ms a batch. Parsing every execution costs about half a
-millisecond a batch. The write path's pool has that mode as its connections' default, and a
-statement that falls back to BloodHound's pool carries it itself, so BloodHound's own statements
-are unchanged
-(`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). The serving path's pool sends the
-statements that complete a served answer, the triple query among them, the same way
+table, it read all 2.4 million edges for every 500-triple batch, 1.3 s a batch. Measured on the
+1M-node graph, removing that plan barely changed the whole ingest: 837 s, against 852 s before the
+change (under BloodHound v9.9.0) and stock's 160-166 s, because a fresh plan had a problem of its
+own, the subject of the next paragraph. Parsing every execution cost about half a millisecond a
+batch for the 1,500-parameter statement the triple query used to be, and costs less for the
+four-parameter one above. The write path's pool has that mode as its connections' default, and a
+statement that falls back to BloodHound's pool carries it itself, so BloodHound's own statements are
+unchanged (`TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable`). The serving path's pool
+sends the statements that complete a served answer, the triple query among them, the same way
 ([§8.4](#84-completing-the-answer)). A server-side `plan_cache_mode` would do the same, but as a
 connection parameter it fails every connection made through a pooler that refuses unknown startup
 parameters.
+
+**Looking edges up by triple.** The triple query used to ask for three equalities, `(start_id,
+end_id, kind_id) IN (VALUES ...)`. A probe's values come from the batch, so when PostgreSQL plans
+the join it estimates each equality from the column's average, one over its number of distinct
+values, whatever the value turns out to be: no statistics, lagging or fresh, tell it that a batch of
+edges into Domain Users probes a node with a hundred thousand edges of that kind. Weighed on
+averages of about one row each, the unique key and the `(end_id, kind_id)` index were a near tie
+(8.32 against 8.29 a probe mid-ingest), which small differences between the two indexes decide. On
+the 1M-node ingest PostgreSQL took the second, so every triple of a batch into Domain Users read all
+of the group's existing members, about 2.6 s a batch, which kept the triple query the dominant
+statement of the ingest. The statement (`edgeTripleSQL`, [`edgekey.go`](internal/engine/edgekey.go))
+now gives only the unique key a bound on all three columns. With DAWGS v0.8.1 and later, whose key
+is `(start_id, kind_id, end_id, graph_id) include (id)`, that is the condition above: equality on
+the first two columns and a range of one value on the third, which matches exactly the rows an
+equality does. A b-tree bounds a scan by its leading equalities and a range on the column after
+them, so the unique key starts at the triple and stops at the first entry past it, one descent a
+probe whether the triple runs into a hub, out of one, or is absent; the `(end_id, kind_id)` index
+can bound its scan only by the range on its first column, which PostgreSQL estimates at a ninth of
+the table a probe whatever the statistics. DAWGS v0.8.0's key is `(start_id, end_id, kind_id,
+graph_id)`, beside indexes on `(start_id, kind_id)` and `(end_id, kind_id)` that two equalities on
+node columns would hand an equality and a range of their own. There the condition is equality on
+`start_id` and a pair of row comparisons, `(end_id, kind_id) >= (v.end_id, v.kind_id)` and `<=`: the
+`(start_id, kind_id)` index cannot use them at all, the `(end_id, kind_id)` index only as a range on
+its first column, a ninth of the table a probe, while the unique key adds them to its equality on
+`start_id`. The probe runs inside a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL from
+flattening into the join, so that a table that was never analysed is still probed triple by triple
+rather than hashed on `start_id`. The column order is read once from the catalog
+(`detectEdgeKeyLayout`); a key the engine does not recognize keeps the three equalities and logs a
+warning. The batch travels as three arrays, so the statement's text never changes, and read-back
+selects no properties, so from DAWGS v0.8.1 on the unique key, which includes the edge id, covers
+the query. `TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey` loads the ingest's shape, a
+background, `ANALYZE`, then a hub of 75,000 edges in and one of 75,000 edges out that the statistics
+never saw, on the linked schema and on both key layouts. The old statement read 74,750 rows a probe
+for a batch into the hub, 1.8 s; every batch now reads about four blocks a probe through the unique
+key, 0.5-1.5 ms a batch, with no statistics, lagging ones and fresh ones alike.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten
@@ -3346,9 +3380,10 @@ rows restages present rows. And a fan-out that comes back EMPTY is PostgreSQL sa
 such edge: the benign outcome for a write that failed before creating its endpoint, and the
 deleted-endpoint case for one that committed cleanly. The two no longer have to be told apart, so
 this shape needs no fallback at all, whatever the write reported, and the clean commit that used to
-cost a reload here no longer does. DAWGS's schema declares `edge (start_id, kind_id) include (id,
-end_id)` and `edge (end_id, kind_id) include (id, start_id)`, so either direction is an index-only
-scan on the graph's own partition.
+cost a reload here no longer does. DAWGS declares `edge (end_id, kind_id) include (id, start_id)`
+and, for the other direction, `edge (start_id, kind_id) include (id, end_id)` in v0.8.0 and the
+unique key `(start_id, kind_id, end_id, graph_id) include (id)` from v0.8.1, so either direction is
+an index-only scan on the graph's own partition.
 
 One endpoint and one kind do not bound a result, though: every user in a domain is `MemberOf` the
 same "Domain Users" group, so a hub endpoint can carry hundreds of thousands of edges of one kind.
@@ -3488,7 +3523,9 @@ enforced bar is 60% (the measured worst case × about 1.75); a later validation 
 two whole-deployment runs recorded in `bench/shgen/README.md` in September 2026, BloodHound's ingest
 took 23% and 30% longer with BloodTrail than with stock PostgreSQL. Measured again in December 2026,
 on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160-166 s, about five
-times as long, most of it in the edge read-back's index choice ([§12.3](#123-reading-back)).
+times as long, most of it in the edge read-back's index choice, which the lookup by triple no longer
+leaves to PostgreSQL's estimates ([§12.3](#123-reading-back)); the whole ingest has not been
+measured since that change.
 
 ### 12.5 Fallback
 

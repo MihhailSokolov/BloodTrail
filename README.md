@@ -371,14 +371,15 @@ it ran:
   actually running, which differ while an install or rollback is half done.
 - **Expect ingest to take longer.** Keeping the replica current adds time to every
   write: 19-34% in [`bench/applybench`](bench/applybench). A whole BloodHound ingest
-  currently costs far more than that: on the 1M-node graph from
-  [`bench/shgen`](bench/shgen) under BloodHound v9.10.1, ingest took 837 s against
-  stock's 160-166 s, about five times as long. Most of the extra time is one
-  statement, the read-back of each batch of written edges
-  ([WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)). While an upload is running,
-  PostgreSQL's table statistics lag behind it, and it looks each edge up through the
-  index on its end node, so a batch of edges into a group as large as Domain Users
-  reads all of the group's existing members once per edge.
+  has cost far more than that: on the 1M-node graph from [`bench/shgen`](bench/shgen)
+  under BloodHound v9.10.1, ingest took 837 s against stock's 160-166 s, about five
+  times as long. Most of the extra time was one statement, the read-back of each batch
+  of written edges, which PostgreSQL looked up through the index on each edge's end
+  node, so a batch of edges into a group as large as Domain Users read all of the
+  group's existing members once per edge. That lookup now goes through the edge
+  table's unique key whatever PostgreSQL's statistics say
+  ([WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)); the whole ingest has not been
+  measured since.
 
 ### Set a memory target
 
