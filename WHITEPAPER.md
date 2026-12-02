@@ -2261,10 +2261,13 @@ the engine ([`values_v1.go`](internal/engine/values_v1.go)); the replica and the
 their floats.
 
 - **A property read in `RETURN`** is a `jsonb` column. A number in it, inside lists and objects too,
-  comes back as a 64-bit integer when its value is integral and within the 64-bit range
-  (`normalizeNumbersV1`; beyond that range, a float, below). That agrees with v1.0's spelling rule
-  because every number served there is stored in its canonical spelling, which for an integral value
-  has no `.` or exponent ([§6.2](#62-node-properties); the planner declines the rest). A text value
+  comes back as a 64-bit integer when its value is integral and its canonical spelling is within the
+  64-bit range (`normalizeNumbersV1`; beyond that range, a float, below). That agrees with v1.0's
+  spelling rule because every number served there is stored in its canonical spelling, which for an
+  integral value has no `.` or exponent ([§6.2](#62-node-properties); the planner declines the
+  rest), and the integer is read from that spelling, as v1.0 reads it: past 2⁵³ the shortest
+  spelling of a `float64` can stop short of its value, so the `float64` 2⁶³−1024 is stored and
+  returned as 9223372036854775000, not as 9223372036854774784 (`normalizeNumberV1`). A text value
   stays text, even `"[1]"`.
 - **A node returned whole**, alone or on a path, has its lists and objects decoded from their
   stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and

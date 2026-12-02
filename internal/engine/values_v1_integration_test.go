@@ -338,3 +338,91 @@ func TestV1ValuesOnOverlayNodesMatchPostgreSQL(t *testing.T) {
 		}
 	})
 }
+
+// TestV1IntegersPast2To53MatchPostgreSQL: past 2^53 a float64's shortest
+// spelling can stop short of its binary value. 9223372036854775000 is
+// stored as the float64 2^63-1024, whose canonical spelling is that same
+// 9223372036854775000, so the replica keeps it as canonical -- but dawgs
+// v1.0 types the stored token, and returns int64(9223372036854775000), not
+// int64(9223372036854774784), the float64's own value. Every path a number
+// leaves the engine by -- a node returned whole, a property column, a list
+// element -- must give PostgreSQL's value, Go type for type, under both
+// dialects (v0.x returns the float64).
+func TestV1IntegersPast2To53MatchPostgreSQL(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	kind := graph.StringKind("V1BigInt")
+	values := map[string]json.Number{
+		"top":     "9223372036854775000",  // 2^63-1024
+		"twoTo60": "1152921504606847000",  // 2^60
+		"neg":     "-4611686018427388000", // -2^62
+		"exact":   "9007199254740994",     // 2^53+2, spelled exactly
+	}
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for name, x := range values {
+			props := graph.NewProperties().Set("name", name).Set("x", x).Set("l", []any{x})
+			if _, err := tx.CreateNode(props, kind); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:V1BigInt) RETURN n.name, n.x ORDER BY n.x`, true},
+		{`MATCH (n:V1BigInt) RETURN n.name, n.l`, true},
+		// Conditions may decline; whatever they serve must be PostgreSQL's.
+		{`MATCH (n:V1BigInt) WHERE n.x = 9223372036854775000 RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) WHERE n.x = 9223372036854774784 RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) WHERE n.x > 9223372036854774784 RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) WHERE n.x IN [9223372036854774784] RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) WHERE 9223372036854774784 IN n.l RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) WHERE n.x = 1152921504606846976 RETURN n.name`, false},
+		{`MATCH (n:V1BigInt) RETURN n.name, n.x + 0 ORDER BY n.name`, false},
+		{`MATCH (n:V1BigInt) RETURN max(n.x), min(n.x)`, false},
+		{`MATCH (n:V1BigInt) WITH n.x AS x RETURN x ORDER BY x`, false},
+	})
+
+	read := func(t *testing.T, engine bool) map[string]map[string]any {
+		t.Helper()
+		out := map[string]map[string]any{}
+		if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+			var result graph.Result
+			if engine {
+				var served bool
+				if result, served = eng.TryCypher(ctx, tx, `MATCH (n:V1BigInt) RETURN n`, nil); !served {
+					t.Fatalf("TryCypher declined RETURN n")
+				}
+			} else {
+				result = tx.Query(`MATCH (n:V1BigInt) RETURN n`, map[string]any{})
+			}
+			nodes, err := readNodeColumn(result)
+			if err != nil {
+				return err
+			}
+			for _, n := range nodes {
+				out[fmt.Sprint(n.Props["name"])] = n.Props
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return out
+	}
+	got, want := read(t, true), read(t, false)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("RETURN n: engine %#v\nPostgreSQL %#v", got, want)
+	}
+	if graphtest.TestDialect() == dialect.V1 && want["top"]["x"] != any(int64(9223372036854775000)) {
+		t.Errorf("PostgreSQL gives %#v for top, not int64(9223372036854775000): the fixture no longer shows this case", want["top"]["x"])
+	}
+}

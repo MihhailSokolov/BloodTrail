@@ -23,12 +23,14 @@
 //     exact int64.
 //   - Every other number is a float64: a scalar property, or a list or
 //     object the interpreter has already decoded. normalizeNumbersV1 types it
-//     by value instead: int64 when integral and inside int64, float64
-//     otherwise. That is the token rule wherever the stored spelling is
-//     canonical (snapshot's numberSpellingCanonical): the canonical spelling
-//     of an integral float64 never has a '.' or an exponent, and parses back
-//     to that float64, so an integer token gives the same int64. A spelling
-//     that is not canonical never gets here. The planner declines any query
+//     from its canonical spelling instead: int64 when integral and inside
+//     int64, float64 otherwise. That is the token rule wherever the stored
+//     spelling is canonical (snapshot's numberSpellingCanonical): the
+//     canonical spelling of an integral float64 never has a '.' or an
+//     exponent, so it is an integer token, and the int64 is that token's
+//     value -- the float64's own below 2^53, and past it whatever the
+//     shortest spelling says (normalizeNumberV1). A spelling that is not
+//     canonical never gets here. The planner declines any query
 //     reading a property that holds one (View.NumbersCanonical, interpret's
 //     checkPropertyLookup), and a node holding one as a scalar refuses to
 //     materialise (View.PropNodeMapExact, errNumberSpelling).
@@ -44,6 +46,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/specterops/dawgs/graph"
@@ -52,22 +55,39 @@ import (
 )
 
 // twoTo63 is 2^63, the first float64 past int64's range; -twoTo63 is
-// math.MinInt64 exactly.
-const twoTo63 = float64(1 << 63)
+// math.MinInt64 exactly. Below twoTo53 every integer is a float64, so an
+// integral float64 there spells exactly its own value.
+const (
+	twoTo63 = float64(1 << 63)
+	twoTo53 = float64(1 << 53)
+)
 
-// normalizeNumberV1 is normalizeNumbersV1 for one float64: int64 when the
+// normalizeNumberV1 is normalizeNumbersV1 for one float64: an int64 when the
 // value is integral and inside int64's range, the float64 otherwise. -0
 // becomes int64(0), as the token "-0" would.
+//
+// The int64 is the one dawgs reads from the number's canonical spelling,
+// which is the stored one (see this file's doc). Below 2^53 that is the
+// float64's own value. Past it the shortest spelling can stop short of the
+// value: the float64 2^63-1024 is spelled 9223372036854775000, which dawgs
+// v1.0 returns as int64(9223372036854775000), not 9223372036854774784. So
+// there the spelling is parsed, as dawgs parses the token.
 func normalizeNumberV1(f float64) any {
-	if f >= -twoTo63 && f < twoTo63 && f == math.Trunc(f) {
+	if f < -twoTo63 || f >= twoTo63 || f != math.Trunc(f) {
+		return f
+	}
+	if f > -twoTo53 && f < twoTo53 {
 		return int64(f)
+	}
+	if i, err := strconv.ParseInt(strconv.FormatFloat(f, 'f', -1, 64), 10, 64); err == nil {
+		return i
 	}
 	return f
 }
 
-// normalizeNumbersV1 applies dialect.V1's value rule to every float64 in v,
+// normalizeNumbersV1 applies normalizeNumberV1 to every float64 in v,
 // recursively through []any and map[string]any (see this file's doc for why
-// the value rule equals dawgs' token rule here). Lists and maps are copied,
+// that equals dawgs' token rule here). Lists and maps are copied,
 // never changed in place: the interpreter may hand the same value to more
 // than one row.
 func normalizeNumbersV1(v any) any {
