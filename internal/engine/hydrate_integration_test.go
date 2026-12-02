@@ -22,9 +22,6 @@ import (
 
 const hydrateFixturePath = "../../testdata/dawgs/traversal_shapes.json"
 
-// chainPath hand-builds the dense c0->c1->c2 path from ids (the opengraph
-// document-id-to-database-id map), resolving each hop's edge kind from the
-// snapshot's own Out adjacency rather than hardcoding a kind id.
 // hydratePaths completes paths with their rows read on db, as a served
 // shortest-path answer is completed: readPathRows, then pathRows.assemble.
 func hydratePaths(ctx context.Context, db planSafeDB, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
@@ -38,6 +35,9 @@ func hydratePaths(ctx context.Context, db planSafeDB, kindNames kindNameResolver
 	return rows.assemble(ctx, kindNames, snap, paths)
 }
 
+// chainPath hand-builds the dense c0->c1->c2 path from ids (the opengraph
+// document-id-to-database-id map), resolving each hop's edge kind from the
+// snapshot's own Out adjacency rather than hardcoding a kind id.
 func chainPath(t *testing.T, snap *snapshot.Snapshot, ids map[string]graph.ID) traverse.Path {
 	t.Helper()
 

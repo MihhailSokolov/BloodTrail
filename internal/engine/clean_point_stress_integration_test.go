@@ -273,8 +273,8 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 
 	stats := eng.CleanPointStats()
 	t.Logf("rounds served %d (with a write open %d), declined %d; %+v", served.Load(), servedWriteOpen.Load(), declined.Load(), stats)
-	if servedWriteOpen.Load() == 0 || stats.SnapshotReads == 0 {
-		t.Fatalf("nothing was served while a write was open (served %d, snapshot reads %d): the test would prove nothing", servedWriteOpen.Load(), stats.SnapshotReads)
+	if servedWriteOpen.Load() == 0 || stats.WriteOpenReads == 0 {
+		t.Fatalf("nothing was served while a write was open (rounds %d, snapshot reads with a write open %d): the test would prove nothing", servedWriteOpen.Load(), stats.WriteOpenReads)
 	}
 }
 

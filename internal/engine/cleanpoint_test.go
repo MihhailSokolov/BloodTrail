@@ -4,8 +4,12 @@ package engine
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestCleanPointReapDecision pins the exporter's bounds: the hard cap ends a
@@ -65,4 +69,39 @@ func TestMarkCleanPointWithoutAPoolIsANoOp(t *testing.T) {
 	if e.cleanPair.Load() != nil || e.exporter.conn != nil {
 		t.Fatal("made a clean point with no pool")
 	}
+}
+
+// TestCleanPointWithdrawnByCompactionAndFallback: a background compaction's
+// publication and entering FALLBACK withdraw the clean point (neither makes
+// one), as a reload's adoption does (TestCleanPointWithdrawnWhenARebuild
+// IsAdopted).
+func TestCleanPointWithdrawnByCompactionAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("compaction", func(t *testing.T) {
+		e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		e.snap.Store(buildApplyView(t))
+		v1 := publishAppend(ctx, e, newNodeSegment(t, 100))
+		e.cleanPair.Store(&cleanPoint{view: v1, id: "00000003-00000002-1"})
+		e.runCompaction(v1.Base(), v1.Segments())
+		if e.CompactionCount() != 1 {
+			t.Fatalf("CompactionCount() = %d, want 1 (fixture assumption)", e.CompactionCount())
+		}
+		if e.cleanPair.Load() != nil {
+			t.Fatal("a compaction's publication left the clean point paired")
+		}
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		e.snap.Store(buildApplyView(t))
+		e.fallbackRebuilding.Store(true) // nothing here could run a recovery load
+		e.cleanPair.Store(&cleanPoint{view: e.snap.Load(), id: "00000003-00000002-1"})
+		e.applyMu.Lock()
+		e.enterFallback(ctx, "test")
+		e.applyMu.Unlock()
+		if e.cleanPair.Load() != nil {
+			t.Fatal("entering fallback left the clean point paired")
+		}
+	})
 }

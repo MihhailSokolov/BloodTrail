@@ -827,6 +827,7 @@ func (e *Engine) adoptRebuiltView(ctx context.Context, view *snapshot.View, epoc
 	// (warmNewBase), so this finds them done.
 	view.Base().Warm()
 	e.snap.Store(view)
+	e.withdrawCleanPoints()
 	e.resolvedDirtyGen.Store(maxWatermark(e.resolvedDirtyGen.Load(), settledGen))
 
 	// A pg-loaded snapshot read post-write state, so whatever the boot gap

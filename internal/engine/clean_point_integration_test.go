@@ -355,11 +355,13 @@ func TestCleanPointFallsBackWhenTheImportIsRefused(t *testing.T) {
 		t.Fatal("a clean point whose import was refused was not withdrawn")
 	}
 
-	// The next Apply reconnects.
-	f.applyNothing(ctx)
-	if !pairedNow(f.eng) {
-		t.Fatal("no clean point after the exporter's connection was lost and an Apply ran")
-	}
+	// The refused pair's release finds the connection dead and drops it, or
+	// the next Apply's export does; then an Apply connects afresh, before
+	// it takes applyMu, and makes a clean point again.
+	waitFor(t, 3*time.Second, "a clean point on a fresh connection", func() bool {
+		f.applyNothing(ctx)
+		return pairedNow(f.eng)
+	})
 	if newPID, _ := exporterState(f.eng); newPID == pid {
 		t.Fatal("the exporter kept its dead connection")
 	}
@@ -810,4 +812,200 @@ func TestCleanPointACancelledReadKeepsThePair(t *testing.T) {
 	}
 	served, nodeV, relV := f.serveRow(t, ctx)
 	wantServed(t, "Cypher row after the cancelled one", served, nodeV, relV, 1)
+}
+
+// panicOnNextQuery is a pgx tracer that, once armed, panics in the next
+// query any connection made from its configuration starts.
+type panicOnNextQuery struct{ armed atomic.Bool }
+
+func (p *panicOnNextQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	if p.armed.CompareAndSwap(true, false) {
+		panic("query interrupted by the test")
+	}
+	return ctx
+}
+
+func (*panicOnNextQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestCleanPointIsNeverMadeOnAPanickingApply pins why markCleanPoint is
+// called only on Apply's normal returns. An Apply that panics in its
+// read-back has already retired its write -- committed, never applied -- so
+// the write path reads as quiet while the current View lacks that write: a
+// snapshot exported then would pair the View with a state it does not hold
+// (a.v = 1 from the View, r.v = 2 from PostgreSQL). Run from Apply's panic
+// path -- deferred, say -- markCleanPoint would export exactly that; this
+// test fails if it runs there at all.
+func TestCleanPointIsNeverMadeOnAPanickingApply(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	// An engine over a pool whose connections -- and so the write path's,
+	// made from its configuration -- carry the tracer.
+	dsn := graphtest.PGAvailable(t)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	tracer := &panicOnNextQuery{}
+	cfg.ConnConfig.Tracer = tracer
+	cfg.AfterConnect = pg.AfterPooledConnectionEstablished
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	own := pg.NewDriver(size.Gibibyte, pool)
+	if err := own.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
+		t.Fatalf("assert schema: %v", err)
+	}
+	eng := New(own, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	t.Cleanup(func() {
+		stopEngineAndCloseWritePool(eng)
+		eng.CloseServeReadPool()
+	})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+	eng.Apply(ctx, NewWriteScope())
+	if eng.cleanPointFor(eng.snap.Load()) == nil {
+		t.Fatal("no clean point to start from")
+	}
+	eng.fallbackRebuilding.Store(true) // no recovery load: nothing here should run one
+
+	// The write: counted, committed, then applied by an Apply that panics
+	// in its read-back.
+	scope := NewWriteScope()
+	counter, err := eng.BumpWatermark(ctx)
+	if err != nil {
+		t.Fatalf("BumpWatermark: %v", err)
+	}
+	scope.SetWatermark(counter)
+	f.commitWrite(t, ctx, scope, 2)
+
+	made := eng.CleanPointStats().Made
+	exported := false
+	eng.beforeSnapshotExport = func() { exported = true }
+	tracer.armed.Store(true)
+	var escaped any
+	func() {
+		defer func() { escaped = recover() }()
+		eng.Apply(ctx, scope)
+	}()
+	tracer.armed.Store(false)
+
+	if escaped != nil {
+		t.Fatalf("Apply's panic reached its caller: %v", escaped)
+	}
+	if _, serving := eng.serveState(); serving {
+		t.Fatal("engine still serving after its Apply panicked in read-back")
+	}
+	if exported {
+		t.Fatal("a snapshot was exported on Apply's panic path, where the write path reads as quiet while the View lacks the write")
+	}
+	if got := eng.CleanPointStats().Made; got != made {
+		t.Fatalf("clean points made %d -> %d across a panicking Apply, want none", made, got)
+	}
+	if eng.cleanPair.Load() != nil {
+		t.Fatal("a clean point is still paired after Apply panicked into fallback")
+	}
+}
+
+// TestCleanPointConnectsOutsideApplyMu: the exporter's connection is made
+// before Apply takes applyMu, so a slow connect holds up only the write that
+// needed it, never every other write; and the clean point that write's
+// Apply makes uses it.
+func TestCleanPointConnectsOutsideApplyMu(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	connecting, release := make(chan struct{}), make(chan struct{})
+	orig := connectSnapshotExporter
+	t.Cleanup(func() { connectSnapshotExporter = orig })
+	connectSnapshotExporter = func(ctx context.Context, cc *pgx.ConnConfig) (*pgx.Conn, error) {
+		close(connecting)
+		<-release
+		return orig(ctx, cc)
+	}
+
+	applied := make(chan struct{})
+	go func() {
+		defer close(applied)
+		f.applyNothing(ctx)
+	}()
+	<-connecting
+	if !f.eng.applyMu.TryLock() {
+		close(release)
+		<-applied
+		t.Fatal("applyMu is held while the exporter connects: a slow connect stalls every write")
+	}
+	f.eng.applyMu.Unlock()
+	close(release)
+	<-applied
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point on the connection made before the Apply took applyMu")
+	}
+}
+
+// TestCleanPointExportIsOneRoundTrip: ending the previous snapshot,
+// beginning the next transaction and exporting its snapshot go to
+// PostgreSQL as one query, which is what the exporter's backend last ran.
+func TestCleanPointExportIsOneRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+	f.applyNothing(ctx) // a rotation: the previous snapshot is ended too
+
+	pid, _ := exporterState(f.eng)
+	var query string
+	if err := f.eng.pool.QueryRow(ctx, "select query from pg_stat_activity where pid = $1", int32(pid)).Scan(&query); err != nil {
+		t.Fatalf("pg_stat_activity: %v", err)
+	}
+	if want := "COMMIT; BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT pg_export_snapshot()"; query != want {
+		t.Fatalf("the exporter's last query was %q, want the one-round-trip rotation %q", query, want)
+	}
+}
+
+// TestCleanPointRetriesAfterARotationForTheSameView: an Apply that publishes
+// nothing replaces the clean point, ending its snapshot, after a read took
+// it; the read is refused, and retries once on the clean point that replaced
+// it, which is paired with the same View and so holds the same state. Here
+// a write commits after that rotation, so writeQuiet's path would decline.
+func TestCleanPointRetriesAfterARotationForTheSameView(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	var scope *WriteScope
+	withWriteAfterExecute(t, func() {
+		f.applyNothing(ctx) // rotation, same View
+		scope = f.openWrite(t, ctx)
+		f.commitWrite(t, ctx, scope, 2)
+	})
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row across a rotation", served, nodeV, relV, 1)
+	if got := f.eng.CleanPointStats(); got.ImportRefused != 0 || got.WriteOpenReads != 1 {
+		t.Fatalf("CleanPointStats = %+v, want no import refused in the end and one read with a write open", got)
+	}
+	f.eng.Apply(ctx, scope)
+}
+
+// TestCleanPointWithdrawnWhenARebuildIsAdopted: a publication other than
+// Apply's own withdraws the clean point and releases its snapshot.
+func TestCleanPointWithdrawnWhenARebuildIsAdopted(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point to start from")
+	}
+	if err := f.eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+	if f.eng.cleanPair.Load() != nil {
+		t.Fatal("a rebuild's adoption left the clean point paired")
+	}
+	waitFor(t, 3*time.Second, "the withdrawn snapshot's release", func() bool {
+		_, inTx := exporterState(f.eng)
+		return !inTx
+	})
 }

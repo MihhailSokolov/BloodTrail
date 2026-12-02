@@ -200,11 +200,12 @@ func TestCleanPointDriverStressServedRowsNeverMixStates(t *testing.T) {
 	}
 
 	after := eng.CleanPointStats()
-	t.Logf("served %d Cypher rows and %d paths; clean points %d made, %d unclean; %d snapshot reads, %d refused",
+	t.Logf("served %d Cypher rows and %d paths; clean points %d made, %d unclean; %d snapshot reads (%d with a write open), %d refused",
 		servedRows.Load(), servedPaths.Load(), after.Made-before.Made, after.Unclean-before.Unclean,
-		after.SnapshotReads-before.SnapshotReads, after.ImportRefused-before.ImportRefused)
-	if after.SnapshotReads == before.SnapshotReads {
-		t.Fatal("no answer was read inside a clean point's snapshot: the test would prove nothing")
+		after.SnapshotReads-before.SnapshotReads, after.WriteOpenReads-before.WriteOpenReads,
+		after.ImportRefused-before.ImportRefused)
+	if after.WriteOpenReads == before.WriteOpenReads {
+		t.Fatal("no served answer was read inside a clean point's snapshot while a write was open: the test would prove nothing")
 	}
 }
 

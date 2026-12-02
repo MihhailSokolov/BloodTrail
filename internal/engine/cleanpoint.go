@@ -68,16 +68,18 @@ import (
 // transaction never outlives its use for long: each Apply ends the previous
 // one, one is ended once it has been held cleanPointIdleClose with no write
 // open and no Apply running (writeQuiet's path serves then), and none is held
-// past cleanPointHardCap whatever is going on. Every round trip it makes runs
-// under applyMu, which every write waits on, so the exporter's round trips
-// together get cleanPointIOBound, and after a failure no export is tried for
-// cleanPointRetryAfter.
+// past cleanPointHardCap whatever is going on. The export is one round trip
+// under applyMu, which every write waits on, bounded by cleanPointIOBound;
+// the connection it runs on is made before Apply takes applyMu
+// (prepareCleanPoint), bounded by cleanPointConnectBound. After a connection
+// or an export is refused, none is tried for cleanPointRetryAfter.
 const (
-	cleanPointIdleClose  = 30 * time.Second
-	cleanPointHardCap    = 5 * time.Minute
-	cleanPointRecheck    = 5 * time.Second
-	cleanPointIOBound    = time.Second
-	cleanPointRetryAfter = 30 * time.Second
+	cleanPointIdleClose    = 30 * time.Second
+	cleanPointHardCap      = 5 * time.Minute
+	cleanPointRecheck      = 5 * time.Second
+	cleanPointIOBound      = time.Second
+	cleanPointConnectBound = 5 * time.Second
+	cleanPointRetryAfter   = 30 * time.Second
 )
 
 // errViewSnapshotRefused marks a read that could not start inside its
@@ -115,14 +117,26 @@ type cleanPoint struct {
 // that pool for as long. Its own statements wait on nothing but PostgreSQL,
 // and take no lock on any table.
 //
-// mu guards every field, and is taken under applyMu (markCleanPoint) or on
-// its own (the timer, closeSnapshotExporter); nothing holding it ever waits
-// for applyMu (reapCleanPoint only tries it), so the two cannot deadlock.
+// mu guards every field but ready, and is taken under applyMu
+// (markCleanPoint) or on its own (prepareCleanPoint, the timer, a withdrawal's
+// release, closeSnapshotExporter); nothing holding it ever waits for applyMu
+// (reapCleanPoint only tries it), so the two cannot deadlock. Nothing holding
+// it connects to PostgreSQL either: prepareCleanPoint connects between two
+// holds.
 type snapshotExporter struct {
 	mu sync.Mutex
 
 	conn *pgx.Conn
 	inTx bool // conn holds an open transaction that exported a snapshot
+
+	// ready is conn != nil, readable without mu: prepareCleanPoint's fast
+	// path, on every Apply.
+	ready atomic.Bool
+
+	// connecting is set while prepareCleanPoint connects, outside mu, so
+	// two Applies never connect at once; exported records that conn has
+	// exported a snapshot before (export's failure handling).
+	connecting, exported bool
 
 	gen    uint64
 	madeAt time.Time
@@ -137,36 +151,39 @@ type snapshotExporter struct {
 // clean points made, snapshots exported but discarded because a write opened
 // before the check (Unclean), exports that failed or were refused, served
 // answers whose rows were read inside a clean point's snapshot
-// (SnapshotReads), snapshot imports refused, and exporter transactions ended
-// by the idle close or the hard cap.
+// (SnapshotReads), those of them that finished with a write open
+// (WriteOpenReads: the check alone could not have served them), snapshot
+// imports refused, and exporter transactions ended by the idle close or the
+// hard cap.
 type CleanPointStats struct {
-	Made, Unclean, ExportFailed  uint64
-	SnapshotReads, ImportRefused uint64
-	IdleClosed, HardCapped       uint64
-	LastExport, LongestExport    time.Duration
+	Made, Unclean, ExportFailed                  uint64
+	SnapshotReads, WriteOpenReads, ImportRefused uint64
+	IdleClosed, HardCapped                       uint64
+	LastExport, LongestExport                    time.Duration
 }
 
 // cleanPointCounters is CleanPointStats as the engine keeps it.
 type cleanPointCounters struct {
-	made, unclean, exportFailed atomic.Uint64
-	snapshotReads, refused      atomic.Uint64
-	idleClosed, hardCapped      atomic.Uint64
-	lastExport, longestExport   atomic.Int64
+	made, unclean, exportFailed            atomic.Uint64
+	snapshotReads, writeOpenReads, refused atomic.Uint64
+	idleClosed, hardCapped                 atomic.Uint64
+	lastExport, longestExport              atomic.Int64
 }
 
 // CleanPointStats returns the engine's clean-point counters.
 func (e *Engine) CleanPointStats() CleanPointStats {
 	c := &e.cleanPointCounters
 	return CleanPointStats{
-		Made:          c.made.Load(),
-		Unclean:       c.unclean.Load(),
-		ExportFailed:  c.exportFailed.Load(),
-		SnapshotReads: c.snapshotReads.Load(),
-		ImportRefused: c.refused.Load(),
-		IdleClosed:    c.idleClosed.Load(),
-		HardCapped:    c.hardCapped.Load(),
-		LastExport:    time.Duration(c.lastExport.Load()),
-		LongestExport: time.Duration(c.longestExport.Load()),
+		Made:           c.made.Load(),
+		Unclean:        c.unclean.Load(),
+		ExportFailed:   c.exportFailed.Load(),
+		SnapshotReads:  c.snapshotReads.Load(),
+		WriteOpenReads: c.writeOpenReads.Load(),
+		ImportRefused:  c.refused.Load(),
+		IdleClosed:     c.idleClosed.Load(),
+		HardCapped:     c.hardCapped.Load(),
+		LastExport:     time.Duration(c.lastExport.Load()),
+		LongestExport:  time.Duration(c.longestExport.Load()),
 	}
 }
 
@@ -223,7 +240,10 @@ func (e *Engine) markCleanPoint(ctx context.Context) {
 	}
 
 	e.cleanPair.Store(nil)
-	if start.Before(x.retryAfter) {
+	if x.conn == nil {
+		// prepareCleanPoint made none before this Apply took applyMu (one
+		// is being retried later, or another Apply was making it).
+		// Connecting here would hold up every write.
 		return
 	}
 	if e.beforeSnapshotExport != nil {
@@ -231,15 +251,22 @@ func (e *Engine) markCleanPoint(ctx context.Context) {
 	}
 
 	ioCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanPointIOBound)
-	id, err := x.export(ioCtx, e)
+	id, err := x.export(ioCtx)
 	cancel()
 	if err != nil {
-		x.retryAfter = start.Add(cleanPointRetryAfter)
+		// A connection that has exported before and fails now has most
+		// likely been closed under it (an idle-transaction timeout, a pooler
+		// dropping it), so the next Apply connects afresh; one that never
+		// exported is being refused outright, so that is backed off.
+		if !x.exported {
+			x.retryAfter = start.Add(cleanPointRetryAfter)
+		}
+		x.drop()
 		e.cleanPointCounters.exportFailed.Add(1)
 		e.logExportFailure(ctx, x, err)
 		return
 	}
-	x.warned = false
+	x.exported, x.warned = true, false
 
 	if e.afterSnapshotExport != nil {
 		e.afterSnapshotExport()
@@ -290,55 +317,87 @@ func (e *Engine) logExportFailure(ctx context.Context, x *snapshotExporter, err 
 }
 
 // export ends x's previous transaction, if any, begins a new one and exports
-// its snapshot, returning the snapshot's identifier. A failure on an existing
-// connection (one PostgreSQL or a pooler has since closed, say) is retried
-// once on a fresh connection; a failure there drops the connection. Called
-// with x.mu held.
-func (x *snapshotExporter) export(ctx context.Context, e *Engine) (string, error) {
-	hadConn := x.conn != nil
-	id, err := x.tryExport(ctx, e)
-	if err != nil && hadConn {
-		x.drop()
-		id, err = x.tryExport(ctx, e)
-	}
-	if err != nil {
-		x.drop()
-		return "", err
-	}
-	return id, nil
-}
-
-// tryExport is one attempt of export.
-func (x *snapshotExporter) tryExport(ctx context.Context, e *Engine) (string, error) {
-	if x.conn == nil {
-		cc := e.pool.Config().ConnConfig
-		cc.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-		conn, err := connectSnapshotExporter(ctx, cc)
-		if err != nil {
-			return "", fmt.Errorf("connect: %w", err)
-		}
-		x.conn = conn
-		trackSnapshotExporter(e)
-	}
-
-	begin := "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+// its snapshot, returning the snapshot's identifier: one round trip, the
+// statements sent together as one simple query. Called with x.mu held and
+// x.conn set; on an error the caller drops the connection, whose state is
+// then unknown.
+func (x *snapshotExporter) export(ctx context.Context) (string, error) {
+	sql := "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT pg_export_snapshot()"
 	if x.inTx {
-		begin = "COMMIT; " + begin
+		sql = "COMMIT; " + sql
 	}
 	x.inTx = false
-	if _, err := x.conn.Exec(ctx, begin); err != nil {
-		return "", fmt.Errorf("begin: %w", err)
+	results, err := x.conn.PgConn().Exec(ctx, sql).ReadAll()
+	if err != nil {
+		return "", fmt.Errorf("export a snapshot: %w", err)
 	}
 	x.inTx = true
-
-	var id string
-	if err := x.conn.QueryRow(ctx, "SELECT pg_export_snapshot()").Scan(&id); err != nil {
-		return "", fmt.Errorf("pg_export_snapshot: %w", err)
+	last := results[len(results)-1]
+	if len(last.Rows) != 1 || len(last.Rows[0]) != 1 {
+		return "", fmt.Errorf("pg_export_snapshot returned %d rows", len(last.Rows))
 	}
+	id := string(last.Rows[0][0])
 	if !validSnapshotID(id) {
 		return "", fmt.Errorf("pg_export_snapshot returned %q, not a snapshot identifier", id)
 	}
 	return id, nil
+}
+
+// prepareCleanPoint makes sure the exporter has a connection before Apply
+// takes applyMu, so that connecting -- a handshake with PostgreSQL that can
+// be slow -- never holds up every other write. It connects only when none is
+// open, the engine could use one, no other Apply is connecting, and no
+// refusal is being backed off; a connection that fails counts and is logged
+// as a failed export, and is backed off like one. The fast path, a
+// connection already open, is one atomic load. Never panics: Apply calls it
+// before its own recovery is in place, after its write has committed.
+func (e *Engine) prepareCleanPoint(ctx context.Context) {
+	x := &e.exporter
+	if x.ready.Load() || e.pool == nil || !e.cfg.Enabled || e.dialectOff() {
+		return
+	}
+	x.mu.Lock()
+	if x.closed || x.conn != nil || x.connecting || time.Now().Before(x.retryAfter) {
+		x.mu.Unlock()
+		return
+	}
+	x.connecting = true
+	x.mu.Unlock()
+
+	var (
+		conn *pgx.Conn
+		err  error
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				conn, err = nil, fmt.Errorf("connect panicked: %v", r)
+			}
+		}()
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanPointConnectBound)
+		defer cancel()
+		cc := e.pool.Config().ConnConfig
+		cc.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		conn, err = connectSnapshotExporter(cctx, cc)
+	}()
+
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.connecting = false
+	switch {
+	case err != nil:
+		x.retryAfter = time.Now().Add(cleanPointRetryAfter)
+		e.cleanPointCounters.exportFailed.Add(1)
+		e.logExportFailure(ctx, x, fmt.Errorf("connect: %w", err))
+	case x.closed:
+		cctx, cancel := context.WithTimeout(context.Background(), cleanPointIOBound)
+		_ = conn.Close(cctx)
+		cancel()
+	default:
+		x.conn, x.exported = conn, false
+		x.ready.Store(true)
+		trackSnapshotExporter(e)
+	}
 }
 
 // validSnapshotID reports whether id has the shape of what pg_export_snapshot
@@ -389,7 +448,8 @@ func (x *snapshotExporter) drop() {
 		_ = x.conn.Close(ctx)
 		cancel()
 	}
-	x.conn, x.inTx = nil, false
+	x.conn, x.inTx, x.exported = nil, false, false
+	x.ready.Store(false)
 }
 
 // cleanPointReapDecision decides whether an exporter transaction age old is
@@ -457,6 +517,39 @@ func (e *Engine) closeSnapshotExporter() {
 	x.closed = true
 	e.cleanPair.Store(nil)
 	x.drop()
+}
+
+// withdrawCleanPoint withdraws cp if it is still the clean point, and has
+// PostgreSQL stop holding its snapshot: on a goroutine of its own, since a
+// withdrawal can run under applyMu, and ending the transaction is a round
+// trip. A clean point made since keeps its snapshot (releaseCleanPoint).
+func (e *Engine) withdrawCleanPoint(cp *cleanPoint) {
+	if cp != nil && e.cleanPair.CompareAndSwap(cp, nil) {
+		go e.releaseCleanPoint(cp.gen)
+	}
+}
+
+// withdrawCleanPoints withdraws whatever clean point there is. Every
+// publication other than Apply's own calls it -- a segment-stack collapse, a
+// background compaction, a reload's adoption, the snapshot file's adoption --
+// and so does entering FALLBACK: none makes a clean point, and the View one
+// was paired with is no longer the one a read captures. Correctness never
+// depends on it, since a read uses only the pair of the very View it
+// captured; it releases the snapshot sooner than the reaper would.
+func (e *Engine) withdrawCleanPoints() {
+	e.withdrawCleanPoint(e.cleanPair.Load())
+}
+
+// releaseCleanPoint ends the exporter's transaction for the withdrawn clean
+// point of generation gen, unless a newer one has been made since.
+func (e *Engine) releaseCleanPoint(gen uint64) {
+	x := &e.exporter
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.closed || x.gen != gen {
+		return
+	}
+	x.endTransaction(e.bgCtx)
 }
 
 // cleanPointFor returns the clean point paired with view, or nil: a read may
@@ -531,9 +624,23 @@ func rollbackViewSnapshotRead(conn *pgxpool.Conn) {
 func (e *Engine) completeFromPostgres(ctx context.Context, quiet writeQuiet, cp *cleanPoint, snap *snapshot.View, read func(db planSafeDB) error) bool {
 	if cp != nil {
 		err := e.readInViewSnapshot(ctx, cp, read)
+		if errors.Is(err, errViewSnapshotRefused) && ctx.Err() == nil {
+			// An Apply that published nothing may have replaced cp, ending
+			// its snapshot, after this read took it: the clean point that
+			// replaced it is paired with the same View, so it holds the same
+			// state. Tried once.
+			if next := e.cleanPointFor(snap); next != nil && next != cp {
+				cp = next
+				err = e.readInViewSnapshot(ctx, cp, read)
+			}
+		}
 		if err == nil {
+			writeOpen := !e.writesQuiet()
 			e.cleanPointCounters.snapshotReads.Add(1)
-			e.cfg.Log.DebugContext(ctx, "bloodtrail: answer completed inside a clean point", slog.Bool("write_open", !e.writesQuiet()))
+			if writeOpen {
+				e.cleanPointCounters.writeOpenReads.Add(1)
+			}
+			e.cfg.Log.DebugContext(ctx, "bloodtrail: answer completed inside a clean point", slog.Bool("write_open", writeOpen))
 			return true
 		}
 		if !errors.Is(err, errViewSnapshotRefused) {
@@ -548,7 +655,7 @@ func (e *Engine) completeFromPostgres(ctx context.Context, quiet writeQuiet, cp 
 		// cancelled meanwhile failed for its own reason; a current one
 		// refused for a live request will be refused again.
 		if ctx.Err() == nil {
-			e.cleanPair.CompareAndSwap(cp, nil)
+			e.withdrawCleanPoint(cp)
 		}
 	}
 	if !quiet.quiet {
