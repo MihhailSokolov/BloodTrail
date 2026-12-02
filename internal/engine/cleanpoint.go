@@ -54,10 +54,11 @@ import (
 // other than Apply's (withdrawCleanPoints), entering FALLBACK, a refused
 // import -- only stops new reads from using it, and ending S's transaction
 // only bounds how long PostgreSQL holds it; a read already holding the pair
-// either imports S in time or is refused, which is never a wrong answer. The answer is linearised at S: every write
-// whose call returned before the read began published a View before
-// returning, so it is in the View the read captured, and every write that
-// committed after S is still open, concurrent with the read.
+// either imports S in time or is refused, which is never a wrong answer.
+// The answer is linearised at S: every write whose call returned before the
+// read began published a View before returning, so it is in the View the
+// read captured, and every write that committed after S is still open,
+// concurrent with the read.
 //
 // Everything PostgreSQL or a connection pooler refuses fails closed: an
 // export that fails makes no pair, and a snapshot import that fails sends the

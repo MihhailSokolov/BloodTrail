@@ -270,8 +270,9 @@ it ran:
   `idle_in_transaction_session_timeout` shorter than five minutes. A shorter one is safe,
   but each time it ends that connection, answers holding edges or paths go to PostgreSQL
   for the rest of the upload task under way, and, when the write at the end of that task
-  is the first to find the connection dead, for the whole of the next task too: its
-  `Apply` makes no snapshot ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
+  is the first to find the connection dead, for the next task too, until that task's
+  first `Apply` connects afresh and exports a new snapshot
+  ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
   not in `docker-compose.bloodtrail.yml`: install rewrites that file and rollback

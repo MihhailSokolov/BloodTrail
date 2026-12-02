@@ -343,9 +343,7 @@ func TestCleanPointFallsBackWhenTheImportIsRefused(t *testing.T) {
 	if pid == 0 || !inTx {
 		t.Fatalf("exporter pid %d in transaction %v, want a held snapshot", pid, inTx)
 	}
-	if _, err := f.eng.pool.Exec(ctx, "select pg_terminate_backend($1)", int32(pid)); err != nil {
-		t.Fatalf("terminate the exporter: %v", err)
-	}
+	killExporter(t, ctx, f.eng)
 
 	// No write open: refused, then served on writeQuiet's path.
 	served, nodeV, relV := f.serveRow(t, ctx)
@@ -1128,15 +1126,22 @@ func (r *levelRecorder) count(level slog.Level, message string) int {
 }
 
 // killExporter terminates the exporter's backend, as an idle-in-transaction
-// timeout or a pooler dropping the session does.
+// timeout or a pooler dropping the session does, and returns once it has
+// exited: pg_terminate_backend only signals the backend unless given a
+// timeout to wait for it (PostgreSQL 14 and later), and an Apply that ran
+// before it died could still export on it.
 func killExporter(t *testing.T, ctx context.Context, e *Engine) {
 	t.Helper()
 	pid, _ := exporterState(e)
 	if pid == 0 {
 		t.Fatal("no exporter connection to kill")
 	}
-	if _, err := e.pool.Exec(ctx, "select pg_terminate_backend($1)", int32(pid)); err != nil {
+	var terminated bool
+	if err := e.pool.QueryRow(ctx, "select pg_terminate_backend($1, 5000)", int32(pid)).Scan(&terminated); err != nil {
 		t.Fatalf("terminate the exporter: %v", err)
+	}
+	if !terminated {
+		t.Fatalf("the exporter's backend %d did not exit within 5 s", pid)
 	}
 }
 
