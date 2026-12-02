@@ -3101,14 +3101,15 @@ reports the same error it always would.
 
 Translating costs tens to hundreds of microseconds a query, more under DAWGS v1.0, and BloodHound
 sends the same texts again and again, so what `TryCypher` reads off a translation is kept, per
-query text, in a cache of 512 entries (`gateCache`, [`gate_cache.go`](internal/engine/gate_cache.go);
-a text over 8 KiB is translated every time). DAWGS's translator depends on the parsed query, the
-graph id, the translation options and the kind mapper's answers, and on nothing else: none of the
-translators of the releases BloodTrail runs on keeps state between calls or reads the request's
-context. So the cache key is the text, the dialect, the graph id and, under `legacy`, the optimizer
-setting, and each entry also records every kind name the translator asked for and the id it was
-given. A cached entry is reused only while each of those names still resolves to the same id in the
-view the query runs on; a kind added, renamed or moved translates the query afresh.
+query text, in a cache of 512 entries (`gateCache`,
+[`gate_cache.go`](internal/engine/gate_cache.go); a text over 8 KiB is translated every time).
+DAWGS's translator depends on the parsed query, the graph id, the translation options and the kind
+mapper's answers, and on nothing else: none of the translators of the releases BloodTrail runs on
+keeps state between calls or reads the request's context. So the cache key is the text, the
+dialect, the graph id and, under `legacy`, the optimizer setting, and each entry also records every
+kind name the translator asked for and the id it was given. A cached entry is reused only while
+each of those names still resolves to the same id in the view the query runs on; a kind added,
+renamed or moved translates the query afresh.
 
 The gate proves that DAWGS can **translate** a query, and tells which `allShortestPaths` answer
 PostgreSQL would give. It does not prove that PostgreSQL would run the SQL without an error: some

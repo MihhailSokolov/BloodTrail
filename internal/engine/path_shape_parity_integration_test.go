@@ -362,6 +362,10 @@ func TestVarLengthExactlyZeroHopsMatchesOracle(t *testing.T) {
 		`MATCH (x:ZA)-[:ZE]->(y) MATCH (y)-[:ZE*0]->(z:ZA) RETURN x, z`,
 		`MATCH (x:ZA)-[:ZE*0]->(y) WITH y MATCH (y)-[:ZE]->(z) RETURN z`,
 		`MATCH (x:ZA)-[:ZE*1..0]->(y) RETURN y`,
+		`MATCH (x:ZB) OPTIONAL MATCH (x)-[:ZE*0]->(y:ZA) RETURN x, y`,
+		`MATCH (x)-[:ZE*0]->(y) RETURN DISTINCT y`,
+		`MATCH (x:ZA) WHERE (x)-[:ZE*0]->(:ZB) RETURN x`,
+		`MATCH p = (x:ZA)-[:ZE*0]->(y)-[:ZE*0]->(z) RETURN p`,
 	} {
 		t.Run(query, func(t *testing.T) { g.assertNeverWrong(t, query) })
 	}
