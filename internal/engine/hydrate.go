@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,10 +16,12 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
 
-// edgeBatchSize caps how many (start_id, end_id, kind_id) triples one
-// VALUES-list edge query carries. 500 triples is 1500 bound parameters,
-// comfortably inside PostgreSQL's per-statement parameter limit while
-// keeping each round trip large.
+// edgeBatchSize caps how many (start_id, end_id, kind_id) triples one edge
+// lookup by triple (edgeTripleSQL) carries. The triples travel as three
+// array parameters, so the cap bounds the plan, not the parameters: at
+// about 8 to 20 a probe, 500 triples plan at 4,000 to 10,000, far below the
+// cost (jit_above_cost, 100,000 by default) at which PostgreSQL compiles a
+// plan before running it, while keeping each round trip large.
 const edgeBatchSize = 500
 
 // edgeKey identifies one edge by the (start, end, kind) triple the edge
@@ -262,7 +263,9 @@ type hydratedEdge struct {
 // hydratePaths maps dense paths to graph.Path values with full nodes and
 // relationships fetched from PostgreSQL, on db -- the serving path's own
 // pool (serveReadPool), never one the caller may already hold a connection
-// of, with every statement sent unnamed (planSafeDB).
+// of, with every statement sent unnamed (planSafeDB). layout is the edge
+// table's unique-key layout the edge lookup bounds its probes by
+// (edgeTripleSQL).
 // Node and edge kinds are named through kindNames and jsonb property columns
 // are carried through as map[string]any, matching what the pg driver itself
 // returns for the same entities.
@@ -276,7 +279,7 @@ type hydratedEdge struct {
 // A node or edge that paths reference but that no longer exists in the
 // database (deleted between the snapshot's load and this call) is reported
 // as an error rather than silently dropped or substituted.
-func hydratePaths(ctx context.Context, db planSafeDB, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+func hydratePaths(ctx context.Context, db planSafeDB, layout edgeKeyLayout, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -288,7 +291,7 @@ func hydratePaths(ctx context.Context, db planSafeDB, kindNames kindNameResolver
 		return nil, err
 	}
 
-	edgeRows, err := hydrateEdges(ctx, db, snap.Base().GraphID, edgeKeys)
+	edgeRows, err := hydrateEdges(ctx, db, layout, snap.Base().GraphID, edgeKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -428,9 +431,10 @@ func hydrateNodes(ctx context.Context, db planSafeDB, graphID int32, ids []uint6
 }
 
 // hydrateEdges fetches every edge in keys from graphID, in batches of at
-// most edgeBatchSize triples, keyed by (start, end, kind). It errors if any
-// requested triple is missing from the result.
-func hydrateEdges(ctx context.Context, db planSafeDB, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
+// most edgeBatchSize triples, keyed by (start, end, kind), through
+// edgeTripleSQL bounded by layout. It errors if any requested triple is
+// missing from the result.
+func hydrateEdges(ctx context.Context, db planSafeDB, layout edgeKeyLayout, graphID int32, keys []edgeKey) (map[edgeKey]hydratedEdge, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -443,7 +447,7 @@ func hydrateEdges(ctx context.Context, db planSafeDB, graphID int32, keys []edge
 			hi = len(keys)
 		}
 
-		if err := hydrateEdgeBatch(ctx, db, graphID, keys[lo:hi], out); err != nil {
+		if err := hydrateEdgeBatch(ctx, db, layout, graphID, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -457,10 +461,8 @@ func hydrateEdges(ctx context.Context, db planSafeDB, graphID int32, keys []edge
 
 // hydrateEdgeBatch runs one edge query over a single batch (at most
 // edgeBatchSize triples), writing results into out.
-func hydrateEdgeBatch(ctx context.Context, db planSafeDB, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
-	sql, args := edgeBatchQuery(graphID, batch)
-
-	rows, err := db.Query(ctx, sql, args...)
+func hydrateEdgeBatch(ctx context.Context, db planSafeDB, layout edgeKeyLayout, graphID int32, batch []edgeKey, out map[edgeKey]hydratedEdge) error {
+	rows, err := db.Query(ctx, edgeTripleSQL(layout, true), edgeTripleArgs(graphID, batch)...)
 	if err != nil {
 		return fmt.Errorf("engine: hydratePaths: query edges: %w", err)
 	}
@@ -584,33 +586,6 @@ func dedupeUint64s(ids []uint64) []uint64 {
 		}
 	}
 	return out
-}
-
-// edgeBatchQuery builds the parameterized SELECT ... WHERE (start_id,
-// end_id, kind_id) IN (VALUES ...) statement for one batch, along with its
-// positional arguments ($1 = graphID, the rest batch's triples in order).
-// Explicit casts on each VALUES tuple pin pgx's inferred parameter types
-// (bigint, bigint, smallint) so the IN comparison type-checks against the
-// edge table's columns.
-func edgeBatchQuery(graphID int32, batch []edgeKey) (string, []any) {
-	var sql strings.Builder
-	sql.WriteString("SELECT id, start_id, end_id, kind_id, properties FROM edge WHERE graph_id = $1 AND (start_id, end_id, kind_id) IN (VALUES ")
-
-	args := make([]any, 0, 1+len(batch)*3)
-	args = append(args, graphID)
-
-	for i, key := range batch {
-		if i > 0 {
-			sql.WriteString(", ")
-		}
-		n := len(args)
-		fmt.Fprintf(&sql, "($%d::bigint, $%d::bigint, $%d::smallint)", n+1, n+2, n+3)
-		args = append(args, int64(key.start), int64(key.end), key.kind)
-	}
-
-	sql.WriteString(")")
-
-	return sql.String(), args
 }
 
 // assemblePath builds one graph.Path from p, looking node and edge pointers

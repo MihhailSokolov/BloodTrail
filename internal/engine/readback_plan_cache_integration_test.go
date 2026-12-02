@@ -18,9 +18,10 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
-// edgeBatchStatementPrefix is the start of edgeBatchQuery's text, which is
-// how pg_prepared_statements names the statement on a connection.
-const edgeBatchStatementPrefix = "SELECT id, start_id, end_id, kind_id, properties FROM edge WHERE graph_id = $1 AND (start_id, end_id, kind_id) IN (VALUES "
+// edgeTripleStatementPrefix is the start of edgeTripleSQL's text, read-back's
+// and hydration's alike, which is how pg_prepared_statements names the
+// statement on a connection.
+const edgeTripleStatementPrefix = "SELECT e.id, e.start_id, e.end_id, e.kind_id"
 
 // TestReadBackEdgeBatchNeverRunsAGenericPlanCachedOnASmallTable reproduces
 // the plan collapse behind a slow ingest. Write-through read-back runs its
@@ -188,9 +189,9 @@ func runReadBackPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	if len(conns) == 0 {
 		t.Fatal("the read-back pool holds no idle connection")
 	}
-	sql, args := edgeBatchQuery(graphID, keys)
+	sql, args := edgeTripleSQL(detectedEdgeKeyLayout(t, ctx, mainPoolDB(pool)), false), edgeTripleArgs(graphID, keys)
 	for i, conn := range conns {
-		for _, stmt := range namedStatements(t, ctx, conn, edgeBatchStatementPrefix) {
+		for _, stmt := range namedStatements(t, ctx, conn, edgeTripleStatementPrefix) {
 			t.Errorf("connection %d: read-back statement %s is prepared under a name and has run %d generic plan(s) (and %d custom); executed now, its cached plan reads:\n%s",
 				i, stmt.name, stmt.genericPlans, stmt.customPlans, explainPrepared(t, ctx, conn, stmt.name, args))
 		}
@@ -282,6 +283,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	// path's own pool, or the main pool it falls back to.
 	db := eng.servePool()
 	servePool := db.pool
+	layout := detectedEdgeKeyLayout(t, ctx, mainPoolDB(pool))
 	if (servePool == pool) != mainPoolFallback {
 		t.Fatalf("hydration runs on the main pool = %v, want %v", servePool == pool, mainPoolFallback)
 	}
@@ -304,7 +306,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		if _, err := hydrateNodes(ctx, db, graphID, absentIDs); err == nil || !strings.Contains(err.Error(), "not found") {
 			t.Fatalf("warm-up node hydration %d: %v, want a not-found error", i, err)
 		}
-		if _, err := hydrateEdges(ctx, db, graphID, absentKeys); err == nil || !strings.Contains(err.Error(), "not found") {
+		if _, err := hydrateEdges(ctx, db, layout, graphID, absentKeys); err == nil || !strings.Contains(err.Error(), "not found") {
 			t.Fatalf("warm-up edge hydration %d: %v, want a not-found error", i, err)
 		}
 		if _, err := hydrateEdgePropsByID(ctx, db, graphID, absentIDs); err == nil || !strings.Contains(err.Error(), "vanished") {
@@ -328,6 +330,22 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		from generate_series(0, $4::int * $5::int - 1) g
 		on conflict do nothing`, graphID, lo, edgeKindID, nodes, fanout); err != nil {
 		t.Fatalf("seed edges: %v", err)
+	}
+	// And the node partition grows well past the nodes the edges join, so
+	// that once it is analyzed an index lookup is the only reasonable plan
+	// for a batch of node ids on every PostgreSQL. The batch below names
+	// about 550 nodes, and PostgreSQL 16 charges each element of an `id =
+	// ANY(...)` list an index descent of its own: on 20,000 nodes that priced
+	// the probes above reading the partition whole, and the fresh plan this
+	// test expects to look rows up in an index read them all instead. The
+	// probes' cost is bounded by the index and table pages they can touch,
+	// while the scan's grows with every row, so at twenty times the size the
+	// scan costs a few times what the probes do.
+	const fillerNodes = 400_000
+	if _, err := pool.Exec(ctx, `insert into node (graph_id, kind_ids, properties)
+		select $1, array[(select id from kind where name = $2)]::int2[], jsonb_build_object('objectid', 'plan-cache-filler-' || g)
+		from generate_series(1, $3::int) g`, graphID, nodeKind.String(), fillerNodes); err != nil {
+		t.Fatalf("seed filler nodes: %v", err)
 	}
 
 	// Hydrate a batch of each that the partitions now hold.
@@ -362,7 +380,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	if got, err := hydrateNodes(ctx, db, graphID, nodeIDs); err != nil || len(got) != len(nodeIDs) {
 		t.Fatalf("node hydration after the load: %d rows, %v; want %d", len(got), err, len(nodeIDs))
 	}
-	if got, err := hydrateEdges(ctx, db, graphID, keys); err != nil || len(got) != len(keys) {
+	if got, err := hydrateEdges(ctx, db, layout, graphID, keys); err != nil || len(got) != len(keys) {
 		t.Fatalf("edge hydration after the load: %d rows, %v; want %d", len(got), err, len(keys))
 	}
 	if got, err := hydrateEdgePropsByID(ctx, db, graphID, edgeIDs); err != nil || len(got) != len(edgeIDs) {
@@ -388,13 +406,13 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		}
 		return out
 	}
-	edgeSQL, edgeArgs := edgeBatchQuery(graphID, keys)
+	edgeSQL, edgeArgs := edgeTripleSQL(layout, true), edgeTripleArgs(graphID, keys)
 	statements := []struct {
 		name, prefix, sql, table string
 		args                     []any
 		indexed                  func(plan string) bool
 	}{
-		{"edge batch", edgeBatchStatementPrefix, edgeSQL, edgeTable, edgeArgs, indexLookupByTriple},
+		{"edge batch", edgeTripleStatementPrefix, edgeSQL, edgeTable, edgeArgs, indexLookupByTriple},
 		{"nodes by id", hydrateNodeStatementPrefix, hydrateNodeStatementPrefix, nodeTable, []any{graphID, toInt64s(nodeIDs)}, indexLookupByID},
 		{"edge properties by id", hydrateEdgePropsStatementPrefix, hydrateEdgePropsStatementPrefix, edgeTable, []any{graphID, toInt64s(edgeIDs)}, indexLookupByID},
 	}
@@ -433,7 +451,8 @@ func indexLookupByID(plan string) bool {
 }
 
 // indexLookupByTriple reports whether plan has an index condition on an
-// edge's start_id, which every index on the triple leads with.
+// edge's start_id, which the unique key, the index the triple statement
+// bounds its probes by (edgeTripleSQL), leads with.
 func indexLookupByTriple(plan string) bool {
 	for _, line := range strings.Split(plan, "\n") {
 		if strings.Contains(line, "Index Cond:") && strings.Contains(line, "start_id =") {
@@ -485,10 +504,29 @@ func explainPrepared(t *testing.T, ctx context.Context, conn *pgxpool.Conn, name
 	t.Helper()
 	literals := make([]string, len(args))
 	for i, arg := range args {
-		literals[i] = fmt.Sprint(arg)
+		literals[i] = sqlLiteral(arg)
 	}
 	return explainText(t, ctx, conn, fmt.Sprintf("explain (analyze, costs off, timing off, summary off) execute %s(%s)",
 		pgx.Identifier{name}.Sanitize(), strings.Join(literals, ", ")), pgx.QueryExecModeSimpleProtocol)
+}
+
+// sqlLiteral writes arg the way EXECUTE takes it: a scalar as itself, and
+// the edge triple statement's arrays as array literals.
+func sqlLiteral(arg any) string {
+	join := func(n int, at func(int) any) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprint(at(i))
+		}
+		return "'{" + strings.Join(parts, ",") + "}'"
+	}
+	switch v := arg.(type) {
+	case []int64:
+		return join(len(v), func(i int) any { return v[i] })
+	case []int16:
+		return join(len(v), func(i int) any { return v[i] })
+	}
+	return fmt.Sprint(arg)
 }
 
 func explainText(t *testing.T, ctx context.Context, conn *pgxpool.Conn, sql string, args ...any) string {
