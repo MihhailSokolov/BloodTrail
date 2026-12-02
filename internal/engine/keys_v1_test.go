@@ -7,9 +7,12 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/specterops/dawgs/cypher/frontend"
+	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/cypher/models/pgsql"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -142,5 +145,123 @@ func TestTryCypherColumnNamesV1IgnoreOptimizerSetting(t *testing.T) {
 	}
 	if got, want := result.Keys(), []string{"count"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Keys() = %q, want %q", got, want)
+	}
+}
+
+// TestTranslatedOrderFollowsAliases pins how an ORDER BY item of a dawgs v1.0
+// translation is read as sorting by a RETURN alias: the alias itself, the
+// expression the final SELECT writes under it (parentheses aside), or,
+// under DISTINCT, an inner column carrying that expression. Anything else,
+// or an index the ORDER BY does not have, is not the alias.
+func TestTranslatedOrderFollowsAliases(t *testing.T) {
+	id := pgsql.RowColumnReference{Identifier: pgsql.CompoundIdentifier{"s0", "n0"}, Column: pgsql.ColumnID}
+	other := pgsql.CompoundIdentifier{"s0", "n1"}
+	aliased := func(alias string, expr pgsql.Expression) *pgsql.AliasedExpression {
+		return &pgsql.AliasedExpression{Expression: expr, Alias: pgsql.AsOptionalIdentifier(pgsql.Identifier(alias))}
+	}
+	ordered := func(body pgsql.SetExpression, keys ...pgsql.Expression) pgsql.Query {
+		q := pgsql.Query{Body: body}
+		for _, key := range keys {
+			q.OrderBy = append(q.OrderBy, &pgsql.OrderBy{Expression: key, Ascending: true})
+		}
+		return q
+	}
+	plain := pgsql.Select{Projection: []pgsql.SelectItem{aliased("g", id), aliased("X", other)}}
+	distinct := pgsql.Select{
+		Projection: []pgsql.SelectItem{aliased("g", pgsql.CompoundIdentifier{"s1", "g"})},
+		From: []pgsql.FromClause{{Source: pgsql.AliasedExpression{
+			Expression: pgsql.NewParenthetical(pgsql.Query{Body: pgsql.Select{
+				Distinct:   true,
+				Projection: []pgsql.SelectItem{aliased("g", id), aliased("i1", pgsql.NewParenthetical(id)), aliased("i2", other)},
+			}}),
+			Alias: pgsql.AsOptionalIdentifier("s1"),
+		}}},
+	}
+	check := func(column string) []interpret.OrderAliasCheck {
+		return []interpret.OrderAliasCheck{{Index: 0, Column: column}}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stmt   pgsql.Statement
+		checks []interpret.OrderAliasCheck
+		want   bool
+	}{
+		{"the alias", ordered(plain, pgsql.Identifier("g")), check("g"), true},
+		{"a quoted alias", ordered(plain, pgsql.Identifier("X")), check("X"), true},
+		{"another alias", ordered(plain, pgsql.Identifier("X")), check("g"), false},
+		{"an identifier no column has", ordered(plain, pgsql.Identifier("h")), check("h"), false},
+		{"the aliased expression", ordered(plain, pgsql.NewParenthetical(pgsql.NewParenthetical(id))), check("g"), true},
+		{"another frame column", ordered(plain, other), check("g"), false},
+		{"the distinct carrier", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i1"}), check("g"), true},
+		{"another distinct column", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i2"}), check("g"), false},
+		{"another wrapper", ordered(distinct, pgsql.CompoundIdentifier{"s9", "i1"}), check("g"), false},
+		{"an index past the ORDER BY", ordered(plain, pgsql.Identifier("g")), []interpret.OrderAliasCheck{{Index: 1, Column: "g"}}, false},
+		{"query pointer", func() pgsql.Statement { q := ordered(plain, pgsql.Identifier("g")); return &q }(), check("g"), true},
+		{"not a query", pgsql.Insert{}, check("g"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := translatedOrderFollowsAliases(tc.stmt, tc.checks); got != tc.want {
+				t.Fatalf("translatedOrderFollowsAliases = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOrderAliasesFollowDawgsV1Translation runs the plan's ORDER BY checks
+// against the linked dawgs v1.0 translator for the shapes whose SQL was
+// dumped on v1.0.0 and v1.0.2: every one sorts by the alias, except an
+// alias g over id(u) beside the node g, which dawgs sorts by the node.
+func TestOrderAliasesFollowDawgsV1Translation(t *testing.T) {
+	if graphtest.TestDialect() != dialect.V1 {
+		t.Skip("dawgs v1.0's ORDER BY resolution")
+	}
+	b := snapshot.NewBuilder(1)
+	b.SetKinds(map[snapshot.KindID]string{1: "OBUser", 2: "OBGroup", 3: "OBMemberOf"})
+	if err := b.AddNode(1, []snapshot.KindID{1}, []byte(`{"name": "u1"}`)); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	if err := b.AddNode(2, []snapshot.KindID{2}, []byte(`{"name": "g1", "v": 5}`)); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	b.AddEdge(10, 1, 2, 3)
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	view := snapshot.NewView(snap)
+	const chain = `MATCH (u:OBUser)-[:OBMemberOf]->(g:OBGroup) `
+	for query, want := range map[string]bool{
+		`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g`:                      true,
+		`MATCH (g:OBGroup) RETURN DISTINCT g.v AS g ORDER BY g`:             true,
+		`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY (g) DESC`:               true,
+		`MATCH (g:OBGroup) RETURN DISTINCT g.v AS gv ORDER BY (gv)`:         true,
+		`MATCH (g:OBGroup) RETURN id(g) AS i ORDER BY (i)`:                  true,
+		`MATCH (g:OBGroup) WITH g, 1 AS k RETURN g.v AS k ORDER BY k`:       true,
+		chain + `RETURN count(u) AS u ORDER BY u`:                           true,
+		chain + `RETURN g, count(u) AS c ORDER BY (c)`:                      true,
+		chain + `RETURN g.name AS name, id(u) AS g ORDER BY g DESC LIMIT 2`: false,
+		chain + `RETURN id(u) AS g ORDER BY g`:                              false,
+	} {
+		t.Run(query, func(t *testing.T) {
+			rq, err := frontend.ParseCypher(frontend.NewContext(), query)
+			if err != nil {
+				t.Fatalf("ParseCypher: %v", err)
+			}
+			q, ok := interpret.Plan(cypher.Copy(rq), view, dialect.V1)
+			if !ok {
+				t.Fatalf("Plan declined")
+			}
+			if len(q.OrderAliasesV1) == 0 {
+				t.Fatalf("the plan records no ORDER BY check")
+			}
+			translation, err := translateAsPG(context.Background(), cypher.Copy(rq), snapshotKindMapper{kinds: view.Kinds()}, 1, dialect.V1)
+			if err != nil {
+				t.Fatalf("translate: %v", err)
+			}
+			if got := translatedOrderFollowsAliases(translation.Statement, q.OrderAliasesV1); got != want {
+				t.Fatalf("translatedOrderFollowsAliases = %v, want %v", got, want)
+			}
+		})
 	}
 }

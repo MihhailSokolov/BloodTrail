@@ -532,6 +532,12 @@ type Query struct {
 	// toUpper() or a `(?i)` regular expression (caseMappedQuery) -- so that
 	// Execute can decline it outright under CaseMappingNone.
 	CaseMapped bool
+
+	// OrderAliasesV1 lists, under dialect.V1, the final ORDER BY items Order
+	// sorts by a RETURN alias where only the query's translation shows that
+	// PostgreSQL does too (orderByNamesV1). A caller must decline unless the
+	// translation agrees for every one; Execute does not consult it.
+	OrderAliasesV1 []OrderAliasCheck
 }
 
 // --- Plan entry point ---------------------------------------------------
@@ -638,7 +644,14 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				// smuggle a second shortestPath past a per-Part-only check.
 				return nil, false
 			}
-			if orderByNameMisresolved(known, st.ret) {
+			var orderChecks []OrderAliasCheck
+			if d == dialect.V1 {
+				checks, ok := orderByNamesV1(known, countAliases, st.ret)
+				if !ok {
+					return nil, false
+				}
+				orderChecks = checks
+			} else if orderByNameMisresolved(known, st.ret) {
 				return nil, false
 			}
 			if d == dialect.V1 && shadowedBindingReferencedV1(known, st.ret.Projection) {
@@ -669,14 +682,15 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				return nil, false
 			}
 			return &Query{
-				Parts:       parts,
-				Returning:   proj,
-				Order:       order,
-				Skip:        skip,
-				Limit:       limit,
-				Regexes:     regexes,
-				ReturnGroup: returnGroup,
-				CaseMapped:  caseMappedQuery(q, regexes),
+				Parts:          parts,
+				Returning:      proj,
+				Order:          order,
+				Skip:           skip,
+				Limit:          limit,
+				Regexes:        regexes,
+				ReturnGroup:    returnGroup,
+				CaseMapped:     caseMappedQuery(q, regexes),
+				OrderAliasesV1: orderChecks,
 			}, true
 		}
 	}
@@ -6197,14 +6211,11 @@ func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projected
 }
 
 // orderByNameMisresolved reports whether ret's ORDER BY names a column that
-// dawgs resolves differently from planOrder, which sorts by whichever RETURN
-// item carries the name. dawgs v0.x's SQL (dumped per shape) resolves a bare
-// ORDER BY name the other way round, as the two bullets below describe.
-// dawgs v1.0 sorts by the alias, as planOrder does (`order by u`, `order by
-// g`), resolves a parenthesised alias to its expression, and quotes an alias
-// that folding would change, so under dialect.V1 those shapes are
-// answerable (a reserved word still reaches PostgreSQL unquoted); the check
-// runs under every dialect all the same, an over-decline there.
+// dawgs v0.x resolves differently from planOrder, which sorts by whichever
+// RETURN item carries the name. dawgs v0.x's SQL (dumped per shape) resolves
+// a bare ORDER BY name the other way round, as the two bullets below
+// describe. It applies under dialect.Legacy; dawgs v1.0 resolves names its
+// own way, and orderByNamesV1 holds that dialect's rule.
 //
 //   - A name the MATCH or WITH scope binds -- a node, an edge, or a carried
 //     COUNT, COLLECT or constant -- sorts by that binding, whatever a RETURN

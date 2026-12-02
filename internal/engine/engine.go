@@ -960,6 +960,12 @@ const (
 	// PostgreSQL would reject, or leaves one bare that is not a function
 	// call (translatedColumnNames, keys_v1.go).
 	reasonColumnNames = "column_names"
+	// reasonSortKey is TryCypher-only, under dialect.V1: the plan sorts by a
+	// RETURN alias that also names a binding, or that the ORDER BY writes in
+	// parentheses, and the query's translation does not sort by that alias
+	// or its expression (interpret.Query.OrderAliasesV1,
+	// translatedOrderFollowsAliases in keys_v1.go).
+	reasonSortKey = "sort_key"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -1070,7 +1076,10 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     Under dialect.V1 the same translation also names the columns
 //     (translatedColumnNames), since an optimizer lowering can name one
 //     differently from the projection path the planner models; names it
-//     cannot read decline reasonColumnNames.
+//     cannot read decline reasonColumnNames. It also says what an ORDER BY
+//     name the plan could not settle on its own sorts by
+//     (Query.OrderAliasesV1); one that is not the alias declines
+//     reasonSortKey.
 //     Under dialect.V1, a query whose text names a shortest path, run in a
 //     read transaction PostgreSQL refuses shortest paths in, declines
 //     reasonShortestSemantics first (shortestPathTxStable).
@@ -1192,6 +1201,10 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 			return nil, false
 		}
 		columnNames = names
+		if len(q.OrderAliasesV1) > 0 && !translatedOrderFollowsAliases(translation.Statement, q.OrderAliasesV1) {
+			e.decline(ctx, reasonSortKey, nil)
+			return nil, false
+		}
 	}
 
 	if !serving {
