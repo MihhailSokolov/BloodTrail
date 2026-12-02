@@ -4,6 +4,7 @@ package bloodtrail
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -1322,30 +1323,78 @@ func (b *observingBatch) UpdateRelationshipBy(update graph.RelationshipUpdate) e
 }
 
 // recordRelationshipUpsertIdentity records update's ChangeSet entry.
-// update.Relationship must be non-nil, and both its Start and End
-// endpoints must be recognized by nodeUpsertObjectIDFor (update's own
-// StartIdentityProperties/EndIdentityProperties, each exactly ["objectid"],
-// resolving to a string value on the corresponding Start/End node) -- the
-// pg upsert this call mirrors upserts both endpoint nodes AND the
-// relationship in one statement, so a triple keyed on the endpoints'
-// objectids is only sound to record when both endpoints are actually
-// resolvable that way. When recognized, this records the edge triple AND
-// a RecordNodeObjectID for each endpoint (the upsert's own effect on the
-// endpoint nodes, which the applier's read-back needs independently of the
-// relationship itself). Any other shape -- including just one endpoint
-// unrecognized -- records a single fallback instead.
+// update.Relationship must be non-nil and carry no identity properties of its
+// own (dawgs would then match the edge on its properties rather than on its
+// endpoints and kind), and both its Start and End endpoints must be named in
+// a way read-back can ask PostgreSQL about -- the pg upsert this call mirrors
+// upserts both endpoint nodes AND the relationship, so a triple keyed on the
+// endpoints is only sound to record when both endpoints are resolvable.
+//
+// Two shapes are recognized:
+//
+//   - both endpoints identified by exactly ["objectid"] with a string value
+//     (nodeUpsertObjectIDFor), the shape BloodHound's ingest uses for every
+//     ordinary relationship: the edge triple and a RecordNodeObjectID for
+//     each endpoint, exactly as before;
+//   - otherwise, both endpoints identified by one property each with a value
+//     JSON can encode (nodeUpsertIdentityFor): the edge triple and both
+//     endpoints as identity keys (RecordEdgeTripleByIdentity,
+//     RecordNodeIdentity), which read-back resolves by asking PostgreSQL. This
+//     is BloodHound's upsert of a group member SharpHound could not resolve to
+//     a SID, whose start is identified by distinguishedname (and whose
+//     identity values are structs); recording a fallback for it rebuilt the
+//     whole replica after every upload carrying one such member.
+//
+// Any other shape -- including one endpoint not resolvable either way --
+// records a single fallback instead.
 func recordRelationshipUpsertIdentity(scope *engine.WriteScope, update graph.RelationshipUpdate) {
-	startOID, startOK := nodeUpsertObjectIDFor(update.Start, update.StartIdentityProperties)
-	endOID, endOK := nodeUpsertObjectIDFor(update.End, update.EndIdentityProperties)
-
-	if update.Relationship == nil || !startOK || !endOK {
+	if update.Relationship == nil || len(update.IdentityProperties) > 0 {
 		scope.Changes().RecordFallback("Batch.UpdateRelationshipBy: unrecognized identity")
 		return
 	}
 
-	scope.Changes().RecordEdgeTripleByObjectID(startOID, endOID, update.Relationship.Kind)
-	scope.Changes().RecordNodeObjectID(startOID)
-	scope.Changes().RecordNodeObjectID(endOID)
+	startOID, startOK := nodeUpsertObjectIDFor(update.Start, update.StartIdentityProperties)
+	endOID, endOK := nodeUpsertObjectIDFor(update.End, update.EndIdentityProperties)
+	if startOK && endOK {
+		scope.Changes().RecordEdgeTripleByObjectID(startOID, endOID, update.Relationship.Kind)
+		scope.Changes().RecordNodeObjectID(startOID)
+		scope.Changes().RecordNodeObjectID(endOID)
+		return
+	}
+
+	start, startOK := nodeUpsertIdentityFor(update.Start, update.StartIdentityProperties)
+	end, endOK := nodeUpsertIdentityFor(update.End, update.EndIdentityProperties)
+	if !startOK || !endOK {
+		scope.Changes().RecordFallback("Batch.UpdateRelationshipBy: unrecognized identity")
+		return
+	}
+	scope.Changes().RecordEdgeTripleByIdentity(start, end, update.Relationship.Kind)
+	scope.Changes().RecordNodeIdentity(start)
+	scope.Changes().RecordNodeIdentity(end)
+}
+
+// nodeUpsertIdentityFor recognizes node as identified by exactly one property
+// whose name engine.IsIdentityProperty accepts and whose value is present, not
+// nil, and encodable as JSON other than null: the NodeIdentity it returns
+// carries the value encoded the way dawgs encodes the row's properties
+// (json.Marshal, pgsql.PropertiesToJSONB). Any other shape fails.
+func nodeUpsertIdentityFor(node *graph.Node, identityProperties []string) (engine.NodeIdentity, bool) {
+	if node == nil || node.Properties == nil || len(identityProperties) != 1 {
+		return engine.NodeIdentity{}, false
+	}
+	name := identityProperties[0]
+	if !engine.IsIdentityProperty(name) || !node.Properties.Exists(name) {
+		return engine.NodeIdentity{}, false
+	}
+	value := node.Properties.Get(name).Any()
+	if value == nil {
+		return engine.NodeIdentity{}, false
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil || string(encoded) == "null" {
+		return engine.NodeIdentity{}, false
+	}
+	return engine.NodeIdentity{Property: name, JSON: string(encoded)}, true
 }
 
 // WithGraph records a ChangeSet fallback and returns a fresh observingBatch

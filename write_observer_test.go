@@ -4,8 +4,11 @@ package bloodtrail
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -2494,35 +2497,168 @@ func TestObservingBatchUpdateRelationshipByRecognizedObjectIDIdentity(t *testing
 	}
 }
 
-// TestObservingBatchUpdateRelationshipByOneEndpointUnrecognizedRecordsFallback
-// covers the "just one endpoint unrecognized" case recordRelationshipUpsertIdentity's
-// doc calls out: a relationship triple keyed on both endpoints' objectids
-// is only sound to record when BOTH endpoints resolve, so one missing
-// identity falls the whole call back, rather than recording a partial
-// triple.
-func TestObservingBatchUpdateRelationshipByOneEndpointUnrecognizedRecordsFallback(t *testing.T) {
+// ingestEndpoint mirrors BloodHound's ein.IngestibleEndpoint, which its
+// ingest of a group member SharpHound could not resolve to a SID puts into
+// the endpoint properties AS the value (ingestDNRelationship sets
+// distinguishedname to nextRel.Source and objectid to nextRel.Target).
+type ingestEndpoint struct {
+	Value    string
+	Matchers []struct{ Key, Operator, Value string }
+	MatchBy  int
+	Kind     graph.Kind
+}
+
+// dnMemberUpdate is ingestDNRelationship's upsert: the start identified by
+// distinguishedname, the end by objectid, both values the struct above.
+func dnMemberUpdate() graph.RelationshipUpdate {
+	source := ingestEndpoint{Value: "DN=CN=UNRESOLVED,OU=X,DC=OTHER,DC=LOCAL", Kind: graph.StringKind("User")}
+	target := ingestEndpoint{Value: "S-1-5-21-1-2-3-512", Kind: graph.StringKind("Group")}
+	return graph.RelationshipUpdate{
+		Relationship:            graph.PrepareRelationship(graph.AsProperties(map[string]any{"isacl": false, "isprimarygroup": false}), graph.StringKind("MemberOf")),
+		Start:                   graph.PrepareNode(graph.AsProperties(map[string]any{"distinguishedname": source, "lastseen": "t"}), graph.StringKind("User")),
+		StartIdentityKind:       graph.StringKind("Base"),
+		StartIdentityProperties: []string{"distinguishedname"},
+		End:                     graph.PrepareNode(graph.AsProperties(map[string]any{"objectid": target, "lastseen": "t"}), graph.StringKind("Group")),
+		EndIdentityKind:         graph.StringKind("Base"),
+		EndIdentityProperties:   []string{"objectid"},
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal(%v): %v", v, err)
+	}
+	return string(encoded)
+}
+
+// TestObservingBatchUpdateRelationshipByDNMemberRecordsIdentityKeys: the
+// member BloodHound could not resolve is identified by distinguishedname and
+// carries struct values. That is a key read-back can ask PostgreSQL about, so
+// it is recorded as identity keys -- not a fallback, which cost a full rebuild
+// after every upload carrying one such member.
+func TestObservingBatchUpdateRelationshipByDNMemberRecordsIdentityKeys(t *testing.T) {
 	inner := &fakeBatch{}
 	scope := engine.NewWriteScope()
 	b := &observingBatch{Batch: inner, scope: scope, eng: disabledEngine()}
 
+	update := dnMemberUpdate()
+	if err := b.UpdateRelationshipBy(update); err != nil {
+		t.Fatalf("UpdateRelationshipBy: unexpected error: %v", err)
+	}
+	if len(inner.updateRelationshipByCalls) != 1 {
+		t.Fatalf("UpdateRelationshipBy did not delegate")
+	}
+	if ok, reasons := scope.Changes().HasFallback(); ok {
+		t.Fatalf("HasFallback() = true (%v), want identity keys", reasons)
+	}
+
+	start := engine.NodeIdentity{Property: "distinguishedname", JSON: mustJSON(t, update.Start.Properties.Get("distinguishedname").Any())}
+	end := engine.NodeIdentity{Property: "objectid", JSON: mustJSON(t, update.End.Properties.Get("objectid").Any())}
+	if got, want := scope.Changes().NodeIdentities(), []engine.NodeIdentity{start, end}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("NodeIdentities() = %v, want %v", got, want)
+	}
+	wantTriples := []engine.EdgeTripleIdentityRef{{Start: start, End: end, Kind: graph.StringKind("MemberOf")}}
+	if got := scope.Changes().EdgeTriplesByIdentity(); !reflect.DeepEqual(got, wantTriples) {
+		t.Fatalf("EdgeTriplesByIdentity() = %+v, want %+v", got, wantTriples)
+	}
+	if got := scope.Changes().NodeObjectIDs(); got != nil {
+		t.Fatalf("NodeObjectIDs() = %v, want nil: no endpoint is a plain objectid string", got)
+	}
+}
+
+// TestObservingBatchUpdateRelationshipByOneEndpointByAnotherPropertyRecordsIdentityKeys:
+// one endpoint a plain objectid, the other identified by another property,
+// is recorded as an identity triple too, the objectid endpoint as the
+// identity (objectid, its JSON string).
+func TestObservingBatchUpdateRelationshipByOneEndpointByAnotherPropertyRecordsIdentityKeys(t *testing.T) {
+	inner := &fakeBatch{}
+	scope := engine.NewWriteScope()
+	b := &observingBatch{Batch: inner, scope: scope, eng: disabledEngine()}
+
+	kind := graph.StringKind("MemberOf")
 	update := graph.RelationshipUpdate{
-		Relationship:            &graph.Relationship{Kind: graph.StringKind("MemberOf")},
-		Start:                   &graph.Node{Properties: graph.NewProperties().Set("objectid", "start-oid")},
-		StartIdentityProperties: []string{"objectid"},
-		End:                     &graph.Node{Properties: graph.NewProperties().Set("name", "n")},
-		EndIdentityProperties:   []string{"name"},
+		Relationship:            &graph.Relationship{Kind: kind},
+		Start:                   &graph.Node{Properties: graph.NewProperties().Set("distinguishedname", "DN=CN=X")},
+		StartIdentityProperties: []string{"distinguishedname"},
+		End:                     &graph.Node{Properties: graph.NewProperties().Set("objectid", "end-oid")},
+		EndIdentityProperties:   []string{"objectid"},
 	}
 	if err := b.UpdateRelationshipBy(update); err != nil {
 		t.Fatalf("UpdateRelationshipBy: unexpected error: %v", err)
 	}
-	if ok, _ := scope.Changes().HasFallback(); !ok {
-		t.Fatalf("HasFallback() = false, want true when only one endpoint is recognized")
+	if ok, reasons := scope.Changes().HasFallback(); ok {
+		t.Fatalf("HasFallback() = true (%v), want identity keys", reasons)
+	}
+	start := engine.NodeIdentity{Property: "distinguishedname", JSON: `"DN=CN=X"`}
+	end := engine.NodeIdentity{Property: "objectid", JSON: `"end-oid"`}
+	wantTriples := []engine.EdgeTripleIdentityRef{{Start: start, End: end, Kind: kind}}
+	if got := scope.Changes().EdgeTriplesByIdentity(); !reflect.DeepEqual(got, wantTriples) {
+		t.Fatalf("EdgeTriplesByIdentity() = %+v, want %+v", got, wantTriples)
 	}
 	if got := scope.Changes().EdgeTriplesByObjectID(); got != nil {
-		t.Fatalf("Changes().EdgeTriplesByObjectID() = %+v, want nil", got)
+		t.Fatalf("EdgeTriplesByObjectID() = %+v, want nil", got)
 	}
-	if got := scope.Changes().NodeObjectIDs(); got != nil {
-		t.Fatalf("Changes().NodeObjectIDs() = %v, want nil", got)
+}
+
+// TestObservingBatchUpdateRelationshipByUnusableIdentityRecordsFallback: an
+// endpoint identity read-back cannot turn into one PostgreSQL question stays
+// a fallback, and so does an edge-property conflict target.
+func TestObservingBatchUpdateRelationshipByUnusableIdentityRecordsFallback(t *testing.T) {
+	oidNode := func() *graph.Node { return &graph.Node{Properties: graph.NewProperties().Set("objectid", "end-oid")} }
+	base := func() graph.RelationshipUpdate {
+		return graph.RelationshipUpdate{
+			Relationship:            &graph.Relationship{Kind: graph.StringKind("MemberOf"), Properties: graph.NewProperties()},
+			Start:                   &graph.Node{Properties: graph.NewProperties().Set("distinguishedname", "DN=CN=X").Set("name", "X")},
+			StartIdentityProperties: []string{"distinguishedname"},
+			End:                     oidNode(),
+			EndIdentityProperties:   []string{"objectid"},
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*graph.RelationshipUpdate)
+	}{
+		{"two identity properties", func(u *graph.RelationshipUpdate) { u.StartIdentityProperties = []string{"distinguishedname", "name"} }},
+		{"no identity property", func(u *graph.RelationshipUpdate) { u.StartIdentityProperties = nil }},
+		{"a name that is not a plain lowercase identifier", func(u *graph.RelationshipUpdate) { u.StartIdentityProperties = []string{"distinguishedName"} }},
+		{"a name carrying a quote", func(u *graph.RelationshipUpdate) { u.StartIdentityProperties = []string{"dn'x"} }},
+		{"a name longer than 64 bytes", func(u *graph.RelationshipUpdate) {
+			long := strings.Repeat("a", 65)
+			u.Start.Properties.Set(long, "v")
+			u.StartIdentityProperties = []string{long}
+		}},
+		{"an absent value", func(u *graph.RelationshipUpdate) { u.StartIdentityProperties = []string{"samaccountname"} }},
+		{"a nil value", func(u *graph.RelationshipUpdate) { u.Start.Properties.Set("distinguishedname", nil) }},
+		{"a value JSON cannot encode", func(u *graph.RelationshipUpdate) { u.Start.Properties.Set("distinguishedname", math.Inf(1)) }},
+		{"a nil endpoint", func(u *graph.RelationshipUpdate) { u.Start = nil }},
+		{"a nil relationship", func(u *graph.RelationshipUpdate) { u.Relationship = nil }},
+		{"an edge-property conflict target", func(u *graph.RelationshipUpdate) {
+			u.Relationship.Properties.Set("hash", "h")
+			u.IdentityProperties = []string{"hash"}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &fakeBatch{}
+			scope := engine.NewWriteScope()
+			b := &observingBatch{Batch: inner, scope: scope, eng: disabledEngine()}
+			update := base()
+			tc.mutate(&update)
+			if err := b.UpdateRelationshipBy(update); err != nil {
+				t.Fatalf("UpdateRelationshipBy: unexpected error: %v", err)
+			}
+			if ok, _ := scope.Changes().HasFallback(); !ok {
+				t.Fatal("HasFallback() = false, want a fallback")
+			}
+			if got := scope.Changes().EdgeTriplesByIdentity(); got != nil {
+				t.Fatalf("EdgeTriplesByIdentity() = %+v, want nil", got)
+			}
+			if got := scope.Changes().NodeIdentities(); got != nil {
+				t.Fatalf("NodeIdentities() = %v, want nil", got)
+			}
+		})
 	}
 }
 

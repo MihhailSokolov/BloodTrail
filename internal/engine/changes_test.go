@@ -235,3 +235,33 @@ func TestChangeSetRecordWriteIncompleteDedupsAndIsNotAChange(t *testing.T) {
 		t.Fatalf("HasFallback() = (%v, %v) after RecordWriteIncomplete alone, want (false, nil)", ok, reasons)
 	}
 }
+
+// TestChangeSetRecordsIdentityKeys: identity keys -- a node named by one
+// property and its JSON value, and an edge triple between two such nodes --
+// are deduped, sorted, counted by keyCount (the boot gap's cap) and make the
+// ChangeSet non-empty.
+func TestChangeSetRecordsIdentityKeys(t *testing.T) {
+	var c ChangeSet
+	memberOf := graph.StringKind("MemberOf")
+	dn := NodeIdentity{Property: "distinguishedname", JSON: `{"Value":"DN=CN=X"}`}
+	group := NodeIdentity{Property: "objectid", JSON: `"S-1-5-21-1-2-3-512"`}
+
+	c.RecordNodeIdentity(group)
+	c.RecordNodeIdentity(dn)
+	c.RecordNodeIdentity(dn)
+	c.RecordEdgeTripleByIdentity(dn, group, memberOf)
+	c.RecordEdgeTripleByIdentity(dn, group, memberOf)
+
+	if c.Empty() {
+		t.Fatal("a ChangeSet with identity keys reports empty")
+	}
+	if got, want := c.NodeIdentities(), []NodeIdentity{dn, group}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("NodeIdentities() = %v, want %v", got, want)
+	}
+	if got, want := c.EdgeTriplesByIdentity(), []EdgeTripleIdentityRef{{Start: dn, End: group, Kind: memberOf}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("EdgeTriplesByIdentity() = %v, want %v", got, want)
+	}
+	if got := c.keyCount(); got != 3 {
+		t.Fatalf("keyCount() = %d, want 3 (two identities, one triple)", got)
+	}
+}
