@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1202,5 +1203,136 @@ func TestCleanPointCollapseInsideApplyReleasesNothingEarly(t *testing.T) {
 	f.commitWrite(t, ctx, scope, 2)
 	served, nodeV, relV := f.serveRow(t, ctx)
 	wantServed(t, "Cypher row on the collapsed View with a write open", served, nodeV, relV, 1)
+	f.eng.Apply(ctx, scope)
+}
+
+// connCapture is a pgx tracer that keeps every statement sent on the
+// connections it is configured on, with the backend pid that ran it.
+type connCapture struct {
+	mu   sync.Mutex
+	sent []capturedStatement
+}
+
+type capturedStatement struct {
+	pid uint32
+	sql string
+}
+
+func (c *connCapture) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sent = append(c.sent, capturedStatement{pid: conn.PgConn().PID(), sql: data.SQL})
+	return ctx
+}
+
+func (c *connCapture) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// take returns the statements captured since the last call, and forgets them.
+func (c *connCapture) take() []capturedStatement {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.sent
+	c.sent = nil
+	return out
+}
+
+// TestCleanPointPathRowsUseTheEdgeLookupInsideTheSnapshot: a shortest path
+// served from a clean point reads its rows inside the snapshot
+// (readInViewSnapshot), and its edges there with the lookup by triple every
+// other hydration uses -- the probe on the default graph's own edge partition
+// (edgeTripleSQL) -- on the snapshot's connection, the layout's catalog read
+// included when it is not cached yet. A write is committed and still open, so
+// the answer is servable only from the snapshot, and must show the state from
+// before it.
+func TestCleanPointPathRowsUseTheEdgeLookupInsideTheSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	// The fixture's data, served by an engine whose pools -- the write
+	// path's, the serving path's and the exporter's, all made from its
+	// configuration -- report every statement with the backend that ran it.
+	dsn := graphtest.PGAvailable(t)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	capture := &connCapture{}
+	cfg.ConnConfig.Tracer = capture
+	cfg.AfterConnect = pg.AfterPooledConnectionEstablished
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	own := pg.NewDriver(size.Gibibyte, pool)
+	if err := own.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
+		t.Fatalf("assert schema: %v", err)
+	}
+	graphModel, ok := own.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	f.eng = New(own, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	t.Cleanup(func() {
+		stopEngineAndCloseWritePool(f.eng)
+		f.eng.CloseServeReadPool()
+	})
+	if err := f.eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point to start from")
+	}
+	if layout := f.eng.edgeKeys.layout.Load(); layout != nil {
+		t.Fatalf("the edge key layout is cached (%v) before any lookup: the catalog read cannot be observed", *layout)
+	}
+
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+	reads := f.eng.CleanPointStats().SnapshotReads
+	capture.take()
+	served, nodeV, relV := f.servePath(t, ctx)
+	sent := capture.take()
+	wantServed(t, "shortest path while the write is open", served, nodeV, relV, 1)
+	if got := f.eng.CleanPointStats().SnapshotReads; got != reads+1 {
+		t.Fatalf("snapshot reads went from %d to %d, want one more", reads, got)
+	}
+
+	var snapshotPID uint32
+	for _, s := range sent {
+		if strings.Contains(s.sql, "SET TRANSACTION SNAPSHOT") {
+			snapshotPID = s.pid
+		}
+	}
+	if snapshotPID == 0 {
+		t.Fatal("no statement imported the clean point's snapshot")
+	}
+	partition := " FROM " + pgx.Identifier{graphModel.Partitions.Edge.Name}.Sanitize() + " p WHERE "
+	var triples, catalog int
+	for _, s := range sent {
+		switch {
+		case strings.HasPrefix(s.sql, edgeTripleStatementPrefix):
+			triples++
+			if !strings.Contains(s.sql, partition) {
+				t.Errorf("the snapshot read looked edges up with\n%s\nwant it to read the partition %s", s.sql, graphModel.Partitions.Edge.Name)
+			}
+			if s.pid != snapshotPID {
+				t.Errorf("the edge lookup by triple ran on backend %d, outside the snapshot's (%d)", s.pid, snapshotPID)
+			}
+		case s.sql == edgeIndexCatalogQuery:
+			catalog++
+			if s.pid != snapshotPID {
+				t.Errorf("the edge key layout was read on backend %d, outside the snapshot's (%d)", s.pid, snapshotPID)
+			}
+		}
+	}
+	if triples == 0 || catalog != 1 {
+		t.Fatalf("the snapshot read sent %d edge lookups by triple and %d layout reads, want at least one and exactly one", triples, catalog)
+	}
+	if layout := f.eng.edgeKeys.layout.Load(); layout == nil || !layout.known() {
+		t.Fatalf("the layout read inside the snapshot cached %v, want the unique key's", layout)
+	}
+
 	f.eng.Apply(ctx, scope)
 }
