@@ -99,20 +99,23 @@ func (l edgeKeyLayout) known() bool {
 //     an equality and a range of their own, and on averages of about one row
 //     the tie would be back. A row comparison is usable only by an index
 //     holding its columns in its order: the unique key after start_id, the
-//     (end_id, kind_id) index only as a range on its first column, the
-//     (start_id, kind_id) index not at all (start_id alone, nine times the
-//     unique key's estimate). The scan starts at the triple; PostgreSQL may
-//     end a scan on a row comparison only where its first column changes, so
-//     it may read on through the same two nodes' edges of other kinds -- a
-//     handful, never a hub's. With one equality to estimate by instead of two,
-//     the probe looks dearer than in the form above, enough that on a table
-//     never analyzed PostgreSQL would rather hash the batch on start_id and
-//     scan the whole table, and a batch out of one node then compares each of
-//     that node's edges with every triple of the batch. So this form probes
-//     from a LATERAL subquery that OFFSET 0 keeps PostgreSQL from flattening
-//     into the join: a subquery that refers to the batch can only be joined to
-//     it by a nested loop, one probe a triple. OFFSET 0 limits nothing, so the
-//     rows are still all a triple matches.
+//     (end_id, kind_id) index from its first column, the (start_id, kind_id)
+//     index not at all (start_id alone, nine times the unique key's estimate).
+//     PostgreSQL estimates a row comparison by its first column alone, so on
+//     the (end_id, kind_id) index the pair is a range on end_id, a ninth of
+//     the table a probe, while the unique key adds it to its equality on
+//     start_id. The scan starts at the triple; PostgreSQL may end a scan on a
+//     row comparison only where its first column changes, so it may read on
+//     through the same two nodes' edges of other kinds -- a handful, never a
+//     hub's. With one equality to estimate by instead of two, the probe looks
+//     dearer than in the form above, enough that on a table never analyzed
+//     PostgreSQL would rather hash the batch on start_id and scan the whole
+//     table, and a batch out of one node then compares each of that node's
+//     edges with every triple of the batch. So this form probes from a LATERAL
+//     subquery that OFFSET 0 keeps PostgreSQL from flattening into the join: a
+//     subquery that refers to the batch can only be joined to it by a nested
+//     loop, one probe a triple. OFFSET 0 limits nothing, so the rows are still
+//     all a triple matches.
 //
 // Either way the unique key wins on estimates alone, and a batch's plan
 // stays cheap enough (about 8 a probe, at most about 20 in the second form)
@@ -123,6 +126,9 @@ func (l edgeKeyLayout) known() bool {
 // every batch after the first; and so that a one-triple batch is planned
 // like any other, where PostgreSQL folds a one-row VALUES list into
 // constants and weighs the indexes on those constants' statistics instead.
+// A join, unlike the IN list it replaced, returns a triple's row once for
+// every time the batch repeats the triple; both callers key the rows by
+// triple, so a repeat costs a probe and nothing else.
 func edgeTripleSQL(layout edgeKeyLayout, withProperties bool) string {
 	columns := []string{"id", "start_id", "end_id", "kind_id"}
 	if withProperties {
@@ -297,7 +303,7 @@ func (c *edgeKeyLayoutCache) get(ctx context.Context, log *slog.Logger, detect f
 	}
 	c.layout.Store(&layout)
 	if !layout.known() && log != nil && c.warnedLayout.CompareAndSwap(false, true) {
-		log.Warn("bloodtrail: the edge table has no unique key on (start_id, kind_id, end_id) that read-back can bound its lookups by",
+		log.Warn("bloodtrail: the edge table has no unique key on the three triple columns that read-back can bound its lookups by",
 			slog.String("consequence", "edge lookups by (start, end, kind) use plain equalities, which PostgreSQL may answer by reading a hub's every edge per triple"),
 		)
 	}

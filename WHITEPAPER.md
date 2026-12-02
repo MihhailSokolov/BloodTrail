@@ -3334,19 +3334,21 @@ the table a probe whatever the statistics. DAWGS v0.8.0's key is `(start_id, end
 graph_id)`, beside indexes on `(start_id, kind_id)` and `(end_id, kind_id)` that two equalities on
 node columns would hand an equality and a range of their own. There the condition is equality on
 `start_id` and a pair of row comparisons, `(end_id, kind_id) >= (v.end_id, v.kind_id)` and `<=`: the
-`(start_id, kind_id)` index cannot use them at all, the `(end_id, kind_id)` index only as a range on
-its first column, a ninth of the table a probe, while the unique key adds them to its equality on
-`start_id`. The probe runs inside a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL from
-flattening into the join, so that a table that was never analysed is still probed triple by triple
-rather than hashed on `start_id`. The column order is read once from the catalog
+`(start_id, kind_id)` index cannot use them at all, and the `(end_id, kind_id)` index can, from its
+first column, but PostgreSQL estimates a row comparison by its first column alone, so there the pair
+counts as a range on `end_id`, a ninth of the table a probe, while the unique key adds it to its
+equality on `start_id`. The probe runs inside a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL
+from flattening into the join, so that a table that was never analysed is still probed triple by
+triple rather than hashed on `start_id`. The column order is read once from the catalog
 (`detectEdgeKeyLayout`); a key the engine does not recognize keeps the three equalities and logs a
 warning. The batch travels as three arrays, so the statement's text never changes, and read-back
 selects no properties, so from DAWGS v0.8.1 on the unique key, which includes the edge id, covers
 the query. `TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey` loads the ingest's shape, a
 background, `ANALYZE`, then a hub of 75,000 edges in and one of 75,000 edges out that the statistics
 never saw, on the linked schema and on both key layouts. The old statement read 74,750 rows a probe
-for a batch into the hub, 1.8 s; every batch now reads about four blocks a probe through the unique
-key, 0.5-1.5 ms a batch, with no statistics, lagging ones and fresh ones alike.
+for a batch into the hub, 1.8 s on PostgreSQL 18; on PostgreSQL 16, 17 and 18 every batch now reads
+about four blocks a probe through the unique key, 0.5-2.6 ms a batch, with no statistics, lagging
+ones and fresh ones alike.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten
@@ -3523,9 +3525,9 @@ enforced bar is 60% (the measured worst case × about 1.75); a later validation 
 two whole-deployment runs recorded in `bench/shgen/README.md` in September 2026, BloodHound's ingest
 took 23% and 30% longer with BloodTrail than with stock PostgreSQL. Measured again in December 2026,
 on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160-166 s, about five
-times as long, most of it in the edge read-back's index choice, which the lookup by triple no longer
-leaves to PostgreSQL's estimates ([§12.3](#123-reading-back)); the whole ingest has not been
-measured since that change.
+times as long, most of it in the edge read-back's index choice, which is no longer a near tie
+between the unique key and an index on one endpoint ([§12.3](#123-reading-back)); the whole ingest
+has not been measured since that change.
 
 ### 12.5 Fallback
 

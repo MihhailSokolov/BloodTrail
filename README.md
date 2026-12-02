@@ -377,9 +377,10 @@ it ran:
   of written edges, which PostgreSQL looked up through the index on each edge's end
   node, so a batch of edges into a group as large as Domain Users read all of the
   group's existing members once per edge. That lookup now goes through the edge
-  table's unique key whatever PostgreSQL's statistics say
-  ([WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)); the whole ingest has not been
-  measured since.
+  table's unique key whatever PostgreSQL's statistics say, for every unique-key
+  layout DAWGS has shipped (on any other, BloodTrail logs a warning and keeps the old
+  lookup; [WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)); the whole ingest has
+  not been measured since.
 
 ### Set a memory target
 
