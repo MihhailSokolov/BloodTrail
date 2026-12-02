@@ -263,8 +263,12 @@ it ran:
 - **Connections.** BloodTrail uses BloodHound's own connection pool, plus two small pools
   of its own: two connections for its write path, opened on the first write, and four for
   the reads that complete a served answer (edge properties, pathfinding's nodes and
-  edges), opened on the first such read. Allow for up to six connections beyond
-  BloodHound's pool when sizing PostgreSQL's `max_connections`
+  edges), opened on the first such read. One more connection holds the snapshot those
+  reads use while writes run, idle in a read-only transaction for at most five minutes at
+  a time. Allow for up to seven connections beyond BloodHound's pool when sizing
+  PostgreSQL's `max_connections`, and give that connection no
+  `idle_in_transaction_session_timeout` shorter than five minutes: a shorter one is safe
+  but makes those reads go to PostgreSQL sooner
   ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
@@ -476,6 +480,7 @@ set or BloodHound's own log level is debug.
 | `path engine served` | Info | A shortest-path request was answered from memory |
 | `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
 | `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | Logged once until an export succeeds: PostgreSQL or a connection pooler refused the snapshot that lets answers holding edges or paths be served while writes run, so those answers go to PostgreSQL while a write is open ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |
@@ -504,9 +509,13 @@ set or BloodHound's own log level is debug.
 
 Served from memory whenever the engine is up to date, except that an answer which
 contains edges -- a pathfinding answer that finds a path, and a Cypher answer that
-returns an edge or a path -- is completed with rows read from PostgreSQL, and goes to
-PostgreSQL altogether while any write is in flight, which in practice is all of an upload
-and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
+returns an edge or a path -- is completed with rows read from PostgreSQL. While writes
+run, those rows are read from a PostgreSQL snapshot taken when the last write was
+applied with no other write open, so they agree with the rest of the answer; such an
+answer goes to PostgreSQL altogether while a write is open and there is no such snapshot:
+during the first write after an idle spell, while writes overlap, and once one write has
+been open five minutes, as a long upload task can be
+([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
 [§19](WHITEPAPER.md#19-limitations)):
 
 - `GET /api/v2/graphs/shortest-path` (BloodHound's pathfinding).

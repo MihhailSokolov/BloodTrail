@@ -759,7 +759,10 @@ func init() { dawgs.Register(DriverName, Open) }
    never needs a second connection from BloodHound's pool while its read transaction holds one
    ([§8.4](#84-completing-the-answer)). A pool that cannot be created at all is logged once at Warn
    and its statements fall back to BloodHound's pool, still sent unnamed, which is correct but
-   restores that wait, so the log line is the only warning an operator gets. The engine is also told
+   restores that wait, so the log line is the only warning an operator gets. One more connection
+   of its own, made from the same configuration, holds the PostgreSQL snapshot of the engine's
+   current clean point ([§8.4](#84-completing-the-answer)), opened at the first one and closed at
+   shutdown. The engine is also told
    whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary links
    (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the build
    information). A test binary built by Go 1.26 lists no modules there, so when the build
@@ -1661,9 +1664,10 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   built on first use are built under their own small locks, so two queries needing the same new
   index may briefly wait for each other.) The one exception is an answer that is completed with
   rows read from PostgreSQL after the query has run, edge properties and pathfinding's nodes and
-  edges: those rows reflect PostgreSQL when they are read, not the view, so such an answer is served
-  only if no write can have landed in PostgreSQL outside the view meanwhile, and is otherwise
-  declined ([§8.4](#84-completing-the-answer)).
+  edges: those rows reflect PostgreSQL when they are read, not the view, so such an answer reads
+  them inside a PostgreSQL snapshot that holds exactly the view's state when the view has one, and
+  is otherwise served only if no write can have landed in PostgreSQL outside the view meanwhile,
+  and declined if one may have ([§8.4](#84-completing-the-answer)).
 
 `BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`, and so does an
 unrecognised DAWGS version, for which `Open` turns the engine off
@@ -1698,7 +1702,7 @@ A decline is logged at Debug level with a `reason`:
 | `self_endpoint` | Start and end overlap in a way PostgreSQL would reject (SQLSTATE 22023), or in a way that decides PostgreSQL's answer and the engine does not reproduce ([§11.7](#117-executing-the-pattern)) |
 | `too_large` | The shortest-path search strategy's budget was exceeded |
 | `memory_limit` | The shortest-path output exceeded the request's memory limit |
-| `hydration` | Fetching properties from PostgreSQL failed, a row had disappeared, or a write may have landed in PostgreSQL outside the view the answer came from ([§8.4](#84-completing-the-answer)) |
+| `hydration` | Fetching properties from PostgreSQL failed, a row had disappeared, or a write may have landed in PostgreSQL outside the view the answer came from, which has no clean point ([§8.4](#84-completing-the-answer)) |
 | `params` | The Cypher came with bound `$parameters` |
 | `unsupported` | The query shape, or a value met during execution, is outside what the engine reproduces exactly |
 | `multi_graph` | The database holds more than one populated graph (on every serving path) |
@@ -1771,12 +1775,66 @@ provably never reached PostgreSQL (`deleteNeverExecuted`); every ambiguous outco
 with a fallback instead. Writes made without BloodTrail are outside this check, as they are outside
 the replica ([Section 19](#19-limitations)).
 
-The cost is that while any write is in flight, which is most of the time during an upload or
-analysis, an answer that needs these rows goes to PostgreSQL. Such an answer is declined before it
-runs, when a write was already open as the view was captured: a Cypher query that returns an edge or
-a path variable (`projectsEdgeOrPath`) is not executed, and a shortest-path search is not started,
-though one that would have found no path then goes to PostgreSQL too. A Cypher answer holding no
-edge is still served. Should the write path look open with nothing in it moving for five minutes
+**Clean points.** That check alone declines nearly every such answer during an upload, which keeps a
+write open almost all the time. So the engine also captures, whenever it can, a PostgreSQL snapshot
+that holds exactly what a view holds, and reads the rows inside it
+([`cleanpoint.go`](internal/engine/cleanpoint.go)). The moment to take one is the end of an
+`Apply`: the writer that called it is blocked in that call, and during an upload it is usually the
+only writer, so no write is open. There, still under `applyMu`, `markCleanPoint` first exports a
+snapshot, on a connection of its own, from a `REPEATABLE READ READ ONLY` transaction that stays open
+(`pg_export_snapshot`), and only then reads the write path. If no write is open, by the same
+counters as above, and the engine is SERVING, it pairs the snapshot with the current view. A served
+read whose captured view is that very view opens a transaction on the serving pool, imports the
+snapshot as its first statement (`SET TRANSACTION SNAPSHOT`, sent in the same round trip as its
+`BEGIN`), reads its rows, commits, and only then names their kinds (`readInViewSnapshot`,
+`completeFromPostgres`). It needs no second check.
+
+The pair holds for the reason the check does, applied at one instant. A write that committed before
+the snapshot was counted open before its first statement, so before the snapshot. Since then it can
+have been retired only by an `Apply`, which finished before this one took `applyMu` and so is in the
+view, or by `ResolveAbandonedWrite`, which is reserved for writes that left nothing behind. A write
+path read as quiet after the export therefore means every write in the snapshot is in the view, and
+every write in the view committed before the snapshot. Reading the write path before the export
+instead would let a write open and commit in between, inside the snapshot and outside the view
+(`TestCleanPointIsNotMadeWhenAWriteCommitsBeforeTheExport`). The answer is the one PostgreSQL held
+at the snapshot's instant: every write whose call had returned before the read began published a
+view before returning, so it is in that view, and every write committed since is still open,
+concurrent with the read. `Apply` makes a clean point only on its two normal returns that leave the
+engine SERVING, after publishing and for a write that touched nothing, never from a deferred call:
+an `Apply` that panics has already retired a write it never applied
+([§12.4](#124-apply-step-by-step)), so its write path would read as quiet.
+
+Everything PostgreSQL or a connection pooler refuses fails closed. An export that fails makes no
+pair, is logged once at Warn, and is not tried again for 30 seconds. An import that fails -- the
+exporting transaction has ended, the import reached a backend of another server, a pooler in
+statement mode refuses transactions -- withdraws the pair and sends the read down the check above,
+which declines while a write is open. Withdrawing a pair only stops new reads from using it; one a
+read already holds stays true, since neither the view nor the snapshot can change.
+
+A held snapshot holds back vacuum's horizon, and a `REINDEX CONCURRENTLY` (DAWGS v1.0.2's
+`OptimizeStorage`) or `CREATE INDEX CONCURRENTLY` waits for every snapshot older than its own, so
+the exporter never holds one long: every `Apply` ends the previous one, one held 30 seconds with no
+write open and no `Apply` running is ended (the check above serves then), and none is held past five
+minutes (`cleanPointReapDecision`). An `Apply` that ends with another write open makes no clean
+point, and ends one whose view it replaced; one that published nothing keeps the current one. The
+exporter is a connection of its own, never one of BloodHound's pool, the write path's or the serving
+pool's, because it is held for as long as its snapshot; its statements take no lock on any table
+and wait for nothing but PostgreSQL. A clean point costs two round trips at the end of an `Apply`,
+under `applyMu`, bounded together by one second; a read inside one costs two round trips more than
+a read outside, and holds one connection of the serving pool for its statements and nothing else.
+
+What remains of the cost: an answer that needs these rows still goes to PostgreSQL while a write is
+open and its view has no clean point. That is the case for the first write after an idle spell,
+once the last clean point has been released; while writes overlap, since the last `Apply` then
+ended with one open; once a single write has been open five minutes, as BloodHound's ingest keeps
+one batch open for a whole upload task; and for a view published by a compaction or a reload, which
+make no clean point. Such an answer is declined before it runs, when a write was already open as
+the view was captured and the view has no clean point: a Cypher query that returns an edge or a path
+variable (`projectsEdgeOrPath`) is not executed, and a shortest-path search is not started, though
+one that would have found no path then goes to PostgreSQL too. A Cypher answer holding no edge is
+still served. A shortest path whose endpoint is given by criteria, looked up through the caller's
+transaction and so outside any snapshot, never uses a clean point. Should the write path look open
+with nothing in it moving for five minutes
 while such answers keep declining (an in-flight count or failure generation that nothing resolves,
 or an `Apply` that never returns), the engine says so at Warn, at most once a minute
 (`writeOpenWatch`); an upload never trips it, since every write it applies moves the counters.
@@ -1789,8 +1847,10 @@ its paths: it looks both endpoint nodes up first, through the same transaction. 
 connection from that pool made a burst of such reads wait on each other until their contexts
 ended, which BloodHound's API does not set by default; the plain PostgreSQL driver runs the same
 reads on the connection it holds. Nothing on the serving pool waits for anything while it holds a
-connection: each statement reads its rows and returns its connection before the next one runs, and
-a hydration names its kinds only once its node and edge queries have returned theirs. A served
+connection: each statement reads its rows and returns its connection before the next one runs, a
+read inside a clean point's snapshot runs its statements one after another on the one connection
+its transaction holds, and a hydration names its kinds only once its node and edge queries have
+returned their connection. A served
 read may hold a connection of BloodHound's pool while it waits for one of the serving pool, never
 the other way round, so the two cannot wait on each other. A burst of served reads queues for the
 serving pool's four connections instead.
@@ -1807,6 +1867,8 @@ carries that mode itself (`planSafeDB`;
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
 `TryCypher`, `kindNamesByID`, `kindIDByName`.
 [`hydrate.go`](internal/engine/hydrate.go): `sampleWriteQuiet`, `stillQuiet`, `writeOpenWatch`.
+[`cleanpoint.go`](internal/engine/cleanpoint.go): `markCleanPoint`, `snapshotExporter`,
+`cleanPointReapDecision`, `readInViewSnapshot`, `completeFromPostgres`.
 [`serve_cypher.go`](internal/engine/serve_cypher.go): `projectsEdgeOrPath`.
 [`servepool.go`](internal/engine/servepool.go): `serveReadPool`, `readKindTable`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
@@ -2073,7 +2135,7 @@ reported as a path to itself, matching BloodHound's own filter.
 `enumerate`, `frame`. [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
 [`engine.go`](internal/engine/engine.go):
 `TryAllShortestPaths`, `servePathQuery`, `convertMode`, `resolveEndpoint`, `buildKindMask`.
-[`hydrate.go`](internal/engine/hydrate.go): `hydratePaths`.
+[`hydrate.go`](internal/engine/hydrate.go): `readPathRows`.
 
 ---
 
@@ -3467,6 +3529,9 @@ the engine to FALLBACK.
 13. **Publish** the view with one atomic pointer store, and log `bloodtrail: write-through applied`.
 14. **Maintenance**: merge the segment stack if it has more than 32 segments, and start a background
     compaction if the delta has grown large ([§14.1](#141-compaction)).
+15. **Clean point**: if no write is open, export a PostgreSQL snapshot and pair it with the view now
+    current ([§8.4](#84-completing-the-answer)). A write that touched nothing returns at step 6
+    through this step too.
 
 Only then does the write call return to BloodHound. Because `applyMu` is held across the read-back's
 round trip to PostgreSQL, applies happen strictly one at a time. The PostgreSQL writes themselves,
@@ -4922,8 +4987,10 @@ in the [README](README.md).
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip runs on the engine's own
   four-connection pool, so a burst of such reads queues for those connections. And because those
-  rows must agree with the view the rest of the answer came from, such an answer is declined while
-  any write is in flight, which during an upload or analysis is most of the time
+  rows must agree with the view the rest of the answer came from, they are read inside a snapshot
+  PostgreSQL took when the last `Apply` ended with no write open, and such an answer is declined
+  while a write is open and no such snapshot is held: during the first write after an idle spell,
+  while writes overlap, and once one write has been open five minutes
   ([§8.4](#84-completing-the-answer)).
 - **Cancellation is checked in batches, not per row.** Every served read declines a request whose
   context is already done, and one cancelled while it runs stops at the next check of whatever was
@@ -5000,6 +5067,8 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |
 | `the write path's own connection pool could not be created` | Warn | Logged once; watermark bumps and read-backs run on BloodHound's pool instead, where a write holding a connection can wait on another's ([§5.2](#52-registration-and-open)) |
 | `served reads that need PostgreSQL rows keep declining: the write path has looked open, unchanged, for a long time` | Warn | At most once a minute, after five minutes in which no write applied or resolved while answers holding edges or paths declined (`unchanged_for`, `declines`, `writes_in_flight`, `unsettled_bump_failures`, `apply_epoch`); a count stuck above zero with no write running means a write was never resolved, and such answers go to PostgreSQL until it is resolved or the process restarts ([§8.4](#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | Logged once until an export succeeds; retried after an `Apply`, at most every 30 seconds. Answers that need PostgreSQL's rows decline while a write is open, as they would with no clean point ([§8.4](#84-completing-the-answer)) |
+| `clean point made` / `clean point export failed` / `clean point snapshot refused` | Debug | A snapshot was exported and paired with the view (`duration`, the cost at the end of that `Apply`) / an export failed after the first, Warn-level one / a read's import was refused and it took the check instead ([§8.4](#84-completing-the-answer)) |
 | `the serving path's own connection pool could not be created` | Warn | Logged once; served reads complete their answers on BloodHound's pool instead, where a read holding a connection can wait on another's ([§8.4](#84-completing-the-answer)) |
 | `watermark lineage DDL failed; no snapshot file will be written or adopted` | Warn | The `lineage` column could not be added; the counter still works |
 | `could not read the watermark lineage; no snapshot file will be written from this rebuild` | Warn | A full load could not read the lineage; its replica is used but never saved |
@@ -5028,6 +5097,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
+| [`internal/engine/cleanpoint.go`](internal/engine/cleanpoint.go) | Clean points: the PostgreSQL snapshot held for the current view, and reads inside it |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
 | [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information (or, in a Go 1.26 test binary, from a DAWGS function's source path), and the expansion depth cap per dialect |
