@@ -1870,14 +1870,24 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		if min < 0 || max < 0 {
 			return Step{}, false
 		}
-		// An upper bound of zero (`*..0`, `*1..0`, `*0..0`) is not the
-		// empty range it reads as in PostgreSQL. dawgs' expansion primer
-		// emits every depth-1 row without consulting the bound -- only its
-		// recursive member checks `depth < max` -- so `*1..0` returns the
-		// one-hop rows and `*0..0` the zero-length rows plus the one-hop
-		// ones, while a shortestPath harness never enters its loop and
-		// returns nothing. Declined rather than reproduced.
-		if max == 0 {
+		// An upper bound of zero (`*..0`, `*1..0`, `*0..0`) under dawgs v0.x
+		// is not the empty range it reads as in PostgreSQL. Its expansion
+		// primer emits every depth-1 row without consulting the bound --
+		// only its recursive member checks `depth < max` -- so `*1..0`
+		// returns the one-hop rows and `*0..0` the zero-length rows plus
+		// the one-hop ones, while a shortestPath harness never enters its
+		// loop and returns nothing. Declined rather than reproduced.
+		//
+		// dawgs v1.0 reads `*k` as exactly k hops (v0.x reads it as `*k..`),
+		// and for an upper bound of zero ANDs `false` onto the primer
+		// (ExpansionBuilder.Build), so `*0` and `*0..0` are answered from
+		// the zero-length arm alone: one row per root that also satisfies
+		// the terminal's constraints. That is the executor's zero-length
+		// row with no walk after it (expandVarLengthTrailsForSeed), so
+		// dialect.V1 serves exactly zero hops on a plain pattern; the
+		// shortest-path rule below still declines it. Every other zero
+		// bound declines under both dialects.
+		if max == 0 && !(pb.dialect == dialect.V1 && min == 0 && shortest == ShortestNone) {
 			return Step{}, false
 		}
 		rng = &Range{Min: min, Max: max}

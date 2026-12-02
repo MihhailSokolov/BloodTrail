@@ -20,10 +20,12 @@ import (
 
 // pathParityNode and pathParityEdge describe a small named fixture: every node
 // carries its name as the "name" property, so both sides of a comparison can
-// be rendered by name instead of by database id.
+// be rendered by name instead of by database id, and any other properties in
+// props.
 type pathParityNode struct {
 	name  string
 	kinds []string
+	props map[string]any
 }
 
 type pathParityEdge struct {
@@ -62,7 +64,11 @@ func seedPathParityGraph(t *testing.T, fixture pathParityFixture) *pathParityGra
 			for _, k := range n.kinds {
 				kinds = append(kinds, graph.StringKind(k))
 			}
-			created, err := tx.CreateNode(graph.NewProperties().Set("name", n.name), kinds...)
+			props := graph.NewProperties().Set("name", n.name)
+			for key, value := range n.props {
+				props.Set(key, value)
+			}
+			created, err := tx.CreateNode(props, kinds...)
 			if err != nil {
 				return err
 			}
@@ -304,6 +310,113 @@ func TestVarLengthZeroUpperBoundMatchesOracle(t *testing.T) {
 		`MATCH p = shortestPath((x:ZA)-[:ZE*..0]->(y:ZB)) WHERE x.name = 'a' RETURN p`,
 	} {
 		t.Run(query, func(t *testing.T) { g.assertNeverWrong(t, query) })
+	}
+}
+
+// TestVarLengthExactlyZeroHopsMatchesOracle: dawgs v1.0 reads `*0` as
+// exactly zero hops, the same range as `*0..0`, and gives its primer a
+// `false` condition for an upper bound of zero, so PostgreSQL answers only
+// from the zero-length arm: one row per root that also satisfies the
+// terminal's constraints. The engine serves these shapes under dialect.V1.
+// dawgs v0.x reads `*0` as `*0..` (15 hops) and still lets its primer emit
+// the one-hop rows under `*0..0`, so under dialect.Legacy `*0` is an ordinary
+// open range and `*0..0` declines.
+func TestVarLengthExactlyZeroHopsMatchesOracle(t *testing.T) {
+	g := seedPathParityGraph(t, pathParityVarLengthCycleFixture())
+	v1 := graphtest.TestDialect() == dialect.V1
+	exact := []string{
+		`MATCH p = (x:ZA)-[:ZE*0]->(y) RETURN p`,
+		`MATCH p = (x:ZA)-[:ZE*0..0]->(y) RETURN p`,
+		`MATCH p = (y:ZB)<-[:ZE*0]-(x:ZA) RETURN p`,
+		`MATCH (x:ZA)-[:ZE*0]->(y:ZB) RETURN x, y`,
+		`MATCH (x:ZA)-[:ZE*0]->(y) RETURN count(y)`,
+		`MATCH (x)-[:ZE*0]->(y:ZA) WHERE y.name = 'a' RETURN x`,
+		`MATCH (x:ZB)-[:ZF*0]->(y) RETURN y`,
+		`MATCH p = (x:ZA)-[:ZE]->(m)-[:ZE*0]->(z) RETURN p`,
+		`MATCH p = (x:ZA)-[:ZE*0]->(m)-[:ZE]->(z) RETURN p`,
+		`MATCH (x:ZA)-[:ZE*0]->(m)-[:ZE*1..2]->(z:ZB) RETURN x, z`,
+	}
+	for _, query := range exact {
+		t.Run(query, func(t *testing.T) {
+			switch {
+			case v1:
+				g.assertServesOracle(t, query)
+			case strings.Contains(query, "*0..0"):
+				g.assertAlwaysDeclines(t, query)
+			default:
+				g.assertNeverWrong(t, query)
+			}
+		})
+	}
+	if v1 {
+		// Both answers empty would pass the comparison: pin one by hand. The
+		// ZA nodes are a and c, and each is its own zero-hop path.
+		if _, got := g.engineRows(t, exact[0]); strings.Join(got, ",") != "path:a,path:c" {
+			t.Errorf("%s: rows %v, want [path:a path:c]", exact[0], got)
+		}
+	}
+	// Shapes with an endpoint bound beforehand: whatever the engine serves
+	// must be PostgreSQL's answer.
+	for _, query := range []string{
+		`MATCH (x:ZA), (y:ZB) MATCH (x)-[:ZE*0]->(y) RETURN x, y`,
+		`MATCH (x:ZA)-[:ZE]->(y) MATCH (y)-[:ZE*0]->(z:ZA) RETURN x, z`,
+		`MATCH (x:ZA)-[:ZE*0]->(y) WITH y MATCH (y)-[:ZE]->(z) RETURN z`,
+		`MATCH (x:ZA)-[:ZE*1..0]->(y) RETURN y`,
+	} {
+		t.Run(query, func(t *testing.T) { g.assertNeverWrong(t, query) })
+	}
+}
+
+// TestVarLengthExactlyZeroHopsMatchesDawgsCorpus runs the zero-hop variants of
+// dawgs v1.0's own exact-length corpus family (DAWGS-020,
+// integration/testdata/templates/exact_expansion_length_shapes.json) on the
+// part of its fixture they reach. dawgs pins each answer to n0 alone: the
+// root, whatever ExactStep edges leave it. Under dialect.V1 the engine must
+// serve each with that answer, which is PostgreSQL's.
+func TestVarLengthExactlyZeroHopsMatchesDawgsCorpus(t *testing.T) {
+	if graphtest.TestDialect() != dialect.V1 {
+		t.Skip("dawgs v1.0's corpus family: `*0` means exactly zero hops only there")
+	}
+	eligible := map[string]any{"eligible": true}
+	g := seedPathParityGraph(t, pathParityFixture{
+		nodes: []pathParityNode{
+			{name: "n0", kinds: []string{"ExactNode", "ExactRoot"}, props: eligible},
+			{name: "n1", kinds: []string{"ExactNode"}, props: eligible},
+			{name: "n2", kinds: []string{"ExactNode"}, props: eligible},
+			{name: "wrong-prop", kinds: []string{"ExactNode"}, props: map[string]any{"eligible": false}},
+			{name: "wrong-root", kinds: []string{"ExactRoot", "ExactNode"}, props: eligible},
+		},
+		edges: []pathParityEdge{
+			{"n0", "n1", "ExactStep"}, {"n1", "n2", "ExactStep"}, {"n1", "wrong-prop", "ExactStep"},
+			{"wrong-root", "n1", "ExactStep"},
+		},
+	})
+	for query, want := range map[string]string{
+		`MATCH (a:ExactRoot {name:'n0'})-[:ExactStep*0]->(b:ExactNode {eligible:true}) RETURN b`:    "node:n0",
+		`MATCH (a:ExactRoot {name:'n0'})-[:ExactStep*0..0]->(b:ExactNode {eligible:true}) RETURN b`: "node:n0",
+		`MATCH p = (a:ExactRoot {name:'n0'})-[:ExactStep*0]->(b) RETURN p`:                          "path:n0",
+	} {
+		t.Run(query, func(t *testing.T) {
+			g.assertServesOracle(t, query)
+			if _, got := g.engineRows(t, query); strings.Join(got, ",") != want {
+				t.Errorf("rows %v, dawgs' corpus pins [%s]", got, want)
+			}
+		})
+	}
+}
+
+// TestVarLengthExactlyZeroHopsDeclinesOnSelfLoops: a self-loop of an
+// admitted kind makes every variable-length route decline, an exactly
+// zero-hop one included.
+func TestVarLengthExactlyZeroHopsDeclinesOnSelfLoops(t *testing.T) {
+	fixture := pathParityVarLengthCycleFixture()
+	fixture.edges = append(fixture.edges, pathParityEdge{"b", "b", "ZE"})
+	g := seedPathParityGraph(t, fixture)
+	for _, query := range []string{
+		`MATCH p = (x:ZA)-[:ZE*0]->(y) RETURN p`,
+		`MATCH (x:ZB)-[:ZE*0..0]->(y) RETURN y`,
+	} {
+		t.Run(query, func(t *testing.T) { g.assertAlwaysDeclines(t, query) })
 	}
 }
 

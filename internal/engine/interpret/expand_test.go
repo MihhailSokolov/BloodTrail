@@ -8,7 +8,10 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
+
+	"github.com/specterops/dawgs/cypher/frontend"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -304,6 +307,57 @@ func TestExpandZeroUpperBoundDeclines(t *testing.T) {
 		{name: "allShortestPaths *..0", cypher: `MATCH p = allShortestPaths((a:Root)-[:E*..0]->(b:Root)) RETURN p`, want: false},
 		{name: "*0..1 still served", cypher: `MATCH p = (a:Root)-[:E*0..1]->(b) RETURN p`, want: true},
 	})
+}
+
+// TestExpandExactlyZeroHopsUnderV1: dawgs v1.0 answers an upper bound of zero
+// from its zero-length arm alone, so under dialect.V1 `*0..0` plans and
+// returns only the one-node path of each root satisfying both endpoints.
+// Every other zero bound, and a shortest path over one, still declines, and
+// dialect.Legacy declines them all.
+func TestExpandExactlyZeroHopsUnderV1(t *testing.T) {
+	snap := buildExecSnapshot(t,
+		map[snapshot.KindID]string{1: "Root", 2: "Leaf", 10: "E"},
+		[]execNodeSpec{{id: 1, kinds: []snapshot.KindID{1}}, {id: 2, kinds: []snapshot.KindID{1, 2}}, {id: 3}},
+		[]execEdgeSpec{{id: 30, start: 1, end: 2, kind: 10}, {id: 31, start: 2, end: 3, kind: 10}},
+	)
+	for _, tc := range []struct {
+		query    string
+		v1Served bool
+	}{
+		{`MATCH p = (a:Root)-[:E*0..0]->(b) RETURN p`, true},
+		{`MATCH p = (b)<-[:E*0..0]-(a:Root) RETURN p`, true},
+		{`MATCH (a:Root)-[:E*1..0]->(b) RETURN b`, false},
+		{`MATCH (a:Root)-[:E*..0]->(b) RETURN b`, false},
+		{`MATCH p = shortestPath((a:Root)-[:E*0..0]->(b:Leaf)) RETURN p`, false},
+		{`MATCH p = allShortestPaths((a:Root)-[:E*0..0]->(b:Leaf)) RETURN p`, false},
+	} {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), tc.query)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", tc.query, err)
+		}
+		if _, ok := Plan(rq, snap, dialect.V1); ok != tc.v1Served {
+			t.Errorf("Plan(%q, V1) ok = %v, want %v", tc.query, ok, tc.v1Served)
+		}
+		if _, ok := Plan(rq, snap, dialect.Legacy); ok {
+			t.Errorf("Plan(%q, Legacy) served an upper bound of zero", tc.query)
+		}
+	}
+
+	for query, want := range map[string][]string{
+		`MATCH p = (a:Root)-[:E*0..0]->(b) RETURN p`:      {"N:1,|E:", "N:2,|E:"},
+		`MATCH p = (a:Root)-[:E*0..0]->(b:Leaf) RETURN p`: {"N:2,|E:"},
+		`MATCH p = (b)<-[:E*0..0]-(a:Root) RETURN p`:      {"N:1,|E:", "N:2,|E:"},
+	} {
+		rs, err := Execute(&Env{Dialect: dialect.V1, Snap: snap}, planUnder(t, snap, dialect.V1, query), generousBudget)
+		if err != nil {
+			t.Fatalf("Execute(%q): %v", query, err)
+		}
+		got := pathSigsAtColumn(t, snap, rs, 0)
+		sort.Strings(want)
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%s: paths %v, want %v", query, got, want)
+		}
+	}
 }
 
 // TestExpandVarLengthRangeCapHonored: `*1..2` over a 3-edge chain must

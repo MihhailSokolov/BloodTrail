@@ -2568,10 +2568,13 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)` matches every edge
   touching `a`; both stay declined under v1.0 too. Relationship properties (`{…}` on an edge,
   `r.x`) decline, since the replica has no edge properties. A missing upper bound means the DAWGS
-  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit
-  upper bound is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's
-  first expansion step emits the one-step rows without consulting the bound, and a shortest-path
-  search with it returns nothing.
+  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. DAWGS v0.x
+  reads `*k` as `*k..`, v1.0 as exactly `k` steps. An explicit upper bound is used as written,
+  except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS v0.x's first expansion step emits
+  the one-step rows without consulting the bound, and a shortest-path search with it returns
+  nothing. DAWGS v1.0 stops that first step for an upper bound of zero, so under v1.0 exactly zero
+  steps (`*0`, `*0..0`) is served on a plain pattern: one row per start node that also meets the
+  pattern's far end, its path that one node (`buildStep`).
 - **Shortest paths.** At most one `shortestPath`/`allShortestPaths` per query, as the only pattern
   of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH`
   clause, no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its
