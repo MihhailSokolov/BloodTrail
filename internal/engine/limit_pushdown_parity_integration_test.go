@@ -7,12 +7,14 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -133,7 +135,8 @@ func TestTryCypherLimitPushdownMatchesOracle(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	logs := &levelsLog{}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -206,34 +209,52 @@ func TestTryCypherLimitPushdownMatchesOracle(t *testing.T) {
 			for _, r := range all {
 				valid[r] = true
 			}
-			for _, limit := range []int{1, 2, 3, 5, 8, len(all) + 1} {
-				query := fmt.Sprintf("%s LIMIT %d", unlimited, limit)
-				var (
-					served     bool
-					engineRows []string
-				)
-				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
-					var result graph.Result
-					if result, served = eng.TryCypher(ctx, tx, query, nil); served {
-						var err error
-						engineRows, err = render(result, returnsPath(query))
-						return err
+			// A shortestPath runs again with the strategy budget override at
+			// one, which sends it to strategy D (traverse's strategyLevels),
+			// as on a large graph; the contract is the same.
+			overrides := []int{0}
+			if strings.Contains(unlimited, "shortestPath(") {
+				overrides = append(overrides, 1)
+			}
+			for _, override := range overrides {
+				func() {
+					defer interpret.SetStrategyBudgetOverrideForTest(override)()
+					for _, limit := range []int{1, 2, 3, 5, 8, len(all) + 1} {
+						query := fmt.Sprintf("%s LIMIT %d", unlimited, limit)
+						var (
+							served     bool
+							engineRows []string
+						)
+						before := logs.len()
+						if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+							var result graph.Result
+							if result, served = eng.TryCypher(ctx, tx, query, nil); served {
+								var err error
+								engineRows, err = render(result, returnsPath(query))
+								return err
+							}
+							return nil
+						}); err != nil {
+							t.Fatalf("engine %s: %v", query, err)
+						}
+						if !served {
+							t.Fatalf("TryCypher declined a shape this test exists to compare (override %d): %s", override, query)
+						}
+						if override > 0 {
+							if got := servedStrategies(logs.since(before)); len(got) != 1 || got[0] != "levels" {
+								t.Fatalf("%s: served by strategies %v, want [levels]", query, got)
+							}
+						}
+						if want := len(oracle(query)); len(engineRows) != want {
+							t.Fatalf("%s (override %d): engine served %d rows, PostgreSQL returns %d", query, override, len(engineRows), want)
+						}
+						for _, r := range engineRows {
+							if !valid[r] {
+								t.Fatalf("%s (override %d): engine served %s, which is not a row of PostgreSQL's unlimited answer", query, override, r)
+							}
+						}
 					}
-					return nil
-				}); err != nil {
-					t.Fatalf("engine %s: %v", query, err)
-				}
-				if !served {
-					t.Fatalf("TryCypher declined a shape this test exists to compare: %s", query)
-				}
-				if want := len(oracle(query)); len(engineRows) != want {
-					t.Fatalf("%s: engine served %d rows, PostgreSQL returns %d", query, len(engineRows), want)
-				}
-				for _, r := range engineRows {
-					if !valid[r] {
-						t.Fatalf("%s: engine served %s, which is not a row of PostgreSQL's unlimited answer", query, r)
-					}
-				}
+				}()
 			}
 		})
 	}

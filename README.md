@@ -477,7 +477,7 @@ set or BloodHound's own log level is debug.
 | `dawgs version not recognised, engine disabled` | Error | The image links a dawgs version the engine has no rules for (`dawgs`); the engine stays off and every query goes to PostgreSQL |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup check found dawgs behaving unlike the rules picked for its version (`mismatches`); the engine stays off for the rest of the process and every query goes to PostgreSQL |
 | `path engine served` | Info | A shortest-path request was answered from memory |
-| `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory; a Cypher query with a shortest-path pattern (at most one is served per query) also names the `strategy` of its search (`pairs`, `small_side` or `levels`), and any other query names none |
 | `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
@@ -523,13 +523,14 @@ and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
   Every pre-built and selector query BloodHound v9.10.1 ships is in that subset, and the
   test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
-  graph. On a large graph, though, a shortest-path search beyond the engine's search
-  budgets goes to PostgreSQL. Today that is "Shortest paths to Tier Zero / High Value
-  targets" (both variants) and "Shortest paths to systems trusted for unconstrained
-  delegation", which search from every node to more targets than those budgets cover
-  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)). On a million-node graph BloodHound
-  v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about a minute,
-  or fails, as it does without BloodTrail.
+  graph. On a large graph, "Shortest paths to Tier Zero / High Value targets" (both
+  variants) and "Shortest paths to systems trusted for unconstrained delegation" search from
+  every node to more targets than one search per target can afford; the engine searches
+  those level by level until their `LIMIT` is reached, where it used to hand them to
+  PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)). On a
+  million-node graph BloodHound v9.9 answers them from PostgreSQL in under half a second;
+  v9.10.1 takes about a minute, or fails. A shortest-path search that outgrows the engine's
+  work budget still goes to PostgreSQL ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
 
 Always answered by PostgreSQL (correct, just not faster):
 

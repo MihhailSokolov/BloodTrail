@@ -1278,11 +1278,23 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	e.cfg.Log.DebugContext(ctx, cypherServedLogMessage,
-		slog.String("op", "cypher"),
-		slog.Int("rows", len(rs.Rows)),
-		slog.Duration("duration", time.Since(start)),
-	)
+	// A query that ran a shortest-path search also names the strategy that
+	// served it (traverse.Strategy), so a deployment can tell which one a
+	// slow or surprising answer took; every other served line is unchanged.
+	if strategy := rs.ShortestPathStrategy; strategy != traverse.StrategyNone {
+		e.cfg.Log.DebugContext(ctx, cypherServedLogMessage,
+			slog.String("op", "cypher"),
+			slog.Int("rows", len(rs.Rows)),
+			slog.Duration("duration", time.Since(start)),
+			slog.String("strategy", string(strategy)),
+		)
+	} else {
+		e.cfg.Log.DebugContext(ctx, cypherServedLogMessage,
+			slog.String("op", "cypher"),
+			slog.Int("rows", len(rs.Rows)),
+			slog.Duration("duration", time.Since(start)),
+		)
+	}
 
 	return result, true
 }

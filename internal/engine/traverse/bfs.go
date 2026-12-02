@@ -24,10 +24,21 @@ import "github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 // stops the search there, so sc then holds a partial BFS, and the caller
 // must check work.err() before reading it.
 func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int, sc *scratch, work *searchWork) int {
+	deepest, _ := bfsFromFrontier(s, seed, forward, kinds, maxDepth, sc, work)
+	return deepest
+}
+
+// bfsFromFrontier is bfsFrom that also returns the last level it reached:
+// the nodes first found at depth deepest, in the order the search found them
+// (empty when nothing beyond seed was reached). When deepest is below the
+// depth the search was capped at, the graph ran out first and nothing lies
+// deeper. strategyLevels reads one level at a time off it.
+func bfsFromFrontier(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int, sc *scratch, work *searchWork) (int, []snapshot.NodeID) {
 	sc.reset()
 	sc.set(seed, 0)
 
 	frontier := []snapshot.NodeID{seed}
+	last := []snapshot.NodeID(nil)
 	deepest := 0
 	if maxDepth > MaxRepresentableDepth {
 		maxDepth = MaxRepresentableDepth
@@ -58,6 +69,7 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 		}
 		if len(next) > 0 {
 			deepest = d + 1
+			last = next
 		}
 		frontier = next
 		if work.charge(spent) != nil {
@@ -65,7 +77,7 @@ func bfsFrom(s *snapshot.View, seed snapshot.NodeID, forward bool, kinds *snapsh
 		}
 	}
 
-	return deepest
+	return deepest, last
 }
 
 // enumerate collects every path whose every hop satisfies the strictly-
