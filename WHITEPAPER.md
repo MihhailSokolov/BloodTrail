@@ -1881,6 +1881,13 @@ failure generation that nothing resolves, or an `Apply` that never returns), the
 Warn, at most once a minute (`writeOpenWatch`); an upload never trips it, since every write it
 applies moves the counters.
 
+Measured during a 1,000,000-node ingest under BloodHound v9.9.0, with a query loop running through
+the analysis phase: none of 264 answers that needed PostgreSQL's rows was declined, against 61 of
+221 without clean points. The 90th-percentile latency of "Shortest paths to Domain Admins" was
+323 ms against 2,597 ms, and of "Shortest paths to Domain Admins from Kerberoastable users" 149 ms
+against 1,574 ms. A clean point cost a median of 0.12 to 0.24 ms at the end of its `Apply`, 2 ms at
+most, with 72 to 117 of them per ingest, and the ingest took the same time, 286 s.
+
 Every one of these trips, the kind lookups included, runs on the serving path's own pool
 (`serveReadPool`, four connections), never on BloodHound's. The caller's read transaction may
 already hold a connection of BloodHound's pool (once a call in it has gone to PostgreSQL,
@@ -3048,24 +3055,39 @@ so they are always kept in ascending order; an earlier version passed an `IN`-li
 order they were written, missed an overlap, and served a query PostgreSQL rejects. Because
 PostgreSQL may evaluate its check before the start's conditions have narrowed the starts
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), the engine also declines when a node that matches
-only the *kinds* of one side lies in the other side's set and has an edge the search would walk
-from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS
-v0.x (v0.8.0 through v0.9.3), whose check reads only the edge: does it leave an end node? A plan
-that scans the pattern's edges before joining the starts therefore raises the error for any edge
-of the pattern's kinds that leaves an end node, naming a node that is no start at all. Whether
-PostgreSQL picks that plan depends on the tables, so on a large graph the error can come and go
-with the plan; on small graphs it picks it every time, and there a query whose end kind has such an
-edge fails on every run, with no endpoint shared at all. Under v0.x BloodTrail answers such a
-query with what v0.x's own search gives on a plan that does not trip that check: v0.x's answers,
-so `allShortestPaths` keeps the overall-shortest mode and nothing goes past 15 steps. A test pins
-that answer with hand-computed rows on every release
-(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 also requires the edge
-to leave a start, so it answers those queries, and for a `shortestPath` whose paths are within 15
-steps its answer is the same: v1.0 is the independent reference for that case, and the test
-compares BloodTrail with it wherever PostgreSQL answers. A sound rule would decline the pre-built
-"Shortest paths to Domain Admins from Kerberoastable users" on any real Active Directory graph,
-where the end groups have outgoing edges, so it is not applied: under DAWGS v0.x BloodTrail answers
-such a query where PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
+only the *kinds* of one side lies in the other side's set and has an edge the search would walk from
+it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS v0.x
+(v0.8.0 through v0.9.3), whose check reads only the edge the search's first step takes. DAWGS
+searches from one side of the pattern and lists the other side's nodes in a filter table, and the
+check raises the error when that edge's node at the side searched from is in the filter, whether or
+not the node is on the side searched from at all. So when DAWGS searches from the start side, the
+hazard is an end node with an outgoing edge of the pattern's kinds; when it searches from the end
+side, as it does for the pre-built "Shortest paths to Domain Admins from Kerberoastable users", it
+is a start node with an incoming one. A plan that reads the pattern's edges before joining them to
+the side searched from evaluates the check on every edge of the pattern's kinds, and raises the
+error naming a node that is on one side only; a plan that reads the edges through that side's nodes
+never does. Which plan PostgreSQL picks depends on the tables and their statistics, so the error
+comes and goes with the plan. On a graph of five users and three computers whose computers hold
+sessions, `shortestPath((a:User)-[*1..]->(c:Computer))` answered before `ANALYZE` and failed after
+it, naming a computer; it failed every time with nested loops disabled, and never with only nested
+loops allowed; with a start narrowed to one user it answered, before and after `ANALYZE`. With 2,000
+users and 3 computers it failed after `ANALYZE`; with 3 users and 2,000 computers, or 2,000 of each,
+it answered. The Kerberoastable pre-built, verbatim on the same small graph, failed with nested
+loops disabled, naming a user that holds an incoming session, and answered with that kind taken out
+of the pattern, although the Domain Admins group there has an outgoing edge of the pattern's kinds.
+Under v0.x BloodTrail answers such a query with what v0.x's own search gives on a plan that does not
+trip that check: v0.x's answers, so `allShortestPaths` keeps the overall-shortest mode and nothing
+goes past 15 steps. A test pins that answer with hand-computed rows on every release
+(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 restricts the check to
+an edge whose node at the side searched from is one the search starts from, so it raises the error
+only for a node on both sides, which the engine's rule above covers: it declines whenever the two
+sets share a node. v1.0 therefore answers those queries, and for a `shortestPath` whose paths are
+within 15 steps its answer is the same: v1.0 is the independent reference for that case, and the
+test compares BloodTrail with it wherever PostgreSQL answers. A sound rule for v0.x would decline
+the Kerberoastable pre-built on any real Active Directory graph, where Kerberoastable users have
+incoming edges of its kinds (a session on a computer, for one), so it is not applied: under DAWGS
+v0.x BloodTrail answers such a query where PostgreSQL gives the same answer or fails
+([Section 19](#19-limitations)).
 
 With an explicit `s <> t`, overlapping sets still decline in two modes whose answer the shared nodes
 decide. In the overall-shortest `allShortestPaths` mode, PostgreSQL's search keeps no record of
@@ -3697,7 +3719,9 @@ what the replica happens to hold. DAWGS does not in fact execute BloodHound's up
 member -- it rejects the struct identity, or the mix of identity properties in one flush, before any
 SQL, and the batch reports an error -- so in practice read-back finds nothing to stage for it, which
 is exactly what PostgreSQL holds; recording a fallback for it instead rebuilt the whole replica
-after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`).
+after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`). On the
+1,000,000-node benchmark stack, an upload carrying a `DN=` member left the replica serving, with no
+fallback and no rebuild, where the previous build fell back and rebuilt it.
 
 Kind names and kind ids are resolved on this same pool, out of the kind table itself (`kindCatalog`,
 `pgKindCatalog`), rather than through DAWGS's kind mapper. That mapper answers from an in-process
@@ -5176,16 +5200,20 @@ in the [README](README.md).
   failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
   these rules decline more than strictly necessary, by design.
 - **Plan-dependent PostgreSQL errors.** For a `shortestPath` without `s <> t`, DAWGS v0.x (v0.8.0
-  through v0.9.3) checks for a start that is also an end with a test that reads only the edge, so
-  whether PostgreSQL raises the error (22023) depends on its query plan, and it raises it more
-  widely than BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where
-  it fails, BloodTrail still answers, with what v0.x's own search gives on a plan that does not
-  trip the check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also
-  DAWGS v1.0's answer, since v1.0 restricts the check to edges leaving a start and answers, and
-  v1.0 is the independent reference a test compares it with. On a small graph the failing plan is
-  the one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
-  whenever an end node has an outgoing edge of the pattern's kinds
-  ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
+  through v0.9.3) checks for a start that is also an end with a test that reads only the edge of its
+  first step: when it searches from the start side, whether an end node has an outgoing edge of the
+  pattern's kinds; when it searches from the end side, as for the pre-built "Shortest paths to
+  Domain Admins from Kerberoastable users", whether a start node has an incoming one. So whether
+  PostgreSQL raises the error (22023) depends on its query plan, and it raises it more widely than
+  BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where it fails,
+  BloodTrail still answers, with what v0.x's own search gives on a plan that does not trip the
+  check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also DAWGS
+  v1.0's answer, since v1.0 restricts the check to the nodes the search starts from and answers;
+  v1.0 is the independent reference a test compares it with, and the engine's decline rule covers
+  every case it refuses. The plan, and so the error, follows the tables' statistics: on a small
+  graph a query whose end nodes hold sessions answered before `ANALYZE` and failed after it, and the
+  same query from 3 users to 2,000 computers answered where from 2,000 users to 3 computers it
+  failed ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
   BloodTrail never examines, because no candidate source proposes it (a node of another kind, say):
   PostgreSQL may evaluate the condition there and fail the query, depending on its plan
   ([§11.4](#114-components-and-anchors)).
@@ -5219,22 +5247,28 @@ in the [README](README.md).
   queries are beyond both on such a graph, each searching from every node: "Shortest paths to Tier
   Zero / High Value targets", in both variants, and "Shortest paths to systems trusted for
   unconstrained delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
-  [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect. Strategy D is
-  designed to take them on such a graph, and serves them, against PostgreSQL, in the pre-built
-  corpus and the parity tests ([§16.2](#162-differential-tests-against-postgresql)); on a graph that
-  size it has not been measured yet. Under BloodHound v9.9.0 (DAWGS v0.9.3, which takes the `LIMIT`
-  into its search and stops at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s on that graph.
-  Under v9.10.1 (DAWGS v1.0.2, which finds every pair before applying the `LIMIT`, with no depth
-  cap) it took up to about a minute and then answered, or refused the query on its traversal budget
-  (`54000`), which BloodHound reports as an error: what it does without BloodTrail too. Strategy D
-  still declines where its search outgrows the work budget, or its answer the live-row budget:
-  without their `LIMIT`, these queries have far more pairs than that budget allows. Trying has a
-  cost where the `LIMIT` never fills: with a start set narrowed by a property (users of one name,
-  say), most nodes a search reaches are not starts, and strategy D can spend the whole work budget,
-  2²⁸ units, before it declines to PostgreSQL. Its rounds cost up to one full search from each node
-  it searches from per hop to the farthest node that one reaches, plus one, on one thread: on a
-  graph of a million nodes, perhaps 1 to 2 seconds, where the same query used to go to PostgreSQL at
-  once.
+  [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect; strategy D now
+  answers them. On that graph under BloodHound v9.10.1, measured one arm at a time on AC power and
+  checked against a breadth-first oracle over PostgreSQL's own edges, it answers "Shortest paths to
+  systems trusted for unconstrained delegation" with 1,000 rows in 415 ms of engine time, where
+  PostgreSQL without the engine fails on its traversal limit (`54000`) after about 53 s, and each
+  "Shortest paths to Tier Zero / High Value targets" query with 1,000 rows in 18 to 19 ms, identical
+  by digest to PostgreSQL's own answer. Under v9.9.0 (the `legacy` dialect, 15-hop cap) it serves
+  both Tier Zero queries too, and their answers pass the oracle. Under BloodHound v9.9.0 (DAWGS
+  v0.9.3, which takes the `LIMIT` into its search and stops at 15 hops) PostgreSQL answered them in
+  0.12 to 0.35 s on that graph. Under v9.10.1 (DAWGS v1.0.2, which finds every pair before applying
+  the `LIMIT`, with no depth cap) it took up to about a minute and then answered, or refused the
+  query on its traversal budget (`54000`), which BloodHound reports as an error: what it does
+  without BloodTrail too. Strategy D still declines where its search outgrows the work budget, or
+  its answer the live-row budget: without their `LIMIT`, these queries have far more pairs than that
+  budget allows. Trying has a cost where the `LIMIT` never fills: with a start set narrowed by a
+  property (users of one name, say), most nodes a search reaches are not starts, and strategy D can
+  spend the whole work budget, 2²⁸ units, before it declines to PostgreSQL, where the same query
+  used to go to PostgreSQL at once. Its rounds cost up to one full search from each node it searches
+  from per hop to the farthest node that one reaches, plus one, on one thread. That is the bound; on
+  the million-node graph it was not approached: a start set narrowed by a property whose `LIMIT`
+  never fills (783 pairs within the depth cap, under `LIMIT 1000` and under `LIMIT 100000`) was
+  answered in full in about 0.3 s, and one whose `LIMIT` fills in 0.22 s.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a

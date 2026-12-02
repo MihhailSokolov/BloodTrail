@@ -521,8 +521,9 @@ run, those rows are read from a PostgreSQL snapshot taken when the last write wa
 applied with no other write open, so they agree with the rest of the answer; such an
 answer goes to PostgreSQL altogether while a write is open and there is no such snapshot:
 during the first write after an idle spell, while writes overlap, and once one write has
-been open five minutes, as a long upload task can be
-([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
+been open five minutes, as a long upload task can be. During a million-node ingest, none of
+264 such answers went to PostgreSQL, against 61 of 221 without that snapshot, with no change
+in ingest time ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
 [§19](WHITEPAPER.md#19-limitations)):
 
 - `GET /api/v2/graphs/shortest-path` (BloodHound's pathfinding).
@@ -541,11 +542,12 @@ been open five minutes, as a long upload task can be
   every node to more targets than one search per target can afford. For those the engine
   now has a search that goes level by level until their `LIMIT` is reached, where it used
   to hand them to PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)).
-  The test suite's differentials serve them that way, and the search is designed to answer
-  them on large graphs; on a million-node graph that has not been measured yet. There,
-  BloodHound v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about
-  a minute, or fails. A shortest-path search that outgrows the engine's work budget still
-  goes to PostgreSQL ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
+  On a million-node graph under BloodHound v9.10.1 it answers the unconstrained-delegation
+  query with 1,000 rows in 415 ms, where PostgreSQL alone fails on its traversal limit after
+  about 53 s, and each Tier Zero query in 18 to 19 ms, identical to PostgreSQL's own answer;
+  under v9.9.0 it serves the Tier Zero queries too. A shortest-path search that outgrows the
+  engine's work budget still goes to PostgreSQL
+  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
 
 Always answered by PostgreSQL (correct, just not faster):
 
