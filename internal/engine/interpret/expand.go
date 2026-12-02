@@ -43,8 +43,11 @@
 //     starts, never as a "depth 0" case inside the DFS itself. Its path
 //     value is the one-node path of that node (ordered_edges_to_path over
 //     the root and no edges), never an empty path.
-//   - An upper bound of zero never reaches this file: buildStep declines it,
-//     because dawgs' primer emits the depth-1 rows regardless of the bound.
+//   - An upper bound of zero reaches this file only as dawgs v1.0's exactly
+//     zero hops (`*0`, `*0..0`, dialect.V1): its primer is given a false
+//     condition, so the zero-length row above is the whole answer and the
+//     walk below never starts. buildStep declines every other zero bound,
+//     because dawgs v0.x's primer emits the depth-1 rows regardless of it.
 //   - SELF-LOOPS force a decline. pg's recursive CTE carries an `is_cycle`
 //     guard on its SEED-side edge only (the seed arm computes `start = end`
 //     and the recursive member requires `not is_cycle`, resetting it to
@@ -512,8 +515,8 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		}
 	}
 
-	// Defensive: buildStep declines an upper bound of zero, so a planned
-	// step never reaches here with maxHops <= 0.
+	// Exactly zero hops (dialect.V1's `*0`): the zero-length row above is
+	// the whole answer. buildStep declines every other bound below one.
 	if maxHops <= 0 {
 		return out, nil
 	}
@@ -1165,8 +1168,8 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		}
 	}
 
-	// Defensive: buildStep declines an upper bound of zero, so a planned
-	// step never reaches here with maxHops <= 0.
+	// Exactly zero hops (dialect.V1's `*0`): the zero-length row above is
+	// the whole answer. buildStep declines every other bound below one.
 	if maxHops <= 0 {
 		return out, nil
 	}

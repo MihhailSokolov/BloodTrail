@@ -20,12 +20,14 @@ import (
 // TestTryCypherOrderByNameResolutionMatchesOracle compares ORDER BY names
 // that are both a RETURN alias and something else -- a MATCH variable, a
 // carried COUNT or constant, or another alias once PostgreSQL folds it to
-// lower case -- with PostgreSQL. dawgs sorts a bound name by the binding
-// (`RETURN g.v AS g ORDER BY g` is `order by s0.n0`) and emits any other
-// name as the unquoted alias, so the engine, which sorted by the alias,
+// lower case -- with PostgreSQL. dawgs v0.x sorts a bound name by the
+// binding (`RETURN g.v AS g ORDER BY g` is `order by s0.n0`) and emits any
+// other name as the unquoted alias, so the engine, which sorted by the alias,
 // served other rows (`... ORDER BY g LIMIT 1` returned [null] where
 // PostgreSQL returns [5]) and served shapes PostgreSQL rejects (42803,
-// 42P10, 42702).
+// 42P10, 42702). dawgs v1.0 sorts by the alias almost everywhere, quotes an
+// alias folding would change and resolves a parenthesised alias to its
+// expression, so under V1 most of these shapes serve.
 //
 // Row order is compared exactly: every query sorts. A shape the engine can
 // not reproduce may decline, but if it is served it must be PostgreSQL's
@@ -116,31 +118,43 @@ func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 		query     string
 		mustServe bool
 	}{
-		// The alias shadows a MATCH variable.
-		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g`, false},
-		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g LIMIT 1`, false},
-		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g DESC`, false},
-		{`MATCH (g:OBGroup) RETURN DISTINCT g.v AS g ORDER BY g`, false},
+		// The alias shadows a MATCH variable. dawgs v1.0 sorts by the alias
+		// (`order by g`), as the engine does, except where its scope keeps
+		// the binding: `id(u) AS g` beside g.name is `order by s0.n1`, the
+		// node g. Under V1 the engine serves what the translation shows it
+		// sorts by the alias.
+		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g`, v1},
+		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g LIMIT 1`, v1},
+		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g DESC`, v1},
+		{`MATCH (g:OBGroup) RETURN DISTINCT g.v AS g ORDER BY g`, v1},
 		{chain + `RETURN g.name AS name, id(u) AS g ORDER BY g DESC LIMIT 2`, false},
-		{chain + `RETURN count(u) AS u ORDER BY u`, false},
-		{chain + `RETURN g, count(u) AS u ORDER BY u DESC`, false},
-		// The alias shadows a carried COUNT or constant.
+		{chain + `RETURN count(u) AS u ORDER BY u`, v1},
+		{chain + `RETURN g, count(u) AS u ORDER BY u DESC`, v1},
+		// The alias shadows a carried COUNT or constant. dawgs v1.0 sorts by
+		// the alias, while the engine sorts a carried COUNT's name by the
+		// count, as v0.x does, so the shadowed COUNT declines under both.
 		{counted + `RETURN g.name AS name, g.v AS c ORDER BY c DESC LIMIT 1`, false},
 		{counted + `RETURN g.name AS name, g.v AS c ORDER BY c LIMIT 2`, false},
 		{counted + `RETURN DISTINCT g.v AS c ORDER BY c`, false},
-		{counted + `RETURN g.v AS g ORDER BY g DESC LIMIT 2`, false},
-		{`MATCH (g:OBGroup) WITH g, 1 AS k RETURN g.v AS k ORDER BY k`, false},
-		// Two aliases PostgreSQL folds to one column name.
-		{`MATCH (g:OBGroup) RETURN g.v AS x, id(g) AS X ORDER BY X DESC`, false},
-		{chain + `RETURN g, count(u) AS c, count(DISTINCT u) AS C ORDER BY c DESC`, false},
+		{counted + `RETURN g.v AS g ORDER BY g DESC LIMIT 2`, v1},
+		{`MATCH (g:OBGroup) WITH g, 1 AS k RETURN g.v AS k ORDER BY k`, v1},
+		// Two aliases PostgreSQL folds to one column name. dawgs v1.0
+		// quotes an alias that folding would change, so they stay two.
+		{`MATCH (g:OBGroup) RETURN g.v AS x, id(g) AS X ORDER BY X DESC`, v1},
+		{`MATCH (g:OBGroup) RETURN g.v AS x, id(g) AS X ORDER BY x DESC`, v1},
+		{chain + `RETURN g, count(u) AS c, count(DISTINCT u) AS C ORDER BY c DESC`, v1},
 		// PostgreSQL accepts this one (c is the binding, so it is not
-		// ambiguous); declining it is a deliberate over-decline.
-		{counted + `RETURN c, g.v AS C ORDER BY c`, false},
-		// A parenthesised name: dawgs emits `order by (i0)` (42703).
-		{`MATCH (g:OBGroup) RETURN id(g) AS i ORDER BY (i)`, false},
-		{`MATCH (g:OBGroup) RETURN g, id(g) AS i ORDER BY (i) LIMIT 1`, false},
-		{chain + `RETURN g, count(u) AS c ORDER BY (c)`, false},
-		{`MATCH (g:OBGroup) RETURN count(g) AS c ORDER BY (c)`, false},
+		// ambiguous); declining it under Legacy is a deliberate over-decline.
+		{counted + `RETURN c, g.v AS C ORDER BY c`, v1},
+		{counted + `RETURN c, g.v AS C ORDER BY C LIMIT 2`, v1},
+		// A parenthesised name: dawgs v0.x emits `order by (i0)` (42703),
+		// v1.0 the aliased expression itself.
+		{`MATCH (g:OBGroup) RETURN id(g) AS i ORDER BY (i)`, v1},
+		{`MATCH (g:OBGroup) RETURN g, id(g) AS i ORDER BY (i) LIMIT 1`, v1},
+		{chain + `RETURN g, count(u) AS c ORDER BY (c)`, v1},
+		{`MATCH (g:OBGroup) RETURN count(g) AS c ORDER BY (c)`, v1},
+		{`MATCH (g:OBGroup) RETURN DISTINCT g.v AS gv ORDER BY (gv) DESC`, v1},
+		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY (g) DESC LIMIT 2`, v1},
 		// A name PostgreSQL reserves, emitted unquoted: 42601, or -- user is
 		// current_user there -- a constant sort key.
 		{`MATCH (g:OBGroup) RETURN id(g) AS select ORDER BY select`, false},
@@ -149,6 +163,11 @@ func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 		{`MATCH (g:OBGroup) RETURN count(g) AS select ORDER BY select`, false},
 		{`MATCH (g:OBGroup) RETURN g.v AS left ORDER BY left LIMIT 2`, false},
 		{`MATCH (g:OBGroup) RETURN g.v AS user ORDER BY user`, false},
+		// The same words with a capital: dawgs v1.0 quotes them, v0.x folds
+		// them back to the reserved word.
+		{`MATCH (g:OBGroup) RETURN id(g) AS Group ORDER BY Group DESC`, v1},
+		{`MATCH (g:OBGroup) RETURN g.v AS User ORDER BY User`, v1},
+		{`MATCH (g:OBGroup) RETURN count(g) AS Select ORDER BY Select`, v1},
 		// Alias and binding agree: still served.
 		{counted + `RETURN g, c ORDER BY c`, true},
 		{counted + `RETURN g, c ORDER BY c DESC LIMIT 2`, true},

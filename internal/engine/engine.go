@@ -15,7 +15,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/cypher/frontend"
-	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
@@ -95,6 +94,10 @@ type Engine struct {
 	pgDriver *pg.Driver
 	pool     *pgxpool.Pool
 	cfg      Config
+
+	// gate caches what TryCypher reads off a query's translation
+	// (gate_cache.go).
+	gate gateCache
 
 	snap atomic.Pointer[snapshot.View]
 
@@ -965,6 +968,12 @@ const (
 	// PostgreSQL would reject, or leaves one bare that is not a function
 	// call (translatedColumnNames, keys_v1.go).
 	reasonColumnNames = "column_names"
+	// reasonSortKey is TryCypher-only, under dialect.V1: the plan sorts by a
+	// RETURN alias that also names a binding, or that the ORDER BY writes in
+	// parentheses, and the query's translation does not sort by that alias
+	// or its expression (interpret.Query.OrderAliasesV1,
+	// translatedOrderFollowsAliases in keys_v1.go).
+	reasonSortKey = "sort_key"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -1057,7 +1066,10 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //  6. snap.MultiGraph -- decline reasonMultiGraph.
 //
 //  7. translateGate(ctx, cypher.Copy(rq), snap, cfg.Dialect) not ok -- decline
-//     reasonTranslateGate. For a query that plans an allShortestPaths()
+//     reasonTranslateGate. The verdict, and what the steps below read off
+//     the translation, is cached per query text and reused while every
+//     input of the translation is unchanged (gateCache, gate_cache.go). For
+//     a query that plans an allShortestPaths()
 //     step, the same translation also says how PostgreSQL resolves it
 //     (harnessSemantics), which the interpreter must follow
 //     (Env.AllShortestPerPair); a translation with no asp harness, or with
@@ -1075,7 +1087,10 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     Under dialect.V1 the same translation also names the columns
 //     (translatedColumnNames), since an optimizer lowering can name one
 //     differently from the projection path the planner models; names it
-//     cannot read decline reasonColumnNames.
+//     cannot read decline reasonColumnNames. It also says what an ORDER BY
+//     name the plan could not settle on its own sorts by
+//     (Query.OrderAliasesV1); one that is not the alias declines
+//     reasonSortKey.
 //     Under dialect.V1, a query whose text names a shortest path, run in a
 //     read transaction PostgreSQL refuses shortest paths in, declines
 //     reasonShortestSemantics first (shortestPathTxStable).
@@ -1168,9 +1183,16 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
-	// A fresh copy, never rq itself -- see this method's own step 7 doc.
-	translation, translated := translateGate(ctx, cypher.Copy[*cypher.RegularQuery](rq), snap, e.cfg.Dialect)
-	if !translated {
+	// The gate translates a fresh copy, never rq itself -- see this
+	// method's own step 7 doc -- or reuses the verdict of an earlier
+	// translation with the same inputs (gate_cache.go).
+	verdict := e.gate.gateVerdictFor(ctx, text, rq, snap, e.cfg.Dialect, gateQuestion{
+		allShortest: q.HasAllShortestPaths(),
+		columns:     len(q.Returning.Items),
+		sortItems:   len(q.Order),
+		orderChecks: q.OrderAliasesV1,
+	})
+	if !verdict.translated {
 		e.decline(ctx, reasonTranslateGate, nil)
 		return nil, false
 	}
@@ -1180,7 +1202,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 	perPair := false
 	if q.HasAllShortestPaths() {
-		switch harnessSemantics(translation.Statement, e.cfg.Dialect) {
+		switch verdict.semantics {
 		case allShortestOverall:
 		case allShortestPerPair:
 			perPair = true
@@ -1191,12 +1213,15 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 	var columnNames []string
 	if e.cfg.Dialect == dialect.V1 {
-		names, named := translatedColumnNames(translation.Statement, len(q.Returning.Items))
-		if !named {
+		if !verdict.namesOK {
 			e.decline(ctx, reasonColumnNames, nil)
 			return nil, false
 		}
-		columnNames = names
+		columnNames = verdict.columnNames
+		if !verdict.orderOK {
+			e.decline(ctx, reasonSortKey, nil)
+			return nil, false
+		}
 	}
 
 	if !serving {

@@ -1709,6 +1709,7 @@ A decline is logged at Debug level with a `reason`:
 | `panic` | A recovered panic during execution or result building |
 | `number_spelling` | Under DAWGS v1.0, the answer returns a node holding a number stored in a spelling the replica cannot give back ([§11.2](#112-matching-dawgss-semantics)) |
 | `column_names` | Under DAWGS v1.0, the column names cannot be read off the query's translation ([§11.2](#112-matching-dawgss-semantics)) |
+| `sort_key` | Under DAWGS v1.0, an `ORDER BY` name the engine sorts by a `RETURN` alias is not what the query's translation sorts by ([§11.2](#112-matching-dawgss-semantics)) |
 | `error` | Anything else (for example, a kind name that could not be mapped, or a request whose context was cancelled) |
 
 The query-builder path adds `no_kind_constraint`, `unsupported_order` and `projection_mismatch`, and
@@ -2273,13 +2274,19 @@ their floats.
   stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and
   `[9007199254740993]` that exact integer. A node holding a number stored in a non-canonical
   spelling as a value declines (`number_spelling`): v1.0 returns 9007199254740993 exactly, and the
-  replica holds only its `float64`.
+  replica holds only its `float64`. Text with no number in it skips the spelling decoder, since
+  there is nothing for it to type: an empty list, which nearly every user carries, costs nothing,
+  and a list of text one plain decode. Each scalar number is typed as the bag is read, once. So a
+  node costs fewer allocations to return under v1.0 than under v0.x.
 - **Arithmetic in `RETURN`** is `float8` in PostgreSQL, so an integral result stays a float.
 - **An object column** follows v1.0's mapper: an object with an integer `id`, an empty `kind_ids`
   list and a `properties` object is a node (`mapJSONNodeCompositeV1`), and a list of them under
   `nodes` makes a path of those nodes (`mapJSONPathCompositeV1`).
-- **An integer beyond 64 bits** fails the whole query in v1.0. BloodTrail returns it as a float, as
-  DAWGS v0.x did ([Section 19](#19-limitations)).
+- **An integer beyond 64 bits** fails the whole query in v1.0 ("JSON integer outside signed 64-bit
+  range"). BloodTrail returns it as a float, as DAWGS v0.x did ([Section 19](#19-limitations)).
+  What counts is the stored spelling: −2⁶³ is stored as −9223372036854776000, its canonical
+  spelling, which is beyond the 64-bit range, so it too comes back as a float (BloodTrail returned
+  the integer −9223372036854775808 for it before it read the spelling).
 - **`size()`** of a property is `cypher_size(...)::int8` in v1.0, so it comes back as a 64-bit
   integer, not v0.x's 32-bit one (`projectionValueKindsAs`). `cypher_size` also answers null for a
   JSON null and a character count for a text value, where v0.x fails both, and BloodTrail serves
@@ -2438,8 +2445,8 @@ yields a column `total`, and keeps the first 63 bytes of a longer name, cut at a
 (`pgColumnName`). An unaliased property lookup is named `?column?`, an unaliased count
 `count`. The same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases
 differ only in case, so that declines (`orderByNameMisresolved`, below). v1.0 quotes such an alias
-and its `ORDER BY` reference, so the query is not ambiguous there, but BloodTrail declines it under
-both versions.
+and its `ORDER BY` reference, so the query is not ambiguous there, and under v1.0 it is served
+(`orderByNamesV1`).
 
 DAWGS v1.0 names every column itself (`translateProjectionItem`). An alias keeps its case
 (`Total`), and a backticked alias is decoded (`` `object id` `` is `object id`). An unaliased item
@@ -2530,9 +2537,9 @@ be reproduced exactly:
 | A `RETURN` or `WITH` item aliased with the name of a binding it does not project, and that name used again later in the projection or in the `ORDER BY` (`RETURN g.v AS g ORDER BY g.v`, `RETURN g.name AS u, count(u) AS c`; DAWGS v1.0 only) | v1.0 reads the later use through the alias's own identifier, which no `FROM` clause carries: `order by (i0.properties -> 'v')`, 42P01 (or 42703), raised while PostgreSQL analyses the statement, whatever the data, so it is the translation that fails (`shadowedBindingReferencedV1`). v0.x keeps the binding, and the query is served under `legacy` |
 | `ORDER BY` a text value | Collation |
 | `RETURN DISTINCT … ORDER BY` a key that is not returned | PostgreSQL rejects it ("for SELECT DISTINCT, ORDER BY expressions must appear in select list") |
-| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS v0.x sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`); v1.0 sorts by the alias, as the engine does, but BloodTrail declines the shape under both versions. And PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries. The fold is v0.x's: DAWGS v1.0 quotes an alias that folding would change, so two aliases that differ only in case stay two names there, and BloodTrail declines the pair under both versions |
-| `ORDER BY (x)`, an alias in parentheses | DAWGS v0.x replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist; v1.0 sorts by the aliased expression, but BloodTrail declines the shape under both versions |
-| `ORDER BY x` where `x` is a word PostgreSQL reserves (`select`, `table`, `group`, `user`, `left`, …) | DAWGS writes the name unquoted: a syntax error, or for `user`, `true` or `current_date`, a sort by a constant |
+| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case (DAWGS v0.x); under v1.0, the same where `x` is a carried `COUNT`, or where the translation does not sort by the alias | DAWGS v0.x sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702). DAWGS v1.0 quotes an alias that folding would change, so two aliases that differ only in case stay two names, and it sorts by the alias almost everywhere (`order by g`), which is how the engine sorts. Not everywhere: in `RETURN g.name AS name, id(u) AS g ORDER BY g` its scope keeps the node `g` (`order by s0.n1`). So under v1.0 BloodTrail serves these shapes when the query's translation sorts by the alias or by the expression written under it, and declines the rest (`sort_key`; `orderByNamesV1`, `translatedOrderFollowsAliases`). An alias over a carried `COUNT` declines there too: the engine sorts that name by the count, as v0.x does |
+| `ORDER BY (x)`, an alias in parentheses (DAWGS v0.x), or a name in parentheses that is not a `RETURN` alias | DAWGS v0.x replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist. v1.0 sorts by the aliased expression, which BloodTrail serves once the translation shows it (`sort_key`) |
+| `ORDER BY x` where `x` is a word PostgreSQL reserves (`select`, `table`, `group`, `user`, `left`, …); under DAWGS v1.0 only in lower case | DAWGS writes the name unquoted: a syntax error, or for `user`, `true` or `current_date`, a sort by a constant. v1.0 quotes a name with a capital (`Group`), which is then an ordinary column |
 | A backquoted alias (`` AS `My Col` ``; DAWGS v0.x only) | v0.x passes the backquotes through, which is invalid SQL, so PostgreSQL rejects the query. v1.0 decodes the alias into a quoted name, and the query is served under `v1` |
 
 One known difference in values remains, in `datetime()`'s epoch accessors (`epochseconds`,
@@ -2569,10 +2576,13 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)` matches every edge
   touching `a`; both stay declined under v1.0 too. Relationship properties (`{…}` on an edge,
   `r.x`) decline, since the replica has no edge properties. A missing upper bound means the DAWGS
-  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit
-  upper bound is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's
-  first expansion step emits the one-step rows without consulting the bound, and a shortest-path
-  search with it returns nothing.
+  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. DAWGS v0.x
+  reads `*k` as `*k..`, v1.0 as exactly `k` steps. An explicit upper bound is used as written,
+  except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS v0.x's first expansion step emits
+  the one-step rows without consulting the bound, and a shortest-path search with it returns
+  nothing. DAWGS v1.0 stops that first step for an upper bound of zero, so under v1.0 exactly zero
+  steps (`*0`, `*0..0`) is served on a plain pattern: one row per start node that also meets the
+  pattern's far end, its path that one node (`buildStep`).
 - **Shortest paths.** At most one `shortestPath`/`allShortestPaths` per query, as the only pattern
   of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH`
   clause, no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its
@@ -3085,12 +3095,25 @@ optimizer is always on, because DAWGS v1.0 translates Cypher text with it on wha
 says; the setting reaches only its builder queries, which never reach the gate. For a query with an
 `allShortestPaths` pattern, `TryCypher` then reads which all-shortest-paths functions the SQL calls
 ([§11.7](#117-executing-the-pattern)), and under `v1` it reads the column names off the SQL
-(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)); otherwise the SQL is discarded.
+(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)) and, where the plan asks, what
+an `ORDER BY` name sorts by (`translatedOrderFollowsAliases`); otherwise the SQL is discarded.
 The copy matters because the translator can modify its input, and the plan still points into the
 original. Kind names are resolved from the view's kind table by a mapper that fails outright on an
 unknown kind, rather than returning an empty kind list, which DAWGS's "has all of these kinds" test
 would treat as matching every node. If translation fails, the query goes to PostgreSQL, which then
 reports the same error it always would.
+
+Translating costs tens to hundreds of microseconds a query, more under DAWGS v1.0, and BloodHound
+sends the same texts again and again, so what `TryCypher` reads off a translation is kept, per
+query text, in a cache of 512 entries (`gateCache`,
+[`gate_cache.go`](internal/engine/gate_cache.go); a text over 8 KiB is translated every time).
+DAWGS's translator depends on the parsed query, the graph id, the translation options and the kind
+mapper's answers, and on nothing else: none of the translators of the releases BloodTrail runs on
+keeps state between calls or reads the request's context. So the cache key is the text, the dialect,
+the graph id and, under `legacy`, the optimizer setting, read once for both the key and the
+translation, and each entry also records every kind name the translator asked for and the id it was
+given. A cached entry is reused only while each of those names still resolves to the same id in the
+view the query runs on; a kind added, renamed or moved translates the query afresh.
 
 The gate proves that DAWGS can **translate** a query, and tells which `allShortestPaths` answer
 PostgreSQL would give. It does not prove that PostgreSQL would run the SQL without an error: some
@@ -3133,14 +3156,17 @@ comparisons (`cypherCompare`, `typedOrderingServed`).
 expression evaluation and the value model (`Env.AllShortestPerPair`, `Env.Ctx`,
 `evalArithmeticTyped`, `parseFloat8Text`, `likeNeedle`, `inCastProperty`, `hasKindedNeighbor`,
 `evalListLiteralEquality`, `untypedCoalesce`, `evalCoalesceV1`, `parseLikePattern`).
-[`names_v1.go`](internal/engine/interpret/names_v1.go): `v1RawColumnName`, `PGColumnNameV1`.
+[`names_v1.go`](internal/engine/interpret/names_v1.go): `v1RawColumnName`, `PGColumnNameV1`,
+`orderByNamesV1`.
 [`regexfast.go`](internal/engine/interpret/regexfast.go): `RegexMatcher`, `PgRegexCompatible`,
 `pgBracketsAndBoundsAgree`, `pgFoldSubject`. [`serve_cypher.go`](internal/engine/serve_cypher.go):
 budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
 `projectionValueKindsAs`, `projectsTextColumn`, `buildCypherRowsResult`, `materializeNodeAs`,
 `mapCypherJSONObjectValue`. [`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`,
 `decodeJSONV1`, `materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
-[`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`.
+[`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`,
+`translatedOrderFollowsAliases`. [`gate_cache.go`](internal/engine/gate_cache.go): `gateCache`,
+`translateForVerdict`.
 [`gate.go`](internal/engine/gate.go): `translateGate`, `textTranslationOptions`, `harnessSemantics`,
 `snapshotKindMapper`.
 
@@ -4989,10 +5015,12 @@ in the [README](README.md).
   PostgreSQL refuses), even where no candidate would reach it; the empty list below is the one
   exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
-  `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
-  a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
-  serves the query it answers instead, with the number as a float, as DAWGS v0.x returned it
-  ([§11.2](#112-matching-dawgss-semantics)).
+  `RETURN n` for a node holding 10000000000000000000, or −9223372036854776000, the canonical
+  spelling of −2⁶³. Its property writes refuse such a number, but a database upgraded from an
+  earlier release, or written by SQL, can hold one. Where BloodTrail serves the query it answers
+  instead, with the number as a float, as DAWGS v0.x returned it
+  ([§11.2](#112-matching-dawgss-semantics)); a test pins both sides, so a DAWGS release that starts
+  answering these queries shows up as a difference.
 - **An empty list under DAWGS v1.0.** v1.0 writes `n IN []` for a node variable as an expression
   PostgreSQL cannot type, so the query fails (SQLSTATE `42P18`). BloodTrail answers it as DAWGS
   v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
@@ -5122,10 +5150,11 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
+| [`internal/engine/gate_cache.go`](internal/engine/gate_cache.go) | Reusing a query text's gate verdict while every input of its translation is unchanged |
 | [`internal/engine/serve_builder.go`](internal/engine/serve_builder.go) | Query-builder serving |
 | [`internal/engine/serve_cypher.go`](internal/engine/serve_cypher.go) | Cypher budgets, result building, column typing |
 | [`internal/engine/values_v1.go`](internal/engine/values_v1.go) | The DAWGS v1.0 value rules: number types, decoding stored JSON by spelling, the v1.0 object mapper |
-| [`internal/engine/keys_v1.go`](internal/engine/keys_v1.go) | Reading DAWGS v1.0's column names off a query's translation |
+| [`internal/engine/keys_v1.go`](internal/engine/keys_v1.go) | Reading DAWGS v1.0's column names, and what an `ORDER BY` name sorts by, off a query's translation |
 | [`internal/engine/hydrate.go`](internal/engine/hydrate.go) | Fetching node and edge properties for answers |
 | [`internal/engine/result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go) | Result cursors handed back to DAWGS |
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |
