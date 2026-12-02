@@ -1068,7 +1068,7 @@ happens when something fails depends on whether the failed write might have reac
 | `BatchOperation` | — (always applied: DAWGS's batch commits in chunks, so earlier chunks may be durable, and read-back reads whatever was committed; the error is recorded on the scope all the same, for the one key shape whose meaning depends on it, [§12.2](#122-what-the-observers-record)) | — |
 | `Run`, `WipeGraph` | Any error before the commit step (connection, BEGIN, the statement, the truncate) | An error from the COMMIT itself |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | A connection error, or the delete's own up-front refusal of an unknown kind to exclude | Anything else: these deletes run as a single auto-committed statement, and an error can be reported after the delete has already taken effect |
-| `SetDefaultGraph` | Every error (it cannot have written anything), and a success that kept the default graph ([§5.3](#53-the-wrapper)) | A success that changed the default graph |
+| `SetDefaultGraph` | Every error (it cannot have written anything), and a success that kept the default graph while any published view was loaded from it ([§5.3](#53-the-wrapper)) | A success that changed the default graph, or kept one that a published view was not loaded from |
 
 "Nothing happened" still settles the watermark bookkeeping (`ResolveAbandonedWrite`, [Section
 13](#13-the-watermark)). "It may have landed" records a fallback, so the engine rebuilds and learns
@@ -1777,8 +1777,9 @@ without moving the epoch. That is sound only because it is reserved for writes t
 nothing, which is the same premise the replica itself rests on, so the check relies on the driver's
 calls to it being right: a transaction whose delegate failed or panicked
 (`resolveWriteTransactionFailure`, `settleWriteTransactionPanic`), an overridden method that failed
-before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph`, and a delete that
-provably never reached PostgreSQL (`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
+before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph` or one that kept the
+default graph ([§5.3](#53-the-wrapper)), and a delete that provably never reached PostgreSQL
+(`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
 with a fallback instead. Writes made without BloodTrail are outside this check, as they are outside
 the replica ([Section 19](#19-limitations)).
 
@@ -3437,23 +3438,29 @@ The first is what lets a struct value be compared at all: jsonb renders an objec
 form of its own, which no Go encoder promises to match, so the engine does not try. The second is
 DAWGS's own upsert statement, an `INSERT ... ON CONFLICT` on that expression
 (`identityConflictTarget`, pinned against each DAWGS build by
-`TestIdentityArbiterProbesDawgsOwnUpsert`): PostgreSQL plans it only when a unique index matches
-the conflict target and refuses it with `42P10` otherwise, before touching a row. So a property no
-unique index covers names no node the write touched, and is never looked up -- which is what keeps
-it from scanning the node table under `applyMu`. Nothing indexes `distinguishedname`; on a
-1,000,000-node partition (1.4 GB) the direct lookup was a parallel sequential scan of about 1.3 GB,
-93-165 ms per apply, while the probed path resolves a `DN=` member's two identities in 1-1.5 ms
-(`identityArbiter`). With an arbiter index, each value matches at most one row, and a batch that
-returns more is an error. The triples then get the objectid path's answers
+`TestIdentityArbiterProbesDawgsOwnUpsert`, as is DAWGS's refusal to put upserts naming different
+identity properties into one statement, `TestDawgsRefusesMixedIdentitySetsInOneUpsert`): PostgreSQL
+plans it only when a unique index matches the conflict target and refuses it with `42P10` otherwise,
+before touching a row. So a property no unique index covers names no node the write touched, and is
+never looked up -- which is what keeps it from scanning the node table under `applyMu`
+(`TestIdentityKeyedUpsertReadsBackWhatPostgreSQLHolds` records every property looked up). Planning
+that INSERT takes the partition's `RowExclusiveLock`, so during a non-concurrent `CREATE INDEX` on
+it such an apply waits until the read-back bound and falls back. Nothing indexes
+`distinguishedname`. On a 1,000,000-node partition (1.4 GB) the direct lookup was a parallel
+sequential scan reading about 166,000 buffers (1.3 GB): 127-166 ms of execution in `EXPLAIN
+ANALYZE`, and 93-158 ms timed through pgx (the best of five runs, in two sessions). The probed path
+resolves a `DN=` member's two identities in about 1.0 ms at best and 1.5-1.7 ms on average, timed
+through pgx over 20 runs (`identityArbiter`). With an arbiter index, each value matches at most one
+row, and a batch that returns more is an error. The triples then get the objectid path's answers
 (`identityTripleKeys`): both endpoints resolved are queried by key in the first pass, one resolved
 is an endpoint fan-out merged with the others, and neither falls back for a clean commit
 (`unresolvableIdentityEndpointFallback`) and is skipped for a failed one. The View is not consulted:
 an endpoint PostgreSQL does not name is found through the other endpoint's fan-out, never through
 what the replica happens to hold. DAWGS does not in fact execute BloodHound's upsert of such a
-member -- it rejects the struct identity, or the mix of identity properties in one flush, before
-any SQL, and the batch reports an error -- so in practice read-back finds nothing to stage for it,
-which is exactly what PostgreSQL holds; recording a fallback for it instead rebuilt the whole
-replica after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`).
+member -- it rejects the struct identity, or the mix of identity properties in one flush, before any
+SQL, and the batch reports an error -- so in practice read-back finds nothing to stage for it, which
+is exactly what PostgreSQL holds; recording a fallback for it instead rebuilt the whole replica
+after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`).
 
 Kind names and kind ids are resolved on this same pool, out of the kind table itself (`kindCatalog`,
 `pgKindCatalog`), rather than through DAWGS's kind mapper. That mapper answers from an in-process
@@ -3573,10 +3580,10 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   not occur; but an upstream change in how ingest identifies objects would route writes here,
   safely but slowly.
 - **A key read-back cannot resolve**: an `UpdateRelationshipBy` that committed cleanly, one of whose
-  endpoint objectids (or identities) matches no row in PostgreSQL and names no node the view holds
-  either. Read-back
-  records this one itself, after its queries have all succeeded ([§12.3](#123-reading-back)); it
-  takes a re-key racing an endpoint the replica has never seen.
+  endpoint objectids matches no row in PostgreSQL and names no node the view holds either -- or,
+  for identity keys, which never consult the view, neither of whose endpoint identities PostgreSQL
+  names a node for. Read-back records this one itself, after its queries have all succeeded
+  ([§12.3](#123-reading-back)); it takes a re-key racing an endpoint the replica has never seen.
 - **A delete too large to stage**: a kind-scoped delete whose candidates, with their edges, could
   stage more than the larger of 65,536 entries and a sixteenth of the view's nodes plus edges
   ([§12.1](#121-record-the-keys-then-read-back-the-truth)). Read-back records this one itself,
@@ -3612,8 +3619,12 @@ published, the engine serves, the watermark trust generations agree, and every r
 (`startFallbackRebuild` counts them, `rebuildRequests`) has been served by an adoption whose load
 began after it -- the last because a snapshot save asks for a rebuild while the engine serves, a
 request no serving state records ([§14.2](#142-the-snapshot-file)). It checks before each attempt
-and after one that was not adopted, exits through the same re-check (`endSupersededLoop`), and a
-load of its own still in flight is refused at adoption, under `applyMu`. Before this, a loop
+and after one that was not adopted, and exits through a re-check that relaunches for a fallback, a
+trust generation or a request that arrived as it was leaving (`endSupersededLoop`); a load of its
+own still in flight is refused at adoption, under `applyMu`. A loop that ends by adopting its own
+load re-checks only the state and the generations, as before: a snapshot save's request counted
+after that load began is dropped, and costs that one save until the next refusal asks again.
+Before this, a loop
 running when a manual `RebuildNow` was adopted loaded the whole graph again and adopted a second
 time, replacing the View a query had captured -- or, under a stream of writes that kept refusing its
 loads, reloaded every 30 s for as long as they lasted
@@ -4076,13 +4087,13 @@ written to a temporary name and renamed, and costs the next boot a full load.
 
 At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.go)):
 
-1. **Wait for the default graph.** `Open` must return before BloodHound can call `AssertSchema`, and
-   only `AssertSchema` establishes the default graph, so every startup polls briefly (every 100 ms,
-   logged as `boot load waiting for the default graph`). With its migrations disabled, BloodHound
-   names the default graph with `SetDefaultGraph` instead; that call writes nothing and replaces no
-   replica, so it settles as a write with no effect ([§5.3](#53-the-wrapper)), recorded in the boot
-   buffer below by its counter alone. Recording a fallback for it, as the driver once did, rejected
-   the file on every such start (`TestOpenWithMigrationsDisabledLoadsSnapshotFile`).
+1. **Wait for the default graph.** `Open` must return before BloodHound can name its default graph,
+   which only its `AssertSchema` (or, with its migrations disabled, its `SetDefaultGraph`) does, so
+   every startup polls briefly (every 100 ms, logged as `boot load waiting for the default graph`).
+   `SetDefaultGraph` writes nothing and replaces no replica, so it settles as a write with no effect
+   ([§5.3](#53-the-wrapper)), recorded in the boot buffer below by its counter alone. Recording a
+   fallback for it, as the driver once did, rejected the file on every such start
+   (`TestOpenWithMigrationsDisabledLoadsSnapshotFile`).
 2. **Confirm the dialect.** The startup self-check ([§5.2](#52-registration-and-open)) runs now
    that DAWGS's schema exists, unless a load already decided it. A rejection turns the engine off
    for good and ends the goroutine before anything is loaded.
@@ -4293,7 +4304,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (304 tests in 123 files, behind the `integration` build tag) runs against a
+The integration suite (307 tests in 124 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
@@ -83,5 +84,33 @@ func TestSetDefaultGraphCannotRetargetTheDefaultGraph(t *testing.T) {
 	}
 	if d.engine.ApplyCount() != applied {
 		t.Fatal("a SetDefaultGraph that changed nothing was applied (with a fallback)")
+	}
+}
+
+// TestSetDefaultGraphKeepingADefaultNoViewMirrorsFallsBack: a SetDefaultGraph
+// that kept the default graph settles as a write with no effect only while
+// the published view was loaded from that graph (Engine.ViewGraphMatches).
+// A view of any other graph -- a state no supported dawgs can reach, stood in
+// for here by a backend that reports a kept default with another id -- must
+// be applied with a fallback, so the replica is rebuilt from the default
+// graph rather than kept.
+func TestSetDefaultGraphKeepingADefaultNoViewMirrorsFallsBack(t *testing.T) {
+	ctx := context.Background()
+	d, _ := openLazyReadDriver(t, graphtest.PGAvailable(t))
+	view, serving := d.engine.Fresh()
+	if !serving {
+		t.Fatal("the engine is not serving")
+	}
+
+	other := model.Graph{ID: view.Base().GraphID + 1000, Name: "other"}
+	keptOther := &defaultGraphBackend{graphs: map[string]model.Graph{other.Name: other}, current: other, has: true}
+	retargeted := &Driver{engine: d.engine, pgOverride: keptOther}
+
+	applied := d.engine.ApplyCount()
+	if err := retargeted.SetDefaultGraph(ctx, graph.Graph{Name: other.Name}); err != nil {
+		t.Fatalf("SetDefaultGraph: %v", err)
+	}
+	if d.engine.ApplyCount() != applied+1 {
+		t.Fatal("a kept default graph the published view was not loaded from settled without a fallback")
 	}
 }

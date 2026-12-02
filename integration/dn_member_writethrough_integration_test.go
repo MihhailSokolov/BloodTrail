@@ -92,11 +92,10 @@ func cypherRows(t *testing.T, ctx context.Context, db graph.Database, text strin
 // the whole replica was reloaded after every such upload.
 //
 // The upload also pins what stock dawgs does with it, which the replica has
-// to mirror: dawgs cannot run the member's upsert (it rejects the struct
-// identity, or mixed identity properties, before any SQL), the flush buffer
-// carrying it is never cleared, and every relationship upsert from that flush
-// on is lost while the batch reports an error. The replica must agree with
-// that PostgreSQL, not with the upload.
+// to mirror: stock dawgs fails this batch (it rejects the member's struct
+// identity, or the mix of identity properties, before any SQL), and the
+// replica must agree with whatever PostgreSQL then holds, not with the
+// upload.
 func TestDNMemberUploadKeepsTheReplicaServing(t *testing.T) {
 	cases := []struct {
 		name          string

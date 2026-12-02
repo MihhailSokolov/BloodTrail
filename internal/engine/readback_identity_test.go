@@ -30,6 +30,35 @@ func TestIdentityArbiterProbesDawgsOwnUpsert(t *testing.T) {
 	}
 }
 
+// TestDawgsRefusesMixedIdentitySetsInOneUpsert pins the other half of what
+// identityArbiter rests on: dawgs upserts every node of a flush in one
+// statement with one conflict target, so it refuses to batch upserts that
+// name different identity properties. Without that refusal one statement
+// could carry nodes identified by another property than the one probed.
+func TestDawgsRefusesMixedIdentitySetsInOneUpsert(t *testing.T) {
+	kind := graph.StringKind("K")
+	byObjectID := graph.NodeUpdate{
+		Node:               graph.NewNode(0, graph.NewProperties().Set("objectid", "S-1"), kind),
+		IdentityKind:       kind,
+		IdentityProperties: []string{"objectid"},
+	}
+	byDN := graph.NodeUpdate{
+		Node:               graph.NewNode(0, graph.NewProperties().Set("distinguishedname", "CN=X"), kind),
+		IdentityKind:       kind,
+		IdentityProperties: []string{"distinguishedname"},
+	}
+	for _, order := range [][2]graph.NodeUpdate{{byObjectID, byDN}, {byDN, byObjectID}} {
+		batch := query.NewNodeUpdateBatch()
+		if _, err := batch.Add(order[0]); err != nil {
+			t.Fatalf("Add(%v): %v, want the first update accepted", order[0].IdentityProperties, err)
+		}
+		if _, err := batch.Add(order[1]); err == nil {
+			t.Fatalf("Add(%v) after Add(%v) succeeded, want dawgs to refuse mixed identity properties",
+				order[1].IdentityProperties, order[0].IdentityProperties)
+		}
+	}
+}
+
 // TestIsIdentityProperty pins the names read-back may write into its SQL.
 func TestIsIdentityProperty(t *testing.T) {
 	for name, want := range map[string]bool{

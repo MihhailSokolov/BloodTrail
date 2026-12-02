@@ -1284,10 +1284,10 @@ func relaunchAfterAdoption(state int32, settledGen, resolvedGen uint64) relaunch
 //
 // False means another adoption has already done the loop's job, typically a
 // manual RebuildNow: both loops then exit (endSupersededLoop), and a load of
-// theirs still in flight is refused at adoption (adoptRebuiltViewFrom). Each
-// read errs towards true when it races a change -- a request counted after
-// the read, a generation settled after it -- and those races are what
-// endSupersededLoop's own re-check covers.
+// theirs still in flight is refused at adoption (adoptRebuiltViewFrom). A
+// fallback, a generation or a request that arrives just after a check said
+// no lost its claim to the exiting loop; endSupersededLoop's own re-check is
+// what relaunches for it.
 func (e *Engine) rebuildLoopNeeded() bool {
 	return e.snap.Load() == nil ||
 		relaunchAfterAdoption(e.state.Load(), e.settledDirtyGen.Load(), e.resolvedDirtyGen.Load()) != relaunchNone ||
@@ -1299,11 +1299,21 @@ func (e *Engine) rebuildLoopNeeded() bool {
 // relaunches for a fallback or a trust generation that raced the exit, and
 // then makes the same check for a request: one counted after the loop's
 // last look lost its claim to this loop and would otherwise wait for nobody.
+// That request is already counted, so the relaunch claims the gate directly
+// rather than through startFallbackRebuild, which would count it again; and
+// it claims nothing when finishFallbackRebuild has just relaunched a loop,
+// which serves the request as well.
+//
+// The adopted exit (finishFallbackRebuild alone) makes no such check, as
+// before: a request counted after the adopting load began -- a snapshot
+// save's, the only kind no serving state records -- is dropped there, and
+// costs that one save; the next refusal asks again. It stays counted, which
+// only keeps a later loop from ending early.
 func (e *Engine) endSupersededLoop() {
 	e.cfg.Log.DebugContext(e.bgCtx, "bloodtrail: rebuild loop ended: another adoption already did its job")
 	e.finishFallbackRebuild()
-	if e.rebuildRequests.Load() > e.rebuildRequestsServed.Load() {
-		e.startFallbackRebuild()
+	if e.rebuildRequests.Load() > e.rebuildRequestsServed.Load() && e.claimRebuildLoop() {
+		go e.runFallbackRebuild()
 	}
 }
 

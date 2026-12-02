@@ -50,6 +50,12 @@ const sqlStateNoArbiter = "42P10"
 // that up directly read about 1.3 GB per apply on a million-node graph.
 //
 // Any other error is returned, and fails the read-back closed.
+//
+// Planning the INSERT takes a RowExclusiveLock on the node partition, as the
+// upsert itself would. So an apply carrying identity keys waits behind a
+// non-concurrent CREATE INDEX on that partition (ShareLock) until the
+// read-back bound expires (applyReadBackTimeout), and then falls back. Only
+// schema DDL takes such a lock; ordinary reads and writes do not conflict.
 func identityArbiter(ctx context.Context, db planSafeDB, partition, property string) (bool, error) {
 	if !IsIdentityProperty(property) {
 		return false, fmt.Errorf("engine: readBack: %q cannot name an identity property", property)
@@ -180,13 +186,18 @@ func readBackNodesByIdentity(ctx context.Context, db planSafeDB, graphID int32, 
 
 		for lo := 0; lo < len(values); lo += readbackObjectIDChunk {
 			hi := min(lo+readbackObjectIDChunk, len(values))
-			if err := readBackNodesByIdentityBatch(ctx, db, graphID, property, values[lo:hi], named, &rows, identToIDs); err != nil {
+			if err := nodesByIdentityLookup(ctx, db, graphID, property, values[lo:hi], named, &rows, identToIDs); err != nil {
 				return nil, nil, err
 			}
 		}
 	}
 	return rows, identToIDs, nil
 }
+
+// nodesByIdentityLookup is the lookup readBackNodesByIdentity runs per batch:
+// readBackNodesByIdentityBatch, held in a variable only so a test can see
+// which properties were looked up at all.
+var nodesByIdentityLookup = readBackNodesByIdentityBatch
 
 // readBackNodesByIdentityBatch runs readBackNodesByIdentity's lookup over one
 // batch of comparison texts of one property.
@@ -234,9 +245,20 @@ func readBackNodesByIdentityBatch(ctx context.Context, db planSafeDB, graphID in
 // endpoint-keyed fan-out on it (readBackEdgesByEndpoint); neither, or one
 // with an unresolved kind -- counted in unnameable, which readBack turns into
 // a fallback for a write that completed cleanly and skips for one that did
-// not. The View is not consulted, as rekeyedTripleKeys consults it for an
-// objectid: an endpoint PostgreSQL does not name is found through the other
-// endpoint's fan-out, never through what the replica happens to hold.
+// not.
+//
+// Unlike the objectid path, identity keys do not consult the View: the nodes
+// it knows under an identity that PostgreSQL no longer names are neither
+// re-read by id nor used to name an endpoint (collectViewCandidates,
+// rekeyedTripleKeys). An endpoint PostgreSQL does not name is found through
+// the other endpoint's fan-out, or not at all, and a triple with neither
+// endpoint named falls back after a clean commit and is skipped after a
+// failed one -- the objectid path's re-keyed-endpoint residual, without the
+// View's help. That residual needs an identity upsert that committed a row
+// whose identity another writer then changed, which no BloodHound write does
+// today: its one identity-keyed write, the group member it could not resolve,
+// mixes identity properties within one flush, which stock dawgs refuses
+// before any SQL, so that batch fails and creates nothing through it.
 func identityTripleKeys(identToIDs map[NodeIdentity][]uint64, resolvedTripleKinds map[string]int16, triples []EdgeTripleIdentityRef,
 	pending map[edgeKey]struct{}, absentTriples map[tripleKey]struct{}) (fanouts []endpointFanout, unnameable int) {
 	grouped := make(map[fanoutGroup]map[uint64]struct{})

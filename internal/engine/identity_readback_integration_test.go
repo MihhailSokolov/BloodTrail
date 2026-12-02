@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -112,18 +113,21 @@ func TestIdentityKeyedUpsertReadsBackWhatPostgreSQLHolds(t *testing.T) {
 		incomplete bool
 		wantState  int32
 		wantEdge   bool
+		// wantLookups are the properties read-back looks nodes up by: a
+		// property no unique index covers must never be among them.
+		wantLookups []string
 	}{
 		{
 			name:         "a struct-valued objectid is found through the text PostgreSQL computes",
 			seedProperty: "objectid", seedValue: structOID,
 			start:     func(t *testing.T) NodeIdentity { return identityOf(t, "objectid", structOID) },
-			wantState: stateServing, wantEdge: true,
+			wantState: stateServing, wantEdge: true, wantLookups: []string{"objectid"},
 		},
 		{
 			name:  "a struct-valued distinguishedname under a unique index is found",
 			index: "distinguishedname", seedProperty: "distinguishedname", seedValue: structDN,
 			start:     func(t *testing.T) NodeIdentity { return identityOf(t, "distinguishedname", structDN) },
-			wantState: stateServing, wantEdge: true,
+			wantState: stateServing, wantEdge: true, wantLookups: []string{"distinguishedname", "objectid"},
 		},
 		{
 			name:         "an unindexed distinguishedname is never looked up; the group's fan-out finds the edge",
@@ -131,17 +135,17 @@ func TestIdentityKeyedUpsertReadsBackWhatPostgreSQLHolds(t *testing.T) {
 			start: func(t *testing.T) NodeIdentity {
 				return identityOf(t, "distinguishedname", "DN=CN=PLAIN,OU=X,DC=OTHER,DC=LOCAL")
 			},
-			wantState: stateServing, wantEdge: true,
+			wantState: stateServing, wantEdge: true, wantLookups: []string{"objectid"},
 		},
 		{
 			name:      "BloodHound's own shape in a failed batch: neither endpoint is nameable, and it is skipped",
 			start:     func(t *testing.T) NodeIdentity { return identityOf(t, "distinguishedname", structDN) },
-			wantState: stateServing, incomplete: true,
+			wantState: stateServing, incomplete: true, wantLookups: []string{"objectid"},
 		},
 		{
 			name:      "the same shape in a clean commit fails closed",
 			start:     func(t *testing.T) NodeIdentity { return identityOf(t, "distinguishedname", structDN) },
-			wantState: stateFallback,
+			wantState: stateFallback, wantLookups: []string{"objectid"},
 		},
 	}
 
@@ -208,8 +212,25 @@ func TestIdentityKeyedUpsertReadsBackWhatPostgreSQLHolds(t *testing.T) {
 			if tc.incomplete {
 				scope.Changes().RecordWriteIncomplete("the batch failed")
 			}
+
+			lookedUp := map[string]struct{}{}
+			previousLookup := nodesByIdentityLookup
+			t.Cleanup(func() { nodesByIdentityLookup = previousLookup })
+			nodesByIdentityLookup = func(ctx context.Context, db planSafeDB, graphID int32, property string, batch []string,
+				named map[string][]NodeIdentity, rows *[]nodeState, identToIDs map[NodeIdentity][]uint64) error {
+				lookedUp[property] = struct{}{}
+				return previousLookup(ctx, db, graphID, property, batch, named, rows, identToIDs)
+			}
 			eng.Apply(ctx, scope)
 
+			gotLookups := make([]string, 0, len(lookedUp))
+			for property := range lookedUp {
+				gotLookups = append(gotLookups, property)
+			}
+			sort.Strings(gotLookups)
+			if !reflect.DeepEqual(gotLookups, tc.wantLookups) {
+				t.Fatalf("read-back looked nodes up by %v, want %v", gotLookups, tc.wantLookups)
+			}
 			if got := eng.state.Load(); got != tc.wantState {
 				t.Fatalf("state = %d after the apply, want %d", got, tc.wantState)
 			}
