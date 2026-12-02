@@ -189,7 +189,8 @@ func runReadBackPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	if len(conns) == 0 {
 		t.Fatal("the read-back pool holds no idle connection")
 	}
-	sql, args := edgeTripleSQL(detectedEdgeKeyLayout(t, ctx, mainPoolDB(pool)), false), edgeTripleArgs(graphID, keys)
+	lookup := linkedEdgeTripleLookup(t, ctx, mainPoolDB(pool), pgDriver)
+	sql, args := edgeTripleSQL(lookup, false), edgeTripleArgs(lookup, graphID, keys)
 	for i, conn := range conns {
 		for _, stmt := range namedStatements(t, ctx, conn, edgeTripleStatementPrefix) {
 			t.Errorf("connection %d: read-back statement %s is prepared under a name and has run %d generic plan(s) (and %d custom); executed now, its cached plan reads:\n%s",
@@ -283,7 +284,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	// path's own pool, or the main pool it falls back to.
 	db := eng.servePool()
 	servePool := db.pool
-	layout := detectedEdgeKeyLayout(t, ctx, mainPoolDB(pool))
+	lookup := linkedEdgeTripleLookup(t, ctx, mainPoolDB(pool), pgDriver)
 	if (servePool == pool) != mainPoolFallback {
 		t.Fatalf("hydration runs on the main pool = %v, want %v", servePool == pool, mainPoolFallback)
 	}
@@ -306,7 +307,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		if _, err := hydrateNodes(ctx, db, graphID, absentIDs); err == nil || !strings.Contains(err.Error(), "not found") {
 			t.Fatalf("warm-up node hydration %d: %v, want a not-found error", i, err)
 		}
-		if _, err := hydrateEdges(ctx, db, layout, graphID, absentKeys); err == nil || !strings.Contains(err.Error(), "not found") {
+		if _, err := hydrateEdges(ctx, db, lookup, graphID, absentKeys); err == nil || !strings.Contains(err.Error(), "not found") {
 			t.Fatalf("warm-up edge hydration %d: %v, want a not-found error", i, err)
 		}
 		if _, err := hydrateEdgePropsByID(ctx, db, graphID, absentIDs); err == nil || !strings.Contains(err.Error(), "vanished") {
@@ -380,7 +381,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 	if got, err := hydrateNodes(ctx, db, graphID, nodeIDs); err != nil || len(got) != len(nodeIDs) {
 		t.Fatalf("node hydration after the load: %d rows, %v; want %d", len(got), err, len(nodeIDs))
 	}
-	if got, err := hydrateEdges(ctx, db, layout, graphID, keys); err != nil || len(got) != len(keys) {
+	if got, err := hydrateEdges(ctx, db, lookup, graphID, keys); err != nil || len(got) != len(keys) {
 		t.Fatalf("edge hydration after the load: %d rows, %v; want %d", len(got), err, len(keys))
 	}
 	if got, err := hydrateEdgePropsByID(ctx, db, graphID, edgeIDs); err != nil || len(got) != len(edgeIDs) {
@@ -406,7 +407,7 @@ func runServedHydrationPlanCollapse(t *testing.T, mainPoolFallback bool) {
 		}
 		return out
 	}
-	edgeSQL, edgeArgs := edgeTripleSQL(layout, true), edgeTripleArgs(graphID, keys)
+	edgeSQL, edgeArgs := edgeTripleSQL(lookup, true), edgeTripleArgs(lookup, graphID, keys)
 	statements := []struct {
 		name, prefix, sql, table string
 		args                     []any

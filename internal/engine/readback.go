@@ -497,13 +497,14 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		pendingKeys = append(pendingKeys, k)
 	}
 
-	// The unique key's column order, which the triple statement bounds its
-	// probes by (edgeTripleSQL); read once, then kept, and only asked for
-	// when there is a triple to look up: now, or in step 5's second pass,
-	// whose keys come from the deferred triples alone.
-	var edgeKeys edgeKeyLayout
+	// How the triple statement looks this graph's edges up: the unique key's
+	// column order, read once and then kept, and the graph's own partition
+	// (edgeTripleSQL); only asked for when there is a triple to look up:
+	// now, or in step 5's second pass, whose keys come from the deferred
+	// triples alone.
+	var edgeKeys edgeTripleLookup
 	if len(pendingKeys) > 0 || len(deferredOIDTriples) > 0 {
-		edgeKeys = e.edgeKeyLayout(ctx, pool)
+		edgeKeys = e.edgeTripleLookup(ctx, pool, graphID)
 	}
 
 	foundTriples, err := readBackEdgesByTriple(ctx, pool, graphID, edgeKeys, pendingKeys)
@@ -1371,11 +1372,11 @@ func readBackEdgesByIDBatch(ctx context.Context, db planSafeDB, graphID int32, b
 
 // readBackEdgesByTriple fetches every edge in keys from graphID, in batches
 // of at most edgeBatchSize triples (hydrate.go's own batch, reused here
-// since it is the same statement), keyed by (start, end, kind). layout is
-// the unique key's column order the statement bounds its probes by
-// (edgeTripleSQL). Unlike hydrateEdges, a triple absent from the result is
-// not an error -- the caller reports it via absentTriples instead.
-func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, layout edgeKeyLayout, keys []edgeKey) (map[edgeKey]edgeState, error) {
+// since it is the same statement), keyed by (start, end, kind). lookup is
+// how the statement reads the graph's edges (edgeTripleSQL). Unlike
+// hydrateEdges, a triple absent from the result is not an error -- the
+// caller reports it via absentTriples instead.
+func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, lookup edgeTripleLookup, keys []edgeKey) (map[edgeKey]edgeState, error) {
 	out := make(map[edgeKey]edgeState, len(keys))
 
 	for lo := 0; lo < len(keys); lo += edgeBatchSize {
@@ -1383,7 +1384,7 @@ func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, la
 		if hi > len(keys) {
 			hi = len(keys)
 		}
-		if err := readBackEdgeTripleBatch(ctx, db, graphID, layout, keys[lo:hi], out); err != nil {
+		if err := readBackEdgeTripleBatch(ctx, db, graphID, lookup, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -1396,8 +1397,8 @@ func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, la
 // read-back's edgeState carries no properties (see its own doc for why), and
 // without them the unique key dawgs v0.8.1 and later declare, which includes
 // the edge's id, covers every column the statement reads.
-func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, layout edgeKeyLayout, batch []edgeKey, out map[edgeKey]edgeState) error {
-	rows, err := db.Query(ctx, edgeTripleSQL(layout, false), edgeTripleArgs(graphID, batch)...)
+func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, lookup edgeTripleLookup, batch []edgeKey, out map[edgeKey]edgeState) error {
+	rows, err := db.Query(ctx, edgeTripleSQL(lookup, false), edgeTripleArgs(lookup, graphID, batch)...)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query edges by triple: %w", err)
 	}

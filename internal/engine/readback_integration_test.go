@@ -199,8 +199,14 @@ func TestReadBack(t *testing.T) {
 		t.Fatalf("readBack: %v", err)
 	}
 	// The triples were looked up through the edge table's unique key, in
-	// the layout read from the catalog (edgeTripleSQL).
+	// the layout read from the catalog, on the default graph's own partition
+	// (edgeTripleSQL).
 	assertEngineEdgeKeyLayout(t, e, true)
+	if graphModel, ok := pgDriver.DefaultGraph(); !ok {
+		t.Fatal("no default graph")
+	} else if lookup := e.edgeTripleLookup(ctx, mainPoolDB(pool), graphModel.ID); !lookup.readsPartition() || lookup.partition != graphModel.Partitions.Edge.Name {
+		t.Errorf("the engine looks graph %d's edges up with %+v, want its partition %q", graphModel.ID, lookup, graphModel.Partitions.Edge.Name)
+	}
 
 	// --- nodes ---
 	wantNodeIDs := map[uint64]struct{}{

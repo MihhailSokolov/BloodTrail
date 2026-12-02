@@ -20,79 +20,98 @@ var (
 	layoutV080 = edgeKeyLayout{edgeStartColumn, edgeEndColumn, edgeKindColumn}
 )
 
-// TestEdgeTripleSQLBoundsTheUniqueKeysLastTripleColumn pins the statement
-// both read-back and hydration look edges up by (edgeTripleSQL's doc):
-// equality on the unique key's first two triple columns and a range of one
-// value on its third, except where the third is kind_id (dawgs v0.8.0),
-// where the second and third are bounded together by a pair of row
-// comparisons in a subquery PostgreSQL may not flatten; and three plain
-// equalities when the key's order is unknown.
-func TestEdgeTripleSQLBoundsTheUniqueKeysLastTripleColumn(t *testing.T) {
-	const from = "FROM unnest($2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id) JOIN edge e ON e.graph_id = $1 AND "
-	const lateral = "FROM unnest($2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id) CROSS JOIN LATERAL ("
+// TestEdgeTripleSQLProbesEachTripleThroughTheUniqueKey pins the statement
+// both read-back and hydration look edges up by (edgeTripleSQL's doc): for a
+// known layout, a LATERAL subquery run once a triple, reading the graph's
+// partition when its name is known (binding no graph id) and `edge` by
+// graph_id otherwise, with start_id bounded by an equality and a range of
+// one value, then equality on the key's second triple column and a range of
+// one value on its third -- or, where the third is kind_id (dawgs v0.8.0),
+// the second and third bounded together by a pair of row comparisons; and,
+// for an unknown layout, three plain equalities in a plain join.
+func TestEdgeTripleSQLProbesEachTripleThroughTheUniqueKey(t *testing.T) {
+	const (
+		selectRB    = "SELECT e.id, e.start_id, e.end_id, e.kind_id FROM unnest("
+		selectHyd   = "SELECT e.id, e.start_id, e.end_id, e.kind_id, e.properties FROM unnest("
+		partArrays  = "$1::int8[], $2::int8[], $3::int2[]) AS v(start_id, end_id, kind_id) "
+		graphArrays = "$2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id) "
+		lateralRB   = "CROSS JOIN LATERAL (SELECT p.id, p.start_id, p.end_id, p.kind_id FROM "
+		lateralHyd  = "CROSS JOIN LATERAL (SELECT p.id, p.start_id, p.end_id, p.kind_id, p.properties FROM "
+		startBound  = "p.start_id = v.start_id AND p.start_id >= v.start_id AND p.start_id <= v.start_id AND "
+		v081Cond    = startBound + "p.kind_id = v.kind_id AND p.end_id >= v.end_id AND p.end_id <= v.end_id OFFSET 0) e"
+		v080Cond    = startBound + "(p.end_id, p.kind_id) >= (v.end_id, v.kind_id) AND (p.end_id, p.kind_id) <= (v.end_id, v.kind_id) OFFSET 0) e"
+		plainJoin   = "JOIN edge e ON e.graph_id = $1 AND e.start_id = v.start_id AND e.end_id = v.end_id AND e.kind_id = v.kind_id"
+	)
 	tests := []struct {
 		name   string
-		layout edgeKeyLayout
+		lookup edgeTripleLookup
 		props  bool
 		want   string
 	}{
-		{"dawgs v0.8.1+ read-back", layoutV081, false,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id " + from +
-				"e.start_id = v.start_id AND e.kind_id = v.kind_id AND e.end_id >= v.end_id AND e.end_id <= v.end_id"},
-		{"dawgs v0.8.0 read-back", layoutV080, false,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id " + lateral +
-				"SELECT edge.id, edge.start_id, edge.end_id, edge.kind_id FROM edge WHERE edge.graph_id = $1 AND " +
-				"edge.start_id = v.start_id AND (edge.end_id, edge.kind_id) >= (v.end_id, v.kind_id) AND (edge.end_id, edge.kind_id) <= (v.end_id, v.kind_id) OFFSET 0) e"},
-		{"dawgs v0.8.0 hydration", layoutV080, true,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id, e.properties " + lateral +
-				"SELECT edge.id, edge.start_id, edge.end_id, edge.kind_id, edge.properties FROM edge WHERE edge.graph_id = $1 AND " +
-				"edge.start_id = v.start_id AND (edge.end_id, edge.kind_id) >= (v.end_id, v.kind_id) AND (edge.end_id, edge.kind_id) <= (v.end_id, v.kind_id) OFFSET 0) e"},
-		{"kind_id last, start_id second", edgeKeyLayout{edgeEndColumn, edgeStartColumn, edgeKindColumn}, false,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id " + lateral +
-				"SELECT edge.id, edge.start_id, edge.end_id, edge.kind_id FROM edge WHERE edge.graph_id = $1 AND " +
-				"edge.end_id = v.end_id AND (edge.start_id, edge.kind_id) >= (v.start_id, v.kind_id) AND (edge.start_id, edge.kind_id) <= (v.start_id, v.kind_id) OFFSET 0) e"},
-		{"end_id first", edgeKeyLayout{edgeEndColumn, edgeKindColumn, edgeStartColumn}, false,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id " + from +
-				"e.end_id = v.end_id AND e.kind_id = v.kind_id AND e.start_id >= v.start_id AND e.start_id <= v.start_id"},
-		{"dawgs v0.8.1+ hydration", layoutV081, true,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id, e.properties " + from +
-				"e.start_id = v.start_id AND e.kind_id = v.kind_id AND e.end_id >= v.end_id AND e.end_id <= v.end_id"},
-		{"unknown layout", edgeKeyLayout{}, false,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id " + from +
-				"e.start_id = v.start_id AND e.end_id = v.end_id AND e.kind_id = v.kind_id"},
-		{"not a permutation", edgeKeyLayout{edgeStartColumn, edgeStartColumn, edgeEndColumn}, true,
-			"SELECT e.id, e.start_id, e.end_id, e.kind_id, e.properties " + from +
-				"e.start_id = v.start_id AND e.end_id = v.end_id AND e.kind_id = v.kind_id"},
+		{"dawgs v0.8.1+ read-back", edgeTripleLookup{layoutV081, "edge_2"}, false,
+			selectRB + partArrays + lateralRB + `"edge_2" p WHERE ` + v081Cond},
+		{"dawgs v0.8.1+ hydration", edgeTripleLookup{layoutV081, "edge_2"}, true,
+			selectHyd + partArrays + lateralHyd + `"edge_2" p WHERE ` + v081Cond},
+		{"dawgs v0.8.1+ without the partition", edgeTripleLookup{layoutV081, ""}, false,
+			selectRB + graphArrays + lateralRB + "edge p WHERE p.graph_id = $1 AND " + v081Cond},
+		{"dawgs v0.8.0 read-back", edgeTripleLookup{layoutV080, "edge_2"}, false,
+			selectRB + partArrays + lateralRB + `"edge_2" p WHERE ` + v080Cond},
+		{"dawgs v0.8.0 hydration without the partition", edgeTripleLookup{layoutV080, ""}, true,
+			selectHyd + graphArrays + lateralHyd + "edge p WHERE p.graph_id = $1 AND " + v080Cond},
+		{"end_id first", edgeTripleLookup{edgeKeyLayout{edgeEndColumn, edgeKindColumn, edgeStartColumn}, "edge_2"}, false,
+			selectRB + partArrays + lateralRB + `"edge_2" p WHERE ` +
+				"p.end_id = v.end_id AND p.end_id >= v.end_id AND p.end_id <= v.end_id AND p.kind_id = v.kind_id AND p.start_id >= v.start_id AND p.start_id <= v.start_id OFFSET 0) e"},
+		{"kind_id last, start_id second", edgeTripleLookup{edgeKeyLayout{edgeEndColumn, edgeStartColumn, edgeKindColumn}, "edge_2"}, false,
+			selectRB + partArrays + lateralRB + `"edge_2" p WHERE ` +
+				"p.end_id = v.end_id AND p.end_id >= v.end_id AND p.end_id <= v.end_id AND (p.start_id, p.kind_id) >= (v.start_id, v.kind_id) AND (p.start_id, p.kind_id) <= (v.start_id, v.kind_id) OFFSET 0) e"},
+		{"a partition name that needs quoting", edgeTripleLookup{layoutV081, `edge"2`}, false,
+			selectRB + partArrays + lateralRB + `"edge""2" p WHERE ` + v081Cond},
+		{"unknown layout", edgeTripleLookup{edgeKeyLayout{}, "edge_2"}, false, selectRB + graphArrays + plainJoin},
+		{"unknown layout without the partition", edgeTripleLookup{edgeKeyLayout{}, ""}, true, selectHyd + graphArrays + plainJoin},
+		{"not a permutation", edgeTripleLookup{edgeKeyLayout{edgeStartColumn, edgeStartColumn, edgeEndColumn}, "edge_2"}, false, selectRB + graphArrays + plainJoin},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := edgeTripleSQL(tt.layout, tt.props); got != tt.want {
+			if got := edgeTripleSQL(tt.lookup, tt.props); got != tt.want {
 				t.Errorf("edgeTripleSQL:\n got %s\nwant %s", got, tt.want)
 			}
 		})
 	}
 }
 
-// TestEdgeTripleArgsAreAlignedArrays checks the statement's four parameters:
-// the graph id, then one array per triple column, element i of each being
-// batch[i]'s, so the statement's text never depends on the batch.
+// TestEdgeTripleArgsAreAlignedArrays checks the statement's parameters: the
+// graph id unless the statement reads the graph's partition, then one array
+// per triple column, element i of each being batch[i]'s, so the statement's
+// text never depends on the batch.
 func TestEdgeTripleArgsAreAlignedArrays(t *testing.T) {
 	batch := []edgeKey{{start: 7, end: 9, kind: 3}, {start: 1 << 40, end: 2, kind: 31}, {start: 7, end: 9, kind: 4}}
-	got := edgeTripleArgs(42, batch)
-	want := []any{int32(42), []int64{7, 1 << 40, 7}, []int64{9, 2, 9}, []int16{3, 31, 4}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("edgeTripleArgs = %#v, want %#v", got, want)
+	arrays := []any{[]int64{7, 1 << 40, 7}, []int64{9, 2, 9}, []int16{3, 31, 4}}
+	tests := []struct {
+		name   string
+		lookup edgeTripleLookup
+		want   []any
+	}{
+		{"the partition", edgeTripleLookup{layoutV081, "edge_42"}, arrays},
+		{"no partition", edgeTripleLookup{layoutV080, ""}, append([]any{int32(42)}, arrays...)},
+		{"unknown layout", edgeTripleLookup{edgeKeyLayout{}, "edge_42"}, append([]any{int32(42)}, arrays...)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := edgeTripleArgs(tt.lookup, 42, batch); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("edgeTripleArgs = %#v, want %#v", got, tt.want)
+			}
+		})
 	}
 
-	empty := edgeTripleArgs(1, nil)
-	if len(empty) != 4 || len(empty[1].([]int64)) != 0 || len(empty[2].([]int64)) != 0 || len(empty[3].([]int16)) != 0 {
-		t.Errorf("edgeTripleArgs(nil) = %#v, want the graph id and three empty arrays", empty)
+	empty := edgeTripleArgs(edgeTripleLookup{layoutV081, "edge_1"}, 1, nil)
+	if len(empty) != 3 || len(empty[0].([]int64)) != 0 || len(empty[1].([]int64)) != 0 || len(empty[2].([]int16)) != 0 {
+		t.Errorf("edgeTripleArgs(nil) = %#v, want three empty arrays", empty)
 	}
 }
 
 // TestChooseEdgeKeyLayout covers the catalog rule: a unique, valid,
-// non-partial, column-only index whose key, up to its last triple column,
-// holds nothing but the three triple columns and graph_id.
+// non-partial, column-only index whose first three key columns are the three
+// triple columns (graph_id only after them).
 func TestChooseEdgeKeyLayout(t *testing.T) {
 	pkey := edgeIndexInfo{name: "edge_pkey", unique: true, valid: true, keyColumns: []string{"id", "graph_id"}}
 	inbound := edgeIndexInfo{name: "edge_end_id_kind_id_id_start_id_idx", valid: true, keyColumns: []string{"end_id", "kind_id"}}
@@ -112,8 +131,8 @@ func TestChooseEdgeKeyLayout(t *testing.T) {
 			{name: "edge_start_id_kind_id_id_end_id_index", valid: true, keyColumns: []string{"start_id", "kind_id"}},
 			unique("edge_start_id_end_id_kind_id_graph_id_key", "start_id", "end_id", "kind_id", "graph_id"),
 		}, layoutV080},
-		{"graph_id leading", []edgeIndexInfo{unique("edge_graph_id_start_id_end_id_kind_id_key", "graph_id", "start_id", "end_id", "kind_id")}, layoutV080},
-		{"graph_id between", []edgeIndexInfo{unique("u", "start_id", "graph_id", "kind_id", "end_id")}, layoutV081},
+		{"graph_id leading", []edgeIndexInfo{unique("edge_graph_id_start_id_end_id_kind_id_key", "graph_id", "start_id", "end_id", "kind_id")}, edgeKeyLayout{}},
+		{"graph_id between", []edgeIndexInfo{unique("u", "start_id", "graph_id", "kind_id", "end_id")}, edgeKeyLayout{}},
 		{"columns after the third are irrelevant", []edgeIndexInfo{unique("u", "end_id", "kind_id", "start_id", "id")}, edgeKeyLayout{edgeEndColumn, edgeKindColumn, edgeStartColumn}},
 		{"only the primary key", []edgeIndexInfo{pkey, inbound, kindIdx}, edgeKeyLayout{}},
 		{"not unique", []edgeIndexInfo{{name: "n", valid: true, keyColumns: []string{"start_id", "kind_id", "end_id"}}}, edgeKeyLayout{}},

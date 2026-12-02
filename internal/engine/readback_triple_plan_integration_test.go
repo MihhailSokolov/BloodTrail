@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
@@ -103,61 +104,9 @@ func TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey(t *testing.T) {
 		fx.runStaleThenFresh(t, ctx)
 	})
 
-	for _, layout := range []struct {
-		name, schema, ddl string
-		want              edgeKeyLayout
-	}{
-		{"dawgs v0.8.1+ layout", "bt_rbtriple_v081", `
-			create table %[1]s.edge (
-			  id bigserial not null, graph_id integer not null, start_id bigint not null, end_id bigint not null,
-			  kind_id smallint not null, properties jsonb not null,
-			  primary key (id, graph_id),
-			  constraint edge_start_id_kind_id_end_id_graph_id_key unique (start_id, kind_id, end_id, graph_id) include (id)
-			) with (autovacuum_enabled = false);
-			create index edge_inbound_traversal_index on %[1]s.edge using btree (end_id, kind_id) include (id, start_id);
-			create index edge_kind_index on %[1]s.edge using btree (kind_id);`, layoutV081},
-		{"dawgs v0.8.0 layout", "bt_rbtriple_v080", `
-			create table %[1]s.edge (
-			  id bigserial not null, graph_id integer not null, start_id bigint not null, end_id bigint not null,
-			  kind_id smallint not null, properties jsonb not null,
-			  primary key (id, graph_id),
-			  unique (start_id, end_id, kind_id, graph_id)
-			) with (autovacuum_enabled = false);
-			create index edge_start_id_kind_id_id_end_id_index on %[1]s.edge using btree (start_id, kind_id) include (id, end_id);
-			create index edge_end_id_kind_id_id_start_id_index on %[1]s.edge using btree (end_id, kind_id) include (id, start_id);
-			create index edge_kind_id_id_start_id_end_id_index on %[1]s.edge using btree (kind_id) include (id, start_id, end_id);`, layoutV080},
-	} {
+	for _, layout := range tripleScratchLayouts {
 		t.Run(layout.name, func(t *testing.T) {
-			// A table named edge in a schema of its own, found first on the
-			// search_path of a pool of its own: the engine's unqualified
-			// statements then read it exactly as they read dawgs' table.
-			cfg, err := pgxpool.ParseConfig(dsn)
-			if err != nil {
-				t.Fatalf("parse dsn: %v", err)
-			}
-			if cfg.ConnConfig.RuntimeParams == nil {
-				cfg.ConnConfig.RuntimeParams = map[string]string{}
-			}
-			cfg.ConnConfig.RuntimeParams["search_path"] = layout.schema + ", public"
-			scratch, err := pgxpool.NewWithConfig(ctx, cfg)
-			if err != nil {
-				t.Fatalf("scratch pool: %v", err)
-			}
-			t.Cleanup(scratch.Close)
-			fx := tripleFixture{
-				db: planSafeDB{pool: scratch, mode: planSafeExecMode(cfg.ConnConfig)}, admin: pool,
-				graphID: graphModel.ID, kinds: kindIDs, schema: layout.schema, relation: "edge", wantLayout: layout.want,
-			}
-			create := func(t *testing.T) {
-				t.Helper()
-				schema := pgx.Identifier{layout.schema}.Sanitize()
-				if _, err := pool.Exec(ctx, fmt.Sprintf("drop schema if exists %[1]s cascade; create schema %[1]s;", schema)+fmt.Sprintf(layout.ddl, schema)); err != nil {
-					t.Fatalf("create %s: %v", layout.schema, err)
-				}
-			}
-			t.Cleanup(func() {
-				_, _ = pool.Exec(context.Background(), fmt.Sprintf("drop schema if exists %s cascade", pgx.Identifier{layout.schema}.Sanitize()))
-			})
+			fx, create := newTripleScratch(t, ctx, dsn, pool, layout, graphModel.ID, kindIDs)
 
 			t.Run("never analysed", func(t *testing.T) {
 				create(t)
@@ -169,6 +118,76 @@ func TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey(t *testing.T) {
 			fx.runStaleThenFresh(t, ctx)
 		})
 	}
+}
+
+// tripleScratchLayout is one unique-key layout dawgs has shipped, with the
+// indexes it declared beside it, built as a table named edge in a schema of
+// its own (newTripleScratch).
+type tripleScratchLayout struct {
+	name, schema, ddl string
+	want              edgeKeyLayout
+}
+
+// tripleScratchLayouts are both: (start_id, kind_id, end_id, graph_id) since
+// dawgs v0.8.1, and v0.8.0's (start_id, end_id, kind_id, graph_id) beside
+// its start-led index.
+var tripleScratchLayouts = []tripleScratchLayout{
+	{"dawgs v0.8.1+ layout", "bt_rbtriple_v081", `
+			create table %[1]s.edge (
+			  id bigserial not null, graph_id integer not null, start_id bigint not null, end_id bigint not null,
+			  kind_id smallint not null, properties jsonb not null,
+			  primary key (id, graph_id),
+			  constraint edge_start_id_kind_id_end_id_graph_id_key unique (start_id, kind_id, end_id, graph_id) include (id)
+			) with (autovacuum_enabled = false);
+			create index edge_inbound_traversal_index on %[1]s.edge using btree (end_id, kind_id) include (id, start_id);
+			create index edge_kind_index on %[1]s.edge using btree (kind_id);`, layoutV081},
+	{"dawgs v0.8.0 layout", "bt_rbtriple_v080", `
+			create table %[1]s.edge (
+			  id bigserial not null, graph_id integer not null, start_id bigint not null, end_id bigint not null,
+			  kind_id smallint not null, properties jsonb not null,
+			  primary key (id, graph_id),
+			  unique (start_id, end_id, kind_id, graph_id)
+			) with (autovacuum_enabled = false);
+			create index edge_start_id_kind_id_id_end_id_index on %[1]s.edge using btree (start_id, kind_id) include (id, end_id);
+			create index edge_end_id_kind_id_id_start_id_index on %[1]s.edge using btree (end_id, kind_id) include (id, start_id);
+			create index edge_kind_id_id_start_id_end_id_index on %[1]s.edge using btree (kind_id) include (id, start_id, end_id);`, layoutV080},
+}
+
+// newTripleScratch returns a fixture for layout -- a table named edge in a
+// schema of its own, found first on the search_path of a pool of its own, so
+// that the engine's unqualified statements read it exactly as they read
+// dawgs' table -- and the function that (re)creates that table empty. The
+// schema is dropped when the test ends.
+func newTripleScratch(t *testing.T, ctx context.Context, dsn string, admin *pgxpool.Pool, layout tripleScratchLayout, graphID int32, kinds []int16) (tripleFixture, func(t *testing.T)) {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = layout.schema + ", public"
+	scratch, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("scratch pool: %v", err)
+	}
+	t.Cleanup(scratch.Close)
+	schema := pgx.Identifier{layout.schema}.Sanitize()
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), fmt.Sprintf("drop schema if exists %s cascade", schema))
+	})
+	fx := tripleFixture{
+		db: planSafeDB{pool: scratch, mode: planSafeExecMode(cfg.ConnConfig)}, admin: admin,
+		graphID: graphID, kinds: kinds, schema: layout.schema, relation: "edge", wantLayout: layout.want,
+	}
+	create := func(t *testing.T) {
+		t.Helper()
+		if _, err := admin.Exec(ctx, fmt.Sprintf("drop schema if exists %[1]s cascade; create schema %[1]s;", schema)+fmt.Sprintf(layout.ddl, schema)); err != nil {
+			t.Fatalf("create %s: %v", layout.schema, err)
+		}
+	}
+	return fx, create
 }
 
 // tripleFixture is one edge table the test loads and plans against: db
@@ -331,16 +350,16 @@ func (fx tripleFixture) batches() map[string][]edgeKey {
 // (a cost tie, so not asserted).
 func (fx tripleFixture) checkAllBatches(t *testing.T, ctx context.Context) {
 	t.Helper()
-	layout := fx.layout(t, ctx)
+	lookup := fx.lookup(t, ctx)
 	unique := fx.uniqueIndexes(t, ctx)
 	batches := fx.batches()
 	for _, name := range []string{"fan-in", "fan-out", "mixed", "single"} {
 		batch := batches[name]
 		t.Run(name, func(t *testing.T) {
-			args := edgeTripleArgs(fx.graphID, batch)
-			fx.checkPlan(t, ctx, unique, edgeTripleSQL(layout, false), args)
-			fx.checkPlan(t, ctx, unique, edgeTripleSQL(layout, true), args)
-			fx.checkRows(t, ctx, layout, batch, name == "mixed")
+			args := edgeTripleArgs(lookup, fx.graphID, batch)
+			fx.checkPlan(t, ctx, fx.db, unique, edgeTripleSQL(lookup, false), args, len(batch), true)
+			fx.checkPlan(t, ctx, fx.db, unique, edgeTripleSQL(lookup, true), args, len(batch), true)
+			fx.checkRows(t, ctx, lookup, batch, name == "mixed")
 		})
 	}
 	t.Run("1,201 triples", func(t *testing.T) {
@@ -348,7 +367,7 @@ func (fx tripleFixture) checkAllBatches(t *testing.T, ctx context.Context) {
 		if len(keys) != 2*edgeBatchSize+201 {
 			t.Fatalf("%d keys, want %d", len(keys), 2*edgeBatchSize+201)
 		}
-		fx.checkRows(t, ctx, layout, keys, false)
+		fx.checkRows(t, ctx, lookup, keys, false)
 	})
 
 	sql, args := legacyEdgeBatchQuery(fx.graphID, batches["fan-in"])
@@ -360,7 +379,7 @@ func (fx tripleFixture) checkAllBatches(t *testing.T, ctx context.Context) {
 	if err != nil {
 		t.Fatalf("explain the replaced statement: %v", err)
 	}
-	t.Logf("layout %v; the replaced statement's plan for the fan-in batch:\n%s", layout, strings.Join(lines, "\n"))
+	t.Logf("layout %v; the replaced statement's plan for the fan-in batch:\n%s", lookup.layout, strings.Join(lines, "\n"))
 }
 
 // layout is the unique-key layout the engine reads for the fixture's table:
@@ -375,14 +394,39 @@ func (fx tripleFixture) layout(t *testing.T, ctx context.Context) edgeKeyLayout 
 	return layout
 }
 
+// lookup is how the engine looks the fixture's edges up (edgeTripleSQL): its
+// layout, and the table holding exactly the graph's edges -- the graph's
+// partition for dawgs' schema, a scratch layout's whole table -- read
+// directly, as the engine reads the default graph's partition.
+func (fx tripleFixture) lookup(t *testing.T, ctx context.Context) edgeTripleLookup {
+	t.Helper()
+	return edgeTripleLookup{layout: fx.layout(t, ctx), partition: fx.relation}
+}
+
 // checkRows requires read-back's lookup to return exactly the edges an
 // independent query finds for keys (every edge of each key's start, matched
-// by triple), and hydration's to return the same edges for the keys that
-// exist; withLegacy also requires the replaced statement to agree.
-func (fx tripleFixture) checkRows(t *testing.T, ctx context.Context, layout edgeKeyLayout, keys []edgeKey, withLegacy bool) {
+// by triple), whether it reads the graph's partition or, as when its name is
+// not known, `edge` by graph_id; and hydration's to return the same edges for
+// the keys that exist; withLegacy also requires the replaced statement to
+// agree.
+func (fx tripleFixture) checkRows(t *testing.T, ctx context.Context, lookup edgeTripleLookup, keys []edgeKey, withLegacy bool) {
 	t.Helper()
 	want := fx.oracle(t, ctx, keys)
-	got, err := readBackEdgesByTriple(ctx, fx.db, fx.graphID, layout, keys)
+	if !lookup.readsPartition() {
+		t.Fatalf("lookup %+v reads no partition", lookup)
+	}
+	byGraph, err := readBackEdgesByTriple(ctx, fx.db, fx.graphID, edgeTripleLookup{layout: lookup.layout}, keys)
+	if err != nil {
+		t.Fatalf("readBackEdgesByTriple without the partition: %v", err)
+	}
+	byGraphIDs := make(map[edgeKey]uint64, len(byGraph))
+	for key, es := range byGraph {
+		byGraphIDs[key] = es.id
+	}
+	if !maps.Equal(byGraphIDs, want) {
+		t.Errorf("read-back without the partition found %d edges, the oracle %d", len(byGraphIDs), len(want))
+	}
+	got, err := readBackEdgesByTriple(ctx, fx.db, fx.graphID, lookup, keys)
 	if err != nil {
 		t.Fatalf("readBackEdgesByTriple: %v", err)
 	}
@@ -403,7 +447,7 @@ func (fx tripleFixture) checkRows(t *testing.T, ctx context.Context, layout edge
 			present = append(present, key)
 		}
 	}
-	hydrated, err := hydrateEdges(ctx, fx.db, layout, fx.graphID, present)
+	hydrated, err := hydrateEdges(ctx, fx.db, lookup, fx.graphID, present)
 	if err != nil {
 		t.Fatalf("hydrateEdges: %v", err)
 	}
@@ -468,6 +512,18 @@ func (fx tripleFixture) oracle(t *testing.T, ctx context.Context, keys []edgeKey
 		t.Fatalf("oracle rows: %v", err)
 	}
 	return out
+}
+
+// linkedEdgeTripleLookup is how the engine looks the default graph's edges up
+// by triple on db: the layout it reads (detectedEdgeKeyLayout) and the
+// graph's partition, for a test that calls the lookups directly.
+func linkedEdgeTripleLookup(t *testing.T, ctx context.Context, db planSafeDB, pgDriver *pg.Driver) edgeTripleLookup {
+	t.Helper()
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	return edgeTripleLookup{layout: detectedEdgeKeyLayout(t, ctx, db), partition: graphModel.Partitions.Edge.Name}
 }
 
 // detectedEdgeKeyLayout is the unique-key layout the engine reads for db's
@@ -539,42 +595,45 @@ func (fx tripleFixture) uniqueIndexes(t *testing.T, ctx context.Context) []strin
 	return names
 }
 
-// checkPlan runs EXPLAIN (ANALYZE, BUFFERS) of sql on fx.db -- in the exec
-// mode the engine sends it in, so planned for these very arguments -- and
-// requires the one scan of the edge table to be an index scan (or a bitmap
-// scan of one index) of a unique index whose condition names all three
-// triple columns, that filters out nothing and reads at most
-// maxBlocksPerProbe blocks a probe (one descent a probe on PostgreSQL 18,
-// which counts them), in a plan cheap enough that PostgreSQL never compiles
-// it.
-func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, unique []string, sql string, args []any) {
+// queryRower is what an EXPLAIN runs through: the engine's own pool
+// (planSafeDB), or one transaction of it with planner settings of its own
+// (modeTx).
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// modeTx is a transaction whose statements go out in mode, the exec mode the
+// engine sends its own in (planSafeExecMode), as planSafeDB's do.
+type modeTx struct {
+	tx   pgx.Tx
+	mode pgx.QueryExecMode
+}
+
+func (m modeTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return m.tx.QueryRow(ctx, sql, append([]any{m.mode}, args...)...)
+}
+
+// explainPlan runs EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) of sql on q and
+// returns its one document: the plan, its timings and any JIT section.
+func explainPlan(t *testing.T, ctx context.Context, q queryRower, sql string, args []any) map[string]any {
 	t.Helper()
 	var raw []byte
-	if err := fx.db.QueryRow(ctx, "explain (analyze, buffers, format json) "+sql, args...).Scan(&raw); err != nil {
+	if err := q.QueryRow(ctx, "explain (analyze, buffers, format json) "+sql, args...).Scan(&raw); err != nil {
 		t.Fatalf("explain: %v", err)
 	}
 	var out []map[string]any
 	if err := json.Unmarshal(raw, &out); err != nil || len(out) != 1 {
 		t.Fatalf("decode explain: %v (%d documents)", err, len(out))
 	}
-	plan, _ := out[0]["Plan"].(map[string]any)
-	report := func(format string, a ...any) {
-		t.Helper()
-		indented, _ := json.MarshalIndent(plan, "", "  ")
-		t.Errorf(format+"\nplan:\n%s", append(a, indented)...)
-	}
+	return out[0]
+}
 
-	if _, ok := out[0]["JIT"]; ok {
-		report("the plan was JIT-compiled")
-	}
-	if cost, _ := plan["Total Cost"].(float64); cost >= jitAboveCost {
-		report("estimated cost %.0f, want below jit_above_cost %d", cost, jitAboveCost)
-	}
-
+// edgeScans returns every node of plan that reads relation.
+func edgeScans(plan map[string]any, relation string) []map[string]any {
 	var scans []map[string]any
 	var walk func(node map[string]any)
 	walk = func(node map[string]any) {
-		if node["Relation Name"] == fx.relation {
+		if node["Relation Name"] == relation {
 			scans = append(scans, node)
 		}
 		children, _ := node["Plans"].([]any)
@@ -585,6 +644,37 @@ func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, unique []st
 		}
 	}
 	walk(plan)
+	return scans
+}
+
+// checkPlan runs EXPLAIN (ANALYZE, BUFFERS) of sql through q -- in the exec
+// mode the engine sends it in, so planned for these very arguments -- and
+// requires the one scan of the edge table to be an index scan (or a bitmap
+// scan of one index) of a unique index whose condition names all three
+// triple columns, run once for each of the batch's probes triples, that
+// filters out nothing and reads at most maxBlocksPerProbe blocks a probe
+// (one descent a probe on PostgreSQL 18, which counts them), in a plan cheap
+// enough that PostgreSQL never compiles it -- unless !costed, for a plan
+// whose estimate a disabled plan node distorts (PostgreSQL before 18 prices
+// one at ten billion more).
+func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, q queryRower, unique []string, sql string, args []any, probes int, costed bool) {
+	t.Helper()
+	out := explainPlan(t, ctx, q, sql, args)
+	plan, _ := out["Plan"].(map[string]any)
+	report := func(format string, a ...any) {
+		t.Helper()
+		indented, _ := json.MarshalIndent(plan, "", "  ")
+		t.Errorf(format+"\nplan:\n%s", append(a, indented)...)
+	}
+
+	if _, ok := out["JIT"]; ok && costed {
+		report("the plan was JIT-compiled")
+	}
+	if cost, _ := plan["Total Cost"].(float64); cost >= jitAboveCost && costed {
+		report("estimated cost %.0f, want below jit_above_cost %d", cost, jitAboveCost)
+	}
+
+	scans := edgeScans(plan, fx.relation)
 	if len(scans) != 1 {
 		report("%d scans of %s, want one", len(scans), fx.relation)
 		return
@@ -625,6 +715,9 @@ func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, unique []st
 		report("%.0f rows removed by the filter, want 0", removed)
 	}
 	loops := number("Actual Loops")
+	if loops != float64(probes) {
+		report("the edge table is scanned %.0f times for %d triples, want one probe a triple", loops, probes)
+	}
 	if blocks := number("Shared Hit Blocks") + number("Shared Read Blocks"); loops == 0 || blocks/loops > maxBlocksPerProbe {
 		report("%.0f blocks over %.0f probes, want at most %d a probe", blocks, loops, maxBlocksPerProbe)
 	}
@@ -632,7 +725,201 @@ func (fx tripleFixture) checkPlan(t *testing.T, ctx context.Context, unique []st
 		report("%.0f index searches over %.0f probes, want one a probe", searches, loops)
 	}
 	cost, _ := plan["Total Cost"].(float64)
-	ms, _ := out[0]["Execution Time"].(float64)
+	ms, _ := out["Execution Time"].(float64)
 	t.Logf("%s of %s: %.0f probes, %.1f blocks and %.2f rows a probe, plan cost %.0f, %.2f ms",
 		nodeType, index, loops, (number("Shared Hit Blocks")+number("Shared Read Blocks"))/max(loops, 1), number("Actual Rows"), cost, ms)
+}
+
+// TestEdgeTripleLookupProbesEveryTripleOnItsOwn is the 1M-node ingest's
+// read-back timeouts, reproduced. Written as a plain join, the lookup let
+// PostgreSQL join the batch to the edge table by other means than probing
+// it triple by triple: by merging the two on (start_id, kind_id), the order
+// the unique key already returns rows in, or by hashing one of them. Either
+// way only the equalities join the rows, the one-value range on end_id is
+// left as a filter of the join, and a batch that repeats one (start_id,
+// kind_id) pair -- 500 triples out of one node, or 420 out of two -- compares
+// every triple with every edge of that pair: 24,999,000 rows removed for one
+// fan-out batch early in an ingest (1.8 s), 7.98 million a worker for a batch
+// of post-processing's on about 1.8 million edges (0.8 s), and two read-backs
+// past their two-minute bound a run.
+//
+// Both shapes are loaded into both unique-key layouts. The statement the
+// engine sends must probe once a triple, through the unique key, whatever
+// PostgreSQL would rather do; the plain join of the same predicates is
+// checked to merge or hash where the ingest showed it does, and, with nested
+// loops disabled, to stop probing, which the engine's statement cannot.
+func TestEdgeTripleLookupProbesEveryTripleOnItsOwn(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+
+	kinds := make(graph.Kinds, 16)
+	for i := range kinds {
+		kinds[i] = graph.StringKind(fmt.Sprintf("TripleShapeKind%02d", i))
+	}
+	kindIDs, err := pgDriver.AssertKinds(ctx, kinds)
+	if err != nil {
+		t.Fatalf("assert kinds: %v", err)
+	}
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	var serverVersion int
+	if err := pool.QueryRow(ctx, "select current_setting('server_version_num')::int").Scan(&serverVersion); err != nil {
+		t.Fatalf("server version: %v", err)
+	}
+
+	for _, layout := range tripleScratchLayouts {
+		t.Run(layout.name, func(t *testing.T) {
+			fx, create := newTripleScratch(t, ctx, dsn, pool, layout, graphModel.ID, kindIDs)
+
+			t.Run("one start, 500 ends: an early ingest's fan-out", func(t *testing.T) {
+				// About a minute into an ingest, freshly analyzed: every edge so
+				// far is one node's, of one kind.
+				const edges = 49_999
+				create(t)
+				fx.exec(t, ctx, `insert into edge (graph_id, start_id, end_id, kind_id, properties)
+					select $1, $2::bigint, $2::bigint + 1000000 + g, $3::int2, '{}'::jsonb from generate_series(0, $4::int - 1) g`,
+					fx.graphID, tripleNodeBase, fx.kinds[0], edges)
+				fx.analyze(t, ctx)
+				batch := make([]edgeKey, 0, edgeBatchSize)
+				for g := int64(edges - edgeBatchSize); g < edges; g++ {
+					batch = append(batch, edgeKey{start: uint64(tripleNodeBase), end: uint64(tripleNodeBase + 1_000_000 + g), kind: fx.kinds[0]})
+				}
+				// The plain join merges here on every PostgreSQL: with one start
+				// and one kind in the statistics it estimates each probe at a
+				// ninth of the table.
+				fx.checkShape(t, ctx, batch, true)
+			})
+
+			t.Run("two starts, 420 ends: post-processing on a grown table", func(t *testing.T) {
+				// 1.7 million edges in the statistics' proportions the analysis
+				// phase planned on: about 81,000 starts, 35,000 ends, 16 kinds;
+				// then the batch, two starts' edges of one kind.
+				create(t)
+				fx.exec(t, ctx, `insert into edge (graph_id, start_id, end_id, kind_id, properties)
+					select $1, $2::bigint + g / 21, $2::bigint + 5000000 + (g::bigint * 7919) % 35000, ($3::int2[])[1 + g % 16], '{}'::jsonb
+					from generate_series(0, 1699999) g on conflict do nothing`, fx.graphID, tripleNodeBase, fx.kinds)
+				batch := make([]edgeKey, 0, 420)
+				for g := int64(0); g < 420; g++ {
+					batch = append(batch, edgeKey{start: uint64(tripleNodeBase + 9_000_000 + g%2), end: uint64(tripleNodeBase + 5_000_000 + (g*83)%35_000), kind: fx.kinds[7]})
+				}
+				fx.exec(t, ctx, `insert into edge (graph_id, start_id, end_id, kind_id, properties)
+					select $1, unnest($2::int8[]), unnest($3::int8[]), unnest($4::int2[]), '{}'::jsonb`, plainJoinTripleArgs(fx.graphID, batch)...)
+				fx.analyze(t, ctx)
+				// The plain join stops probing here on PostgreSQL 18, which
+				// prices a probe that also binds graph_id, after the range on
+				// end_id, as a skip over end_id's values; 16 and 17 probe.
+				fx.checkShape(t, ctx, batch, serverVersion >= 180000)
+			})
+		})
+	}
+}
+
+// checkShape requires the engine's statement to probe once a triple
+// through the unique key (checkPlan) and to return the edges an independent
+// query finds (checkRows); requires the plain join of the same predicates
+// to join the batch some other way when plainJoins (for the layout whose
+// statement it was, dawgs v0.8.1+'s), and logs its plan otherwise; and runs
+// both again with nested loops disabled, where the plain join must stop
+// probing and the engine's statement, which has no other plan, must not.
+func (fx tripleFixture) checkShape(t *testing.T, ctx context.Context, batch []edgeKey, plainJoins bool) {
+	t.Helper()
+	lookup := fx.lookup(t, ctx)
+	unique := fx.uniqueIndexes(t, ctx)
+	sql, args := edgeTripleSQL(lookup, false), edgeTripleArgs(lookup, fx.graphID, batch)
+	fx.checkPlan(t, ctx, fx.db, unique, sql, args, len(batch), true)
+	fx.checkRows(t, ctx, lookup, batch, false)
+
+	plainSQL, plainArgs := plainJoinTripleSQL(lookup.layout), plainJoinTripleArgs(fx.graphID, batch)
+	scans, join := fx.plainJoinScans(t, ctx, fx.db, plainSQL, plainArgs)
+	t.Logf("the plain join: %s, the edge table scanned %.0f times for %d triples", join, scans, len(batch))
+	if plainJoins && fx.wantLayout == layoutV081 && scans == float64(len(batch)) {
+		t.Errorf("the plain join probed once a triple (%s), want the merge or hash join the ingest got", join)
+	}
+
+	t.Run("with nested loops disabled", func(t *testing.T) {
+		tx, err := fx.db.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(ctx, "set local enable_nestloop = off"); err != nil {
+			t.Fatalf("disable nested loops: %v", err)
+		}
+		q := modeTx{tx: tx, mode: fx.db.mode}
+		fx.checkPlan(t, ctx, q, unique, sql, args, len(batch), false)
+		scans, join := fx.plainJoinScans(t, ctx, q, plainSQL, plainArgs)
+		t.Logf("the plain join with nested loops disabled: %s, the edge table scanned %.0f times for %d triples", join, scans, len(batch))
+		if scans == float64(len(batch)) {
+			t.Errorf("with nested loops disabled the plain join still probed once a triple (%s), want it to merge or hash", join)
+		}
+	})
+}
+
+// plainJoinScans returns how many times the plain join's plan scanned the
+// edge table, and a description of the plan: its top join node, the rows that
+// join's filter removed (in every worker) and the execution time.
+func (fx tripleFixture) plainJoinScans(t *testing.T, ctx context.Context, q queryRower, sql string, args []any) (float64, string) {
+	t.Helper()
+	out := explainPlan(t, ctx, q, sql, args)
+	plan, _ := out["Plan"].(map[string]any)
+	var join string
+	var removed float64
+	var find func(node map[string]any)
+	find = func(node map[string]any) {
+		if nodeType, _ := node["Node Type"].(string); join == "" && strings.Contains(nodeType, "Join") || join == "" && nodeType == "Nested Loop" {
+			join = nodeType
+			perWorker, _ := node["Rows Removed by Join Filter"].(float64)
+			loops, _ := node["Actual Loops"].(float64)
+			removed = perWorker * max(loops, 1)
+		}
+		children, _ := node["Plans"].([]any)
+		for _, child := range children {
+			if c, ok := child.(map[string]any); ok {
+				find(c)
+			}
+		}
+	}
+	find(plan)
+	var loops float64
+	for _, scan := range edgeScans(plan, fx.relation) {
+		v, _ := scan["Actual Loops"].(float64)
+		loops += v
+	}
+	ms, _ := out["Execution Time"].(float64)
+	return loops, fmt.Sprintf("%s, %.0f rows removed by its join filter, %.2f ms", join, removed, ms)
+}
+
+// exec runs sql on the fixture's own pool.
+func (fx tripleFixture) exec(t *testing.T, ctx context.Context, sql string, args ...any) {
+	t.Helper()
+	if _, err := fx.db.pool.Exec(ctx, sql, args...); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+}
+
+// plainJoinTripleSQL is layout's lookup predicates written as a plain join
+// of the batch to `edge` -- dawgs v0.8.1+'s statement before the probe moved
+// into a LATERAL subquery -- for the plans it gets.
+func plainJoinTripleSQL(layout edgeKeyLayout) string {
+	first, second, last := layout[0].name(), layout[1].name(), layout[2].name()
+	cond := fmt.Sprintf("e.%[1]s = v.%[1]s AND e.%[2]s = v.%[2]s AND e.%[3]s >= v.%[3]s AND e.%[3]s <= v.%[3]s", first, second, last)
+	if layout[2] == edgeKindColumn {
+		cond = fmt.Sprintf("e.%[1]s = v.%[1]s AND (e.%[2]s, e.%[3]s) >= (v.%[2]s, v.%[3]s) AND (e.%[2]s, e.%[3]s) <= (v.%[2]s, v.%[3]s)", first, second, last)
+	}
+	return "SELECT e.id, e.start_id, e.end_id, e.kind_id FROM unnest($2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id) JOIN edge e ON e.graph_id = $1 AND " + cond
+}
+
+// plainJoinTripleArgs is plainJoinTripleSQL's arguments: the graph id, then
+// the batch's starts, ends and kinds.
+func plainJoinTripleArgs(graphID int32, batch []edgeKey) []any {
+	starts := make([]int64, len(batch))
+	ends := make([]int64, len(batch))
+	kinds := make([]int16, len(batch))
+	for i, key := range batch {
+		starts[i], ends[i], kinds[i] = int64(key.start), int64(key.end), key.kind
+	}
+	return []any{graphID, starts, ends, kinds}
 }
