@@ -265,3 +265,20 @@ func TestASupersededLoopRelaunchesForARequestThatRacedItsExit(t *testing.T) {
 		t.Fatal("the relaunched loop did not adopt a load for the request")
 	}
 }
+
+// TestViewGraphMatches: no view matches any graph; a published view matches
+// only the graph it was loaded from; a nil engine matches.
+func TestViewGraphMatches(t *testing.T) {
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
+	if !e.ViewGraphMatches(7) {
+		t.Fatal("an engine with no view does not match")
+	}
+	e.snap.Store(snapshot.NewView(&snapshot.Snapshot{GraphID: 7}))
+	if !e.ViewGraphMatches(7) || e.ViewGraphMatches(8) {
+		t.Fatal("a view of graph 7 must match 7 and only 7")
+	}
+	var none *Engine
+	if !none.ViewGraphMatches(7) {
+		t.Fatal("a nil engine does not match")
+	}
+}

@@ -547,6 +547,22 @@ func (e *Engine) CompactionCount() uint64 {
 	return e.compactionCount.Load()
 }
 
+// ViewGraphMatches reports whether the replica mirrors the graph graphID
+// names: no view is published yet, or the published one was loaded from that
+// graph. Driver.SetDefaultGraph asks before it settles a call as having no
+// effect; the check runs under applyMu, so it sees the view an Apply or an
+// adoption publishes either before or after it, never half of one. A nil
+// engine mirrors nothing, so it matches.
+func (e *Engine) ViewGraphMatches(graphID int32) bool {
+	if e == nil {
+		return true
+	}
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	view := e.snap.Load()
+	return view == nil || view.Base().GraphID == graphID
+}
+
 // Fresh returns the engine's current View and whether the engine is
 // currently willing to serve from it: a snapshot has been adopted and the
 // engine is in stateServing.

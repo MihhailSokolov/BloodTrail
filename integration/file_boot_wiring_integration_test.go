@@ -60,6 +60,7 @@ import (
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
@@ -266,6 +267,89 @@ func TestOpenLoadsSnapshotFileWithProductionAssertSchemaOrdering(t *testing.T) {
 	}
 	if view.NodeCount() == 0 {
 		t.Fatalf("the loaded snapshot is empty, want the node the seeding driver wrote through and saved")
+	}
+}
+
+// openMigrationsDisabled opens the BloodTrail driver the way BloodHound
+// starts with its migrations disabled: dawgs.Open, then SetDefaultGraph for
+// the graph a previous run created, and no AssertSchema at all (upstream
+// cmd/api/src/services/entrypoint.go). Like openProductionOrdered, it does
+// not wait for boot load.
+func openMigrationsDisabled(t *testing.T, ctx context.Context, dsn string, pool *pgxpool.Pool) (*bloodtrail.Driver, graph.Database) {
+	t.Helper()
+
+	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool})
+	if err != nil {
+		t.Fatalf("open bloodtrail: %v", err)
+	}
+	d, ok := bt.(*bloodtrail.Driver)
+	if !ok {
+		t.Fatalf("expected *bloodtrail.Driver, got %T", bt)
+	}
+	if err := bt.SetDefaultGraph(ctx, graph.Graph{Name: graphtest.GraphName}); err != nil {
+		t.Fatalf("set default graph: %v", err)
+	}
+	return d, bt
+}
+
+// TestOpenWithMigrationsDisabledLoadsSnapshotFile: BloodHound with its
+// migrations disabled names its default graph with SetDefaultGraph instead
+// of asserting the schema. That call writes nothing and, the first time,
+// sets a default graph no replica can have been loaded from yet, so it must
+// not cost the snapshot file: before the fix it recorded a fallback, which
+// poisoned the boot write buffer, rejected the file and entered FALLBACK on
+// every such start, paying a full PostgreSQL rebuild instead.
+func TestOpenWithMigrationsDisabledLoadsSnapshotFile(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	t.Setenv(bloodtrail.EnvSnapshotDir, dir)
+
+	buf := installLogCapture(t)
+
+	path := seedSnapshotFileThroughRealClose(t, ctx, dsn, dir)
+
+	loadedBefore := markerCount(buf, snapshotFileLoadedMarker)
+	rejectedBefore := markerCount(buf, snapshotFileRejectedMarker)
+	fallbackBefore := markerCount(buf, fallbackEnteredMarker)
+
+	pool := newFileBootPool(t, dsn)
+	d, bt := openMigrationsDisabled(t, ctx, dsn, pool)
+	t.Cleanup(func() { _ = d.Close(ctx) })
+
+	// A keyed write racing the boot's file attempt: the boot write buffer
+	// replays it onto the adopted file.
+	if err := bt.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		_, err := tx.CreateNode(graph.NewProperties().Set("objectid", "FILE-BOOT-WIRING-2"), fileBootWiringKind)
+		return err
+	}); err != nil {
+		t.Fatalf("write during boot: %v", err)
+	}
+
+	waitForBootLoad(t, d)
+	waitForFileAttemptOutcome(t, buf, loadedBefore, rejectedBefore)
+
+	if got := markerCount(buf, snapshotFileLoadedMarker) - loadedBefore; got != 1 {
+		t.Fatalf("%q fired %d time(s) booting with migrations disabled and a valid file at %s, want exactly 1\ncaptured log:\n%s",
+			snapshotFileLoadedMarker, got, path, buf.String())
+	}
+	if got := markerCount(buf, fallbackEnteredMarker) - fallbackBefore; got != 0 {
+		t.Fatalf("%q fired %d time(s) booting with migrations disabled, want 0\ncaptured log:\n%s", fallbackEnteredMarker, got, buf.String())
+	}
+	if got := bloodtrail.TestingEngine(d).RebuildCount(); got != 0 {
+		t.Fatalf("RebuildCount = %d after booting with migrations disabled from a valid file, want 0", got)
+	}
+
+	var n int64
+	if err := bt.ReadTransaction(ctx, func(tx graph.Transaction) (err error) {
+		n, err = tx.Nodes().Filter(query.Kind(query.Node(), fileBootWiringKind)).Count()
+		return err
+	}); err != nil || n != 2 {
+		t.Fatalf("count of the seeded and the boot-time node = (%d, %v), want (2, nil)", n, err)
+	}
+	if view, serving := bloodtrail.TestingEngine(d).Fresh(); !serving || view.NodeCount() < 2 {
+		t.Fatalf("engine serving=%v with a view missing the boot-time write", serving)
 	}
 }
 
