@@ -1601,15 +1601,31 @@ func TestExpandShortestPathSideBudgetOverrideServesWideTerminalSet(t *testing.T)
 // MaxWork whose derived affordance (remaining MaxWork / (nodes+edges)) does
 // not exceed traverse.SideBudget/PairBudget -- strategyBudgetOverrides must
 // return (0, 0) ("use the package defaults") rather than always widening
-// unconditionally, so this must still decline ErrBudget exactly like it did
-// before the override existed. Pins the "floor" behavior: an override can
-// only ever widen dispatch, never substitute a smaller number that would
-// somehow narrow it, and a caller with little budget to spare keeps today's
-// conservative decline.
+// unconditionally (TestStrategyBudgetOverrides pins that arithmetic). Neither
+// strategy A nor B accepts the shape then, so this used to decline ErrBudget;
+// the query is a shortestPath, and strategy D (traverse's strategyLevels)
+// now serves it within that budget, with the same 20 paths. A budget too
+// small for even strategy D's search still declines.
 func TestExpandShortestPathSideBudgetOverrideDoesNotFireOnTightBudget(t *testing.T) {
-	snap, _ := buildWideShortestPathSnapshot(t)
+	snap, want := buildWideShortestPathSnapshot(t)
+	const query = `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`
 
-	err := execExpectErr(t, snap, `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`, Budgets{MaxRows: 10000, MaxWork: 3000})
+	tight := Budgets{MaxRows: 10000, MaxWork: 3000}
+	if side, pair := strategyBudgetOverrides(&workMeter{budget: tight}, snap); side != 0 || pair != 0 {
+		t.Fatalf("strategyBudgetOverrides = (%d, %d) under the tight budget, want (0, 0)", side, pair)
+	}
+	rs := mustExec(t, snap, query, tight)
+	got := pathSigsAtColumn(t, snap, rs, 0)
+	if len(got) != len(want) {
+		t.Fatalf("got %d paths, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("path set mismatch\ngot:  %v\nwant: %v", got, want)
+		}
+	}
+
+	err := execExpectErr(t, snap, query, Budgets{MaxRows: 10000, MaxWork: 40})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("Execute() error = %v, want ErrBudget", err)
 	}

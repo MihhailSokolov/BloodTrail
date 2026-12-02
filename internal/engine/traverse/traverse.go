@@ -697,6 +697,16 @@ type Query struct {
 	// a 15-hop path, enough that on a sparse graph the reservation refused
 	// nothing.
 	ScratchLimit uint64
+
+	// LimitIsCap says Limit is the caller's own budget cut-off rather than
+	// the query's LIMIT: a caller that gets Limit paths back declines the
+	// query, since it can afford one fewer (interpret's
+	// expandShortestPathComponent sets Limit to its row cap plus one when no
+	// LIMIT of the query's own was pushed in). A strategy may then fail with
+	// ErrTooLarge as soon as it knows it would reach Limit, without building
+	// the paths. strategyLevels does, on the pairs one level of one seed
+	// adds.
+	LimitIsCap bool
 }
 
 // ErrTooLarge is returned by AllShortestPaths when a Query is too large for
@@ -715,12 +725,17 @@ var ErrTooLarge = errors.New("bloodtrail: query too large for the path engine")
 //	   enumerate grouped by (root asc, terminal asc) until Limit. Also
 //	   ErrTooLarge when that scratch set alone does not fit MemoryLimit --
 //	   see strategySmallSide.
+//	D. ModeOne only, and only with a WorkLimit (which bounds it) and at
+//	   least one side constrained: strategyLevels, level by level from the
+//	   smaller constrained side with one scratch buffer, stopping at Limit.
 //	C. otherwise: return ErrTooLarge (caller delegates to PostgreSQL).
 //
-// Results are ordered by (root dense id, terminal dense id); depths within
-// a pair are equal by construction, and in ModeAll across pairs too (see
-// ModeAll). Dense ascending == database-id ascending because the snapshot
-// loads nodes ordered by id.
+// Strategies A and B order results by (root dense id, terminal dense id);
+// depths within a pair are equal by construction, and in ModeAll across
+// pairs too (see ModeAll). Dense ascending == database-id ascending because
+// the snapshot loads nodes ordered by id. Strategy D orders them by (depth,
+// seed, discovery) instead -- see strategyLevels for why that, cut at Limit,
+// is an answer PostgreSQL gives.
 //
 // q.Ctx, when set, fails the call with the request context's own error --
 // before any work if it is already done, and at the next check of whichever
@@ -808,6 +823,9 @@ func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, erro
 		return strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
 	case !termsUnconstrained && termCount <= sideBudget:
 		return strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
+	case q.Mode == ModeOne && q.WorkLimit > 0 && !(rootsUnconstrained && termsUnconstrained):
+		seedRoots := !rootsUnconstrained && (termsUnconstrained || rootCount <= termCount)
+		return strategyLevels(s, q, kinds, maxDepth, budget, seedRoots, work)
 	default:
 		return nil, ErrTooLarge
 	}

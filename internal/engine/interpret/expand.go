@@ -1455,6 +1455,9 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			// exactly when this conjunct is present.
 			endpointInequality: step.HasExplicitEndpointInequality,
 		}))
+		// No LIMIT of the query's own was pushed in: reaching rowCap+1 paths
+		// declines below, so a strategy may decline as soon as it knows.
+		q.LimitIsCap = int64(q.Limit) == rowCapPlusOne(rowCap)
 		q.MemoryLimit = memLimit
 		q.ScratchLimit = shortestPathScratchLimit(env.Dialect, rowCap, maxDepth)
 	}
