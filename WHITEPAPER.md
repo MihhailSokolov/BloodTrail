@@ -384,13 +384,18 @@ follows.
   These functions also decide what "shortest" means when a query has several start/end pairs at
   different distances. The `shortestPath` function keeps a separate search for each start, until
   that start has reached all of its ends or the depth cap, so it returns one shortest path for every
-  connected pair, however long. The searches advance together, one ring at a time. Under a bare
-  `LIMIT`, DAWGS v0.x (with its optimizer on, as BloodHound runs it) passes the limit into the
-  function (`path_limit`), which stops at the first ring that fills it: the answer is every pair
-  nearer than that ring, plus as many pairs of that ring as fit, which ones unspecified. That is why
-  v0.x answers a `shortestPath` from every node under `LIMIT 1000` quickly. v1.0 passes no limit:
-  the function finds every pair first, and the `LIMIT` then keeps arbitrary rows. In DAWGS v0.x the
-  `allShortestPaths` functions give one of two answers. Usually
+  connected pair, however long. That function is `unidirectional_sp_harness`, and its searches
+  advance together, one ring at a time. Under a bare `LIMIT`, DAWGS v0.x (with its optimizer on, as
+  BloodHound runs it) passes the limit into it (`path_limit`), and it stops at the first ring that
+  fills it: the answer is every pair nearer than that ring, plus as many pairs of that ring as fit,
+  which ones unspecified. That is why v0.x answers a `shortestPath` from every node under
+  `LIMIT 1000` quickly. When both ends carry an equality, `IN` or `STARTS WITH` condition on a
+  property or an id, v0.x lists the pairs instead (a pair filter, below) and calls
+  `bidirectional_sp_harness`, which, given the limit, keeps every pair resolved in the ring that
+  fills it and returns the first `path_limit` of them in order of start and end id, which can drop
+  nearer pairs; that answer is held only to the `LIMIT` contract ([Section 19](#19-limitations)).
+  v1.0 passes no limit to either: its function finds every pair first, and the `LIMIT` then keeps
+  arbitrary rows. In DAWGS v0.x the `allShortestPaths` functions give one of two answers. Usually
   they search from all the starts at once and stop at the first ring in which any start reaches any
   end: the answer is every path of the query's **overall** shortest length, and a pair that lies
   farther apart contributes nothing. That search keeps no record of the nodes it has visited, so a
@@ -1983,19 +1988,23 @@ to the other end. A node whose search ran out before depth *d* drops out of late
 strategy stops as soon as it holds `Limit` paths, in the middle of a round if need be.
 
 So under a `LIMIT` the answer is every pair nearer than the depth where the limit is reached, plus
-as many pairs at that depth as fit. That is the part of DAWGS v0.x's answer its harness fixes when
-it takes the `LIMIT` ([§2.6](#26-cypher-and-how-dawgs-translates-it)): depth is symmetric, so this
-holds whichever end either search starts from. Under v1.0, whose `LIMIT` keeps arbitrary pairs, this
-is one of the answers it can give. Without a `LIMIT`, every pair within the depth bound is returned.
-Each pair's path comes from the same enumeration over the same distances as strategy B's, so the two
-strategies choose the same path for every pair. Rounds repeat the shallower levels, which costs at
-most the deepest round times its depth and far less when the searches widen as they go. When the
-other end is every node, as in those three queries, every node a search reaches is a pair, so a
-`LIMIT` of 1,000 is met once the searches together have reached about that many nodes, plus the rest
-of the level the last one was in. The work limit bounds the rest, and the strategy runs only when
-one is set. A query whose `Limit` is the interpreter's own row cap rather than a `LIMIT` of its own
-(`Query.LimitIsCap`) declines as soon as one level shows the pairs found would reach it, before
-their paths are built.
+as many pairs at that depth as fit. Where DAWGS v0.x searches with `unidirectional_sp_harness`, as
+it does for the three pre-built queries, that is the part of its answer the harness fixes when it
+takes the `LIMIT` ([§2.6](#26-cypher-and-how-dawgs-translates-it)); depth is symmetric, so this
+holds whichever end either search starts from. Where it searches pair by pair instead (both ends
+carry a property or id condition), and under v1.0, whose `LIMIT` keeps arbitrary pairs, it is an
+answer the `LIMIT` contract allows: as many rows as PostgreSQL returns, each a row of its unlimited
+answer ([Section 19](#19-limitations)). Without a `LIMIT`, every pair within the depth bound is
+returned. Each pair's path comes from the same enumeration over the same distances as strategy B's,
+so the two strategies choose the same path for every pair. Rounds repeat the shallower levels, which
+costs at most the deepest round times its depth and far less when the searches widen as they go.
+When the other end is every node, as in those three queries, every node a search reaches is a pair,
+so a `LIMIT` of 1,000 is met once the searches together have reached about that many nodes, plus the
+rest of the level the last one was in. The work limit bounds the rest, and the strategy runs only
+when one is set. A query whose `Limit` is the interpreter's own row cap rather than a `LIMIT` of its
+own (`Query.LimitIsCap`) declines as soon as one level shows the pairs found would reach it, before
+their paths are built. A Cypher query a strategy served names it on its served log line
+(`strategy=pairs`, `small_side` or `levels`; `traverse.Strategy`, `AllShortestPathsReported`).
 
 **Order.** `Limit` caps the total. Strategies A and B order results by (start, end) dense id;
 strategy D orders them by depth, then by the node it searched from, then in the order its search
@@ -2009,17 +2018,17 @@ found them. A node is never reported as a path to itself, matching BloodHound's 
   such a search short only at its traversal budget, which BloodTrail does not apply,
   [Section 19](#19-limitations)). (`traverse.MaxDepth`, 15, is only the default for a caller that
   leaves the bound unset, which the engine never does.) Distances are stored in one signed byte per
-  node, which keeps each search buffer at 5 bytes per node (about 24 MB at 5 million nodes;
-  strategy A uses three), so no search goes deeper than 127 steps (`MaxRepresentableDepth`). A
-  larger bound — every search without an explicit upper bound under v1.0, or a Cypher
-  `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the query
-  is *refused* and passed to PostgreSQL only if the search was still going at step 127: nodes were
-  left there to expand and, for a single pair, no path had been found, or, for strategy D, its
-  `Limit` had not been reached. Builder pathfinding logs
-  that refusal as `too_large`; the Cypher interpreter, which reads every refusal of the search as
-  over budget, logs `budget`. A search that runs out of nodes first was never limited by the byte,
-  so its answer is exact. A wrapped distance is never risked: when that happened in the past, one
-  strategy pruned at the first step and the other emitted paths starting at unrelated nodes.
+  node, which keeps each search buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy
+  A uses three), so no search goes deeper than 127 steps (`MaxRepresentableDepth`). A larger bound —
+  every search without an explicit upper bound under v1.0, or a Cypher `shortestPath` with an
+  explicit upper bound above 127 — is searched to 127 steps, and the query is *refused* and passed
+  to PostgreSQL only if the search was still going at step 127: nodes were left there to expand and,
+  for a single pair, no path had been found, or, for strategy D, its `Limit` had not been reached.
+  Builder pathfinding logs that refusal as `too_large`; the Cypher interpreter, which reads every
+  refusal of the search as over budget, logs `budget`. A search that runs out of nodes first was
+  never limited by the byte, so its answer is exact. A wrapped distance is never risked: when that
+  happened in the past, one strategy pruned at the first step and the other emitted paths starting
+  at unrelated nodes.
 - **Reusable buffers.** Each search needs a few buffers as large as the node count. They come from a
   `sync.Pool` instead of being allocated fresh, because the allocation and zeroing of multi-megabyte
   buffers had landed inside exactly the hub-heavy queries. A buffer is "cleared" in constant time by
@@ -2084,36 +2093,34 @@ found them. A node is never reported as a path to itself, matching BloodHound's 
   interpreter's work budget ([§11.9](#119-budgets)): one per node expanded plus one per adjacency
   slot inspected there, one per node an enumeration pops, one per pair strategy A considers and one
   per distance lookup a merge makes. A search past it stops at its next check (the end of a BFS
-  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails
-  (`ErrWorkLimit`); `AllShortestPathsCounted` reports the work done either way. The interpreter
-  passes the work its query has left and charges what the search reports. Builder pathfinding
-  passes no limit, as it has no work budget, so strategy D, which only this limit bounds, never runs
-  for it. Strategy D charges its BFS levels, one unit per node of each level it reads off, and its
-  enumeration. The pair and side budgets do not bound work, only
-  which strategy runs: a pair costs up to three whole-graph searches (the bidirectional search,
-  then a search from each end capped at the distance). Before the limit, nothing a search did
-  reached the interpreter's budget, and strategy A at its default of 4,096 pairs could walk
-  hundreds of times that budget on a large graph and still answer.
+  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails (`ErrWorkLimit`);
+  `AllShortestPathsCounted` reports the work done either way. The interpreter passes the work its
+  query has left and charges what the search reports. Builder pathfinding passes no limit, as it has
+  no work budget, so strategy D, which only this limit bounds, never runs for it. Strategy D charges
+  its BFS levels, one unit per node of each level it reads off, and its enumeration. The pair and
+  side budgets do not bound work, only which strategy runs: a pair costs up to three whole-graph
+  searches (the bidirectional search, then a search from each end capped at the distance). Before
+  the limit, nothing a search did reached the interpreter's budget, and strategy A at its default of
+  4,096 pairs could walk hundreds of times that budget on a large graph and still answer.
 - **Cancellation inside the search.** `Query.Ctx` carries the request's context into the search:
   `AllShortestPaths` refuses to start once it is done, and a search already running stops at its
   next check — once per (root, terminal) pair in strategy A, once per small-side BFS run in strategy
   B, once per node searched from per round in strategy D, and every 1,024 steps of a merge phase's
-  walk over an endpoint set. There is deliberately no
-  check per node or per edge: that is the steady-state overlay read path, so the granularity bounds
-  a cancelled search at one full BFS instead.
+  walk over an endpoint set. There is deliberately no check per node or per edge: that is the
+  steady-state overlay read path, so the granularity bounds a cancelled search at one full BFS
+  instead.
 
 **Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`,
-`AllShortestPathsCounted`, `Query`, `Mode` (`ModeOne`, `ModeAllPerPair`, `ModeAll`),
-`shortestLevel`, `Endpoint`, `MaxDepth`, `MaxRepresentableDepth`, `PairBudget`, `SideBudget`,
-`strategyPairs`, `strategySmallSide`, `cancelCheck`, `memBudget`, `searchWork`, `workTally`,
-`ErrWorkLimit`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
-[`levels.go`](internal/engine/traverse/levels.go): `strategyLevels`.
-[`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `bfsFromFrontier`, `pairShortest`,
-`pairEnumerate`, `enumerate`, `frame`.
+`AllShortestPathsCounted`, `AllShortestPathsReported`, `Report`, `Strategy`, `Query`, `Mode`
+(`ModeOne`, `ModeAllPerPair`, `ModeAll`), `shortestLevel`, `Endpoint`, `MaxDepth`,
+`MaxRepresentableDepth`, `PairBudget`, `SideBudget`, `strategyPairs`, `strategySmallSide`,
+`cancelCheck`, `memBudget`, `searchWork`, `workTally`, `ErrWorkLimit`, `SelfEndpointConflict`,
+`EndpointsIntersect`, the scratch pool. [`levels.go`](internal/engine/traverse/levels.go):
+`strategyLevels`. [`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `bfsFromFrontier`,
+`pairShortest`, `pairEnumerate`, `enumerate`, `frame`.
 [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
-[`engine.go`](internal/engine/engine.go):
-`TryAllShortestPaths`, `servePathQuery`, `convertMode`, `resolveEndpoint`, `buildKindMask`.
-[`hydrate.go`](internal/engine/hydrate.go): `hydratePaths`.
+[`engine.go`](internal/engine/engine.go): `TryAllShortestPaths`, `servePathQuery`, `convertMode`,
+`resolveEndpoint`, `buildKindMask`. [`hydrate.go`](internal/engine/hydrate.go): `hydratePaths`.
 
 ---
 
@@ -4246,7 +4253,7 @@ project checks that in four layers.
 
 ### 16.1 Unit tests
 
-About 1,270 unit tests in 192 files cover every component on its own: the data structures (including
+About 1,280 unit tests in 194 files cover every component on its own: the data structures (including
 randomized tests that compare the overlay fast paths with a slow, obviously correct walk, edge by
 edge, and folded bases with the layered views they came from), the search engine (bidirectional
 search checked against brute force, the depth ceiling, buffer reuse), the recognizers, the
@@ -4256,7 +4263,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (300 tests in 122 files, behind the `integration` build tag) runs against a
+The integration suite (301 tests in 122 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,
@@ -4268,10 +4275,10 @@ corpus runs on.
 | Suite | What it covers |
 |---|---|
 | DAWGS corpus | The conformance cases of the DAWGS version the test is built against (375 in v0.8.0 to v0.9.3, 405 in v1.0.x, including v1.0's cases whose parameters name fixture nodes), against their expected results; a minimum number must be served. A write case that carries post-state checks (two in v1.0.x) also checks, inside its rolled-back transaction, the exact nodes and relationships the write left behind |
-| Pre-built corpus | All 228 active entries (153 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The 22 `shortestPath` queries are then compared once more through strategy D of [§9.3](#93-the-search-strategies), which the fixture is too small to reach unaided (a test-only budget ceiling sends them there). The whole set is then repeated after a round of writes applied through write-through, with no reload allowed, strategy D's pass included |
+| Pre-built corpus | All 228 active entries (153 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The 22 `shortestPath` queries are then compared once more through strategy D of [§9.3](#93-the-search-strategies), which the fixture is too small to reach unaided (a test-only budget override sends them there); exactly 14 of them, those with two or more nodes on each side, must name strategy D on their served line. The whole set is then repeated after a round of writes applied through write-through, with no reload allowed, strategy D's pass included |
 | Random Cypher | 200 randomly generated queries over a small graph full of awkward values: missing vs `null`, special characters, JSON-looking text, negative numbers, lists. Answers must match, or both sides must fail with the same error; every fifth query is followed by a random write |
 | Aggregates and text semantics | Added with v0.1.2: `RETURN` aggregates compared row for row **including Go value types**; and 20 text predicates over mixed-type values (numbers and lists where text is expected), each of which must either decline or match PostgreSQL exactly, with "PostgreSQL fails but BloodTrail answered" counted as a failure. Column names are compared by a separate keys-parity suite |
-| Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies); and strategy D on the three pre-built texts it exists for, under a `LIMIT` at every level boundary, on a graph with unique shortest paths (compared path for path) and one full of ties, where under DAWGS v0.x the engine must also return PostgreSQL's count of pairs at every depth, and under v1.0 stock PostgreSQL refuses the query on a low traversal budget. Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |
+| Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies); and strategy D on the three pre-built texts it exists for, under a `LIMIT` at every level boundary, on a graph with unique shortest paths (compared path for path) and one full of ties, where under DAWGS v0.x the engine must also return PostgreSQL's count of pairs at every depth, and under v1.0 stock PostgreSQL refuses the query on a low traversal budget; on a text with a property condition on both ends, which v0.x searches pair by pair, under the `LIMIT` contract only; and on 400 random `shortestPath` queries over random graphs with self-loops and parallel edges. Each must name strategy D on its served line. Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |
 | Later parity fixes | One differential per class of difference a later review of the whole codebase found, each written to fail before its fix: number semantics (integer widths and overflow, float literals, the cast a property gets from its partner, float underflow, integers beyond 2⁵³ and non-canonical spellings), the regular-expression dialect, `IN` lists with non-literal elements, `split` with a `null` separator, node variables compared with scalars, `ORDER BY` name resolution, `OPTIONAL MATCH` shapes, re-mentioned nodes, pattern predicates (by clause, and over self-loops), parenthesised `LIKE` anchors, zero-length paths and zero upper bounds, shortest-path endpoint and binding rules, named branching chains under `LIMIT`, text and object-valued columns, and cancelled requests; plus one catalogue check that reads the server's reserved key words and fails if the `ORDER BY` name guard (`pgReservedWords`) lacks any of them |
 | Random paths | 200 shortest-path questions on random graphs with self-loops and parallel edges |
 | Builder matrix | Every builder shape BloodTrail recognizes, on hand-made and random graphs |
@@ -4920,18 +4927,23 @@ in the [README](README.md).
   builder query, which has no work budget. For a Cypher query the interpreter raises each budget to
   the number of whole-graph searches its remaining work budget covers, where that is larger
   (`strategyBudgetOverrides`, [§11.9](#119-budgets)): about 80 on a graph of a million nodes and 2.4
-  million edges, which lifts the side budget of 16 but not the pair budget of 4,096. Three
-  pre-built queries are beyond both on such a graph, each searching from every node: "Shortest
-  paths to Tier Zero / High Value targets", in both variants, and "Shortest paths to systems trusted
-  for unconstrained delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
+  million edges, which lifts the side budget of 16 but not the pair budget of 4,096. Three pre-built
+  queries are beyond both on such a graph, each searching from every node: "Shortest paths to Tier
+  Zero / High Value targets", in both variants, and "Shortest paths to systems trusted for
+  unconstrained delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
   [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect, and strategy D
-  now takes them. Under BloodHound v9.9.0 (DAWGS v0.9.3, which takes the `LIMIT` into its search
-  and stops at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s on that graph. Under v9.10.1
-  (DAWGS v1.0.2, which finds every pair before applying the `LIMIT`, with no depth cap) it took up
-  to about a minute and then answered, or refused the query on its traversal budget (`54000`),
-  which BloodHound reports as an error: what it does without BloodTrail too. Strategy D still
-  declines where its search outgrows the work budget, or its answer the live-row budget: without
-  their `LIMIT`, these queries have far more pairs than that budget allows.
+  now takes them. Under BloodHound v9.9.0 (DAWGS v0.9.3, which takes the `LIMIT` into its search and
+  stops at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s on that graph. Under v9.10.1 (DAWGS
+  v1.0.2, which finds every pair before applying the `LIMIT`, with no depth cap) it took up to about
+  a minute and then answered, or refused the query on its traversal budget (`54000`), which
+  BloodHound reports as an error: what it does without BloodTrail too. Strategy D still declines
+  where its search outgrows the work budget, or its answer the live-row budget: without their
+  `LIMIT`, these queries have far more pairs than that budget allows. Trying has a cost where the
+  `LIMIT` never fills: with a start set narrowed by a property (users of one name, say), most nodes
+  a search reaches are not starts, and strategy D can spend the whole work budget, 2²⁸ units, before
+  it declines to PostgreSQL. Its rounds cost up to one full search from each node it searches from
+  per hop to the farthest node that one reaches, plus one, on one thread: on a graph of a million
+  nodes, perhaps 1 to 2 seconds, where the same query used to go to PostgreSQL at once.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a
@@ -5022,7 +5034,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `the database's ctype is not vetted for case mapping beyond ASCII` | Info | The startup case-mapping check (`checkCaseMapping`) found a provider, ctype, encoding or C library (`library_version`) other than a vetted libc UTF-8 one: `toLower()`/`toUpper()` over non-ASCII text, or with `case_mapping` `none` every case mapping and `(?i)`, go to PostgreSQL ([§11.2](#112-matching-dawgss-semantics)) |
 | `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`) in a way no later run gets past, or could still not reach PostgreSQL on the self-check's last attempt: every query that maps case goes to PostgreSQL for the life of the process ([§11.2](#112-matching-dawgss-semantics)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
-| `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory; a Cypher query that ran a shortest-path search also names the `strategy` that answered it (`pairs`, `small_side` or `levels`, [§9.3](#93-the-search-strategies)) |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
 | `write-through applied` | Debug | A committed write was applied to the replica |
 | `segment stack merged` | Debug | More than 32 segments were merged into one |

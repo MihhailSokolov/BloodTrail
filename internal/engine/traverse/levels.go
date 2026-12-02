@@ -38,11 +38,14 @@ import "github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 // Rounds repeat the shallower levels: the work is at most the deepest round's
 // times its depth, and far less when the searches widen as they go, which is
 // what makes it cheap where it is meant to run -- a LIMIT reached within a
-// few hops of a few hundred seeds, against a side of every node. What bounds
-// it is the work limit (the dispatch requires one), charged per BFS level,
-// per level node looked up and per enumeration step; the one scratch buffer
-// is reserved against the memory limit before it is taken. The request's
-// context is checked once per seed per round.
+// few hops of a few hundred seeds, against a side of every node, where every
+// node a search reaches is a pair. Against a side narrowed far below every
+// node, few reached nodes are pairs and the LIMIT may never fill; then it is
+// the work limit that stops it, after up to that whole budget. That limit
+// (the dispatch requires one) is charged per BFS level, per level node
+// looked up and per enumeration step; the one scratch buffer is reserved
+// against the memory limit before it is taken. The request's context is
+// checked once per seed per round.
 //
 // As in the other strategies, a bound past MaxRepresentableDepth is searched
 // to that depth and the query declines (ErrTooLarge) if a seed was still
