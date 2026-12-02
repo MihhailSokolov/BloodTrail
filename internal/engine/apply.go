@@ -264,6 +264,7 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		// A write that touched nothing this package tracks (e.g. a
 		// transaction that only read). There is nothing to publish, and
 		// publishing an empty segment would only grow the segment stack.
+		e.markCleanPoint(ctx)
 		return
 	}
 
@@ -352,6 +353,10 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 	// compaction -- see compact.go's maintainAfterPublish for why both need
 	// to run inside this same critical section.
 	e.maintainAfterPublish(ctx, newView)
+
+	// Last, so a collapse above is the View paired. Called here and at the
+	// empty-write return only, never deferred: see markCleanPoint.
+	e.markCleanPoint(ctx)
 }
 
 // fallBackOnApplyPanic, deferred by Apply, turns a panic anywhere in Apply

@@ -195,18 +195,30 @@ func (m *mainPoolMode) db(main *pgxpool.Pool) planSafeDB {
 // every time (planSafeExecMode): the write path's own pool or the main pool
 // it falls back to (writePathPool.db), and likewise the serving path's
 // (serveReadPool.get). The zero planSafeDB holds no pool.
+//
+// A planSafeDB with conn set runs every statement on that one connection
+// instead of the pool: the serving pool's connection a served read holds
+// for the transaction that reads inside its View's snapshot
+// (readInViewSnapshot).
 type planSafeDB struct {
 	pool *pgxpool.Pool
 	mode pgx.QueryExecMode
+	conn *pgx.Conn
 }
 
-// Query is pool.Query in db's exec mode.
+// Query is pool.Query, or conn.Query, in db's exec mode.
 func (db planSafeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if db.conn != nil {
+		return db.conn.Query(ctx, sql, append([]any{db.mode}, args...)...)
+	}
 	return db.pool.Query(ctx, sql, append([]any{db.mode}, args...)...)
 }
 
-// QueryRow is pool.QueryRow in db's exec mode.
+// QueryRow is pool.QueryRow, or conn.QueryRow, in db's exec mode.
 func (db planSafeDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if db.conn != nil {
+		return db.conn.QueryRow(ctx, sql, append([]any{db.mode}, args...)...)
+	}
 	return db.pool.QueryRow(ctx, sql, append([]any{db.mode}, args...)...)
 }
 

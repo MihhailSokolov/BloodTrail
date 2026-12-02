@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build integration
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
+)
+
+// These tests pin the clean point (cleanpoint.go): at the end of an Apply
+// that leaves no write open, the engine exports a PostgreSQL snapshot that
+// holds exactly the state its View does, and a served answer captured on that
+// View reads the rows that complete it inside that snapshot. While a later
+// write is open, such an answer is served with the state from before the
+// write -- a.v = r.v = 1 -- where it used to decline; it never mixes the
+// View's a.v = 1 with PostgreSQL's r.v = 2.
+
+// pathQuery is the shortest path a -[r]-> b -[s]-> c of the torn-read
+// fixture.
+func (f *tornReadFixture) pathQuery() recognize.PathQuery {
+	return recognize.PathQuery{
+		Start:     recognize.Endpoint{IDs: []graph.ID{f.a.ID}},
+		End:       recognize.Endpoint{IDs: []graph.ID{f.c}},
+		EdgeKinds: graph.Kinds{graph.StringKind("TornReadEdge")},
+		Mode:      recognize.ModeAll,
+	}
+}
+
+// servePath runs the fixture's shortest-path query and returns whether it
+// was served and, if so, the path's a.v and r.v.
+func (f *tornReadFixture) servePath(t *testing.T, ctx context.Context) (served bool, nodeV, relV any) {
+	t.Helper()
+	paths, served := f.eng.TryAllShortestPaths(ctx, heldPoolTx{}, f.pathQuery())
+	if !served {
+		return false, nil, nil
+	}
+	if len(paths) != 1 || len(paths[0].Nodes) != 3 || len(paths[0].Edges) != 2 {
+		t.Fatalf("served %d paths (%v), want the one path a -> b -> c", len(paths), paths)
+	}
+	return true, paths[0].Nodes[0].Properties.Get("v").Any(), paths[0].Edges[0].Properties.Get("v").Any()
+}
+
+// applyNothing runs an Apply of a write that touched nothing: the end of an
+// Apply with no write open, where a clean point is made.
+func (f *tornReadFixture) applyNothing(ctx context.Context) {
+	f.eng.Apply(ctx, NewWriteScope())
+}
+
+// wantServed fails t unless served is true with a.v and r.v both want.
+func wantServed(t *testing.T, what string, served bool, nodeV, relV any, want float64) {
+	t.Helper()
+	if !served {
+		t.Fatalf("%s: declined, want served with a.v = r.v = %v", what, want)
+	}
+	if toFloat(nodeV) != want || toFloat(relV) != want {
+		t.Fatalf("%s: served a.v = %v, r.v = %v, want both %v", what, nodeV, relV, want)
+	}
+}
+
+// wantNotTorn fails t if a served row mixes two states, and reports whether
+// it was served.
+func wantNotTorn(t *testing.T, what string, served bool, nodeV, relV any) bool {
+	t.Helper()
+	if served && toFloat(nodeV) != toFloat(relV) {
+		t.Fatalf("%s: served a.v = %v with r.v = %v, a state PostgreSQL never held", what, nodeV, relV)
+	}
+	return served
+}
+
+// pairedNow reports whether the engine's current View has a clean point.
+func pairedNow(e *Engine) bool {
+	return e.cleanPointFor(e.snap.Load()) != nil
+}
+
+// exporterState reads the exporter's connection's backend pid and whether
+// it holds an exported transaction.
+func exporterState(e *Engine) (pid uint32, inTx bool) {
+	x := &e.exporter
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.conn == nil {
+		return 0, false
+	}
+	return x.conn.PgConn().PID(), x.inTx
+}
+
+// TestCleanPointServesThePreWriteStateWhileAWriteIsOpen is the point of the
+// clean point: with a write committed in PostgreSQL and not yet applied,
+// answers that need PostgreSQL's rows are served, whole, with the state the
+// View holds.
+func TestCleanPointServesThePreWriteStateWhileAWriteIsOpen(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row while the write is open", served, nodeV, relV, 1)
+	served, nodeV, relV = f.servePath(t, ctx)
+	wantServed(t, "shortest path while the write is open", served, nodeV, relV, 1)
+
+	f.eng.Apply(ctx, scope)
+	served, nodeV, relV = f.serveRow(t, ctx)
+	wantServed(t, "Cypher row once the write is applied", served, nodeV, relV, 2)
+	served, nodeV, relV = f.servePath(t, ctx)
+	wantServed(t, "shortest path once the write is applied", served, nodeV, relV, 2)
+
+	if got := f.eng.CleanPointStats(); got.Made < 2 || got.SnapshotReads < 4 {
+		t.Fatalf("CleanPointStats = %+v, want at least 2 made and 4 snapshot reads", got)
+	}
+}
+
+// TestCleanPointServesAcrossAWriteCommittedDuringExecution places the write
+// where the torn row came from: between the interpreter's run over the View
+// and the read of the edge properties.
+func TestCleanPointServesAcrossAWriteCommittedDuringExecution(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	var scope *WriteScope
+	withWriteAfterExecute(t, func() {
+		scope = f.openWrite(t, ctx)
+		f.commitWrite(t, ctx, scope, 2)
+	})
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row across a write committed during execution", served, nodeV, relV, 1)
+	f.eng.Apply(ctx, scope)
+}
+
+// TestCleanPointReplacedUnderAReaderDeclines is a write that opens, commits
+// and is applied between capture and the rows: the Apply's own clean point
+// ends the transaction holding the reader's snapshot, the import is refused,
+// and writeQuiet's path sees the Apply and declines. Never a torn row.
+func TestCleanPointReplacedUnderAReaderDeclines(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	withWriteAfterExecute(t, func() {
+		scope := f.openWrite(t, ctx)
+		f.commitWrite(t, ctx, scope, 2)
+		f.eng.Apply(ctx, scope)
+	})
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row across an applied write", served, nodeV, relV) {
+		t.Fatal("served a row whose clean point was replaced before its rows were read, want a decline")
+	}
+	if got := f.eng.CleanPointStats().ImportRefused; got != 1 {
+		t.Fatalf("ImportRefused = %d, want 1", got)
+	}
+}
+
+// TestCleanPointIsNotMadeWhenAWriteCommitsBeforeTheExport is the case the
+// check after the export exists for: a write that opens and commits after
+// Apply's first look at the write path and before the export is in the
+// snapshot and not in the View. It is still counted open, so no clean point
+// is made, and the reader declines rather than pairing a.v = 1 with r.v = 2.
+func TestCleanPointIsNotMadeWhenAWriteCommitsBeforeTheExport(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	var scope *WriteScope
+	f.eng.beforeSnapshotExport = func() {
+		f.eng.beforeSnapshotExport = nil
+		scope = f.openWrite(t, ctx)
+		f.commitWrite(t, ctx, scope, 2)
+	}
+	f.applyNothing(ctx)
+	if pairedNow(f.eng) {
+		t.Fatal("made a clean point whose snapshot holds a write the View lacks")
+	}
+	if got := f.eng.CleanPointStats().Unclean; got != 1 {
+		t.Fatalf("Unclean = %d, want 1", got)
+	}
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served while the write is open with no clean point, want a decline")
+	}
+	if served, _, _ := f.servePath(t, ctx); served {
+		t.Fatal("served a shortest path while the write is open with no clean point, want a decline")
+	}
+
+	f.eng.Apply(ctx, scope)
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row once the write is applied", served, nodeV, relV, 2)
+}
+
+// TestCleanPointIsNotMadeWhenAWriteOpensAfterTheExport is a write that opens
+// between the export and the check: it is not in the snapshot yet, but the
+// check cannot tell, so no clean point is made either.
+func TestCleanPointIsNotMadeWhenAWriteOpensAfterTheExport(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	var scope *WriteScope
+	f.eng.afterSnapshotExport = func() {
+		f.eng.afterSnapshotExport = nil
+		scope = f.openWrite(t, ctx)
+	}
+	f.applyNothing(ctx)
+	if pairedNow(f.eng) {
+		t.Fatal("made a clean point while a write opened after the export")
+	}
+	if _, inTx := exporterState(f.eng); inTx {
+		t.Fatal("the discarded snapshot is still held")
+	}
+	f.commitWrite(t, ctx, scope, 2)
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served while the write is open with no clean point, want a decline")
+	}
+	f.eng.Apply(ctx, scope)
+}
+
+// TestCleanPointAWriteAbandonedBeforeTheCheckDoesNotBlockIt is a write that
+// opens before the export and is abandoned before the check: it committed
+// nothing (ResolveAbandonedWrite's contract), so the clean point stands.
+func TestCleanPointAWriteAbandonedBeforeTheCheckDoesNotBlockIt(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	var scope *WriteScope
+	f.eng.beforeSnapshotExport = func() {
+		f.eng.beforeSnapshotExport = nil
+		scope = f.openWrite(t, ctx)
+	}
+	f.eng.afterSnapshotExport = func() {
+		f.eng.afterSnapshotExport = nil
+		f.eng.ResolveAbandonedWrite(ctx, scope)
+	}
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point, want one: the only write open committed nothing")
+	}
+}
+
+// TestCleanPointApplyWithAWriteOpen covers an Apply that ends with another
+// write open: it makes no clean point; a clean point for a View it replaced
+// is withdrawn and its snapshot released; one for the View it left current
+// (it published nothing) stays, and serves.
+func TestCleanPointApplyWithAWriteOpen(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	open := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, open, 2)
+
+	// Published nothing: the clean point stays.
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("an Apply that published nothing withdrew the current View's clean point")
+	}
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row with the clean point kept", served, nodeV, relV, 1)
+
+	// Published a new View with the write still open: no clean point.
+	other := f.openWrite(t, ctx)
+	other.Changes().RecordNodeID(f.c)
+	f.eng.Apply(ctx, other)
+	if pairedNow(f.eng) {
+		t.Fatal("made a clean point while a write was open")
+	}
+	if _, inTx := exporterState(f.eng); inTx {
+		t.Fatal("the replaced View's snapshot is still held")
+	}
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served with a write open and no clean point, want a decline")
+	}
+
+	f.eng.Apply(ctx, open)
+	served, nodeV, relV = f.serveRow(t, ctx)
+	wantServed(t, "Cypher row once the write is applied", served, nodeV, relV, 2)
+}
+
+// TestCleanPointFallsBackWhenTheExportFails: a connection or export refused
+// (by PostgreSQL or a pooler) makes no clean point, so answers take
+// writeQuiet's path; and no export is tried again for cleanPointRetryAfter.
+func TestCleanPointFallsBackWhenTheExportFails(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+
+	var attempts atomic.Int32
+	orig := connectSnapshotExporter
+	t.Cleanup(func() { connectSnapshotExporter = orig })
+	connectSnapshotExporter = func(ctx context.Context, cc *pgx.ConnConfig) (*pgx.Conn, error) {
+		attempts.Add(1)
+		return nil, errors.New("refused by the test")
+	}
+
+	f.applyNothing(ctx)
+	if pairedNow(f.eng) {
+		t.Fatal("made a clean point although the export failed")
+	}
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row with no write open", served, nodeV, relV, 1)
+
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served with a write open and no clean point, want a decline")
+	}
+	f.eng.Apply(ctx, scope)
+	f.applyNothing(ctx)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("connection attempts = %d over three Applies, want 1 (no retry within cleanPointRetryAfter)", got)
+	}
+	if got := f.eng.CleanPointStats().ExportFailed; got != 1 {
+		t.Fatalf("ExportFailed = %d, want 1", got)
+	}
+}
+
+// TestCleanPointFallsBackWhenTheImportIsRefused: a snapshot PostgreSQL will
+// not import -- its exporter's backend gone (an idle-in-transaction timeout,
+// a pooler dropping the session), or an import that reached another server
+// -- sends the read down writeQuiet's path, and the next Apply makes a new
+// clean point on a fresh connection.
+func TestCleanPointFallsBackWhenTheImportIsRefused(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	pid, inTx := exporterState(f.eng)
+	if pid == 0 || !inTx {
+		t.Fatalf("exporter pid %d in transaction %v, want a held snapshot", pid, inTx)
+	}
+	if _, err := f.eng.pool.Exec(ctx, "select pg_terminate_backend($1)", int32(pid)); err != nil {
+		t.Fatalf("terminate the exporter: %v", err)
+	}
+
+	// No write open: refused, then served on writeQuiet's path.
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row after the exporter died", served, nodeV, relV, 1)
+	if got := f.eng.CleanPointStats().ImportRefused; got != 1 {
+		t.Fatalf("ImportRefused = %d, want 1", got)
+	}
+	if pairedNow(f.eng) {
+		t.Fatal("a clean point whose import was refused was not withdrawn")
+	}
+
+	// The next Apply reconnects.
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point after the exporter's connection was lost and an Apply ran")
+	}
+	if newPID, _ := exporterState(f.eng); newPID == pid {
+		t.Fatal("the exporter kept its dead connection")
+	}
+
+	// A snapshot identifier no backend exports, as an import routed to
+	// another server sees it.
+	f.eng.cleanPair.Store(&cleanPoint{view: f.eng.snap.Load(), id: "00000000-00000000-1"})
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served with a write open and an unimportable snapshot, want a decline")
+	}
+	if served, _, _ := f.servePath(t, ctx); served {
+		t.Fatal("served a shortest path with a write open and an unimportable snapshot, want a decline")
+	}
+	f.eng.Apply(ctx, scope)
+	served, nodeV, relV = f.serveRow(t, ctx)
+	wantServed(t, "Cypher row once the write is applied", served, nodeV, relV, 2)
+}
+
+// waitFor polls cond every 20 ms until it holds or within passes.
+func waitFor(t *testing.T, within time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not within %v", what, within)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// backendState reads pid's state from pg_stat_activity ("" if none).
+func backendState(t *testing.T, ctx context.Context, pool *pgxpool.Pool, pid uint32) string {
+	t.Helper()
+	var state string
+	err := pool.QueryRow(ctx, "select coalesce(state, '') from pg_stat_activity where pid = $1", int32(pid)).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ""
+	}
+	if err != nil {
+		t.Fatalf("pg_stat_activity: %v", err)
+	}
+	return state
+}
+
+// TestCleanPointIdleClose: a snapshot held with no write open and no Apply
+// running is released after the idle bound, and PostgreSQL stops holding it.
+func TestCleanPointIdleClose(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.eng.cleanPointIdleClose = 200 * time.Millisecond
+	f.eng.cleanPointHardCap = time.Minute
+	f.applyNothing(ctx)
+
+	pid, _ := exporterState(f.eng)
+	if got := backendState(t, ctx, f.eng.pool, pid); got != "idle in transaction" {
+		t.Fatalf("exporter backend state %q, want idle in transaction", got)
+	}
+	waitFor(t, 3*time.Second, "idle close", func() bool { _, inTx := exporterState(f.eng); return !inTx })
+	if pairedNow(f.eng) {
+		t.Fatal("clean point still paired after its snapshot was released")
+	}
+	if got := backendState(t, ctx, f.eng.pool, pid); got != "idle" {
+		t.Fatalf("exporter backend state %q after the idle close, want idle", got)
+	}
+	if got := f.eng.CleanPointStats(); got.IdleClosed != 1 || got.HardCapped != 0 {
+		t.Fatalf("CleanPointStats = %+v, want one idle close", got)
+	}
+}
+
+// TestCleanPointIsHeldWhileAnApplyRuns: an Apply running is not idle -- its
+// read-back is when the snapshot serves most -- so the idle close waits.
+func TestCleanPointIsHeldWhileAnApplyRuns(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.eng.cleanPointIdleClose = 100 * time.Millisecond
+	f.eng.cleanPointHardCap = time.Minute
+	f.applyNothing(ctx)
+
+	f.eng.applyMu.Lock()
+	time.Sleep(400 * time.Millisecond)
+	if _, inTx := exporterState(f.eng); !inTx {
+		f.eng.applyMu.Unlock()
+		t.Fatal("released the snapshot while an Apply held applyMu")
+	}
+	f.eng.applyMu.Unlock()
+	waitFor(t, 3*time.Second, "idle close after the Apply", func() bool { _, inTx := exporterState(f.eng); return !inTx })
+}
+
+// TestCleanPointHardCap: while a write stays open the snapshot is what
+// serves, so the idle close does not end it; the hard cap does.
+func TestCleanPointHardCap(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.eng.cleanPointIdleClose = 100 * time.Millisecond
+	f.eng.cleanPointHardCap = 800 * time.Millisecond
+	f.applyNothing(ctx)
+
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+	time.Sleep(400 * time.Millisecond)
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row past the idle bound with a write open", served, nodeV, relV, 1)
+
+	waitFor(t, 3*time.Second, "hard cap", func() bool { _, inTx := exporterState(f.eng); return !inTx })
+	if got := f.eng.CleanPointStats(); got.HardCapped != 1 {
+		t.Fatalf("CleanPointStats = %+v, want one hard cap", got)
+	}
+	if served, nodeV, relV := f.serveRow(t, ctx); wantNotTorn(t, "Cypher row", served, nodeV, relV) {
+		t.Fatal("served with a write open after the hard cap, want a decline")
+	}
+	f.eng.Apply(ctx, scope)
+}
+
+// TestCleanPointConnections pins the clean point's connection accounting:
+// the exporter is a connection of its own, so with every connection of
+// BloodHound's pool held an Apply still makes a clean point and reads inside
+// it are served; and those reads run on the serving pool, never more than
+// its four connections, each read holding one and waiting for nothing else.
+func TestCleanPointConnections(t *testing.T) {
+	ctx := context.Background()
+	dsn := graphtest.PGAvailable(t)
+	nodeKind, edgeKind := graph.StringKind("CleanPointNode"), graph.StringKind("CleanPointEdge")
+
+	other, _ := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, other)
+	if _, err := other.AssertKinds(ctx, graph.Kinds{nodeKind, edgeKind}); err != nil {
+		t.Fatalf("assert kinds: %v", err)
+	}
+	var a, b, c *graph.Node
+	var r *graph.Relationship
+	if err := other.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		var err error
+		if a, err = tx.CreateNode(graph.AsProperties(map[string]any{"name": "a", "v": 1}), nodeKind); err != nil {
+			return err
+		}
+		if b, err = tx.CreateNode(graph.AsProperties(map[string]any{"name": "b"}), nodeKind); err != nil {
+			return err
+		}
+		if c, err = tx.CreateNode(graph.AsProperties(map[string]any{"name": "c"}), nodeKind); err != nil {
+			return err
+		}
+		if r, err = tx.CreateRelationshipByIDs(a.ID, b.ID, edgeKind, graph.AsProperties(map[string]any{"v": 1})); err != nil {
+			return err
+		}
+		_, err = tx.CreateRelationshipByIDs(b.ID, c.ID, edgeKind, graph.NewProperties())
+		return err
+	}); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+	cfg.MaxConns, cfg.MinConns = 2, 0
+	cfg.AfterConnect = pg.AfterPooledConnectionEstablished
+	cfg.AfterRelease = pg.AfterPooledConnectionRelease
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	own := pg.NewDriver(size.Gibibyte, pool)
+	if err := own.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
+		t.Fatalf("assert schema: %v", err)
+	}
+	eng := New(own, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	t.Cleanup(func() {
+		stopEngineAndCloseWritePool(eng)
+		eng.CloseServeReadPool()
+	})
+	resetWatermarkTable(t, ctx, eng)
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+
+	// Hold every connection of the engine's main pool from here on.
+	acquiresBefore := pool.Stat().AcquireCount()
+	for i := int32(0); i < cfg.MaxConns; i++ {
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("hold connection %d: %v", i, err)
+		}
+		defer conn.Release()
+	}
+	acquiresHeld := pool.Stat().AcquireCount()
+	if acquiresHeld != acquiresBefore+int64(cfg.MaxConns) {
+		t.Fatalf("AcquireCount %d after holding %d, want %d", acquiresHeld, cfg.MaxConns, acquiresBefore+int64(cfg.MaxConns))
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	eng.Apply(rctx, NewWriteScope())
+	if !pairedNow(eng) {
+		t.Fatal("no clean point with BloodHound's pool saturated: the exporter must not need it")
+	}
+
+	// A write committed through the other driver, open and unapplied.
+	scope := NewWriteScope()
+	counter, err := eng.BumpWatermark(ctx)
+	if err != nil {
+		t.Fatalf("BumpWatermark: %v", err)
+	}
+	scope.SetWatermark(counter)
+	scope.Changes().RecordNodeID(a.ID)
+	scope.Changes().RecordEdgeID(r.ID)
+	if err := other.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		a.Properties.Set("v", 2)
+		if err := tx.UpdateNode(a); err != nil {
+			return err
+		}
+		r.Properties.Set("v", 2)
+		return tx.UpdateRelationship(r)
+	}); err != nil {
+		t.Fatalf("commit write: %v", err)
+	}
+
+	pq := recognize.PathQuery{
+		Start:     recognize.Endpoint{IDs: []graph.ID{a.ID}},
+		End:       recognize.Endpoint{IDs: []graph.ID{c.ID}},
+		EdgeKinds: graph.Kinds{edgeKind},
+		Mode:      recognize.ModeAll,
+	}
+	const readers = 16
+	var wg sync.WaitGroup
+	failures := make(chan string, 2*readers)
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, served := eng.TryCypher(rctx, nil, "MATCH (a:CleanPointNode {name: 'a'})-[r:CleanPointEdge]->(b) RETURN a, r", nil)
+			if !served {
+				failures <- "Cypher row declined"
+				return
+			}
+			defer result.Close()
+			if !result.Next() {
+				failures <- "Cypher served no row"
+				return
+			}
+			values := result.Values()
+			node, _ := values[0].(*graph.Node)
+			rel, _ := values[1].(*graph.Relationship)
+			if node == nil || rel == nil || toFloat(node.Properties.Get("v").Any()) != 1 || toFloat(rel.Properties.Get("v").Any()) != 1 {
+				failures <- fmt.Sprintf("Cypher row %#v, want a.v = r.v = 1", values)
+			}
+			paths, served := eng.TryAllShortestPaths(rctx, heldPoolTx{}, pq)
+			if !served || len(paths) != 1 {
+				failures <- fmt.Sprintf("shortest path (%d paths, served %v), want one served", len(paths), served)
+				return
+			}
+			if toFloat(paths[0].Nodes[0].Properties.Get("v").Any()) != 1 || toFloat(paths[0].Edges[0].Properties.Get("v").Any()) != 1 {
+				failures <- "shortest path's a.v and r.v are not both 1"
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
+	}
+
+	eng.Apply(rctx, scope)
+	if got := pool.Stat().AcquireCount(); got != acquiresHeld {
+		t.Fatalf("BloodHound's pool was acquired %d more times by the clean point, its reads and an Apply, want 0", got-acquiresHeld)
+	}
+	eng.readPool.mu.Lock()
+	servePool := eng.readPool.pool
+	eng.readPool.mu.Unlock()
+	if servePool == nil {
+		t.Fatal("the serving pool was never created")
+	}
+	if got := servePool.Stat(); got.MaxConns() != serveReadPoolConns || got.TotalConns() > serveReadPoolConns {
+		t.Fatalf("serving pool max %d total %d, want max %d and no more in use", got.MaxConns(), got.TotalConns(), serveReadPoolConns)
+	}
+	if !pairedNow(eng) {
+		t.Fatal("no clean point after the write was applied")
+	}
+}
+
+// TestCleanPointPanicLeavesNoPair: a panic while a clean point is being made
+// is Apply's panic (fallBackOnApplyPanic): the engine falls back, the panic
+// does not reach the writer, and no clean point is left behind.
+func TestCleanPointPanicLeavesNoPair(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point to start from")
+	}
+	f.eng.fallbackRebuilding.Store(true) // no recovery load: nothing here could run one
+
+	f.eng.beforeSnapshotExport = func() { panic("while making a clean point") }
+	var escaped any
+	func() {
+		defer func() { escaped = recover() }()
+		f.applyNothing(ctx)
+	}()
+	if escaped != nil {
+		t.Fatalf("the panic reached Apply's caller: %v", escaped)
+	}
+	if _, serving := f.eng.serveState(); serving {
+		t.Fatal("engine still serving after Apply panicked")
+	}
+	if f.eng.cleanPair.Load() != nil {
+		t.Fatal("a clean point survived the panic")
+	}
+}
