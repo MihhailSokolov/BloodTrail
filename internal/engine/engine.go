@@ -292,6 +292,11 @@ type Engine struct {
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
 
+	// edgeKeys is the edge table's unique-key layout, read once from the
+	// catalog for the lookups by (start, end, kind) that read-back and
+	// hydration make (edgeTripleSQL, edgekey.go).
+	edgeKeys edgeKeyLayoutCache
+
 	// readBackTimeout overrides applyReadBackTimeout (apply.go), the bound
 	// on Apply's read-back, when positive. Only a test sets it.
 	readBackTimeout time.Duration
@@ -1484,7 +1489,8 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 	// hydration, and nothing to disagree with unless an endpoint was read
 	// from PostgreSQL.
 	readsPG = readsPG || len(dense) > 0
-	hydrated, err := hydratePaths(ctx, e.servePool(), e.mapKindNames, snap, dense)
+	db := e.servePool()
+	hydrated, err := hydratePaths(ctx, db, e.edgeKeyLayout(ctx, db), e.mapKindNames, snap, dense)
 	if err != nil {
 		e.decline(ctx, reasonHydration, err)
 		return nil, false
