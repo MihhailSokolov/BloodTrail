@@ -280,8 +280,9 @@ type pathRows struct {
 // of, or on that pool's connection inside a clean point's snapshot
 // (readInViewSnapshot), with every statement sent unnamed (planSafeDB).
 // lookup is how the edge lookup by triple reads the graph's edges
-// (edgeTripleSQL); the caller asks for it on db, so inside a snapshot its
-// one catalog read, when the layout is not cached yet, runs there too.
+// (edgeTripleSQL); the caller settles it before db holds a connection, since
+// settling it can take a connection of its own and wait on dawgs' schema
+// lock, and a read inside a snapshot must wait for nothing.
 // jsonb property columns are carried through as map[string]any, matching
 // what the pg driver itself returns for the same entities.
 //

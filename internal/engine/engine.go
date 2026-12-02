@@ -1651,13 +1651,17 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		}
 		return nil, true
 	}
-	// The edges are looked up by triple on the connection the rows are read
-	// on (edgeTripleLookup): inside the clean point's snapshot when there is
-	// one, so the lookup's catalog read, the first time, sees what the rows do.
-	graphID := snap.Base().GraphID
+	// How the edges are looked up by triple (edgeTripleLookup) is settled
+	// first, on the serving pool, while no connection of it is held: the
+	// layout's catalog read, the first time, takes one of its own, and the
+	// default graph's partition is read under dawgs' schema lock, which a
+	// dawgs v0.x kind insert holds while it waits on BloodHound's pool. Read
+	// inside the clean point's transaction instead, either would wait for
+	// something while that transaction holds its connection.
+	lookup := e.edgeTripleLookup(ctx, e.servePool(), snap.Base().GraphID)
 	var rows pathRows
 	if !e.completeFromPostgres(ctx, quiet, cp, snap, func(db planSafeDB) (err error) {
-		rows, err = readPathRows(ctx, db, e.edgeTripleLookup(ctx, db, graphID), snap, dense)
+		rows, err = readPathRows(ctx, db, lookup, snap, dense)
 		return err
 	}) {
 		return nil, false

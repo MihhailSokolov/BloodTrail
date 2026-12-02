@@ -1240,10 +1240,12 @@ func (c *connCapture) take() []capturedStatement {
 // served from a clean point reads its rows inside the snapshot
 // (readInViewSnapshot), and its edges there with the lookup by triple every
 // other hydration uses -- the probe on the default graph's own edge partition
-// (edgeTripleSQL) -- on the snapshot's connection, the layout's catalog read
-// included when it is not cached yet. A write is committed and still open, so
-// the answer is servable only from the snapshot, and must show the state from
-// before it.
+// (edgeTripleSQL) -- on the snapshot's connection. How to look them up is
+// settled before that connection is taken: the layout's catalog read, not
+// cached yet here, runs on a connection of its own, never inside the
+// snapshot's transaction, which must wait for nothing while it holds its
+// connection. A write is committed and still open, so the answer is servable
+// only from the snapshot, and must show the state from before it.
 func TestCleanPointPathRowsUseTheEdgeLookupInsideTheSnapshot(t *testing.T) {
 	ctx := context.Background()
 	f := openTornReadFixture(t, ctx)
@@ -1299,39 +1301,43 @@ func TestCleanPointPathRowsUseTheEdgeLookupInsideTheSnapshot(t *testing.T) {
 		t.Fatalf("snapshot reads went from %d to %d, want one more", reads, got)
 	}
 
-	var snapshotPID uint32
-	for _, s := range sent {
-		if strings.Contains(s.sql, "SET TRANSACTION SNAPSHOT") {
-			snapshotPID = s.pid
-		}
-	}
-	if snapshotPID == 0 {
-		t.Fatal("no statement imported the clean point's snapshot")
-	}
+	// Each statement in the order sent, with whether its backend was inside
+	// the snapshot's transaction then: from the statement importing the
+	// snapshot to that backend's COMMIT or ROLLBACK. A pool hands the same
+	// backend out again, so the backend alone does not say.
 	partition := " FROM " + pgx.Identifier{graphModel.Partitions.Edge.Name}.Sanitize() + " p WHERE "
-	var triples, catalog int
+	inSnapshot := map[uint32]bool{}
+	var imports, triples, catalog int
 	for _, s := range sent {
 		switch {
+		case strings.Contains(s.sql, "SET TRANSACTION SNAPSHOT"):
+			imports++
+			inSnapshot[s.pid] = true
+		case s.sql == "COMMIT" || s.sql == "ROLLBACK":
+			inSnapshot[s.pid] = false
 		case strings.HasPrefix(s.sql, edgeTripleStatementPrefix):
 			triples++
 			if !strings.Contains(s.sql, partition) {
 				t.Errorf("the snapshot read looked edges up with\n%s\nwant it to read the partition %s", s.sql, graphModel.Partitions.Edge.Name)
 			}
-			if s.pid != snapshotPID {
-				t.Errorf("the edge lookup by triple ran on backend %d, outside the snapshot's (%d)", s.pid, snapshotPID)
+			if !inSnapshot[s.pid] {
+				t.Errorf("an edge lookup by triple ran on backend %d outside the snapshot's transaction", s.pid)
 			}
 		case s.sql == edgeIndexCatalogQuery:
 			catalog++
-			if s.pid != snapshotPID {
-				t.Errorf("the edge key layout was read on backend %d, outside the snapshot's (%d)", s.pid, snapshotPID)
+			if inSnapshot[s.pid] {
+				t.Errorf("the edge key layout was read on backend %d inside the snapshot's transaction, which must wait for nothing while it holds its connection", s.pid)
 			}
 		}
 	}
+	if imports != 1 {
+		t.Fatalf("%d statements imported the clean point's snapshot, want 1", imports)
+	}
 	if triples == 0 || catalog != 1 {
-		t.Fatalf("the snapshot read sent %d edge lookups by triple and %d layout reads, want at least one and exactly one", triples, catalog)
+		t.Fatalf("the served path sent %d edge lookups by triple and %d layout reads, want at least one and exactly one", triples, catalog)
 	}
 	if layout := f.eng.edgeKeys.layout.Load(); layout == nil || !layout.known() {
-		t.Fatalf("the layout read inside the snapshot cached %v, want the unique key's", layout)
+		t.Fatalf("the layout read cached %v, want the unique key's", layout)
 	}
 
 	f.eng.Apply(ctx, scope)
