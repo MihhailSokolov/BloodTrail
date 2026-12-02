@@ -43,6 +43,7 @@ import (
 	"github.com/specterops/dawgs/ops"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
@@ -1201,6 +1202,7 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 	if undelegated > 0 {
 		t.Errorf("anti-vacuity: %d of %d active, non-allowlisted queries were not served by the engine (see the per-query failures above), want 0", undelegated, len(queries))
 	}
+	runCorpusShortestPathsByLevels(t, ctx, buf, bt, oracleDB, queries)
 
 	// The probe entry: both drivers must fail, and identically.
 	t.Run("probe/"+probe.Name, func(t *testing.T) {
@@ -1261,10 +1263,44 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 				t.Errorf("anti-vacuity (write-through rerun): %d of %d active, non-allowlisted queries were not served by the engine after the mutation preamble, want 0", wtUndelegated, len(queries))
 			}
 
+			runCorpusShortestPathsByLevels(t, ctx, buf, bt, oracleDB, queries)
+
 			assertRebuildCountUnchanged(t, d, rebuilds, t.Name())
 			assertNoNewFallback(t, buf, fallbacks, t.Name())
 		})
 	}
+}
+
+// runCorpusShortestPathsByLevels compares every shortestPath query of the
+// corpus again, with the strategy budget ceiling at one: on this small
+// fixture the production budgets always let strategy A or B answer, and the
+// ceiling sends every one of these queries with two or more nodes on each
+// side to strategy D (traverse's strategyLevels) instead, the strategy the
+// large-graph declines of three of them now reach. The comparison is the
+// suite's own, served and exact (LIMIT 1000 cuts none of these answers here),
+// so it checks strategy D on BloodHound's real shapes, and, in the
+// write-through rerun, over an overlay.
+func runCorpusShortestPathsByLevels(t *testing.T, ctx context.Context, buf *lockedBuffer, bt, oracleDB graph.Database, queries []corpusQuery) {
+	t.Helper()
+	t.Run("levels", func(t *testing.T) {
+		restore := interpret.SetStrategyBudgetCeilingForTest(1)
+		defer restore()
+		compared := 0
+		for _, q := range queries {
+			if !strings.Contains(q.query, "shortestPath(") {
+				continue
+			}
+			q := q
+			key := corpusQueryKey(q)
+			compared++
+			t.Run(key, func(t *testing.T) {
+				runOneCorpusQueryComparison(t, ctx, buf, bt, oracleDB, q, key)
+			})
+		}
+		if compared < 20 {
+			t.Errorf("compared %d shortestPath queries, want at least 20: the corpus changed", compared)
+		}
+	})
 }
 
 // runOneCorpusQueryComparison runs q's own query text against bt (checking

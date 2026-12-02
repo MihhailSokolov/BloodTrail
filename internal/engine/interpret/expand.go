@@ -146,6 +146,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync/atomic"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
@@ -1418,6 +1419,9 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 	}
 
 	sideBudget, pairBudget := strategyBudgetOverrides(meter, env.Snap)
+	if ceiling := int(strategyBudgetCeiling.Load()); ceiling > 0 {
+		sideBudget, pairBudget = ceiling, ceiling
+	}
 
 	q := traverse.Query{
 		Roots:       roots,
@@ -1878,6 +1882,17 @@ func strategyBudgetOverrides(meter *workMeter, snap *snapshot.View) (sideBudget,
 	}
 	return sideBudget, pairBudget
 }
+
+// strategyBudgetCeiling, when positive, replaces both budgets
+// strategyBudgetOverrides hands traverse, for every shortestPath component,
+// with itself. Zero (always, in production) leaves them alone. It exists for
+// the PostgreSQL differentials, whose graphs are far too small for the
+// production budgets ever to fall back past strategies A and B: a ceiling of
+// one sends any endpoint sets of two or more nodes to the strategy those
+// budgets otherwise reserve for large graphs (traverse's strategyLevels).
+// Set only through SetStrategyBudgetCeilingForTest, under the integration
+// build tag.
+var strategyBudgetCeiling atomic.Int64
 
 // resolveEndpointSet materializes every dense node id satisfying nc, in
 // ascending order, exactly like scanAnchor's own candidate-source selection
