@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -49,10 +50,11 @@ import (
 // premises ("One writer", ResolveAbandonedWrite's callers).
 //
 // A pair stays true once made: the View is immutable, and so is what S shows.
-// Withdrawing a pair (rotation, the idle close, the hard cap) only stops new
-// reads from using it, to bound how long PostgreSQL holds the snapshot; a
-// read already holding the pair either imports S in time or is refused,
-// which is never a wrong answer. The answer is linearised at S: every write
+// Withdrawing a pair -- rotation, the idle close, the hard cap, a publication
+// other than Apply's (withdrawCleanPoints), entering FALLBACK, a refused
+// import -- only stops new reads from using it, and ending S's transaction
+// only bounds how long PostgreSQL holds it; a read already holding the pair
+// either imports S in time or is refused, which is never a wrong answer. The answer is linearised at S: every write
 // whose call returned before the read began published a View before
 // returning, so it is in the View the read captured, and every write that
 // committed after S is still open, concurrent with the read.
@@ -87,6 +89,29 @@ const (
 // import, or there was no serving pool of its own to run it on. The read
 // then takes writeQuiet's path instead.
 var errViewSnapshotRefused = errors.New("engine: the clean point's snapshot could not be imported")
+
+// errViewSnapshotGone is the refusal that says the snapshot itself no longer
+// exists (snapshotGone), not merely that this read could not reach it.
+var errViewSnapshotGone = fmt.Errorf("%w: the snapshot no longer exists", errViewSnapshotRefused)
+
+// snapshotGone reports whether err, from SET TRANSACTION SNAPSHOT, says the
+// snapshot no longer exists: its exporting transaction or backend has ended.
+// PostgreSQL 18 reports a missing snapshot as SQLSTATE 42704, earlier
+// releases as 22023 (which also covers an identifier it cannot parse), and
+// 55000 when the snapshot's file outlived its process. Anything else -- a
+// connection that failed, a pooler that refuses transactions -- concerns
+// the read, not the snapshot.
+func snapshotGone(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "42704", "22023", "55000":
+		return true
+	}
+	return false
+}
 
 // connectSnapshotExporter opens the exporter's connection. A package-level
 // var only as a test seam: production always runs with this value.
@@ -143,7 +168,7 @@ type snapshotExporter struct {
 	timer  *time.Timer
 
 	retryAfter time.Time
-	warned     bool
+	lastWarn   time.Time
 	closed     bool
 }
 
@@ -151,14 +176,14 @@ type snapshotExporter struct {
 // clean points made, snapshots exported but discarded because a write opened
 // before the check (Unclean), exports that failed or were refused, served
 // answers whose rows were read inside a clean point's snapshot
-// (SnapshotReads), those of them that finished with a write open
-// (WriteOpenReads: the check alone could not have served them), snapshot
-// imports refused, and exporter transactions ended by the idle close or the
-// hard cap.
+// (SnapshotReads), those of them that finished while a write was open
+// (WriteOpenReads), snapshot imports refused, clean points withdrawn with
+// their snapshot released early (Released: withdrawCleanPoint), and exporter
+// transactions ended by the idle close or the hard cap.
 type CleanPointStats struct {
 	Made, Unclean, ExportFailed                  uint64
 	SnapshotReads, WriteOpenReads, ImportRefused uint64
-	IdleClosed, HardCapped                       uint64
+	Released, IdleClosed, HardCapped             uint64
 	LastExport, LongestExport                    time.Duration
 }
 
@@ -166,7 +191,7 @@ type CleanPointStats struct {
 type cleanPointCounters struct {
 	made, unclean, exportFailed            atomic.Uint64
 	snapshotReads, writeOpenReads, refused atomic.Uint64
-	idleClosed, hardCapped                 atomic.Uint64
+	released, idleClosed, hardCapped       atomic.Uint64
 	lastExport, longestExport              atomic.Int64
 }
 
@@ -180,6 +205,7 @@ func (e *Engine) CleanPointStats() CleanPointStats {
 		SnapshotReads:  c.snapshotReads.Load(),
 		WriteOpenReads: c.writeOpenReads.Load(),
 		ImportRefused:  c.refused.Load(),
+		Released:       c.released.Load(),
 		IdleClosed:     c.idleClosed.Load(),
 		HardCapped:     c.hardCapped.Load(),
 		LastExport:     time.Duration(c.lastExport.Load()),
@@ -263,10 +289,10 @@ func (e *Engine) markCleanPoint(ctx context.Context) {
 		}
 		x.drop()
 		e.cleanPointCounters.exportFailed.Add(1)
-		e.logExportFailure(ctx, x, err)
+		e.logExportFailure(ctx, x, err, time.Now())
 		return
 	}
-	x.exported, x.warned = true, false
+	x.exported = true
 
 	if e.afterSnapshotExport != nil {
 		e.afterSnapshotExport()
@@ -300,19 +326,21 @@ func (e *Engine) markCleanPoint(ctx context.Context) {
 	e.cfg.Log.DebugContext(ctx, "bloodtrail: clean point made", slog.Duration("duration", took))
 }
 
-// logExportFailure logs a failed export: the first after a success at Warn,
-// the rest at Debug, so a deployment that refuses exports (a connection
-// pooler in statement mode, say) says so once rather than every
-// cleanPointRetryAfter.
-func (e *Engine) logExportFailure(ctx context.Context, x *snapshotExporter, err error) {
-	if x.warned {
+// logExportFailure logs a failed connection or export at now: at Warn at most
+// once every cleanPointRetryAfter, whatever succeeded in between, and
+// otherwise at Debug. A deployment that refuses exports (a connection pooler
+// in statement mode, say), or one whose idle-transaction timeout keeps
+// closing the exporter's connection, then says so once every 30 s rather than
+// on every Apply. Called with x.mu held.
+func (e *Engine) logExportFailure(ctx context.Context, x *snapshotExporter, err error, now time.Time) {
+	if !x.lastWarn.IsZero() && now.Sub(x.lastWarn) < cleanPointRetryAfter {
 		e.cfg.Log.DebugContext(ctx, "bloodtrail: clean point export failed", slog.Any("error", err))
 		return
 	}
-	x.warned = true
+	x.lastWarn = now
 	e.cfg.Log.WarnContext(ctx, "bloodtrail: could not export a PostgreSQL snapshot for served reads",
 		slog.Any("error", err),
-		slog.String("consequence", "answers that need PostgreSQL's rows decline while a write is open; retried after each Apply, at most every 30 s"),
+		slog.String("consequence", "answers that need PostgreSQL's rows decline while a write is open and no snapshot is held; a refused connection or export is retried after 30 s, a lost one at the next Apply; logged at most every 30 s"),
 	)
 }
 
@@ -388,7 +416,7 @@ func (e *Engine) prepareCleanPoint(ctx context.Context) {
 	case err != nil:
 		x.retryAfter = time.Now().Add(cleanPointRetryAfter)
 		e.cleanPointCounters.exportFailed.Add(1)
-		e.logExportFailure(ctx, x, fmt.Errorf("connect: %w", err))
+		e.logExportFailure(ctx, x, fmt.Errorf("connect: %w", err), time.Now())
 	case x.closed:
 		cctx, cancel := context.WithTimeout(context.Background(), cleanPointIOBound)
 		_ = conn.Close(cctx)
@@ -525,17 +553,22 @@ func (e *Engine) closeSnapshotExporter() {
 // trip. A clean point made since keeps its snapshot (releaseCleanPoint).
 func (e *Engine) withdrawCleanPoint(cp *cleanPoint) {
 	if cp != nil && e.cleanPair.CompareAndSwap(cp, nil) {
+		e.cleanPointCounters.released.Add(1)
 		go e.releaseCleanPoint(cp.gen)
 	}
 }
 
-// withdrawCleanPoints withdraws whatever clean point there is. Every
-// publication other than Apply's own calls it -- a segment-stack collapse, a
-// background compaction, a reload's adoption, the snapshot file's adoption --
-// and so does entering FALLBACK: none makes a clean point, and the View one
-// was paired with is no longer the one a read captures. Correctness never
-// depends on it, since a read uses only the pair of the very View it
-// captured; it releases the snapshot sooner than the reaper would.
+// withdrawCleanPoints withdraws whatever clean point there is. A background
+// compaction's publication and a reload's adoption call it, and so does
+// entering FALLBACK: none makes a clean point, and the View one was paired
+// with is no longer the one a read captures. A segment-stack collapse does
+// not: it runs inside Apply, whose markCleanPoint follows at once and
+// rotates or ends the pair itself, where a withdrawal's release could take
+// the exporter first and add a round trip under applyMu; and the snapshot
+// file is adopted only while there is no View yet, so no clean point. Correct
+// answers never depend on any of this, since a read uses only the pair of the
+// very View it captured; it releases the snapshot sooner than the reaper
+// would.
 func (e *Engine) withdrawCleanPoints() {
 	e.withdrawCleanPoint(e.cleanPair.Load())
 }
@@ -589,9 +622,17 @@ func (e *Engine) readInViewSnapshot(ctx context.Context, cp *cleanPoint, read fu
 		return fmt.Errorf("%w: %w", errViewSnapshotRefused, err)
 	}
 	defer conn.Release()
+	if e.beforeSnapshotImport != nil {
+		if err := e.beforeSnapshotImport(); err != nil {
+			return fmt.Errorf("%w: %w", errViewSnapshotRefused, err)
+		}
+	}
 
 	if _, err := conn.Exec(ctx, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '"+cp.id+"'"); err != nil {
 		rollbackViewSnapshotRead(conn)
+		if snapshotGone(err) {
+			return fmt.Errorf("%w: %w", errViewSnapshotGone, err)
+		}
 		return fmt.Errorf("%w: %w", errViewSnapshotRefused, err)
 	}
 	if err := read(planSafeDB{mode: db.mode, conn: conn.Conn()}); err != nil {
@@ -652,10 +693,17 @@ func (e *Engine) completeFromPostgres(ctx context.Context, quiet writeQuiet, cp 
 		// Withdrawn only if it is still the current pair, and the read's
 		// own request is still live: one already replaced was refused
 		// because its exporter moved on, which is expected, and a request
-		// cancelled meanwhile failed for its own reason; a current one
-		// refused for a live request will be refused again.
+		// cancelled meanwhile failed for its own reason. Withdrawing stops
+		// new reads using it. Its snapshot is released too only when
+		// PostgreSQL says it is gone already: a refusal that is this read's
+		// own (a connection of the serving pool that failed, say) must not
+		// end the snapshot under reads that are about to import it.
 		if ctx.Err() == nil {
-			e.withdrawCleanPoint(cp)
+			if errors.Is(err, errViewSnapshotGone) {
+				e.withdrawCleanPoint(cp)
+			} else {
+				e.cleanPair.CompareAndSwap(cp, nil)
+			}
 		}
 	}
 	if !quiet.quiet {

@@ -414,6 +414,11 @@ type Engine struct {
 	// before the write path is read: test seams that place a write
 	// deterministically. Nil in production.
 	beforeSnapshotExport, afterSnapshotExport func()
+
+	// beforeSnapshotImport, when set, runs in readInViewSnapshot once the
+	// read holds its connection, before the import, and an error from it
+	// is that read's own refusal: a test seam. Nil in production.
+	beforeSnapshotImport func() error
 }
 
 // New constructs an Engine bound to pgDriver/pool. It does not load a

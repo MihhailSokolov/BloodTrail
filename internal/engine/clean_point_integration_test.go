@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -348,12 +350,17 @@ func TestCleanPointFallsBackWhenTheImportIsRefused(t *testing.T) {
 	// No write open: refused, then served on writeQuiet's path.
 	served, nodeV, relV := f.serveRow(t, ctx)
 	wantServed(t, "Cypher row after the exporter died", served, nodeV, relV, 1)
-	if got := f.eng.CleanPointStats().ImportRefused; got != 1 {
-		t.Fatalf("ImportRefused = %d, want 1", got)
+	if got := f.eng.CleanPointStats(); got.ImportRefused != 1 || got.Released != 1 {
+		t.Fatalf("CleanPointStats = %+v, want 1 import refused and 1 release: the snapshot is gone", got)
 	}
 	if pairedNow(f.eng) {
 		t.Fatal("a clean point whose import was refused was not withdrawn")
 	}
+	// The release finds the dead connection and drops it.
+	waitFor(t, 3*time.Second, "the dead exporter's connection dropped", func() bool {
+		pid, _ := exporterState(f.eng)
+		return pid == 0
+	})
 
 	// The refused pair's release finds the connection dead and drops it, or
 	// the next Apply's export does; then an Apply connects afresh, before
@@ -1008,4 +1015,187 @@ func TestCleanPointWithdrawnWhenARebuildIsAdopted(t *testing.T) {
 		_, inTx := exporterState(f.eng)
 		return !inTx
 	})
+}
+
+// TestCleanPointAReadersOwnRefusalLeavesOthersTheSnapshot: a refusal that is
+// one read's own -- here a failure before its import, as a connection of the
+// serving pool that has failed gives -- stops new reads using the clean point
+// but does not end its snapshot under another read that took the same clean
+// point and has yet to import it.
+func TestCleanPointAReadersOwnRefusalLeavesOthersTheSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+	scope := f.openWrite(t, ctx) // open throughout: writeQuiet's path declines
+	f.commitWrite(t, ctx, scope, 2)
+
+	// Reader B executes over the View, then waits before its rows are read.
+	inB, proceed := make(chan struct{}), make(chan struct{})
+	var executions atomic.Int32
+	orig := executeCypher
+	t.Cleanup(func() { executeCypher = orig })
+	executeCypher = func(env *interpret.Env, q *interpret.Query, b interpret.Budgets) (*interpret.ResultSet, error) {
+		rs, err := orig(env, q, b)
+		if executions.Add(1) == 1 {
+			close(inB)
+			<-proceed
+		}
+		return rs, err
+	}
+	// The first import, reader A's, fails for A's own reason.
+	var imports atomic.Int32
+	f.eng.beforeSnapshotImport = func() error {
+		if imports.Add(1) == 1 {
+			return errors.New("this read's connection failed")
+		}
+		return nil
+	}
+
+	type row struct {
+		served     bool
+		nodeV, rel any
+	}
+	readerB := make(chan row, 1)
+	go func() {
+		result, served := f.eng.TryCypher(ctx, nil, "MATCH (a:TornReadNode {name: 'a'})-[r:TornReadEdge]->(b) RETURN a, r", nil)
+		if !served {
+			readerB <- row{}
+			return
+		}
+		defer result.Close()
+		var out row
+		if result.Next() {
+			values := result.Values()
+			node, _ := values[0].(*graph.Node)
+			rel, _ := values[1].(*graph.Relationship)
+			if node != nil && rel != nil {
+				out = row{true, node.Properties.Get("v").Any(), rel.Properties.Get("v").Any()}
+			}
+		}
+		readerB <- out
+	}()
+	<-inB
+
+	if served, _, _ := f.serveRow(t, ctx); served {
+		t.Fatal("reader A was served although its import failed and a write is open")
+	}
+	if pairedNow(f.eng) {
+		t.Fatal("reader A's refusal left the clean point to new reads")
+	}
+	time.Sleep(200 * time.Millisecond) // a release, had one started, ends the snapshot meanwhile
+	if _, inTx := exporterState(f.eng); !inTx {
+		close(proceed)
+		<-readerB
+		t.Fatal("reader A's own refusal ended the snapshot under reader B")
+	}
+	if got := f.eng.CleanPointStats().Released; got != 0 {
+		t.Fatalf("Released = %d, want 0", got)
+	}
+
+	close(proceed)
+	b := <-readerB
+	wantServed(t, "reader B, holding the same clean point", b.served, b.nodeV, b.rel, 1)
+	f.eng.Apply(ctx, scope)
+}
+
+// levelRecorder records every log record a handler is given.
+type levelRecorder struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (r *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *levelRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, rec)
+	return nil
+}
+func (r *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *levelRecorder) WithGroup(string) slog.Handler      { return r }
+
+// count is how many records at level carried message.
+func (r *levelRecorder) count(level slog.Level, message string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, rec := range r.records {
+		if rec.Level == level && rec.Message == message {
+			n++
+		}
+	}
+	return n
+}
+
+// killExporter terminates the exporter's backend, as an idle-in-transaction
+// timeout or a pooler dropping the session does.
+func killExporter(t *testing.T, ctx context.Context, e *Engine) {
+	t.Helper()
+	pid, _ := exporterState(e)
+	if pid == 0 {
+		t.Fatal("no exporter connection to kill")
+	}
+	if _, err := e.pool.Exec(ctx, "select pg_terminate_backend($1)", int32(pid)); err != nil {
+		t.Fatalf("terminate the exporter: %v", err)
+	}
+}
+
+// TestCleanPointExportFailureWarnsAtMostEvery30Seconds: an exporter whose
+// connection keeps being closed under it (an idle-in-transaction timeout,
+// say) fails an export on every Apply that finds it dead, with successful
+// exports on fresh connections in between; that says so at Warn once per
+// 30 s, not once per failure.
+func TestCleanPointExportFailureWarnsAtMostEvery30Seconds(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	logs := &levelRecorder{}
+	f.eng.cfg.Log = slog.New(logs)
+	f.applyNothing(ctx)
+
+	for round := 0; round < 2; round++ {
+		killExporter(t, ctx, f.eng)
+		f.applyNothing(ctx) // finds the connection dead: no clean point, a failure logged
+		if pairedNow(f.eng) {
+			t.Fatalf("round %d: a clean point on a dead connection", round)
+		}
+		f.applyNothing(ctx) // connects afresh before taking applyMu, and exports
+		if !pairedNow(f.eng) {
+			t.Fatalf("round %d: no clean point on the fresh connection", round)
+		}
+	}
+	const warn, debug = "bloodtrail: could not export a PostgreSQL snapshot for served reads", "bloodtrail: clean point export failed"
+	if w, d := logs.count(slog.LevelWarn, warn), logs.count(slog.LevelDebug, debug); w != 1 || d != 1 {
+		t.Fatalf("two failures 30 s apart at most logged %d Warn and %d Debug lines, want 1 and 1", w, d)
+	}
+}
+
+// TestCleanPointCollapseInsideApplyReleasesNothingEarly: an Apply that
+// collapses the segment stack publishes the collapsed View and then makes
+// its clean point for it; the collapse itself withdraws nothing, so no
+// release races markCleanPoint for the exporter under applyMu.
+func TestCleanPointCollapseInsideApplyReleasesNothingEarly(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx)
+	f.applyNothing(ctx)
+
+	released := f.eng.CleanPointStats().Released
+	for i := 0; i <= maxSegments; i++ {
+		scope := f.openWrite(t, ctx)
+		scope.Changes().RecordNodeID(f.c)
+		f.eng.Apply(ctx, scope)
+	}
+	if got := f.eng.snap.Load().SegmentCount(); got > maxSegments {
+		t.Fatalf("%d segments after %d published Applies: no collapse ran", got, maxSegments+1)
+	}
+	if !pairedNow(f.eng) {
+		t.Fatal("no clean point for the collapsed View")
+	}
+	if got := f.eng.CleanPointStats().Released - released; got != 0 {
+		t.Fatalf("%d clean points released early across the collapse, want 0", got)
+	}
+	scope := f.openWrite(t, ctx)
+	f.commitWrite(t, ctx, scope, 2)
+	served, nodeV, relV := f.serveRow(t, ctx)
+	wantServed(t, "Cypher row on the collapsed View with a write open", served, nodeV, relV, 1)
+	f.eng.Apply(ctx, scope)
 }

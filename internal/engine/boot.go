@@ -1053,7 +1053,6 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 	// convergence read ever sees this view with the ledger behind it.
 	e.appliedWatermark.rebase(pgSnapshot)
 	e.snap.Store(view)
-	e.withdrawCleanPoints()
 	e.resolvedDirtyGen.Store(maxWatermark(e.resolvedDirtyGen.Load(), settledGen))
 	e.maintainAfterPublish(ctx, view)
 	return replayed, adoptAttemptAdopted, 0

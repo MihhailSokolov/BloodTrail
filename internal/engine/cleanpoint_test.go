@@ -4,10 +4,14 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -104,4 +108,25 @@ func TestCleanPointWithdrawnByCompactionAndFallback(t *testing.T) {
 			t.Fatal("entering fallback left the clean point paired")
 		}
 	})
+}
+
+// TestSnapshotGone: only PostgreSQL saying the snapshot no longer exists
+// releases it; a failure that is the read's own does not.
+func TestSnapshotGone(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		gone bool
+	}{
+		{&pgconn.PgError{Code: "42704", Message: `snapshot "00000003-0000ABCD-1" does not exist`}, true},
+		{&pgconn.PgError{Code: "22023", Message: `invalid snapshot identifier: "zz"`}, true},
+		{&pgconn.PgError{Code: "55000", Message: "could not import the requested snapshot"}, true},
+		{fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "42704"}), true},
+		{&pgconn.PgError{Code: "08006", Message: "connection failure"}, false},
+		{&pgconn.PgError{Code: "0A000", Message: "transaction blocks not allowed"}, false},
+		{errors.New("unexpected EOF"), false},
+	} {
+		if got := snapshotGone(tc.err); got != tc.gone {
+			t.Errorf("snapshotGone(%v) = %v, want %v", tc.err, got, tc.gone)
+		}
+	}
 }
