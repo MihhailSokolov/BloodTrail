@@ -127,8 +127,10 @@ func bareFunctionColumnName(call pgsql.FunctionCall) (string, bool) {
 
 // translatedOrderFollowsAliases reports whether a dawgs v1.0 translation's
 // ORDER BY sorts, for every check, by the RETURN alias the plan sorts by
-// (interpret.OrderAliasCheck). The statement's final ORDER BY item at the
-// check's index must be one of:
+// (interpret.OrderAliasCheck). The statement's final ORDER BY must have one
+// item for each of the query's sortItems ORDER BY items, so that an index
+// names the same item on both sides, and its item at the check's index must
+// be one of:
 //
 //   - the alias itself, a bare identifier naming a column of the final
 //     SELECT (`order by g`);
@@ -142,7 +144,7 @@ func bareFunctionColumnName(call pgsql.FunctionCall) (string, bool) {
 // Anything else -- a frame column of another value, as `order by s0.n1`
 // for the node g where the alias g projects id(u) -- is not the alias, and
 // the caller declines. Expressions are compared as dawgs' syntax trees.
-func translatedOrderFollowsAliases(stmt pgsql.Statement, checks []interpret.OrderAliasCheck) bool {
+func translatedOrderFollowsAliases(stmt pgsql.Statement, sortItems int, checks []interpret.OrderAliasCheck) bool {
 	var query pgsql.Query
 	switch typed := stmt.(type) {
 	case pgsql.Query:
@@ -156,7 +158,7 @@ func translatedOrderFollowsAliases(stmt pgsql.Statement, checks []interpret.Orde
 		return false
 	}
 	outer, ok := asSelect(query.Body)
-	if !ok {
+	if !ok || len(query.OrderBy) != sortItems {
 		return false
 	}
 	for _, check := range checks {
@@ -186,8 +188,9 @@ func translatedOrderFollowsAliases(stmt pgsql.Statement, checks []interpret.Orde
 
 // distinctKeyIsAlias reports whether key, an ORDER BY item of outer, is the
 // DISTINCT form of sorting by column: outer selects from one parenthesised
-// inner query aliased w, key is w.k, and the inner select's column k holds
-// the expression the inner select also writes under column.
+// inner query aliased w, key is w.k, the inner select's column k holds the
+// expression the inner select also writes under column, and the outer
+// select's column is w.<that inner column>.
 func distinctKeyIsAlias(outer pgsql.Select, key pgsql.Expression, column string) bool {
 	ref, isRef := key.(pgsql.CompoundIdentifier)
 	if !isRef || len(ref) != 2 || len(outer.From) != 1 || len(outer.From[0].Joins) != 0 {
@@ -228,8 +231,17 @@ func distinctKeyIsAlias(outer pgsql.Select, key pgsql.Expression, column string)
 	if !found {
 		return false
 	}
-	aliased, found := selectItemByColumn(innerSelect.Projection, column)
-	return found && reflect.DeepEqual(unwrapPGParens(carried), unwrapPGParens(aliased))
+	aliased, alias, found := selectItemAliasByColumn(innerSelect.Projection, column)
+	if !found || !reflect.DeepEqual(unwrapPGParens(carried), unwrapPGParens(aliased)) {
+		return false
+	}
+	// And column, in the outer select, is that inner column passed through.
+	outerItem, found := selectItemByColumn(outer.Projection, column)
+	if !found {
+		return false
+	}
+	passed, isRef := unwrapPGParens(outerItem).(pgsql.CompoundIdentifier)
+	return isRef && len(passed) == 2 && passed[0] == ref[0] && passed[1] == alias
 }
 
 // asSelect returns body as the SELECT it is, value or pointer.
@@ -250,8 +262,16 @@ func asSelect(body pgsql.SetExpression) (pgsql.Select, bool) {
 // the column named column (interpret.PGColumnNameV1 of its alias), and
 // whether exactly one item does.
 func selectItemByColumn(projection pgsql.Projection, column string) (pgsql.Expression, bool) {
+	expr, _, found := selectItemAliasByColumn(projection, column)
+	return expr, found
+}
+
+// selectItemAliasByColumn is selectItemByColumn that also returns the
+// item's alias as written.
+func selectItemAliasByColumn(projection pgsql.Projection, column string) (pgsql.Expression, pgsql.Identifier, bool) {
 	var (
 		found pgsql.Expression
+		alias pgsql.Identifier
 		count int
 	)
 	for _, item := range projection {
@@ -271,11 +291,11 @@ func selectItemByColumn(projection pgsql.Projection, column string) (pgsql.Expre
 			continue
 		}
 		if name, named := interpret.PGColumnNameV1(aliased.Alias.Value.String()); named && name == column {
-			found = aliased.Expression
+			found, alias = aliased.Expression, aliased.Alias.Value
 			count++
 		}
 	}
-	return found, count == 1
+	return found, alias, count == 1
 }
 
 // unwrapPGParens strips every parenthesis around expr.

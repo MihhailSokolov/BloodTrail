@@ -177,31 +177,42 @@ func TestTranslatedOrderFollowsAliases(t *testing.T) {
 			Alias: pgsql.AsOptionalIdentifier("s1"),
 		}}},
 	}
+	// The outer select names g after another inner column than the
+	// aliased one: sorting by the carrier is not sorting by column g.
+	misnamed := distinct
+	misnamed.Projection = []pgsql.SelectItem{aliased("g", pgsql.CompoundIdentifier{"s1", "i2"})}
 	check := func(column string) []interpret.OrderAliasCheck {
 		return []interpret.OrderAliasCheck{{Index: 0, Column: column}}
 	}
 
 	for _, tc := range []struct {
-		name   string
-		stmt   pgsql.Statement
-		checks []interpret.OrderAliasCheck
-		want   bool
+		name      string
+		stmt      pgsql.Statement
+		sortItems int
+		checks    []interpret.OrderAliasCheck
+		want      bool
 	}{
-		{"the alias", ordered(plain, pgsql.Identifier("g")), check("g"), true},
-		{"a quoted alias", ordered(plain, pgsql.Identifier("X")), check("X"), true},
-		{"another alias", ordered(plain, pgsql.Identifier("X")), check("g"), false},
-		{"an identifier no column has", ordered(plain, pgsql.Identifier("h")), check("h"), false},
-		{"the aliased expression", ordered(plain, pgsql.NewParenthetical(pgsql.NewParenthetical(id))), check("g"), true},
-		{"another frame column", ordered(plain, other), check("g"), false},
-		{"the distinct carrier", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i1"}), check("g"), true},
-		{"another distinct column", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i2"}), check("g"), false},
-		{"another wrapper", ordered(distinct, pgsql.CompoundIdentifier{"s9", "i1"}), check("g"), false},
-		{"an index past the ORDER BY", ordered(plain, pgsql.Identifier("g")), []interpret.OrderAliasCheck{{Index: 1, Column: "g"}}, false},
-		{"query pointer", func() pgsql.Statement { q := ordered(plain, pgsql.Identifier("g")); return &q }(), check("g"), true},
-		{"not a query", pgsql.Insert{}, check("g"), false},
+		{"the alias", ordered(plain, pgsql.Identifier("g")), 1, check("g"), true},
+		{"a quoted alias", ordered(plain, pgsql.Identifier("X")), 1, check("X"), true},
+		{"another alias", ordered(plain, pgsql.Identifier("X")), 1, check("g"), false},
+		{"an identifier no column has", ordered(plain, pgsql.Identifier("h")), 1, check("h"), false},
+		{"the aliased expression", ordered(plain, pgsql.NewParenthetical(pgsql.NewParenthetical(id))), 1, check("g"), true},
+		{"another frame column", ordered(plain, other), 1, check("g"), false},
+		{"the distinct carrier", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i1"}), 1, check("g"), true},
+		{"another distinct column", ordered(distinct, pgsql.CompoundIdentifier{"s1", "i2"}), 1, check("g"), false},
+		{"another wrapper", ordered(distinct, pgsql.CompoundIdentifier{"s9", "i1"}), 1, check("g"), false},
+		{"an outer column that is not the carried alias", ordered(misnamed, pgsql.CompoundIdentifier{"s1", "i1"}), 1, check("g"), false},
+		{"an index past the ORDER BY", ordered(plain, pgsql.Identifier("g")), 1, []interpret.OrderAliasCheck{{Index: 1, Column: "g"}}, false},
+		{"query pointer", func() pgsql.Statement { q := ordered(plain, pgsql.Identifier("g")); return &q }(), 1, check("g"), true},
+		{"not a query", pgsql.Insert{}, 1, check("g"), false},
+		// One translated ORDER BY item per Cypher one, in order, or the
+		// index does not name the item the check is about.
+		{"more ORDER BY items than the query has", ordered(plain, pgsql.Identifier("g"), pgsql.Identifier("X")), 1, check("g"), false},
+		{"fewer ORDER BY items than the query has", ordered(plain, pgsql.Identifier("g")), 2, check("g"), false},
+		{"as many ORDER BY items as the query has", ordered(plain, pgsql.Identifier("X"), pgsql.Identifier("g")), 2, []interpret.OrderAliasCheck{{Index: 1, Column: "g"}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := translatedOrderFollowsAliases(tc.stmt, tc.checks); got != tc.want {
+			if got := translatedOrderFollowsAliases(tc.stmt, tc.sortItems, tc.checks); got != tc.want {
 				t.Fatalf("translatedOrderFollowsAliases = %v, want %v", got, tc.want)
 			}
 		})
@@ -259,7 +270,7 @@ func TestOrderAliasesFollowDawgsV1Translation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("translate: %v", err)
 			}
-			if got := translatedOrderFollowsAliases(translation.Statement, q.OrderAliasesV1); got != want {
+			if got := translatedOrderFollowsAliases(translation.Statement, len(q.Order), q.OrderAliasesV1); got != want {
 				t.Fatalf("translatedOrderFollowsAliases = %v, want %v", got, want)
 			}
 		})

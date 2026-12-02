@@ -171,10 +171,11 @@ func TestGateVerdictCacheChecksTheQuestion(t *testing.T) {
 	var cache gateCache
 	ctx := context.Background()
 	for _, question := range []gateQuestion{
-		{columns: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
-		{columns: 2},
-		{columns: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "h"}}},
-		{columns: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
+		{columns: 1, sortItems: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
+		{columns: 2, sortItems: 1},
+		{columns: 1, sortItems: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "h"}}},
+		{columns: 1, sortItems: 2, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
+		{columns: 1, sortItems: 1, orderChecks: []interpret.OrderAliasCheck{{Index: 0, Column: "g"}}},
 	} {
 		want, _ := translateForVerdict(ctx, cypher.Copy(rq), view, dialect.V1, textTranslationOptions(dialect.V1), question)
 		if got := cache.gateVerdictFor(ctx, text, rq, view, dialect.V1, question); !reflect.DeepEqual(got, want) {

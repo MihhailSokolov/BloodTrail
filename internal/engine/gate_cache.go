@@ -60,10 +60,11 @@ const (
 // gateQuestion is what TryCypher needs from a query's translation: the
 // all-shortest-paths semantics when the plan has an allShortestPaths step,
 // and under dialect.V1 the column names for a RETURN of columns items and
-// whether the ORDER BY sorts as orderChecks require.
+// whether the ORDER BY, of sortItems items, sorts as orderChecks require.
 type gateQuestion struct {
 	allShortest bool
 	columns     int
+	sortItems   int
 	orderChecks []interpret.OrderAliasCheck
 }
 
@@ -237,7 +238,7 @@ func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *sna
 	}
 	if d == dialect.V1 {
 		verdict.columnNames, verdict.namesOK = translatedColumnNames(translation.Statement, question.columns)
-		verdict.orderOK = len(question.orderChecks) == 0 || translatedOrderFollowsAliases(translation.Statement, question.orderChecks)
+		verdict.orderOK = len(question.orderChecks) == 0 || translatedOrderFollowsAliases(translation.Statement, question.sortItems, question.orderChecks)
 	}
 	return verdict, nil
 }

@@ -1184,6 +1184,7 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	verdict := e.gate.gateVerdictFor(ctx, text, rq, snap, e.cfg.Dialect, gateQuestion{
 		allShortest: q.HasAllShortestPaths(),
 		columns:     len(q.Returning.Items),
+		sortItems:   len(q.Order),
 		orderChecks: q.OrderAliasesV1,
 	})
 	if !verdict.translated {
