@@ -3277,12 +3277,16 @@ SELECT id, kind_ids, properties FROM node WHERE graph_id = $1
        AND properties->>'objectid' = ANY($2::text[])
 -- edges by id
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1 AND id = ANY($2)
--- edges by (start, end, kind), 500 triples a statement as three arrays; the condition follows
--- the unique key's column order (below), this is DAWGS v0.8.1's and later
+-- edges by (start, end, kind), 500 triples a statement as three arrays, probed one triple at
+-- a time on the graph's own partition (here graph 2's); the condition follows the unique key's
+-- column order (below), this is DAWGS v0.8.1's and later
 SELECT e.id, e.start_id, e.end_id, e.kind_id
-  FROM unnest($2::int8[], $3::int8[], $4::int2[]) AS v(start_id, end_id, kind_id)
-  JOIN edge e ON e.graph_id = $1 AND e.start_id = v.start_id AND e.kind_id = v.kind_id
-             AND e.end_id >= v.end_id AND e.end_id <= v.end_id
+  FROM unnest($1::int8[], $2::int8[], $3::int2[]) AS v(start_id, end_id, kind_id)
+  CROSS JOIN LATERAL (
+    SELECT p.id, p.start_id, p.end_id, p.kind_id FROM "edge_2" p
+     WHERE p.start_id = v.start_id AND p.start_id >= v.start_id AND p.start_id <= v.start_id
+       AND p.kind_id = v.kind_id AND p.end_id >= v.end_id AND p.end_id <= v.end_id
+    OFFSET 0) e
 -- edges by ONE endpoint and kind, for a triple whose other endpoint cannot be named;
 -- $4 is 5,001, one past the fan-out cap (mirrored on start_id)
 SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1
@@ -3323,32 +3327,61 @@ averages of about one row each, the unique key and the `(end_id, kind_id)` index
 the 1M-node ingest PostgreSQL took the second, so every triple of a batch into Domain Users read all
 of the group's existing members, about 2.6 s a batch, which kept the triple query the dominant
 statement of the ingest. The statement (`edgeTripleSQL`, [`edgekey.go`](internal/engine/edgekey.go))
-now gives only the unique key a bound on all three columns. With DAWGS v0.8.1 and later, whose key
-is `(start_id, kind_id, end_id, graph_id) include (id)`, that is the condition above: equality on
-the first two columns and a range of one value on the third, which matches exactly the rows an
-equality does. A b-tree bounds a scan by its leading equalities and a range on the column after
-them, so the unique key starts at the triple and stops at the first entry past it, one descent a
-probe whether the triple runs into a hub, out of one, or is absent; the `(end_id, kind_id)` index
-can bound its scan only by the range on its first column, which PostgreSQL estimates at a ninth of
-the table a probe whatever the statistics. DAWGS v0.8.0's key is `(start_id, end_id, kind_id,
-graph_id)`, beside indexes on `(start_id, kind_id)` and `(end_id, kind_id)` that two equalities on
-node columns would hand an equality and a range of their own. There the condition is equality on
-`start_id` and a pair of row comparisons, `(end_id, kind_id) >= (v.end_id, v.kind_id)` and `<=`: the
-`(start_id, kind_id)` index cannot use them at all, and the `(end_id, kind_id)` index can, from its
-first column, but PostgreSQL estimates a row comparison by its first column alone, so there the pair
-counts as a range on `end_id`, a ninth of the table a probe, while the unique key adds it to its
-equality on `start_id`. The probe runs inside a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL
-from flattening into the join, so that a table that was never analysed is still probed triple by
-triple rather than hashed on `start_id`. The column order is read once from the catalog
-(`detectEdgeKeyLayout`); a key the engine does not recognize keeps the three equalities and logs a
-warning. The batch travels as three arrays, so the statement's text never changes, and read-back
-selects no properties, so from DAWGS v0.8.1 on the unique key, which includes the edge id, covers
-the query. `TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey` loads the ingest's shape, a
-background, `ANALYZE`, then a hub of 75,000 edges in and one of 75,000 edges out that the statistics
-never saw, on the linked schema and on both key layouts. The old statement read 74,750 rows a probe
-for a batch into the hub, 1.8 s on PostgreSQL 18; on PostgreSQL 16, 17 and 18 every batch now reads
-about four blocks a probe through the unique key, 0.5-2.6 ms a batch, with no statistics, lagging
-ones and fresh ones alike.
+now looks each triple up on its own, through the unique key, bounded on all three columns. With
+DAWGS v0.8.1 and later, whose key is `(start_id, kind_id, end_id, graph_id) include (id)`, the
+condition is the one above: equality on `start_id` and `kind_id` and a range of one value on
+`end_id`, which matches exactly the rows an equality does. A b-tree bounds a scan by its leading
+equalities and a range on the column after them, so the unique key starts at the triple and stops at
+the first entry past it, one descent a probe whether the triple runs into a hub, out of one, or is
+absent; the `(end_id, kind_id)` index can bound its scan only by the range on its first column,
+which PostgreSQL estimates at a fixed fraction of the table whatever the statistics. DAWGS v0.8.0's
+key is `(start_id, end_id, kind_id, graph_id)`, beside indexes on `(start_id, kind_id)` and
+`(end_id, kind_id)` that two equalities on node columns would hand an equality and a range of their
+own. There the condition is equality on `start_id` and a pair of row comparisons, `(end_id, kind_id)
+>= (v.end_id, v.kind_id)` and `<=`: the `(start_id, kind_id)` index cannot use them at all, and the
+`(end_id, kind_id)` index can, from its first column, but PostgreSQL estimates a row comparison by
+its first column alone, so there the pair counts as a range on `end_id`, while the unique key adds
+it to its equality on `start_id`. The column order is read once from the catalog
+(`detectEdgeKeyLayout`). The batch travels as three arrays, so the statement's text never changes,
+and read-back selects no properties, so from DAWGS v0.8.1 on the unique key, which includes the edge
+id, covers the query.
+
+**Probing, not joining.** The first form of this statement joined the batch to `edge`, which left
+PostgreSQL the choice of join as well, and it lost that one. The unique key returns rows in
+`(start_id, kind_id)` order, so PostgreSQL may merge the batch into a full scan of it, or hash one
+side, whenever that looks cheaper than probing, and a merge or hash join joins rows only by the
+equalities, leaving the bound on `end_id` a filter of the join. A batch that repeats one `(start_id,
+kind_id)` pair then compares every triple with every edge of that pair: on the 1M-node graph under
+BloodHound v9.9.0 and PostgreSQL 18, 24,999,000 rows removed for one fan-out batch early in the
+ingest (1.8 s) and 7.98 million a worker for a batch of the analysis phase's on about 1.8 million
+edges (0.8 s), and two read-backs a run past their two-minute bound, each a fallback. So the probe
+runs in a `LATERAL` subquery that `OFFSET 0` keeps PostgreSQL from flattening into the join: a
+subquery that refers to the batch can be joined to it only by a nested loop that runs it once a
+triple, whatever the statistics, and `OFFSET 0` limits nothing. Two more details keep the plan's
+estimate, which PostgreSQL compares with `jit_above_cost` before compiling a plan, at about 8 a
+probe. The subquery reads the graph's own partition, which holds exactly that graph's rows, so the
+probe binds no `graph_id`: `graph_id` is the key's last column, after the range on `end_id`, and to
+bound a scan by it PostgreSQL 18 prices a skip over the `end_id` values in that range, about 800 a
+probe at 35,000 distinct ends, enough to compile every batch; a key that puts `graph_id` before a
+triple column is not used. And `start_id` is bounded by a range of one value beside its equality,
+which the b-tree drops at execution but which keeps the estimate small when the statistics see one
+start, as they do for an ingest whose first edges all leave one node. Without the partition's name
+(a graph other than the driver's default) the probe reads `edge` filtered by `graph_id`: the same
+rows, at that estimate. A key the engine does not recognize keeps the three equalities, in a plain
+join, and logs a warning: with no index known to bound all three columns, probing triple by triple
+could mean one scan of the table a triple.
+
+`TestEdgeTripleLookupBoundsEveryProbeByTheUniqueKey` loads the ingest's shape, a background,
+`ANALYZE`, then a hub of 75,000 edges in and one of 75,000 edges out that the statistics never saw,
+on the linked schema and on both key layouts. The old statement read 74,750 rows a probe for a batch
+into the hub, 1.8 s on PostgreSQL 18; on PostgreSQL 16, 17 and 18 every batch now reads about four
+blocks a probe through the unique key, 0.5-2.6 ms a batch, with no statistics, lagging ones and
+fresh ones alike. `TestEdgeTripleLookupProbesEveryTripleOnItsOwn` loads the two shapes that timed
+out, one node's 49,999 edges of one kind and 1.7 million edges in the proportions the analysis phase
+planned on, into both layouts. The plain join merges the first on PostgreSQL 16, 17 and 18
+(24,999,000 rows removed, 1.6-1.9 s) and hashes the second on 18 (0.28 s); the statement probes once
+a triple, three to four blocks a probe, 0.4-0.6 ms a batch, and still does with nested loops
+disabled, having no other plan.
 
 Edge triples keyed by objectid take their endpoint ids from the objectid results. An objectid that
 matches no row any more does not mean its node is gone: a node whose objectid was only rewritten
@@ -3526,8 +3559,9 @@ two whole-deployment runs recorded in `bench/shgen/README.md` in September 2026,
 took 23% and 30% longer with BloodTrail than with stock PostgreSQL. Measured again in December 2026,
 on the 1M-node graph under BloodHound v9.10.1, it took 837 s against stock's 160-166 s, about five
 times as long, most of it in the edge read-back's index choice, which is no longer a near tie
-between the unique key and an index on one endpoint ([§12.3](#123-reading-back)); the whole ingest
-has not been measured since that change.
+between the unique key and an index on one endpoint ([§12.3](#123-reading-back)). With the lookup's
+first form, a plain join, it took 703 s under BloodHound v9.9.0, two read-backs a run past their
+bound; the whole ingest has not been measured since the probe moved into a subquery.
 
 ### 12.5 Fallback
 
