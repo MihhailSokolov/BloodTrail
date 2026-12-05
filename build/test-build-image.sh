@@ -249,7 +249,7 @@ expect "it asks build-image.sh for every release, with --dawgs-only" test "$(cou
 expect "it says what each release resolves" printed "$ROOT/out" "v9.7.1 resolves dawgs v0.8.1"
 expect "it moves dawgs to v0.8.1, once" test "$(count '^go get github.com/specterops/dawgs@v0.8.1$')" -eq 1
 expect "it runs the unit suite once" test "$(count '^go test -race ./...$')" -eq 1
-expect "it runs the integration suite once" test "$(count '^go test -race -tags integration -count=1 -p 1 ./...$')" -eq 1
+expect "it runs the integration suite once" test "$(count '^go test -race -tags integration -count=1 -p 1 -timeout 20m ./...$')" -eq 1
 expect "it restores go.mod and go.sum" logged "^git checkout -- go.mod go.sum$"
 expect "it never runs the suites against the repository's own version" test "$(count '^go get github.com/specterops/dawgs@v0.8.0')" -eq 0
 
@@ -346,7 +346,7 @@ expect "it asks build-image.sh nothing" test "$(count '^build-image.sh')" -eq 0
 expect "it moves dawgs to v0.9.3, once" test "$(count '^go get github.com/specterops/dawgs@v0.9.3$')" -eq 1
 expect "it runs both suites" test "$(count '^go test ')" -eq 2
 expect "unit suite first" test "$(grep -n '^go get\|^go test ' "$ROOT/log" | sed -n 2p | cut -d: -f2-)" = 'go test -race ./...'
-expect "then the integration suite" test "$(grep -n '^go get\|^go test ' "$ROOT/log" | sed -n 3p | cut -d: -f2-)" = 'go test -race -tags integration -count=1 -p 1 ./...'
+expect "then the integration suite" test "$(grep -n '^go get\|^go test ' "$ROOT/log" | sed -n 3p | cut -d: -f2-)" = 'go test -race -tags integration -count=1 -p 1 -timeout 20m ./...'
 expect "it restores go.mod and go.sum" logged "^git checkout -- go.mod go.sum$"
 expect "the restore comes last" test "$(tail -n 1 "$ROOT/log")" = 'git checkout -- go.mod go.sum'
 

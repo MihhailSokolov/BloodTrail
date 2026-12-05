@@ -79,7 +79,12 @@ run_suites() {
   echo "==> the unit and integration suites against dawgs $version"
   go get "$DAWGS@$version"
   go test -race ./...
-  go test -race -tags integration -count=1 -p 1 ./...
+  # go test's default -timeout, 10 minutes per package, is too close: on a CI
+  # leg internal/engine's integration suite takes up to 9.5 minutes against
+  # dawgs v1.0.x. A hung test still trips 20 minutes before the leg's own
+  # 30-minute bound, so its goroutines are printed rather than lost to the
+  # job being cancelled.
+  go test -race -tags integration -count=1 -p 1 -timeout 20m ./...
   git checkout -- go.mod go.sum
 }
 
