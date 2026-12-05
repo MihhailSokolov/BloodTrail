@@ -127,6 +127,20 @@ var errStressRollback = errors.New("rolled back by the test")
 //   - a third writer opens writes on chain 0 that roll back, retired as
 //     abandoned.
 //
+// Three writers whose writes overlap need not leave any instant with none
+// open, and a clean point is made only at one. On a CI runner under -race
+// almost none came once the writers had started (2-4 clean points in a run),
+// and the run passed only if the few reads they served happened to make the
+// guard below. So every 5-20 ms a quieter waits for the writes in flight to
+// finish, holds new ones back (gate), and ends an empty write there, as a
+// writer's own Apply ends a quiet instant during an upload: markCleanPoint
+// makes a clean point for the current View, and the writes that follow
+// overlap the reads it serves. A reader whose round was declined sleeps 1-3
+// ms before the next one: a declined round does no I/O, and four readers
+// spinning on it starved the writers and the quieter of processor time
+// wherever cores were short (GOMAXPROCS=1 reproduces it), so the quieter got
+// a handful of turns in a run.
+//
 // Every served Cypher row takes a and b from the View and r from PostgreSQL,
 // and every served path takes all five from PostgreSQL. Each must show one
 // v throughout: a value from the View and a different one from PostgreSQL is
@@ -141,6 +155,9 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 	const runFor = 3 * time.Second
 	stop := make(chan struct{})
 	var writers, readers sync.WaitGroup
+	// Each writer holds gate's read side from opening a write until it is
+	// retired; the quieter takes the write side.
+	var gate sync.RWMutex
 	errs := make(chan error, 64)
 	report := func(err error) {
 		select {
@@ -163,8 +180,10 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for v := 1; !stopped(); v++ {
+			gate.RLock()
 			scope, err := openScope(eng, ctx, chains[0])
 			if err != nil {
+				gate.RUnlock()
 				report(err)
 				return
 			}
@@ -177,6 +196,7 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 				return nil
 			})
 			eng.Apply(ctx, scope)
+			gate.RUnlock()
 			if err != nil {
 				report(fmt.Errorf("chain 0 write: %w", err))
 				return
@@ -190,8 +210,10 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for v := 1; !stopped(); v++ {
+			gate.RLock()
 			scope, err := openScope(eng, ctx, chains[1])
 			if err != nil {
+				gate.RUnlock()
 				report(err)
 				return
 			}
@@ -202,6 +224,7 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 				time.Sleep(200 * time.Microsecond)
 			}
 			eng.Apply(ctx, scope)
+			gate.RUnlock()
 			pause()
 		}
 	}()
@@ -211,8 +234,10 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 	go func() {
 		defer writers.Done()
 		for !stopped() {
+			gate.RLock()
 			scope, err := openScope(eng, ctx, chains[0])
 			if err != nil {
+				gate.RUnlock()
 				report(err)
 				return
 			}
@@ -226,7 +251,21 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 				report(fmt.Errorf("rolled-back write: %w", err))
 			}
 			eng.ResolveAbandonedWrite(ctx, scope)
+			gate.RUnlock()
 			pause()
+		}
+	}()
+
+	// The quieter: a quiet instant every 5-20 ms, whatever the writers'
+	// timing (see the doc above).
+	writers.Add(1)
+	go func() {
+		defer writers.Done()
+		for !stopped() {
+			time.Sleep(time.Duration(5000+rand.IntN(15000)) * time.Microsecond)
+			gate.Lock()
+			eng.Apply(ctx, NewWriteScope())
+			gate.Unlock()
 		}
 	}()
 
@@ -257,6 +296,8 @@ func TestCleanPointStressServedRowsNeverMixStates(t *testing.T) {
 					}
 				} else {
 					declined.Add(1)
+					// Not spinning on declines (see the doc above).
+					time.Sleep(time.Duration(1000+rand.IntN(2000)) * time.Microsecond)
 				}
 			}
 		}()
