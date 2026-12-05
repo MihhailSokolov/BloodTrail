@@ -284,6 +284,11 @@ func (e *Engine) CloseWritePool() {
 // as an adopted pg rebuild would, and returns without rebuildOnce ever being
 // called at all.
 //
+// Like the recovery loop, this one also ends once another adoption has done
+// its job (rebuildLoopNeeded, endSupersededLoop, apply.go), checked once the
+// gates above have passed and after a rebuild that was not adopted; a load of
+// its own still in flight then is refused at adoption.
+//
 // Runs on the engine's own background context (bgCtx, cancelled by Stop),
 // not ctx: ctx's cancellation is honored too (a caller-supplied way to stop
 // boot load without going through Stop), but bgCtx is what Stop actually
@@ -357,6 +362,13 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 			continue
 		}
 
+		// Another adoption -- a manual RebuildNow -- can have done this
+		// loop's job already (rebuildLoopNeeded, apply.go).
+		if !e.rebuildLoopNeeded() {
+			e.endSupersededLoop()
+			return
+		}
+
 		if !fileTried {
 			fileTried = true
 			if e.snap.Load() == nil && e.bootFromSnapshotFile(e.bgCtx) {
@@ -376,6 +388,10 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 			e.cfg.Log.WarnContext(e.bgCtx, "bloodtrail: boot load failed", slog.Any("error", err))
 		} else if adopted {
 			e.finishFallbackRebuild()
+			return
+		}
+		if !e.rebuildLoopNeeded() {
+			e.endSupersededLoop()
 			return
 		}
 

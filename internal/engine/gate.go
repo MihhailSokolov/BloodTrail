@@ -140,15 +140,26 @@ func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.V
 // the options the pg driver of d translates Cypher text with
 // (textTranslationOptions), never binding parameters. A panic inside the
 // translator comes back as an error.
-func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32, d dialect.Dialect) (result translate.Result, err error) {
+func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32, d dialect.Dialect) (translate.Result, error) {
+	return translateWithOptions(ctx, q, mapper, graphID, textTranslationOptions(d))
+}
+
+// translateWithOptions is translateAsPG with the options already chosen, so
+// that a caller who also keys on them (gateCache) translates with exactly
+// the options it keyed on.
+func translateWithOptions(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32, options translate.Options) (result translate.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = translate.Result{}, fmt.Errorf("bloodtrail: translator panic: %v", r)
 		}
 	}()
 
-	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, textTranslationOptions(d))
+	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, options)
 }
+
+// optimizedTranslationEnabled reads the pg driver's optimizer setting. It is
+// a variable only so that a test can count and steer the reads.
+var optimizedTranslationEnabled = pg.OptimizedTranslationEnabled
 
 // textTranslationOptions is what the pg driver of dialect d translates
 // Cypher text (transaction.Query) with. Every caller of translateAsPG
@@ -171,12 +182,20 @@ func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.Kin
 //     through SchemaManager.compileText, which follows
 //     pg.OptimizedTranslationEnabled, so this does too.
 //   - Unknown has no rules and serves nothing; it gets Legacy's choice.
+//
+// The setting is read once per call, and not at all under dialect.V1.
 func textTranslationOptions(d dialect.Dialect) translate.Options {
+	return textTranslationOptionsFor(d, d != dialect.V1 && optimizedTranslationEnabled())
+}
+
+// textTranslationOptionsFor is textTranslationOptions for a given reading of
+// the pg driver's optimizer setting, which dialect.V1 ignores.
+func textTranslationOptionsFor(d dialect.Dialect, optimized bool) translate.Options {
 	if d == dialect.V1 {
 		return translate.DefaultOptions()
 	}
 	options := translate.Options{OptimizerMode: translate.OptimizerDisabled}
-	if pg.OptimizedTranslationEnabled() {
+	if optimized {
 		options.OptimizerMode = translate.OptimizerEnabled
 	}
 	return options

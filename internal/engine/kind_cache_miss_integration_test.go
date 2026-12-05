@@ -26,11 +26,11 @@ import (
 
 // The engine names a kind from its View, but some of its served answers used
 // to take that name from the pg driver's kind cache instead: the builder's
-// kind listings (resolveKindNameMap) and path hydration (hydratePaths). That
-// cache is per driver instance. A kind another instance created, or one this
-// process only met in a row it read back, is a miss there, and dawgs v1.0's
-// MapKindIDs answers a miss with an error, where v0.x refetched the kind
-// table. Under v1.0 every such answer declined, and the same driver's
+// kind listings (resolveKindNameMap) and path hydration (pathRows.assemble).
+// That cache is per driver instance. A kind another instance created, or one
+// this process only met in a row it read back, is a miss there, and dawgs
+// v1.0's MapKindIDs answers a miss with an error, where v0.x refetched the
+// kind table. Under v1.0 every such answer declined, and the same driver's
 // PostgreSQL answer could not name those kinds either: a FetchAllShortestPaths
 // call failed outright, so the caller got an error for a query the View could
 // answer.

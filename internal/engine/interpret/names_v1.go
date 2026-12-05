@@ -100,7 +100,9 @@ func PGColumnNameV1(alias string) (string, bool) {
 // the projection reads. A path alias is exempt: dawgs v1.0 rebuilds a path
 // from its frame columns and never reads it through the alias. A reference
 // written before the shadowing item, or an item aliasing a variable as
-// itself, keeps the binding. A reference the walk cannot read declines.
+// itself, keeps the binding. A reference the walk cannot read declines. An
+// ORDER BY item that is the shadowed name alone names the alias, which
+// dawgs can sort by; orderByNamesV1 has the translation confirm it.
 func shadowedBindingReferencedV1(known map[string]symKind, proj *cypher.Projection) bool {
 	if proj == nil {
 		return false
@@ -143,10 +145,154 @@ func shadowedBindingReferencedV1(known map[string]symKind, proj *cypher.Projecti
 	}
 	if proj.Order != nil {
 		for _, sortItem := range proj.Order.Items {
-			if sortItem != nil && names(sortItem.Expression) {
+			if sortItem == nil {
+				continue
+			}
+			// A sort item that is the name itself resolves to the alias that
+			// shadows the binding, not through it (orderByNamesV1, which
+			// has the translation confirm it).
+			if v, isVar := unwrapParens(sortItem.Expression).(*cypher.Variable); isVar && v != nil && shadowed[v.Symbol] {
+				continue
+			}
+			if names(sortItem.Expression) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// OrderAliasCheck is one ORDER BY item of a query's final RETURN that the
+// plan sorts by the RETURN alias it names, under dialect.V1, where only the
+// query's translation says whether PostgreSQL does the same: Index is the
+// item's position in the ORDER BY, Column the alias's column name
+// (PGColumnNameV1). The engine reads the translation's ORDER BY before it
+// serves and declines on a mismatch (engine.translatedOrderFollowsAliases).
+type OrderAliasCheck struct {
+	Index  int
+	Column string
+}
+
+// orderByNamesV1 is orderByNameMisresolved under dialect.V1. dawgs v1.0
+// resolves a bare ORDER BY name that is a RETURN alias to that alias
+// (resolveTailOrderBy, translate/projection.go, identical in dawgs v1.0.0
+// and v1.0.2): `order by g`, or under DISTINCT the aliased expression
+// carried out of the inner select, as planOrder sorts. It also rewrites a
+// parenthesised alias to its expression, and quotes an alias that folding
+// would change, so `x` and `X` are two columns. What it does not do:
+//
+//   - A name PostgreSQL reserves is still written unquoted when it is a
+//     lower-case identifier, which is a syntax error (42601) or, for user
+//     and the like, a constant sort key. It declines; `Group` is quoted and
+//     serves.
+//   - Two items with one column name make `order by x` ambiguous (42702).
+//     That declines.
+//   - Where the name also names a binding of the RETURN's scope and the item
+//     carrying the alias is not that binding itself, dawgs' scope usually
+//     sorts by the alias (`RETURN g.v AS g ORDER BY g` is `order by g`) but
+//     not always: `RETURN g.name AS name, id(u) AS g ORDER BY g` is `order
+//     by s0.n1`, the node g. A parenthesised alias is rewritten through the
+//     same scope. For these the plan records an OrderAliasCheck, and the
+//     engine serves only if the translation sorts by the alias's column or
+//     its expression.
+//
+// A parenthesised name that names no RETURN alias declines, as under
+// dialect.Legacy: dawgs sorts by the binding's frame column. So does an
+// alias that shadows a carried COUNT, which planOrder sorts by the count, as
+// dawgs v0.x does, where dawgs v1.0 sorts by the alias. known is the scope
+// the RETURN clause sees, as for orderByNameMisresolved, and countAliases
+// the COUNT aliases carried into it. ok is false where the query must
+// decline.
+func orderByNamesV1(known map[string]symKind, countAliases map[string]bool, ret *cypher.Return) (checks []OrderAliasCheck, ok bool) {
+	if ret == nil || ret.Projection == nil || ret.Projection.Order == nil {
+		return nil, true
+	}
+	var items []*cypher.ProjectionItem
+	for _, raw := range ret.Projection.Items {
+		if item, isItem := raw.(*cypher.ProjectionItem); isItem && item != nil {
+			items = append(items, item)
+		}
+	}
+	for i, sortItem := range ret.Projection.Order.Items {
+		if sortItem == nil {
+			continue
+		}
+		v, isVar := unwrapParens(sortItem.Expression).(*cypher.Variable)
+		if !isVar || v == nil {
+			continue
+		}
+		_, parenthesised := sortItem.Expression.(*cypher.Parenthetical)
+		var named *cypher.ProjectionItem
+		for _, item := range items {
+			if v1ProjectionName(item) == v.Symbol {
+				named = item
+				break
+			}
+		}
+		if named == nil {
+			if parenthesised {
+				return nil, false
+			}
+			continue
+		}
+		column, valid := PGColumnNameV1(v.Symbol)
+		if !valid || (pgUnquotedIdentifierV1(v.Symbol) && pgReservedWords[v.Symbol]) {
+			return nil, false
+		}
+		sameColumn := 0
+		for _, item := range items {
+			raw, isRaw := v1RawColumnName(item)
+			if !isRaw {
+				return nil, false
+			}
+			if name, isName := PGColumnNameV1(raw); isName && name == column {
+				sameColumn++
+			}
+		}
+		if sameColumn != 1 {
+			return nil, false
+		}
+		_, bound := known[v.Symbol]
+		self, isSelf := unwrapParens(named.Expression).(*cypher.Variable)
+		selfReference := isSelf && self != nil && self.Symbol == v.Symbol
+		if countAliases[v.Symbol] && !selfReference {
+			return nil, false
+		}
+		if parenthesised || (bound && !selfReference) {
+			checks = append(checks, OrderAliasCheck{Index: i, Column: column})
+		}
+	}
+	return checks, true
+}
+
+// v1ProjectionName is the name an ORDER BY variable can resolve to a RETURN
+// item by under dawgs v1.0: the item's alias, or the symbol of an item that
+// is a bare variable. Any other item has none ("").
+func v1ProjectionName(item *cypher.ProjectionItem) string {
+	if item.Alias != nil {
+		return item.Alias.Symbol
+	}
+	if v, isVar := unwrapParens(item.Expression).(*cypher.Variable); isVar && v != nil {
+		return v.Symbol
+	}
+	return ""
+}
+
+// pgUnquotedIdentifierV1 reports whether dawgs v1.0's formatIdentifier
+// (pgsql/format/format.go) writes alias unquoted: a lower-case SQL
+// identifier, [a-z_][a-z0-9_$]*, that is not one backticked Cypher name.
+func pgUnquotedIdentifierV1(alias string) bool {
+	if alias == "" {
+		return false
+	}
+	for i, c := range alias {
+		valid := c == '_' || ('a' <= c && c <= 'z')
+		if i > 0 {
+			valid = valid || ('0' <= c && c <= '9') || c == '$'
+		}
+		if !valid {
+			return false
+		}
+	}
+	return true
 }

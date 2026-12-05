@@ -263,8 +263,15 @@ it ran:
 - **Connections.** BloodTrail uses BloodHound's own connection pool, plus two small pools
   of its own: two connections for its write path, opened on the first write, and four for
   the reads that complete a served answer (edge properties, pathfinding's nodes and
-  edges), opened on the first such read. Allow for up to six connections beyond
-  BloodHound's pool when sizing PostgreSQL's `max_connections`
+  edges), opened on the first such read. One more connection holds the snapshot those
+  reads use while writes run, idle in a read-only transaction for at most five minutes at
+  a time. Allow for up to seven connections beyond BloodHound's pool when sizing
+  PostgreSQL's `max_connections`, and give that connection no
+  `idle_in_transaction_session_timeout` shorter than five minutes. A shorter one is safe,
+  but each time it ends that connection, answers holding edges or paths go to PostgreSQL
+  for the rest of the upload task under way, and, when the write at the end of that task
+  is the first to find the connection dead, for the next task too, until that task's
+  first `Apply` connects afresh and exports a new snapshot
   ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
@@ -477,8 +484,9 @@ set or BloodHound's own log level is debug.
 | `dawgs version not recognised, engine disabled` | Error | The image links a dawgs version the engine has no rules for (`dawgs`); the engine stays off and every query goes to PostgreSQL |
 | `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup check found dawgs behaving unlike the rules picked for its version (`mismatches`); the engine stays off for the rest of the process and every query goes to PostgreSQL |
 | `path engine served` | Info | A shortest-path request was answered from memory |
-| `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory; a Cypher query with a shortest-path pattern (at most one is served per query) also names the `strategy` of its search (`pairs`, `small_side` or `levels`), and any other query names none |
 | `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | At most once every 30 seconds: PostgreSQL or a connection pooler refused, or closed, the connection holding the snapshot that lets answers holding edges or paths be served while writes run, so those answers go to PostgreSQL while a write is open until it is back ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |
@@ -486,6 +494,7 @@ set or BloodHound's own log level is debug.
 | `write-through apply panicked` / `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | An engine bug, logged with its stack; the engine entered fallback (reason `apply panicked: ...` and so on) and keeps retrying the rebuild. A snapshot file whose boot panicked is deleted. Please report it |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted (`trigger`: `startup` or `fallback`) |
 | `snapshot rebuild not adopted: a write was applied while it loaded` | Debug | A load was discarded and will be retried |
+| `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A rebuild loop's load, or the loop itself, was no longer needed: another rebuild had already been adopted |
 | `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
 | `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried |
@@ -507,9 +516,14 @@ set or BloodHound's own log level is debug.
 
 Served from memory whenever the engine is up to date, except that an answer which
 contains edges -- a pathfinding answer that finds a path, and a Cypher answer that
-returns an edge or a path -- is completed with rows read from PostgreSQL, and goes to
-PostgreSQL altogether while any write is in flight, which in practice is all of an upload
-and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
+returns an edge or a path -- is completed with rows read from PostgreSQL. While writes
+run, those rows are read from a PostgreSQL snapshot taken when the last write was
+applied with no other write open, so they agree with the rest of the answer; such an
+answer goes to PostgreSQL altogether while a write is open and there is no such snapshot:
+during the first write after an idle spell, while writes overlap, and once one write has
+been open five minutes, as a long upload task can be. During a million-node ingest, none of
+264 such answers went to PostgreSQL, against 61 of 221 without that snapshot, with no change
+in ingest time ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
 [§19](WHITEPAPER.md#19-limitations)):
 
 - `GET /api/v2/graphs/shortest-path` (BloodHound's pathfinding).
@@ -523,13 +537,17 @@ and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
   Every pre-built and selector query BloodHound v9.10.1 ships is in that subset, and the
   test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
-  graph. On a large graph, though, a shortest-path search beyond the engine's search
-  budgets goes to PostgreSQL. Today that is "Shortest paths to Tier Zero / High Value
-  targets" (both variants) and "Shortest paths to systems trusted for unconstrained
-  delegation", which search from every node to more targets than those budgets cover
-  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)). On a million-node graph BloodHound
-  v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about a minute,
-  or fails, as it does without BloodTrail.
+  graph. On a large graph, "Shortest paths to Tier Zero / High Value targets" (both
+  variants) and "Shortest paths to systems trusted for unconstrained delegation" search from
+  every node to more targets than one search per target can afford. For those the engine
+  now has a search that goes level by level until their `LIMIT` is reached, where it used
+  to hand them to PostgreSQL ([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)).
+  On a million-node graph under BloodHound v9.10.1 it answers the unconstrained-delegation
+  query with 1,000 rows in 415 ms, where PostgreSQL alone fails on its traversal limit after
+  about 53 s, and each Tier Zero query in 18 to 19 ms, identical to PostgreSQL's own answer;
+  under v9.9.0 it serves the Tier Zero queries too. A shortest-path search that outgrows the
+  engine's work budget still goes to PostgreSQL
+  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)).
 
 Always answered by PostgreSQL (correct, just not faster):
 

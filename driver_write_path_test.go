@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
@@ -49,6 +50,10 @@ func (b *panickingPGBackend) WriteTransaction(_ context.Context, txDelegate grap
 
 func (b *panickingPGBackend) SetDefaultGraph(context.Context, graph.Graph) error {
 	panic(driverPanicValue)
+}
+
+func (b *panickingPGBackend) DefaultGraph() (model.Graph, bool) {
+	return model.Graph{}, false
 }
 
 func (b *panickingPGBackend) DeleteNodesByKinds(context.Context, graph.Kinds, graph.Kinds) error {

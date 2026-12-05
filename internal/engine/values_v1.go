@@ -112,10 +112,69 @@ func normalizeNumbersV1(v any) any {
 }
 
 // decodeJSONV1 decodes raw, a list or object's stored JSON text, as dawgs
-// v1.0's codec does (unmarshalJSONNumbers, drivers/pg/json_codec.go):
-// UseNumber, one value with nothing after it, then each number typed by its
-// token (jsonNumberV1).
+// v1.0's codec does (unmarshalJSONNumbers, drivers/pg/json_codec.go).
+//
+// It runs once for every list and object of every node an answer returns,
+// and almost every such value holds no number: the empty lists every
+// BloodHound user carries (serviceprincipalnames, sidhistory) and lists of
+// text. Typing numbers by token cannot change a value with no number in it,
+// so that text skips the token decoder: an empty list is emptyJSONListV1, an
+// empty object a new map, and anything else one plain json.Unmarshal, which
+// also fails on invalid or trailing text. A caller may change the value it
+// gets, so each call returns one of its own, apart from the empty list, which
+// has nothing to change.
 func decodeJSONV1(raw []byte) (any, error) {
+	switch string(raw) {
+	case "[]":
+		return emptyJSONListV1, nil
+	case "{}":
+		return map[string]any{}, nil
+	}
+	if !jsonHasNumber(raw) {
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, err
+		}
+		return v, nil
+	}
+	return decodeJSONV1Tokens(raw)
+}
+
+// emptyJSONListV1 is the empty list decodeJSONV1 returns, boxed once: boxing
+// a slice allocates. It can be shared, since a slice of capacity 0 has no
+// element to set and every append to it allocates a new array.
+var emptyJSONListV1 any = []any{}
+
+// jsonHasNumber reports whether raw could hold a number token: whether a
+// '-' or a digit appears outside every string. Text that is not valid JSON
+// may answer either way; json.Unmarshal and the token decoder both reject it.
+func jsonHasNumber(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inString = true
+		case c == '-' || ('0' <= c && c <= '9'):
+			return true
+		}
+	}
+	return false
+}
+
+// decodeJSONV1Tokens is decodeJSONV1 by dawgs' own steps: UseNumber, one
+// value with nothing after it, then each number typed by its token
+// (jsonNumberV1).
+func decodeJSONV1Tokens(raw []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var v any
@@ -181,16 +240,7 @@ func jsonNumberV1(n json.Number) (any, error) {
 // whose stored spelling is not canonical, which the replica cannot give
 // back (View.PropNodeMapExact).
 func nodePropertiesV1(snap *snapshot.View, n snapshot.NodeID) (map[string]any, bool) {
-	props, ok := snap.PropNodeMapExact(n, decodeJSONV1)
-	if !ok {
-		return nil, false
-	}
-	for k, v := range props {
-		if f, isNumber := v.(float64); isNumber {
-			props[k] = normalizeNumberV1(f)
-		}
-	}
-	return props, true
+	return snap.PropNodeMapExact(n, decodeJSONV1, normalizeNumberV1)
 }
 
 // materializeScalarV1 is materializeScalar under dialect.V1's rules. No

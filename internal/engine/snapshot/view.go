@@ -1266,18 +1266,19 @@ func (v *View) PropNodeMap(n NodeID) map[string]any {
 //     keeps only that number's float64, so no decoder can be shown what
 //     PostgreSQL holds. A decodeJSON error refuses the bag too.
 //
-// Null, booleans, strings and canonical numbers (as float64) are
-// PropNodeMap's. A delta-overridden node reads from its effective
-// NodeSegState exactly as PropNodeMap does, and a tombstoned node's bag is
-// empty.
-func (v *View) PropNodeMapExact(n NodeID, decodeJSON func(raw []byte) (any, error)) (map[string]any, bool) {
+// A scalar number in a canonical spelling is number's result for its
+// float64, so a caller typing numbers its own way boxes each one once. Null,
+// booleans and strings are PropNodeMap's. A delta-overridden node reads from
+// its effective NodeSegState exactly as PropNodeMap does, and a tombstoned
+// node's bag is empty.
+func (v *View) PropNodeMapExact(n NodeID, decodeJSON func(raw []byte) (any, error), number func(float64) any) (map[string]any, bool) {
 	if st, ok := v.override(n); ok {
 		if st.Tombstoned {
 			return map[string]any{}, true
 		}
-		return st.propMapExact(decodeJSON)
+		return st.propMapExact(decodeJSON, number)
 	}
-	return v.base.Props.nodeMapExact(n, decodeJSON)
+	return v.base.Props.nodeMapExact(n, decodeJSON, number)
 }
 
 // NodeByObjectID returns one node whose objectid property has the exact

@@ -43,6 +43,9 @@ type ChangeSet struct {
 	edgeTriples    map[edgeTripleKey]EdgeTripleRef
 	edgeTriplesOID map[edgeTripleOIDKey]EdgeTripleOIDRef
 
+	nodeIdentities      map[NodeIdentity]struct{}
+	edgeTriplesIdentity map[edgeTripleIdentityKey]EdgeTripleIdentityRef
+
 	nodeKindDeletes map[string]NodeKindDeleteCriteria
 	edgeKindDeletes map[string]graph.Kinds
 
@@ -69,6 +72,33 @@ type EdgeTripleRef struct {
 type EdgeTripleOIDRef struct {
 	StartOID, EndOID string
 	Kind             graph.Kind
+}
+
+// NodeIdentity names a node the way an UpdateRelationshipBy upsert
+// identified an endpoint that is not a plain objectid string: by ONE identity
+// property and the JSON encoding of its value, exactly as dawgs encodes it
+// into the row (BloodHound's member it could not resolve to a SID is
+// identified by distinguishedname, with an ein.IngestibleEndpoint struct as
+// the value). Read-back asks PostgreSQL for the text `properties->>Property`
+// yields for that value, the comparison dawgs' ON CONFLICT makes, rather than
+// computing it here (readBackNodesByIdentity). Property is one of the names
+// write_observer.go's recognizer accepts, safe to write into SQL as a literal.
+type NodeIdentity struct {
+	Property, JSON string
+}
+
+// EdgeTripleIdentityRef is EdgeTripleOIDRef's identity-keyed equivalent, for
+// an UpdateRelationshipBy whose endpoints are not both plain objectid strings
+// (RecordEdgeTripleByIdentity).
+type EdgeTripleIdentityRef struct {
+	Start, End NodeIdentity
+	Kind       graph.Kind
+}
+
+// edgeTripleIdentityKey is RecordEdgeTripleByIdentity's dedup key.
+type edgeTripleIdentityKey struct {
+	start, end NodeIdentity
+	kind       string
 }
 
 // NodeKindDeleteCriteria is one (include, exclude) pair RecordDeleteNodesByKinds
@@ -222,6 +252,30 @@ func (c *ChangeSet) RecordEdgeTripleByObjectID(startOID, endOID string, kind gra
 	c.edgeTriplesOID[key] = EdgeTripleOIDRef{StartOID: startOID, EndOID: endOID, Kind: kind}
 }
 
+// RecordNodeIdentity records that the write identified a node by identity
+// rather than by objectid string: an UpdateRelationshipBy endpoint
+// (RecordEdgeTripleByIdentity's doc). The applier resolves it during its own
+// read-back. Recording the same identity more than once has the same effect
+// as recording it once; NodeIdentities() returns each exactly once.
+func (c *ChangeSet) RecordNodeIdentity(identity NodeIdentity) {
+	if c.nodeIdentities == nil {
+		c.nodeIdentities = make(map[NodeIdentity]struct{}, 1)
+	}
+	c.nodeIdentities[identity] = struct{}{}
+}
+
+// RecordEdgeTripleByIdentity is RecordEdgeTripleByObjectID for an
+// UpdateRelationshipBy upsert whose endpoints are not both plain objectid
+// strings, each named by a NodeIdentity instead. Recording the same triple
+// more than once has the same effect as recording it once.
+func (c *ChangeSet) RecordEdgeTripleByIdentity(start, end NodeIdentity, kind graph.Kind) {
+	if c.edgeTriplesIdentity == nil {
+		c.edgeTriplesIdentity = make(map[edgeTripleIdentityKey]EdgeTripleIdentityRef, 1)
+	}
+	key := edgeTripleIdentityKey{start: start, end: end, kind: kindName(kind)}
+	c.edgeTriplesIdentity[key] = EdgeTripleIdentityRef{Start: start, End: end, Kind: kind}
+}
+
 // RecordDeleteNodesByKinds records a kind-scoped node delete criteria --
 // Driver.DeleteNodesByKinds' own includeAny/excludeAny, and the recognized
 // (non-InIDs) shape of a criteria this package's node-delete recognizer
@@ -335,6 +389,7 @@ func (c *ChangeSet) Empty() bool {
 	return len(c.nodeIDs) == 0 && len(c.nodeObjectIDs) == 0 &&
 		len(c.edgeIDs) == 0 &&
 		len(c.edgeTriples) == 0 && len(c.edgeTriplesOID) == 0 &&
+		len(c.nodeIdentities) == 0 && len(c.edgeTriplesIdentity) == 0 &&
 		len(c.nodeKindDeletes) == 0 && len(c.edgeKindDeletes) == 0 &&
 		len(c.fallbacks) == 0
 }
@@ -347,6 +402,7 @@ func (c *ChangeSet) keyCount() int {
 	return len(c.nodeIDs) + len(c.nodeObjectIDs) +
 		len(c.edgeIDs) +
 		len(c.edgeTriples) + len(c.edgeTriplesOID) +
+		len(c.nodeIdentities) + len(c.edgeTriplesIdentity) +
 		len(c.nodeKindDeletes) + len(c.edgeKindDeletes)
 }
 
@@ -450,6 +506,51 @@ func (c *ChangeSet) EdgeTriplesByObjectID() []EdgeTripleOIDRef {
 		return kindName(out[i].Kind) < kindName(out[j].Kind)
 	})
 	return out
+}
+
+// NodeIdentities returns every identity RecordNodeIdentity has recorded on
+// c, deduped, ordered by (Property, JSON). A nil result means nothing was
+// ever recorded.
+func (c *ChangeSet) NodeIdentities() []NodeIdentity {
+	if len(c.nodeIdentities) == 0 {
+		return nil
+	}
+	out := make([]NodeIdentity, 0, len(c.nodeIdentities))
+	for identity := range c.nodeIdentities {
+		out = append(out, identity)
+	}
+	sort.Slice(out, func(i, j int) bool { return identityLess(out[i], out[j]) })
+	return out
+}
+
+// EdgeTriplesByIdentity returns every triple RecordEdgeTripleByIdentity has
+// recorded on c, deduped, ordered by (Start, End, Kind name).
+func (c *ChangeSet) EdgeTriplesByIdentity() []EdgeTripleIdentityRef {
+	if len(c.edgeTriplesIdentity) == 0 {
+		return nil
+	}
+	out := make([]EdgeTripleIdentityRef, 0, len(c.edgeTriplesIdentity))
+	for _, ref := range c.edgeTriplesIdentity {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Start != out[j].Start {
+			return identityLess(out[i].Start, out[j].Start)
+		}
+		if out[i].End != out[j].End {
+			return identityLess(out[i].End, out[j].End)
+		}
+		return kindName(out[i].Kind) < kindName(out[j].Kind)
+	})
+	return out
+}
+
+// identityLess orders NodeIdentity values by (Property, JSON).
+func identityLess(a, b NodeIdentity) bool {
+	if a.Property != b.Property {
+		return a.Property < b.Property
+	}
+	return a.JSON < b.JSON
 }
 
 // NodeKindCriteria returns every (include, exclude) pair

@@ -22,6 +22,20 @@ import (
 
 const hydrateFixturePath = "../../testdata/dawgs/traversal_shapes.json"
 
+// hydratePaths completes paths with their rows read on db, edges looked up
+// as lookup says (edgeTripleSQL), as a served shortest-path answer is
+// completed: readPathRows, then pathRows.assemble.
+func hydratePaths(ctx context.Context, db planSafeDB, lookup edgeTripleLookup, kindNames kindNameResolver, snap *snapshot.View, paths []traverse.Path) (graph.PathSet, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	rows, err := readPathRows(ctx, db, lookup, snap, paths)
+	if err != nil {
+		return nil, err
+	}
+	return rows.assemble(ctx, kindNames, snap, paths)
+}
+
 // chainPath hand-builds the dense c0->c1->c2 path from ids (the opengraph
 // document-id-to-database-id map), resolving each hop's edge kind from the
 // snapshot's own Out adjacency rather than hardcoding a kind id.

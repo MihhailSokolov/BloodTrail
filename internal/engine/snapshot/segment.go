@@ -151,11 +151,11 @@ func (st NodeSegState) PropMap() map[string]any {
 // propMapExact is View.PropNodeMapExact for a delta node: PropMap, with
 // lists and objects decoded by decodeJSON from the segment arena's JSON text
 // and a non-canonical number refusing the bag (propMapExact, props.go).
-func (st NodeSegState) propMapExact(decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+func (st NodeSegState) propMapExact(decodeJSON func([]byte) (any, error), number func(float64) any) (map[string]any, bool) {
 	if st.seg == nil {
 		return map[string]any{}, true
 	}
-	return propMapExact(st.entries, st.seg.names, st.seg.arena, st.seg.decode, decodeJSON)
+	return propMapExact(st.entries, st.seg.names, st.seg.arena, st.seg.decode, decodeJSON, number)
 }
 
 // EdgeSegState is one edge's post-write state as recorded in a Segment: its

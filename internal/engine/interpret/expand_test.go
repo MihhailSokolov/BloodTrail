@@ -8,7 +8,10 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
+
+	"github.com/specterops/dawgs/cypher/frontend"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -304,6 +307,57 @@ func TestExpandZeroUpperBoundDeclines(t *testing.T) {
 		{name: "allShortestPaths *..0", cypher: `MATCH p = allShortestPaths((a:Root)-[:E*..0]->(b:Root)) RETURN p`, want: false},
 		{name: "*0..1 still served", cypher: `MATCH p = (a:Root)-[:E*0..1]->(b) RETURN p`, want: true},
 	})
+}
+
+// TestExpandExactlyZeroHopsUnderV1: dawgs v1.0 answers an upper bound of zero
+// from its zero-length arm alone, so under dialect.V1 `*0..0` plans and
+// returns only the one-node path of each root satisfying both endpoints.
+// Every other zero bound, and a shortest path over one, still declines, and
+// dialect.Legacy declines them all.
+func TestExpandExactlyZeroHopsUnderV1(t *testing.T) {
+	snap := buildExecSnapshot(t,
+		map[snapshot.KindID]string{1: "Root", 2: "Leaf", 10: "E"},
+		[]execNodeSpec{{id: 1, kinds: []snapshot.KindID{1}}, {id: 2, kinds: []snapshot.KindID{1, 2}}, {id: 3}},
+		[]execEdgeSpec{{id: 30, start: 1, end: 2, kind: 10}, {id: 31, start: 2, end: 3, kind: 10}},
+	)
+	for _, tc := range []struct {
+		query    string
+		v1Served bool
+	}{
+		{`MATCH p = (a:Root)-[:E*0..0]->(b) RETURN p`, true},
+		{`MATCH p = (b)<-[:E*0..0]-(a:Root) RETURN p`, true},
+		{`MATCH (a:Root)-[:E*1..0]->(b) RETURN b`, false},
+		{`MATCH (a:Root)-[:E*..0]->(b) RETURN b`, false},
+		{`MATCH p = shortestPath((a:Root)-[:E*0..0]->(b:Leaf)) RETURN p`, false},
+		{`MATCH p = allShortestPaths((a:Root)-[:E*0..0]->(b:Leaf)) RETURN p`, false},
+	} {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), tc.query)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", tc.query, err)
+		}
+		if _, ok := Plan(rq, snap, dialect.V1); ok != tc.v1Served {
+			t.Errorf("Plan(%q, V1) ok = %v, want %v", tc.query, ok, tc.v1Served)
+		}
+		if _, ok := Plan(rq, snap, dialect.Legacy); ok {
+			t.Errorf("Plan(%q, Legacy) served an upper bound of zero", tc.query)
+		}
+	}
+
+	for query, want := range map[string][]string{
+		`MATCH p = (a:Root)-[:E*0..0]->(b) RETURN p`:      {"N:1,|E:", "N:2,|E:"},
+		`MATCH p = (a:Root)-[:E*0..0]->(b:Leaf) RETURN p`: {"N:2,|E:"},
+		`MATCH p = (b)<-[:E*0..0]-(a:Root) RETURN p`:      {"N:1,|E:", "N:2,|E:"},
+	} {
+		rs, err := Execute(&Env{Dialect: dialect.V1, Snap: snap}, planUnder(t, snap, dialect.V1, query), generousBudget)
+		if err != nil {
+			t.Fatalf("Execute(%q): %v", query, err)
+		}
+		got := pathSigsAtColumn(t, snap, rs, 0)
+		sort.Strings(want)
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%s: paths %v, want %v", query, got, want)
+		}
+	}
 }
 
 // TestExpandVarLengthRangeCapHonored: `*1..2` over a 3-edge chain must
@@ -1585,6 +1639,11 @@ func TestExpandShortestPathSideBudgetOverrideServesWideTerminalSet(t *testing.T)
 	snap, want := buildWideShortestPathSnapshot(t)
 
 	rs := mustExec(t, snap, `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`, generousBudget)
+	// Strategy D would answer this shape too; the point is that the lifted
+	// side budget lets strategy B take it.
+	if rs.ShortestPathStrategy != traverse.StrategySmallSide {
+		t.Fatalf("strategy %q, want %q: the override did not lift the side budget", rs.ShortestPathStrategy, traverse.StrategySmallSide)
+	}
 	got := pathSigsAtColumn(t, snap, rs, 0)
 	if len(got) != len(want) {
 		t.Fatalf("got %d paths, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
@@ -1601,15 +1660,34 @@ func TestExpandShortestPathSideBudgetOverrideServesWideTerminalSet(t *testing.T)
 // MaxWork whose derived affordance (remaining MaxWork / (nodes+edges)) does
 // not exceed traverse.SideBudget/PairBudget -- strategyBudgetOverrides must
 // return (0, 0) ("use the package defaults") rather than always widening
-// unconditionally, so this must still decline ErrBudget exactly like it did
-// before the override existed. Pins the "floor" behavior: an override can
-// only ever widen dispatch, never substitute a smaller number that would
-// somehow narrow it, and a caller with little budget to spare keeps today's
-// conservative decline.
+// unconditionally (TestStrategyBudgetOverrides pins that arithmetic). Neither
+// strategy A nor B accepts the shape then, so this used to decline ErrBudget;
+// the query is a shortestPath, and strategy D (traverse's strategyLevels)
+// now serves it within that budget, with the same 20 paths. A budget too
+// small for even strategy D's search still declines.
 func TestExpandShortestPathSideBudgetOverrideDoesNotFireOnTightBudget(t *testing.T) {
-	snap, _ := buildWideShortestPathSnapshot(t)
+	snap, want := buildWideShortestPathSnapshot(t)
+	const query = `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`
 
-	err := execExpectErr(t, snap, `MATCH p = shortestPath((s)-[:E*1..]->(t:Target)) WHERE s<>t RETURN p`, Budgets{MaxRows: 10000, MaxWork: 3000})
+	tight := Budgets{MaxRows: 10000, MaxWork: 3000}
+	if side, pair := strategyBudgetOverrides(&workMeter{budget: tight}, snap); side != 0 || pair != 0 {
+		t.Fatalf("strategyBudgetOverrides = (%d, %d) under the tight budget, want (0, 0)", side, pair)
+	}
+	rs := mustExec(t, snap, query, tight)
+	if rs.ShortestPathStrategy != traverse.StrategyLevels {
+		t.Fatalf("strategy %q, want %q", rs.ShortestPathStrategy, traverse.StrategyLevels)
+	}
+	got := pathSigsAtColumn(t, snap, rs, 0)
+	if len(got) != len(want) {
+		t.Fatalf("got %d paths, want %d\ngot:  %v\nwant: %v", len(got), len(want), got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("path set mismatch\ngot:  %v\nwant: %v", got, want)
+		}
+	}
+
+	err := execExpectErr(t, snap, query, Budgets{MaxRows: 10000, MaxWork: 40})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("Execute() error = %v, want ErrBudget", err)
 	}

@@ -34,7 +34,7 @@ import "github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 //     per entry with no rounding and no per-path allocation at all.
 //
 // The aliasing is safe to hand out: every consumer of a traverse.Path reads
-// it (interpret's convertPath copies out of it; engine's hydratePaths and
+// it (interpret's convertPath copies out of it; engine's readPathRows and
 // assemblePath index it), and paths slices each chunk with an explicit
 // capacity equal to its length, so even a future caller that appended to a
 // Path's Nodes would get a fresh array rather than scribble over the path

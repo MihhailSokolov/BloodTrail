@@ -697,6 +697,16 @@ type Query struct {
 	// a 15-hop path, enough that on a sparse graph the reservation refused
 	// nothing.
 	ScratchLimit uint64
+
+	// LimitIsCap says Limit is the caller's own budget cut-off rather than
+	// the query's LIMIT: a caller that gets Limit paths back declines the
+	// query, since it can afford one fewer (interpret's
+	// expandShortestPathComponent sets Limit to its row cap plus one when no
+	// LIMIT of the query's own was pushed in). A strategy may then fail with
+	// ErrTooLarge as soon as it knows it would reach Limit, without building
+	// the paths. strategyLevels does, on the pairs one level of one seed
+	// adds.
+	LimitIsCap bool
 }
 
 // ErrTooLarge is returned by AllShortestPaths when a Query is too large for
@@ -715,12 +725,17 @@ var ErrTooLarge = errors.New("bloodtrail: query too large for the path engine")
 //	   enumerate grouped by (root asc, terminal asc) until Limit. Also
 //	   ErrTooLarge when that scratch set alone does not fit MemoryLimit --
 //	   see strategySmallSide.
+//	D. ModeOne only, and only with a WorkLimit (which bounds it) and at
+//	   least one side constrained: strategyLevels, level by level from the
+//	   smaller constrained side with one scratch buffer, stopping at Limit.
 //	C. otherwise: return ErrTooLarge (caller delegates to PostgreSQL).
 //
-// Results are ordered by (root dense id, terminal dense id); depths within
-// a pair are equal by construction, and in ModeAll across pairs too (see
-// ModeAll). Dense ascending == database-id ascending because the snapshot
-// loads nodes ordered by id.
+// Strategies A and B order results by (root dense id, terminal dense id);
+// depths within a pair are equal by construction, and in ModeAll across
+// pairs too (see ModeAll). Dense ascending == database-id ascending because
+// the snapshot loads nodes ordered by id. Strategy D orders them by (depth,
+// seed, discovery) instead -- see strategyLevels for why that, cut at Limit,
+// is an answer PostgreSQL gives.
 //
 // q.Ctx, when set, fails the call with the request context's own error --
 // before any work if it is already done, and at the next check of whichever
@@ -732,28 +747,59 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 }
 
 // AllShortestPathsCounted is AllShortestPaths, also reporting the work the
-// search did (Query.WorkLimit's unit), whether it succeeded or not. A
-// search whose work passed q.WorkLimit fails with ErrWorkLimit whatever its
-// strategy returned: the check below is the backstop that keeps a result a
-// search stopped short of, or finished only by running past the limit, from
-// ever being returned as an answer.
+// search did (Query.WorkLimit's unit), whether it succeeded or not. See
+// AllShortestPathsReported.
 func AllShortestPathsCounted(s *snapshot.View, q Query) ([]Path, int64, error) {
+	paths, report, err := AllShortestPathsReported(s, q)
+	return paths, report.Work, err
+}
+
+// Strategy names the strategy AllShortestPaths dispatched a query to, in the
+// words the engine's served log line uses for it.
+type Strategy string
+
+const (
+	// StrategyNone: the query declined before any strategy ran (ErrTooLarge
+	// from the dispatch itself, or a request already cancelled).
+	StrategyNone Strategy = ""
+	// StrategyPairs is strategy A (strategyPairs).
+	StrategyPairs Strategy = "pairs"
+	// StrategySmallSide is strategy B (strategySmallSide).
+	StrategySmallSide Strategy = "small_side"
+	// StrategyLevels is strategy D (strategyLevels).
+	StrategyLevels Strategy = "levels"
+)
+
+// Report is what a search says about itself besides its paths: the work it
+// did, in Query.WorkLimit's unit, and the strategy it ran. Both are set
+// whether the search succeeded or not.
+type Report struct {
+	Work     int64
+	Strategy Strategy
+}
+
+// AllShortestPathsReported is AllShortestPaths, also returning its Report.
+// A search whose work passed q.WorkLimit fails with ErrWorkLimit whatever
+// its strategy returned: the check below is the backstop that keeps a result
+// a search stopped short of, or finished only by running past the limit,
+// from ever being returned as an answer.
+func AllShortestPathsReported(s *snapshot.View, q Query) ([]Path, Report, error) {
 	work := &searchWork{limit: q.WorkLimit}
-	paths, err := allShortestPaths(s, q, work)
+	paths, strategy, err := allShortestPaths(s, q, work)
 	if err == nil {
 		err = work.err()
 	}
 	if errors.Is(err, ErrWorkLimit) {
 		paths = nil
 	}
-	return paths, work.total(), err
+	return paths, Report{Work: work.total(), Strategy: strategy}, err
 }
 
 // allShortestPaths is AllShortestPaths' strategy dispatch, counting into
-// work.
-func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, error) {
+// work and naming the strategy it ran.
+func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, Strategy, error) {
 	if err := (&cancelCheck{ctx: q.Ctx}).err(); err != nil {
-		return nil, err
+		return nil, StrategyNone, err
 	}
 
 	n := s.NodeCount()
@@ -803,13 +849,20 @@ func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, erro
 
 	switch {
 	case !rootsUnconstrained && !termsUnconstrained && int64(rootCount)*int64(termCount) <= pairBudget:
-		return strategyPairs(s, q, kinds, maxDepth, budget, work)
+		paths, err := strategyPairs(s, q, kinds, maxDepth, budget, work)
+		return paths, StrategyPairs, err
 	case !rootsUnconstrained && rootCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
+		paths, err := strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
+		return paths, StrategySmallSide, err
 	case !termsUnconstrained && termCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
+		paths, err := strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
+		return paths, StrategySmallSide, err
+	case q.Mode == ModeOne && q.WorkLimit > 0 && (!rootsUnconstrained || !termsUnconstrained):
+		seedRoots := !rootsUnconstrained && (termsUnconstrained || rootCount <= termCount)
+		paths, err := strategyLevels(s, q, kinds, maxDepth, budget, seedRoots, work)
+		return paths, StrategyLevels, err
 	default:
-		return nil, ErrTooLarge
+		return nil, StrategyNone, ErrTooLarge
 	}
 }
 

@@ -106,6 +106,72 @@ func TestDecodeJSONV1(t *testing.T) {
 	}
 }
 
+// TestDecodeJSONV1ShortcutsMatchTheTokenDecoder: decodeJSONV1 skips the
+// token decoder for an empty list or object and for text that holds no
+// number, where typing numbers by token cannot change anything. Each
+// shortcut must give exactly the token decoder's value, a fresh one per
+// call, and fail wherever it fails.
+func TestDecodeJSONV1ShortcutsMatchTheTokenDecoder(t *testing.T) {
+	for _, raw := range []string{
+		`[]`, `{}`, ` [] `, `[ ]`, `{ }`,
+		`["MSSQLSvc/host.corp.local:1433", "HTTP/web"]`,
+		`["a\"1", "b\\", "é-2", "x\ny"]`,
+		`[true, false, null, "", [], {}, [[]], {"a": []}]`,
+		`{"k": "v", "n": null, "l": ["1", "-2"], "o": {"p": true}}`,
+		`["-", "0", "e1"]`,
+		`[1]`, `[-1]`, `["x", 2]`, `{"a": 0.5}`,
+		`[9223372036854775808]`,
+	} {
+		want, wantErr := decodeJSONV1Tokens([]byte(raw))
+		got, err := decodeJSONV1([]byte(raw))
+		if (err != nil) != (wantErr != nil) {
+			t.Errorf("decodeJSONV1(%s) error = %v, the token decoder's = %v", raw, err, wantErr)
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("decodeJSONV1(%s) = %#v, the token decoder gives %#v", raw, got, want)
+		}
+	}
+
+	for _, raw := range []string{`[`, `[] []`, `["a"] ["b"]`, `{"a"}`, `["a",]`, `[tru]`, `["a`, `[1` + strings.Repeat("0", 400) + `]`} {
+		if _, wantErr := decodeJSONV1Tokens([]byte(raw)); wantErr == nil {
+			t.Fatalf("the token decoder accepts %.20s: fix the fixture", raw)
+		}
+		if got, err := decodeJSONV1([]byte(raw)); err == nil {
+			t.Errorf("decodeJSONV1(%.20s) = %#v, want an error", raw, got)
+		}
+	}
+
+	// A caller may change the value it gets: a second call must not see that.
+	first, _ := decodeJSONV1([]byte(`{}`))
+	first.(map[string]any)["x"] = 1
+	if second, _ := decodeJSONV1([]byte(`{}`)); len(second.(map[string]any)) != 0 {
+		t.Fatalf("decodeJSONV1({}) handed out a shared map: %#v", second)
+	}
+	list, _ := decodeJSONV1([]byte(`["a"]`))
+	list.([]any)[0] = "changed"
+	if again, _ := decodeJSONV1([]byte(`["a"]`)); again.([]any)[0] != "a" {
+		t.Fatalf("decodeJSONV1([\"a\"]) handed out a shared list: %#v", again)
+	}
+}
+
+// TestDecodeJSONV1EmptyListAllocatesNothing: an empty list, which nearly
+// every BloodHound user carries (serviceprincipalnames, sidhistory), is
+// decoded once per served node, so its decode must not allocate, and a list
+// of strings must cost less than the token decoder.
+func TestDecodeJSONV1EmptyListAllocatesNothing(t *testing.T) {
+	empty := []byte(`[]`)
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = decodeJSONV1(empty) }); allocs != 0 {
+		t.Errorf("decodeJSONV1([]) allocates %v times, want 0", allocs)
+	}
+	raw := []byte(`["MSSQLSvc/host.corp.local:1433", "HTTP/web.corp.local"]`)
+	fast := testing.AllocsPerRun(100, func() { _, _ = decodeJSONV1(raw) })
+	tokens := testing.AllocsPerRun(100, func() { _, _ = decodeJSONV1Tokens(raw) })
+	if fast >= tokens {
+		t.Errorf("decodeJSONV1 of a string list allocates %v times, the token decoder %v: want fewer", fast, tokens)
+	}
+}
+
 // v1ValuesKind is the one node kind the fixtures below carry, and
 // v1ValuesEdge their one edge kind.
 const (
@@ -672,5 +738,45 @@ func TestJSONObjectMapperV1(t *testing.T) {
 	}
 	if legacy.Mapper().Map(map[string]any{"nodes": []any{composite}}, &graph.Path{}) {
 		t.Errorf("the Legacy mapper filed a nodes list as a path")
+	}
+}
+
+// TestMaterializeNodeV1AllocatesNoMoreThanLegacy: dialect.V1 types each
+// value differently from dialect.Legacy but reads the same bag, so turning a
+// BloodHound-shaped node into a graph.Node must not cost more allocations
+// under V1. Every number is boxed once, already typed, and an empty list not
+// at all.
+func TestMaterializeNodeV1AllocatesNoMoreThanLegacy(t *testing.T) {
+	b := snapshot.NewBuilder(1)
+	b.SetKinds(map[snapshot.KindID]string{v1ValuesKind: "User"})
+	bags := []string{
+		`{"name": "USER1@CORP.LOCAL", "enabled": true, "whencreated": 1700000000, ` +
+			`"pwdlastset": 1700000000, "lastlogon": 1700086400, "lastlogontimestamp": 1700086400, ` +
+			`"serviceprincipalnames": [], "sidhistory": []}`,
+		`{"name": "COMP1@CORP.LOCAL", "enabled": true, "whencreated": 1700000000, ` +
+			`"pwdlastset": 1700000000, "lastlogon": 1700086400, "operatingsystem": "Windows Server 2022"}`,
+	}
+	for i, bag := range bags {
+		if err := b.AddNode(uint64(i+1), []snapshot.KindID{v1ValuesKind}, []byte(bag)); err != nil {
+			t.Fatalf("AddNode: %v", err)
+		}
+	}
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	view := snapshot.NewView(snap)
+
+	for n := range bags {
+		allocs := func(d dialect.Dialect) float64 {
+			return testing.AllocsPerRun(100, func() {
+				if _, err := materializeNodeAs(view, snapshot.NodeID(n), d); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		if v1, legacy := allocs(dialect.V1), allocs(dialect.Legacy); v1 > legacy {
+			t.Errorf("materializing node %d allocates %v times under V1, %v under Legacy: want no more", n, v1, legacy)
+		}
 	}
 }

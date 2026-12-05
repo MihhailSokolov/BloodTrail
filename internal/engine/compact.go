@@ -229,6 +229,8 @@ func (e *Engine) collapseSegmentStackIfNeeded(ctx context.Context, view *snapsho
 	// every View it publishes for the same reason.
 	merged.Warm()
 	e.snap.Store(merged)
+	// No withdrawCleanPoints: see its doc for why a collapse leaves the
+	// clean point to the markCleanPoint that follows it.
 
 	e.cfg.Log.DebugContext(ctx, "bloodtrail: segment stack merged",
 		slog.Int("segments_before", len(segs)),
@@ -474,6 +476,7 @@ func (e *Engine) adoptCompaction(capturedBase *snapshot.Snapshot, capturedSegs [
 	newView.Base().Warm()
 	newView.Warm()
 	e.snap.Store(newView)
+	e.withdrawCleanPoints()
 	e.compactionCount.Add(1)
 	return true
 }

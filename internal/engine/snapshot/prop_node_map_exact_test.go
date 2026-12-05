@@ -4,9 +4,16 @@ package snapshot
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
+
+// recordingNumber stands for a caller's number typing in PropNodeMapExact,
+// so a test sees which float64 each scalar number reached it as.
+func recordingNumber(f float64) any {
+	return fmt.Sprintf("number:%v", f)
+}
 
 // recordingJSONDecoder returns a decodeJSON for PropNodeMapExact that hands
 // back each list or object's JSON text as a string, so a test sees exactly
@@ -17,7 +24,8 @@ func recordingJSONDecoder(raw []byte) (any, error) {
 
 // TestPropNodeMapExact checks the accessor a caller with its own JSON
 // decoder reads a node's bag through: lists and objects reach the decoder as
-// the stored JSON text, verbatim; other values are PropNodeMap's; a number
+// the stored JSON text, verbatim; a scalar number reaches the caller's
+// number typing as its float64; other values are PropNodeMap's; a number
 // whose spelling is not canonical refuses the bag, base and delta alike.
 func TestPropNodeMapExact(t *testing.T) {
 	b := NewBuilder(1)
@@ -31,7 +39,7 @@ func TestPropNodeMapExact(t *testing.T) {
 	}
 
 	wantFirst := map[string]any{
-		"i": float64(5), "f": 1.5, "s": "[1]", "t": true, "n": nil,
+		"i": "number:5", "f": "number:1.5", "s": "[1]", "t": true, "n": nil,
 		"l": "json:[1, 5.0, 9007199254740993]",
 		"m": `json:{"a": 2.50}`,
 	}
@@ -65,7 +73,7 @@ func TestPropNodeMapExact(t *testing.T) {
 			if !ok {
 				t.Fatalf("node %d not in the view", tc.dbID)
 			}
-			got, ok := tc.view.PropNodeMapExact(n, recordingJSONDecoder)
+			got, ok := tc.view.PropNodeMapExact(n, recordingJSONDecoder, recordingNumber)
 			if ok != tc.wantOK {
 				t.Fatalf("PropNodeMapExact ok = %v, want %v (bag %#v)", ok, tc.wantOK, got)
 			}
@@ -77,7 +85,7 @@ func TestPropNodeMapExact(t *testing.T) {
 
 	// A decoder error refuses the bag too.
 	n, _ := NewView(base).Dense(1)
-	if got, ok := NewView(base).PropNodeMapExact(n, func([]byte) (any, error) { return nil, errors.New("no") }); ok {
+	if got, ok := NewView(base).PropNodeMapExact(n, func([]byte) (any, error) { return nil, errors.New("no") }, recordingNumber); ok {
 		t.Fatalf("PropNodeMapExact with a failing decoder = (%#v, true), want refused", got)
 	}
 }

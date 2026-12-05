@@ -708,31 +708,32 @@ func (e *Engine) saveSnapshotWrite(ctx context.Context, path string, pending *pe
 // sampling dance, it is not merely insurance against a race, but the one
 // condition that answers a question the generations and the counter both
 // stay silent on. An engine in stateFallback carries a View that is not
-// known to match PostgreSQL (apply.go's enterFallback: some write could
-// not be replayed into it) -- and critically, that can be true while
-// dirtyGen == resolvedGen and watermarkConverged both hold, because they
-// track a DIFFERENT thing. dirtyGen only advances on a genuine watermark
-// BUMP failure (NoteWatermarkBumpFailure); an ordinary ChangeSet fallback
-// record -- what Run, WipeGraph, and SetDefaultGraph record unconditionally
-// on every successful call (driver.go), and what a read-back or segment-
-// build failure records inside Apply itself -- trips stateFallback via
-// Apply's cs.HasFallback() branch while that SAME write's own watermark
-// bump, a completely ordinary success, still resolves cleanly through
-// AdvanceWatermark at the very top of Apply. So a graceful shutdown that
-// catches the engine mid-recovery from one of those everyday fallback
-// trips (Stop cancels the recovery goroutine without waiting for it to
-// finish, per Stop's own doc) would see fully "clean" generations and a
+// known to match PostgreSQL (apply.go's enterFallback: some write could not
+// be replayed into it) -- and critically, that can be true while dirtyGen ==
+// resolvedGen and watermarkConverged both hold, because they track a
+// DIFFERENT thing. dirtyGen only advances on a genuine watermark BUMP
+// failure (NoteWatermarkBumpFailure); an ordinary ChangeSet fallback record
+// -- what Run and WipeGraph record on every successful call, and
+// SetDefaultGraph on one that changed the default graph or kept one no
+// published View was loaded from (driver.go), and what a read-back or
+// segment-build failure records inside Apply itself --
+// trips stateFallback via Apply's cs.HasFallback() branch while that SAME
+// write's own watermark bump, a completely ordinary success, still resolves
+// cleanly through AdvanceWatermark at the very top of Apply. So a graceful
+// shutdown that catches the engine mid-recovery from one of those everyday
+// fallback trips (Stop cancels the recovery goroutine without waiting for it
+// to finish, per Stop's own doc) would see fully "clean" generations and a
 // fully converged counter, and -- without this check -- would fold and
 // persist the STALE View that tripped fallback in the first place, stamped
-// with a watermark that a later boot's tryLoadSnapshotFile would consider
-// a perfect match and load without question: exactly the wrong-trust
-// outcome this whole feature exists to make impossible on the read side
-// (bootGapCoveredAt's own doc), reintroduced from the write side
-// instead. Keeping this check is what closes that: a shutdown caught mid-
-// fallback simply skips writing a file at all, leaving whatever file an
-// earlier, successful save already left behind (or no file at all)
-// untouched for the next boot to fall back to its own pg rebuild -- always
-// correct, if sometimes slower.
+// with a watermark that a later boot's tryLoadSnapshotFile would consider a
+// perfect match and load without question: exactly the wrong-trust outcome
+// this whole feature exists to make impossible on the read side
+// (bootGapCoveredAt's own doc), reintroduced from the write side instead.
+// Keeping this check is what closes that: a shutdown caught mid-fallback
+// simply skips writing a file at all, leaving whatever file an earlier,
+// successful save already left behind (or no file at all) untouched for the
+// next boot to fall back to its own pg rebuild -- always correct, if
+// sometimes slower.
 //
 // saveSnapshotAfterCompaction's caller (runCompaction, compact.go) is
 // gated by this exact same check too, unmodified: state == stateServing

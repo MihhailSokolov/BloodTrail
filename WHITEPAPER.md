@@ -384,8 +384,18 @@ follows.
   These functions also decide what "shortest" means when a query has several start/end pairs at
   different distances. The `shortestPath` function keeps a separate search for each start, until
   that start has reached all of its ends or the depth cap, so it returns one shortest path for every
-  connected pair, however long. In DAWGS v0.x the `allShortestPaths` functions give one of two
-  answers. Usually
+  connected pair, however long. That function is `unidirectional_sp_harness`, and its searches
+  advance together, one ring at a time. Under a bare `LIMIT`, DAWGS v0.x (with its optimizer on, as
+  BloodHound runs it) passes the limit into it (`path_limit`), and it stops at the first ring that
+  fills it: the answer is every pair nearer than that ring, plus as many pairs of that ring as fit,
+  which ones unspecified. That is why v0.x answers a `shortestPath` from every node under
+  `LIMIT 1000` quickly. When both ends carry an equality, `IN` or `STARTS WITH` condition on a
+  property or an id, v0.x lists the pairs instead (a pair filter, below) and calls
+  `bidirectional_sp_harness`, which, given the limit, keeps every pair resolved in the ring that
+  fills it and returns the first `path_limit` of them in order of start and end id, which can drop
+  nearer pairs; that answer is held only to the `LIMIT` contract ([Section 19](#19-limitations)).
+  v1.0 passes no limit to either: its function finds every pair first, and the `LIMIT` then keeps
+  arbitrary rows. In DAWGS v0.x the `allShortestPaths` functions give one of two answers. Usually
   they search from all the starts at once and stop at the first ring in which any start reaches any
   end: the answer is every path of the query's **overall** shortest length, and a pair that lies
   farther apart contributes nothing. That search keeps no record of the nodes it has visited, so a
@@ -759,7 +769,10 @@ func init() { dawgs.Register(DriverName, Open) }
    never needs a second connection from BloodHound's pool while its read transaction holds one
    ([§8.4](#84-completing-the-answer)). A pool that cannot be created at all is logged once at Warn
    and its statements fall back to BloodHound's pool, still sent unnamed, which is correct but
-   restores that wait, so the log line is the only warning an operator gets. The engine is also told
+   restores that wait, so the log line is the only warning an operator gets. One more connection of
+   its own, made from the same configuration, holds the PostgreSQL snapshot of the engine's current
+   clean point ([§8.4](#84-completing-the-answer)); it is made at the start of any `Apply` that
+   finds none open, outside `applyMu`, and is closed at shutdown. The engine is also told
    whose answers to reproduce: `Config.Dialect` is the dialect of the DAWGS version the binary links
    (`dialect.Linked` in [`dialect.go`](internal/engine/dialect/dialect.go), read from the build
    information). A test binary built by Go 1.26 lists no modules there, so when the build
@@ -860,13 +873,22 @@ rest pass straight through. BloodTrail overrides nine methods:
 |---|---|
 | `ReadTransaction` | Wraps each transaction so reads can be answered from memory, and opens PostgreSQL's only when a read needs it ([§5.4](#54-the-read-side)) |
 | `WriteTransaction`, `BatchOperation` | Wrap the transaction or batch in an *observer* that records what each write touched, then call `engine.Apply` ([§5.5](#55-the-write-side)) |
-| `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools and PostgreSQL |
+| `Close` | Stops the engine and saves the snapshot file, then closes the engine's two pools, the connection that holds a clean point's snapshot ([§8.4](#84-completing-the-answer)), and PostgreSQL |
 | `Run`, `WipeGraph`, `SetDefaultGraph`, `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | These change the graph (or, for `SetDefaultGraph`, which graph the replica mirrors), but inside the PostgreSQL driver they work through its own internal methods or a raw connection, which would bypass the overrides above |
 
-`SetDefaultGraph` is a precaution: every supported DAWGS version records a driver's default graph
-once and ignores a later one, so on a driver the engine serves from it changes nothing, and its
-override costs one rebuild. For the same reason `AssertSchema`, which also names a default graph,
-is left alone: it sets the default graph only the first time, before any replica is loaded.
+`SetDefaultGraph` writes nothing to PostgreSQL, and every supported DAWGS version records a
+driver's default graph once and ignores a later one; no replica is loaded before the first one is
+set. So a successful call either names the first default graph or leaves the one there was in
+place, and the override settles it as a write with no effect when the default graph afterwards is
+that one and any published view was loaded from it (`defaultGraphKept`,
+`Engine.ViewGraphMatches`). That matters at startup: BloodHound with its migrations disabled names
+its default graph this way at every start instead of asserting the schema, and when the override
+recorded a fallback for it, the startup refused its snapshot file and rebuilt the replica every
+time ([§14.3](#143-boot)). A call that did change the default graph, which only a DAWGS honouring a
+second call could make, still records a fallback. For the same reason `AssertSchema`, which also
+names a default graph, is left alone: it sets the default graph only the first time, before any
+replica is loaded (`TestAssertSchemaCannotRetargetTheDefaultGraph`,
+`TestSetDefaultGraphCannotRetargetTheDefaultGraph`).
 
 The last row needs one more word of explanation. Go embedding has no "virtual dispatch": when the
 embedded PostgreSQL driver's `Run` calls its own `WriteTransaction`, it calls the PostgreSQL
@@ -1059,7 +1081,7 @@ happens when something fails depends on whether the failed write might have reac
 | `BatchOperation` | — (always applied: DAWGS's batch commits in chunks, so earlier chunks may be durable, and read-back reads whatever was committed; the error is recorded on the scope all the same, for the one key shape whose meaning depends on it, [§12.2](#122-what-the-observers-record)) | — |
 | `Run`, `WipeGraph` | Any error before the commit step (connection, BEGIN, the statement, the truncate) | An error from the COMMIT itself |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | A connection error, or the delete's own up-front refusal of an unknown kind to exclude | Anything else: these deletes run as a single auto-committed statement, and an error can be reported after the delete has already taken effect |
-| `SetDefaultGraph` | Every error (it cannot have written anything) | — |
+| `SetDefaultGraph` | Every error (it cannot have written anything), and a success that kept the default graph while any published view was loaded from it ([§5.3](#53-the-wrapper)) | A success that changed the default graph, or kept one that a published view was not loaded from |
 
 "Nothing happened" still settles the watermark bookkeeping (`ResolveAbandonedWrite`, [Section
 13](#13-the-watermark)). "It may have landed" records a fallback, so the engine rebuilds and learns
@@ -1587,7 +1609,9 @@ meantime, the load might be missing it, so it is discarded and retried. This occ
 away a good load; it never publishes a stale one. Under a stream of writes that never pauses for as
 long as a load takes (a long ingest, say), every load is discarded, and a FALLBACK lasts until the
 writes pause: every query is still answered correctly, by PostgreSQL, at the cost of repeated full
-loads. An adopted load also brings the watermark bookkeeping up to the counter it read
+loads. A load one of the two retry loops runs is also discarded once another adoption has already
+done its job ([§12.5](#125-fallback)), rather than replacing that View with a second one. An
+adopted load also brings the watermark bookkeeping up to the counter it read
 (`adoptRebuiltViewAndRebase`, [§13.1](#131-the-counter)). The new base's eager index
 ([§6.3](#63-read-indexes-that-postgresql-does-not-have)) is built before the lock is taken
 (`warmNewBase`), as it is for a compaction's fold and a snapshot file: it reads every edge (351 ms
@@ -1661,9 +1685,10 @@ Read state first, a SERVING answer means the adoption's view is already visible.
   built on first use are built under their own small locks, so two queries needing the same new
   index may briefly wait for each other.) The one exception is an answer that is completed with
   rows read from PostgreSQL after the query has run, edge properties and pathfinding's nodes and
-  edges: those rows reflect PostgreSQL when they are read, not the view, so such an answer is served
-  only if no write can have landed in PostgreSQL outside the view meanwhile, and is otherwise
-  declined ([§8.4](#84-completing-the-answer)).
+  edges: those rows reflect PostgreSQL when they are read, not the view, so such an answer reads
+  them inside a PostgreSQL snapshot that holds exactly the view's state when the view has one, and
+  is otherwise served only if no write can have landed in PostgreSQL outside the view meanwhile,
+  and declined if one may have ([§8.4](#84-completing-the-answer)).
 
 `BLOODTRAIL_ENGINE=off` short-circuits every entry point with `disabled`, and so does an
 unrecognised DAWGS version, for which `Open` turns the engine off
@@ -1698,7 +1723,7 @@ A decline is logged at Debug level with a `reason`:
 | `self_endpoint` | Start and end overlap in a way PostgreSQL would reject (SQLSTATE 22023), or in a way that decides PostgreSQL's answer and the engine does not reproduce ([§11.7](#117-executing-the-pattern)) |
 | `too_large` | The shortest-path search strategy's budget was exceeded |
 | `memory_limit` | The shortest-path output exceeded the request's memory limit |
-| `hydration` | Fetching properties from PostgreSQL failed, a row had disappeared, or a write may have landed in PostgreSQL outside the view the answer came from ([§8.4](#84-completing-the-answer)) |
+| `hydration` | Fetching properties from PostgreSQL failed, a row had disappeared, or a write may have landed in PostgreSQL outside the view the answer came from, which has no clean point ([§8.4](#84-completing-the-answer)) |
 | `params` | The Cypher came with bound `$parameters` |
 | `unsupported` | The query shape, or a value met during execution, is outside what the engine reproduces exactly |
 | `multi_graph` | The database holds more than one populated graph (on every serving path) |
@@ -1709,6 +1734,7 @@ A decline is logged at Debug level with a `reason`:
 | `panic` | A recovered panic during execution or result building |
 | `number_spelling` | Under DAWGS v1.0, the answer returns a node holding a number stored in a spelling the replica cannot give back ([§11.2](#112-matching-dawgss-semantics)) |
 | `column_names` | Under DAWGS v1.0, the column names cannot be read off the query's translation ([§11.2](#112-matching-dawgss-semantics)) |
+| `sort_key` | Under DAWGS v1.0, an `ORDER BY` name the engine sorts by a `RETURN` alias is not what the query's translation sorts by ([§11.2](#112-matching-dawgss-semantics)) |
 | `error` | Anything else (for example, a kind name that could not be mapped, or a request whose context was cancelled) |
 
 The query-builder path adds `no_kind_constraint`, `unsupported_order` and `projection_mismatch`, and
@@ -1767,20 +1793,100 @@ without moving the epoch. That is sound only because it is reserved for writes t
 nothing, which is the same premise the replica itself rests on, so the check relies on the driver's
 calls to it being right: a transaction whose delegate failed or panicked
 (`resolveWriteTransactionFailure`, `settleWriteTransactionPanic`), an overridden method that failed
-before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph`, and a delete that
-provably never reached PostgreSQL (`deleteNeverExecuted`); every ambiguous outcome goes to `Apply`
-with a fallback instead. Writes made without BloodTrail are outside this check, as they are outside
-the replica ([Section 19](#19-limitations)).
+before its commit step (`settleOverrideWrite`), a failed `SetDefaultGraph` or one that kept the
+default graph ([§5.3](#53-the-wrapper)), and a delete that provably never reached PostgreSQL
+(`deleteNeverExecuted`); every ambiguous outcome goes to `Apply` with a fallback instead. Writes
+made without BloodTrail are outside this check, as they are outside the replica
+([Section 19](#19-limitations)).
 
-The cost is that while any write is in flight, which is most of the time during an upload or
-analysis, an answer that needs these rows goes to PostgreSQL. Such an answer is declined before it
-runs, when a write was already open as the view was captured: a Cypher query that returns an edge or
-a path variable (`projectsEdgeOrPath`) is not executed, and a shortest-path search is not started,
-though one that would have found no path then goes to PostgreSQL too. A Cypher answer holding no
-edge is still served. Should the write path look open with nothing in it moving for five minutes
-while such answers keep declining (an in-flight count or failure generation that nothing resolves,
-or an `Apply` that never returns), the engine says so at Warn, at most once a minute
-(`writeOpenWatch`); an upload never trips it, since every write it applies moves the counters.
+**Clean points.** That check alone declines nearly every such answer during an upload, which keeps a
+write open almost all the time. So the engine also captures, whenever it can, a PostgreSQL snapshot
+that holds exactly what a view holds, and reads the rows inside it
+([`cleanpoint.go`](internal/engine/cleanpoint.go)). The moment to take one is the end of an `Apply`:
+the writer that called it is blocked in that call, and during an upload it is usually the only
+writer, so no write is open. There, still under `applyMu`, `markCleanPoint` first exports a snapshot
+from a `REPEATABLE READ READ ONLY` transaction that stays open, on a connection of its own
+(`pg_export_snapshot`, in one round trip that also ends the previous transaction), and only then
+reads the write path. If no write is open, by the same counters as above, and the engine is SERVING,
+it pairs the snapshot with the current view. A served read whose captured view is that very view
+opens a transaction on the serving pool, imports the snapshot as its first statement
+(`SET TRANSACTION SNAPSHOT`, sent in the same round trip as its `BEGIN`), reads its rows, commits,
+and only then names their kinds (`readInViewSnapshot`, `completeFromPostgres`). It needs no second
+check.
+
+The pair holds for the reason the check does, applied at one instant. A write that committed before
+the snapshot was counted open before its first statement, so before the snapshot. Since then it can
+have been retired only by an `Apply`, which finished before this one took `applyMu` and so is in the
+view, or by `ResolveAbandonedWrite`, which is reserved for writes that left nothing behind. A write
+path read as quiet after the export therefore means every write in the snapshot is in the view, and
+every write in the view committed before the snapshot. Reading the write path before the export
+instead would let a write open and commit in between, inside the snapshot and outside the view
+(`TestCleanPointIsNotMadeWhenAWriteCommitsBeforeTheExport`). The answer is the one PostgreSQL held
+at the snapshot's instant: every write whose call had returned before the read began published a
+view before returning, so it is in that view, and every write committed since is still open,
+concurrent with the read. `Apply` makes a clean point only on its two normal returns that leave the
+engine SERVING, after publishing and for a write that touched nothing, never from a deferred call:
+an `Apply` that panics has already retired a write it never applied
+([§12.4](#124-apply-step-by-step)), so its write path would read as quiet.
+
+Everything PostgreSQL or a connection pooler refuses fails closed. A connection or an export that is
+refused makes no pair and is not tried again for 30 seconds; a connection that has exported before
+and then fails is replaced at the next `Apply`, and the `Apply` that found it failing makes no clean
+point. Either is logged at Warn at most once every 30 seconds, and at Debug otherwise. A read whose
+import is refused because an `Apply` that published nothing replaced its clean point meanwhile
+retries once on the replacement, which is paired with the same view and so holds the same state. Any
+other import that fails sends the read down the check above, which declines while a write is open,
+and stops new reads from using the pair, unless the read failed because its own request was
+cancelled. Its snapshot's transaction is ended at once as well only when PostgreSQL says the
+snapshot no longer exists (`snapshotGone`): its exporting transaction or backend has ended, or the
+import reached another server, which PostgreSQL reports the same way. A refusal that is the read's
+own -- a connection of the serving pool that has failed, a pooler refusing transactions -- leaves
+the snapshot to reads that already hold the pair, until rotation, the idle close or the cap ends it.
+A pair a read holds stays true, since neither the view nor the snapshot can change.
+
+A held snapshot holds back vacuum's horizon, and a `REINDEX CONCURRENTLY` (DAWGS v1.0.2's
+`OptimizeStorage`) or `CREATE INDEX CONCURRENTLY` waits for every snapshot older than its own, so
+the exporter never holds one long: every `Apply` ends the previous one, one held 30 seconds with no
+write open and no `Apply` running is ended (the check above serves then), and none is held past five
+minutes (`cleanPointReapDecision`). An `Apply` that ends with another write open makes no clean
+point, and ends one whose view it replaced; one that published nothing keeps the current one. A
+background compaction's publication, a reload's adoption and entering FALLBACK withdraw the clean
+point and release its snapshot (`withdrawCleanPoints`); a segment-stack collapse leaves it to the
+`markCleanPoint` that follows it in the same `Apply`, and the snapshot file is adopted only while
+there is no view, so no clean point. The exporter is a connection of its own, never one of
+BloodHound's pool, the write path's or the serving pool's, because it is held for as long as its
+snapshot; its statements take no lock on any table and wait for nothing but PostgreSQL. The export
+is one round trip at the end of an `Apply`, under `applyMu`, bounded by one second
+(`cleanPointIOBound`). The bound covers that round trip, not everything `markCleanPoint` can wait
+for: it can also end a snapshot it can no longer pair, or wait while the reaper or a withdrawal's
+release ends one, each one more round trip bounded the same way. The exporter's connection is made
+before the `Apply` takes `applyMu` (`prepareCleanPoint`), bounded by five seconds, so a slow connect
+delays only the write whose `Apply` needed it, never the others. A read inside a clean point costs
+two round trips more than a read outside, and holds one connection of the serving pool for its
+statements and nothing else.
+
+What remains of the cost: an answer that needs these rows still goes to PostgreSQL while a write is
+open and its view has no clean point. That is the case for the first write after an idle spell, once
+the last clean point has been released; while writes overlap, since the last `Apply` then ended with
+one open; once a single write has been open five minutes, as BloodHound's ingest keeps one batch
+open for a whole upload task; and for a view published by a compaction or a reload, which make no
+clean point. Such an answer is declined before it runs, when a write was already open as the view
+was captured and the view has no clean point: a Cypher query that returns an edge or a path variable
+(`projectsEdgeOrPath`) is not executed, and a shortest-path search is not started, though one that
+would have found no path then goes to PostgreSQL too. A Cypher answer holding no edge is still
+served. A shortest path whose endpoint is given by criteria, looked up through the caller's
+transaction and so outside any snapshot, never uses a clean point. Should the write path look open
+with nothing in it moving for five minutes while such answers keep declining (an in-flight count or
+failure generation that nothing resolves, or an `Apply` that never returns), the engine says so at
+Warn, at most once a minute (`writeOpenWatch`); an upload never trips it, since every write it
+applies moves the counters.
+
+Measured during a 1,000,000-node ingest under BloodHound v9.9.0, with a query loop running through
+the analysis phase: none of 264 answers that needed PostgreSQL's rows was declined, against 61 of
+221 without clean points. The 90th-percentile latency of "Shortest paths to Domain Admins" was
+323 ms against 2,597 ms, and of "Shortest paths to Domain Admins from Kerberoastable users" 149 ms
+against 1,574 ms. A clean point cost a median of 0.12 to 0.24 ms at the end of its `Apply`, 2 ms at
+most, with 72 to 117 of them per ingest, and the ingest took the same time, 286 s.
 
 Every one of these trips, the kind lookups included, runs on the serving path's own pool
 (`serveReadPool`, four connections), never on BloodHound's. The caller's read transaction may
@@ -1790,11 +1896,12 @@ its paths: it looks both endpoint nodes up first, through the same transaction. 
 connection from that pool made a burst of such reads wait on each other until their contexts
 ended, which BloodHound's API does not set by default; the plain PostgreSQL driver runs the same
 reads on the connection it holds. Nothing on the serving pool waits for anything while it holds a
-connection: each statement reads its rows and returns its connection before the next one runs, and
-a hydration names its kinds only once its node and edge queries have returned theirs. A served
-read may hold a connection of BloodHound's pool while it waits for one of the serving pool, never
-the other way round, so the two cannot wait on each other. A burst of served reads queues for the
-serving pool's four connections instead.
+connection: each statement reads its rows and returns its connection before the next one runs, a
+read inside a clean point's snapshot runs its statements one after another on the one connection its
+transaction holds, and a hydration names its kinds only once its node and edge queries have returned
+their connection. A served read may hold a connection of BloodHound's pool while it waits for one of
+the serving pool, never the other way round, so the two cannot wait on each other. A burst of served
+reads queues for the serving pool's four connections instead.
 
 Every statement on the serving pool is sent as PostgreSQL's unnamed statement, planned afresh for
 its parameters on each execution, exactly as read-back's are ([§12.3](#123-reading-back)): the
@@ -1808,6 +1915,9 @@ carries that mode itself (`planSafeDB`;
 decline reasons (`reasonMultiGraph` among them), `TryAllShortestPaths`, `servePathQuery`,
 `TryCypher`, `kindNamesByID`, `kindIDByName`.
 [`hydrate.go`](internal/engine/hydrate.go): `sampleWriteQuiet`, `stillQuiet`, `writeOpenWatch`.
+[`cleanpoint.go`](internal/engine/cleanpoint.go): `markCleanPoint`, `snapshotExporter`,
+`prepareCleanPoint`, `withdrawCleanPoints`, `cleanPointReapDecision`, `readInViewSnapshot`,
+`completeFromPostgres`.
 [`serve_cypher.go`](internal/engine/serve_cypher.go): `projectsEdgeOrPath`.
 [`servepool.go`](internal/engine/servepool.go): `serveReadPool`, `readKindTable`.
 [`serve_builder.go`](internal/engine/serve_builder.go),
@@ -1886,12 +1996,13 @@ A served call logs `bloodtrail: path engine served` at Info level.
 
 Searches always walk **outbound**, from starts to ends. Searching backward over the reverse CSR is
 an internal technique; the paths returned always run start → end. `AllShortestPaths` chooses one of
-three strategies:
+four strategies, in this order:
 
 | Strategy | Used when | How it works |
 |---|---|---|
 | **A: pair by pair** | Both ends constrained, and starts × ends ≤ `PairBudget` (4,096 by default) | A bidirectional search for each (start, end) pair |
 | **B: from the small side** | One end constrained to at most `SideBudget` (16 by default) nodes | One full BFS from each of those nodes, run in parallel on up to one goroutine per CPU core, then a sequential, ordered merge |
+| **D: level by level** | One path per pair (`shortestPath`), at least one end constrained, and a work limit set (Cypher only) | From each node of the smaller constrained end, a BFS one level deeper per round, stopping at `Limit` (below) |
 | **C: decline** | Anything else | PostgreSQL answers (`too_large`) |
 
 BloodHound's pathfinding asks about one start and one end, so it always uses strategy A. The Cypher
@@ -1966,8 +2077,41 @@ pair's search at the best length found so far, since a longer pair can only be r
 same reason, reaching `Limit` does not end the scan, because a later pair may still be shorter. Only
 a full result of one-hop paths, which nothing can beat, stops it early.
 
-**Order.** `Limit` caps the total. Results come ordered by (start, end) dense id. A node is never
-reported as a path to itself, matching BloodHound's own filter.
+**Strategy D** (`strategyLevels`, [`levels.go`](internal/engine/traverse/levels.go)) exists for the
+shape strategies A and B cannot take: a `shortestPath` from every node, or from hundreds of
+thousands of users, to a few hundred or a few thousand ends. Three of BloodHound's pre-built queries
+are that shape ([Section 19](#19-limitations)). Neither end fits the side budget, and a full BFS
+from each of 141 ends would cost 1.8 times the work budget on a graph of a million nodes. Strategy D
+searches from the smaller constrained end, one node at a time, with a single distance buffer. Round
+*d* runs, for every node of that end still expanding, in ascending order, a BFS capped at *d* hops
+(`bfsFromFrontier`), and emits one path for each node first found at exactly depth *d* that belongs
+to the other end. A node whose search ran out before depth *d* drops out of later rounds. The
+strategy stops as soon as it holds `Limit` paths, in the middle of a round if need be.
+
+So under a `LIMIT` the answer is every pair nearer than the depth where the limit is reached, plus
+as many pairs at that depth as fit. Where DAWGS v0.x searches with `unidirectional_sp_harness`, as
+it does for the three pre-built queries, that is the part of its answer the harness fixes when it
+takes the `LIMIT` ([§2.6](#26-cypher-and-how-dawgs-translates-it)); depth is symmetric, so this
+holds whichever end either search starts from. Where it searches pair by pair instead (both ends
+carry a property or id condition), and under v1.0, whose `LIMIT` keeps arbitrary pairs, it is an
+answer the `LIMIT` contract allows: as many rows as PostgreSQL returns, each a row of its unlimited
+answer ([Section 19](#19-limitations)). Without a `LIMIT`, every pair within the depth bound is
+returned. Each pair's path comes from the same enumeration over the same distances as strategy B's,
+so the two strategies choose the same path for every pair. Rounds repeat the shallower levels, which
+costs at most the deepest round times its depth and far less when the searches widen as they go.
+When the other end is every node, as in those three queries, every node a search reaches is a pair,
+so a `LIMIT` of 1,000 is met once the searches together have reached about that many nodes, plus the
+rest of the level the last one was in. The work limit bounds the rest, and the strategy runs only
+when one is set. A query whose `Limit` is the interpreter's own row cap rather than a `LIMIT` of its
+own (`Query.LimitIsCap`) declines as soon as one level shows the pairs found would reach it, before
+their paths are built. A Cypher query a strategy served names it on its served log line
+(`strategy=pairs`, `small_side` or `levels`; `traverse.Strategy`, `AllShortestPathsReported`); the
+interpreter serves at most one shortest-path pattern per query
+([§11.3](#113-what-the-planner-accepts)), and a query without one names no strategy.
+
+**Order.** `Limit` caps the total. Strategies A and B order results by (start, end) dense id;
+strategy D orders them by depth, then by the node it searched from, then in the order its search
+found them. A node is never reported as a path to itself, matching BloodHound's own filter.
 
 ### 9.4 Limits and engineering details
 
@@ -1977,16 +2121,17 @@ reported as a path to itself, matching BloodHound's own filter.
   such a search short only at its traversal budget, which BloodTrail does not apply,
   [Section 19](#19-limitations)). (`traverse.MaxDepth`, 15, is only the default for a caller that
   leaves the bound unset, which the engine never does.) Distances are stored in one signed byte per
-  node, which keeps each search buffer at 5 bytes per node (about 24 MB at 5 million nodes;
-  strategy A uses three), so no search goes deeper than 127 steps (`MaxRepresentableDepth`). A
-  larger bound — every search without an explicit upper bound under v1.0, or a Cypher
-  `shortestPath` with an explicit upper bound above 127 — is searched to 127 steps, and the query
-  is *refused* and passed to PostgreSQL only if the search was still going at step 127: nodes were
-  left there to expand and, for a single pair, no path had been found. Builder pathfinding logs
-  that refusal as `too_large`; the Cypher interpreter, which reads every refusal of the search as
-  over budget, logs `budget`. A search that runs out of nodes first was never limited by the byte,
-  so its answer is exact. A wrapped distance is never risked: when that happened in the past, one
-  strategy pruned at the first step and the other emitted paths starting at unrelated nodes.
+  node, which keeps each search buffer at 5 bytes per node (about 24 MB at 5 million nodes; strategy
+  A uses three), so no search goes deeper than 127 steps (`MaxRepresentableDepth`). A larger bound —
+  every search without an explicit upper bound under v1.0, or a Cypher `shortestPath` with an
+  explicit upper bound above 127 — is searched to 127 steps, and the query is *refused* and passed
+  to PostgreSQL only if the search was still going at step 127: nodes were left there to expand and,
+  for a single pair, no path had been found, or, for strategy D, its `Limit` had not been reached.
+  Builder pathfinding logs that refusal as `too_large`; the Cypher interpreter, which reads every
+  refusal of the search as over budget, logs `budget`. A search that runs out of nodes first was
+  never limited by the byte, so its answer is exact. A wrapped distance is never risked: when that
+  happened in the past, one strategy pruned at the first step and the other emitted paths starting
+  at unrelated nodes.
 - **Reusable buffers.** Each search needs a few buffers as large as the node count. They come from a
   `sync.Pool` instead of being allocated fresh, because the allocation and zeroing of multi-megabyte
   buffers had landed inside exactly the hub-heavy queries. A buffer is "cleared" in constant time by
@@ -2041,7 +2186,8 @@ reported as a path to itself, matching BloodHound's own filter.
   limit as the paths, a strategy-B query's room for output is that much smaller than before —
   at 5M nodes and `SideBudget` 16, about 380 MB of a 1 GiB limit. Both are the safe direction
   (decline, not allocate), and both move with the limit, which is BloodHound's own per-transaction
-  setting.
+  setting. Strategy D holds a single buffer whatever the number of nodes it searches from, reserved
+  the same way.
 - **Reading adjacency.** Searches read a node's edges as array slices (`View.OutSlices` /
   `InSlices`, [§6.5](#65-the-view-a-base-plus-deltas)) rather than through a callback. A comment in
   the code records that routing the loop through a helper that took a callback made the common path
@@ -2050,31 +2196,34 @@ reported as a path to itself, matching BloodHound's own filter.
   interpreter's work budget ([§11.9](#119-budgets)): one per node expanded plus one per adjacency
   slot inspected there, one per node an enumeration pops, one per pair strategy A considers and one
   per distance lookup a merge makes. A search past it stops at its next check (the end of a BFS
-  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails
-  (`ErrWorkLimit`); `AllShortestPathsCounted` reports the work done either way. The interpreter
-  passes the work its query has left and charges what the search reports. Builder pathfinding
-  passes no limit, as it has no work budget. The pair and side budgets do not bound work, only
-  which strategy runs: a pair costs up to three whole-graph searches (the bidirectional search,
-  then a search from each end capped at the distance). Before the limit, nothing a search did
-  reached the interpreter's budget, and strategy A at its default of 4,096 pairs could walk
-  hundreds of times that budget on a large graph and still answer.
+  level or of a pair, or every 1,024 units of an enumeration or a merge) and fails (`ErrWorkLimit`);
+  `AllShortestPathsCounted` reports the work done either way. The interpreter passes the work its
+  query has left and charges what the search reports. Builder pathfinding passes no limit, as it has
+  no work budget, so strategy D, which only this limit bounds, never runs for it. Strategy D charges
+  its BFS levels, one unit per node of each level it reads off, and its enumeration. The pair and
+  side budgets do not bound work, only which strategy runs: a pair costs up to three whole-graph
+  searches (the bidirectional search, then a search from each end capped at the distance). Before
+  the limit, nothing a search did reached the interpreter's budget, and strategy A at its default of
+  4,096 pairs could walk hundreds of times that budget on a large graph and still answer.
 - **Cancellation inside the search.** `Query.Ctx` carries the request's context into the search:
   `AllShortestPaths` refuses to start once it is done, and a search already running stops at its
   next check — once per (root, terminal) pair in strategy A, once per small-side BFS run in strategy
-  B, and every 1,024 steps of a merge phase's walk over an endpoint set. There is deliberately no
-  check per node or per edge: that is the steady-state overlay read path, so the granularity bounds
-  a cancelled search at one full BFS instead.
+  B, once per node searched from per round in strategy D, and every 1,024 steps of a merge phase's
+  walk over an endpoint set. There is deliberately no check per node or per edge: that is the
+  steady-state overlay read path, so the granularity bounds a cancelled search at one full BFS
+  instead.
 
 **Code.** [`traverse.go`](internal/engine/traverse/traverse.go): `AllShortestPaths`,
-`AllShortestPathsCounted`, `Query`, `Mode` (`ModeOne`, `ModeAllPerPair`, `ModeAll`),
-`shortestLevel`, `Endpoint`, `MaxDepth`, `MaxRepresentableDepth`, `PairBudget`, `SideBudget`,
-`strategyPairs`, `strategySmallSide`, `cancelCheck`, `memBudget`, `searchWork`, `workTally`,
-`ErrWorkLimit`, `SelfEndpointConflict`, `EndpointsIntersect`, the scratch pool.
-[`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `pairShortest`, `pairEnumerate`,
-`enumerate`, `frame`. [`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
-[`engine.go`](internal/engine/engine.go):
-`TryAllShortestPaths`, `servePathQuery`, `convertMode`, `resolveEndpoint`, `buildKindMask`.
-[`hydrate.go`](internal/engine/hydrate.go): `hydratePaths`.
+`AllShortestPathsCounted`, `AllShortestPathsReported`, `Report`, `Strategy`, `Query`, `Mode`
+(`ModeOne`, `ModeAllPerPair`, `ModeAll`), `shortestLevel`, `Endpoint`, `MaxDepth`,
+`MaxRepresentableDepth`, `PairBudget`, `SideBudget`, `strategyPairs`, `strategySmallSide`,
+`cancelCheck`, `memBudget`, `searchWork`, `workTally`, `ErrWorkLimit`, `SelfEndpointConflict`,
+`EndpointsIntersect`, the scratch pool. [`levels.go`](internal/engine/traverse/levels.go):
+`strategyLevels`. [`bfs.go`](internal/engine/traverse/bfs.go): `bfsFrom`, `bfsFromFrontier`,
+`pairShortest`, `pairEnumerate`, `enumerate`, `frame`.
+[`pathsink.go`](internal/engine/traverse/pathsink.go): `pathSink`.
+[`engine.go`](internal/engine/engine.go): `TryAllShortestPaths`, `servePathQuery`, `convertMode`,
+`resolveEndpoint`, `buildKindMask`. [`hydrate.go`](internal/engine/hydrate.go): `readPathRows`.
 
 ---
 
@@ -2273,13 +2422,19 @@ their floats.
   stored JSON text by spelling, as v1.0 does (`decodeJSONV1`): `[5.0]` holds the float 5 and
   `[9007199254740993]` that exact integer. A node holding a number stored in a non-canonical
   spelling as a value declines (`number_spelling`): v1.0 returns 9007199254740993 exactly, and the
-  replica holds only its `float64`.
+  replica holds only its `float64`. Text with no number in it skips the spelling decoder, since
+  there is nothing for it to type: an empty list, which nearly every user carries, costs nothing,
+  and a list of text one plain decode. Each scalar number is typed as the bag is read, once. So a
+  node costs fewer allocations to return under v1.0 than under v0.x.
 - **Arithmetic in `RETURN`** is `float8` in PostgreSQL, so an integral result stays a float.
 - **An object column** follows v1.0's mapper: an object with an integer `id`, an empty `kind_ids`
   list and a `properties` object is a node (`mapJSONNodeCompositeV1`), and a list of them under
   `nodes` makes a path of those nodes (`mapJSONPathCompositeV1`).
-- **An integer beyond 64 bits** fails the whole query in v1.0. BloodTrail returns it as a float, as
-  DAWGS v0.x did ([Section 19](#19-limitations)).
+- **An integer beyond 64 bits** fails the whole query in v1.0 ("JSON integer outside signed 64-bit
+  range"). BloodTrail returns it as a float, as DAWGS v0.x did ([Section 19](#19-limitations)).
+  What counts is the stored spelling: −2⁶³ is stored as −9223372036854776000, its canonical
+  spelling, which is beyond the 64-bit range, so it too comes back as a float (BloodTrail returned
+  the integer −9223372036854775808 for it before it read the spelling).
 - **`size()`** of a property is `cypher_size(...)::int8` in v1.0, so it comes back as a 64-bit
   integer, not v0.x's 32-bit one (`projectionValueKindsAs`). `cypher_size` also answers null for a
   JSON null and a character count for a text value, where v0.x fails both, and BloodTrail serves
@@ -2438,8 +2593,8 @@ yields a column `total`, and keeps the first 63 bytes of a longer name, cut at a
 (`pgColumnName`). An unaliased property lookup is named `?column?`, an unaliased count
 `count`. The same folding makes `ORDER BY X` ambiguous in PostgreSQL when two `RETURN` aliases
 differ only in case, so that declines (`orderByNameMisresolved`, below). v1.0 quotes such an alias
-and its `ORDER BY` reference, so the query is not ambiguous there, but BloodTrail declines it under
-both versions.
+and its `ORDER BY` reference, so the query is not ambiguous there, and under v1.0 it is served
+(`orderByNamesV1`).
 
 DAWGS v1.0 names every column itself (`translateProjectionItem`). An alias keeps its case
 (`Total`), and a backticked alias is decoded (`` `object id` `` is `object id`). An unaliased item
@@ -2530,9 +2685,9 @@ be reproduced exactly:
 | A `RETURN` or `WITH` item aliased with the name of a binding it does not project, and that name used again later in the projection or in the `ORDER BY` (`RETURN g.v AS g ORDER BY g.v`, `RETURN g.name AS u, count(u) AS c`; DAWGS v1.0 only) | v1.0 reads the later use through the alias's own identifier, which no `FROM` clause carries: `order by (i0.properties -> 'v')`, 42P01 (or 42703), raised while PostgreSQL analyses the statement, whatever the data, so it is the translation that fails (`shadowedBindingReferencedV1`). v0.x keeps the binding, and the query is served under `legacy` |
 | `ORDER BY` a text value | Collation |
 | `RETURN DISTINCT … ORDER BY` a key that is not returned | PostgreSQL rejects it ("for SELECT DISTINCT, ORDER BY expressions must appear in select list") |
-| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case | DAWGS v0.x sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`); v1.0 sorts by the alias, as the engine does, but BloodTrail declines the shape under both versions. And PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702), and BloodTrail still declines. The fold decides only for a name no binding carries. The fold is v0.x's: DAWGS v1.0 quotes an alias that folding would change, so two aliases that differ only in case stay two names there, and BloodTrail declines the pair under both versions |
-| `ORDER BY (x)`, an alias in parentheses | DAWGS v0.x replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist; v1.0 sorts by the aliased expression, but BloodTrail declines the shape under both versions |
-| `ORDER BY x` where `x` is a word PostgreSQL reserves (`select`, `table`, `group`, `user`, `left`, …) | DAWGS writes the name unquoted: a syntax error, or for `user`, `true` or `current_date`, a sort by a constant |
+| `ORDER BY x` where `x` is both a `RETURN` alias and a variable the query binds (a node, relationship or path, or a carried `COUNT`, `COLLECT` or constant), unless that item is `x` itself; or where two `RETURN` aliases differ only in case (DAWGS v0.x); under v1.0, the same where `x` is a carried `COUNT`, or where the translation does not sort by the alias | DAWGS v0.x sorts by the bound variable, not the alias (so different rows survive a `LIMIT`, and PostgreSQL rejects `RETURN count(u) AS u ORDER BY u`), and PostgreSQL folds the two aliases to one ambiguous name. A path variable is in fact sorted by the alias; declining it too is deliberate. Declining two aliases that differ only in case is right for a path (`MATCH p = … RETURN p, g.v AS P ORDER BY p` is ambiguous in PostgreSQL, 42702) but an over-decline when the sorted name is a node, a relationship or a carried `COUNT`, `COLLECT` or constant that a bare `RETURN` item projects (`WITH g, count(u) AS c RETURN c, g.v AS C ORDER BY c`): DAWGS emits a qualified reference to the binding's own frame column there (`order by s0.i0`), so the fold never reaches PostgreSQL's name resolution and the query is answered (the same select list under `order by c` is 42702). DAWGS v1.0 quotes an alias that folding would change, so two aliases that differ only in case stay two names, and it sorts by the alias almost everywhere (`order by g`), which is how the engine sorts. Not everywhere: in `RETURN g.name AS name, id(u) AS g ORDER BY g` its scope keeps the node `g` (`order by s0.n1`). So under v1.0 BloodTrail serves these shapes when the query's translation sorts by the alias or by the expression written under it, and declines the rest (`sort_key`; `orderByNamesV1`, `translatedOrderFollowsAliases`). An alias over a carried `COUNT` declines there too: the engine sorts that name by the count, as v0.x does |
+| `ORDER BY (x)`, an alias in parentheses (DAWGS v0.x), or a name in parentheses that is not a `RETURN` alias | DAWGS v0.x replaces only a bare name with the column, so `RETURN g.v AS gv ORDER BY (gv)` becomes `order by (i0)`, a column that does not exist. v1.0 sorts by the aliased expression, which BloodTrail serves once the translation shows it (`sort_key`) |
+| `ORDER BY x` where `x` is a word PostgreSQL reserves (`select`, `table`, `group`, `user`, `left`, …); under DAWGS v1.0 only in lower case | DAWGS writes the name unquoted: a syntax error, or for `user`, `true` or `current_date`, a sort by a constant. v1.0 quotes a name with a capital (`Group`), which is then an ordinary column |
 | A backquoted alias (`` AS `My Col` ``; DAWGS v0.x only) | v0.x passes the backquotes through, which is invalid SQL, so PostgreSQL rejects the query. v1.0 decodes the alias into a quoted name, and the query is served under `v1` |
 
 One known difference in values remains, in `datetime()`'s epoch accessors (`epochseconds`,
@@ -2569,10 +2724,13 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   `(a)-->(b)--(c)` also returns rows with `c` equal to `b`, and `(a)--(a)` matches every edge
   touching `a`; both stay declined under v1.0 too. Relationship properties (`{…}` on an edge,
   `r.x`) decline, since the replica has no edge properties. A missing upper bound means the DAWGS
-  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. An explicit
-  upper bound is used as written, except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS's
-  first expansion step emits the one-step rows without consulting the bound, and a shortest-path
-  search with it returns nothing.
+  dialect's cap (`Dialect.ExpansionDepthCap`): 15 steps under v0.x and none under v1.0. DAWGS v0.x
+  reads `*k` as `*k..`, v1.0 as exactly `k` steps. An explicit upper bound is used as written,
+  except zero (`*..0`, `*1..0`, `*0..0`), which declines: DAWGS v0.x's first expansion step emits
+  the one-step rows without consulting the bound, and a shortest-path search with it returns
+  nothing. DAWGS v1.0 stops that first step for an upper bound of zero, so under v1.0 exactly zero
+  steps (`*0`, `*0..0`) is served on a plain pattern: one row per start node that also meets the
+  pattern's far end, its path that one node (`buildStep`).
 - **Shortest paths.** At most one `shortestPath`/`allShortestPaths` per query, as the only pattern
   of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH`
   clause, no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its
@@ -2855,8 +3013,10 @@ self-loop does not clear the hazard until the next compaction.
 **Shortest paths inside Cypher** resolve both endpoints (a list of ids for narrowed endpoints, a
 kind bitset for kind-only endpoints, "every node" for an unconstrained one, which can only be the
 pattern's first-written endpoint, [§11.3](#113-what-the-planner-accepts)) and call the search engine
-of [Section 9](#9-the-shortest-path-engine). `shortestPath` uses the one-per-pair mode. For
-`allShortestPaths`, the interpreter must pick one of PostgreSQL's two answers
+of [Section 9](#9-the-shortest-path-engine). `shortestPath` uses the one-per-pair mode, the only
+mode strategy D serves when neither end fits strategies A and B
+([§9.3](#93-the-search-strategies)); the interpreter always sets the work limit strategy D needs.
+For `allShortestPaths`, the interpreter must pick one of PostgreSQL's two answers
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), and it does not predict DAWGS's choice: it reads
 it. The translate gate ([§11.10](#1110-the-translate-gate)) has just produced the SQL PostgreSQL
 would run, and `TryCypher` finds the calls to DAWGS's all-shortest-paths functions in it
@@ -2895,24 +3055,39 @@ so they are always kept in ascending order; an earlier version passed an `IN`-li
 order they were written, missed an overlap, and served a query PostgreSQL rejects. Because
 PostgreSQL may evaluate its check before the start's conditions have narrowed the starts
 ([§2.6](#26-cypher-and-how-dawgs-translates-it)), the engine also declines when a node that matches
-only the *kinds* of one side lies in the other side's set and has an edge the search would walk
-from it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS
-v0.x (v0.8.0 through v0.9.3), whose check reads only the edge: does it leave an end node? A plan
-that scans the pattern's edges before joining the starts therefore raises the error for any edge
-of the pattern's kinds that leaves an end node, naming a node that is no start at all. Whether
-PostgreSQL picks that plan depends on the tables, so on a large graph the error can come and go
-with the plan; on small graphs it picks it every time, and there a query whose end kind has such an
-edge fails on every run, with no endpoint shared at all. Under v0.x BloodTrail answers such a
-query with what v0.x's own search gives on a plan that does not trip that check: v0.x's answers,
-so `allShortestPaths` keeps the overall-shortest mode and nothing goes past 15 steps. A test pins
-that answer with hand-computed rows on every release
-(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 also requires the edge
-to leave a start, so it answers those queries, and for a `shortestPath` whose paths are within 15
-steps its answer is the same: v1.0 is the independent reference for that case, and the test
-compares BloodTrail with it wherever PostgreSQL answers. A sound rule would decline the pre-built
-"Shortest paths to Domain Admins from Kerberoastable users" on any real Active Directory graph,
-where the end groups have outgoing edges, so it is not applied: under DAWGS v0.x BloodTrail answers
-such a query where PostgreSQL gives the same answer or fails ([Section 19](#19-limitations)).
+only the *kinds* of one side lies in the other side's set and has an edge the search would walk from
+it (`kindLevelSelfEndpoint`). That is still narrower than PostgreSQL's behaviour under DAWGS v0.x
+(v0.8.0 through v0.9.3), whose check reads only the edge the search's first step takes. DAWGS
+searches from one side of the pattern and lists the other side's nodes in a filter table, and the
+check raises the error when that edge's node at the side searched from is in the filter, whether or
+not the node is on the side searched from at all. So when DAWGS searches from the start side, the
+hazard is an end node with an outgoing edge of the pattern's kinds; when it searches from the end
+side, as it does for the pre-built "Shortest paths to Domain Admins from Kerberoastable users", it
+is a start node with an incoming one. A plan that reads the pattern's edges before joining them to
+the side searched from evaluates the check on every edge of the pattern's kinds, and raises the
+error naming a node that is on one side only; a plan that reads the edges through that side's nodes
+never does. Which plan PostgreSQL picks depends on the tables and their statistics, so the error
+comes and goes with the plan. On a graph of five users and three computers whose computers hold
+sessions, `shortestPath((a:User)-[*1..]->(c:Computer))` answered before `ANALYZE` and failed after
+it, naming a computer; it failed every time with nested loops disabled, and never with only nested
+loops allowed; with a start narrowed to one user it answered, before and after `ANALYZE`. With 2,000
+users and 3 computers it failed after `ANALYZE`; with 3 users and 2,000 computers, or 2,000 of each,
+it answered. The Kerberoastable pre-built, verbatim on the same small graph, failed with nested
+loops disabled, naming a user that holds an incoming session, and answered with that kind taken out
+of the pattern, although the Domain Admins group there has an outgoing edge of the pattern's kinds.
+Under v0.x BloodTrail answers such a query with what v0.x's own search gives on a plan that does not
+trip that check: v0.x's answers, so `allShortestPaths` keeps the overall-shortest mode and nothing
+goes past 15 steps. A test pins that answer with hand-computed rows on every release
+(`TestShortestPathWithoutInequalityServesWhereTheV0GuardFails`). DAWGS v1.0 restricts the check to
+an edge whose node at the side searched from is one the search starts from, so it raises the error
+only for a node on both sides, which the engine's rule above covers: it declines whenever the two
+sets share a node. v1.0 therefore answers those queries, and for a `shortestPath` whose paths are
+within 15 steps its answer is the same: v1.0 is the independent reference for that case, and the
+test compares BloodTrail with it wherever PostgreSQL answers. A sound rule for v0.x would decline
+the Kerberoastable pre-built on any real Active Directory graph, where Kerberoastable users have
+incoming edges of its kinds (a session on a computer, for one), so it is not applied: under DAWGS
+v0.x BloodTrail answers such a query where PostgreSQL gives the same answer or fails
+([Section 19](#19-limitations)).
 
 With an explicit `s <> t`, overlapping sets still decline in two modes whose answer the shared nodes
 decide. In the overall-shortest `allShortestPaths` mode, PostgreSQL's search keeps no record of
@@ -3085,12 +3260,25 @@ optimizer is always on, because DAWGS v1.0 translates Cypher text with it on wha
 says; the setting reaches only its builder queries, which never reach the gate. For a query with an
 `allShortestPaths` pattern, `TryCypher` then reads which all-shortest-paths functions the SQL calls
 ([§11.7](#117-executing-the-pattern)), and under `v1` it reads the column names off the SQL
-(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)); otherwise the SQL is discarded.
+(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)) and, where the plan asks, what
+an `ORDER BY` name sorts by (`translatedOrderFollowsAliases`); otherwise the SQL is discarded.
 The copy matters because the translator can modify its input, and the plan still points into the
 original. Kind names are resolved from the view's kind table by a mapper that fails outright on an
 unknown kind, rather than returning an empty kind list, which DAWGS's "has all of these kinds" test
 would treat as matching every node. If translation fails, the query goes to PostgreSQL, which then
 reports the same error it always would.
+
+Translating costs tens to hundreds of microseconds a query, more under DAWGS v1.0, and BloodHound
+sends the same texts again and again, so what `TryCypher` reads off a translation is kept, per
+query text, in a cache of 512 entries (`gateCache`,
+[`gate_cache.go`](internal/engine/gate_cache.go); a text over 8 KiB is translated every time).
+DAWGS's translator depends on the parsed query, the graph id, the translation options and the kind
+mapper's answers, and on nothing else: none of the translators of the releases BloodTrail runs on
+keeps state between calls or reads the request's context. So the cache key is the text, the dialect,
+the graph id and, under `legacy`, the optimizer setting, read once for both the key and the
+translation, and each entry also records every kind name the translator asked for and the id it was
+given. A cached entry is reused only while each of those names still resolves to the same id in the
+view the query runs on; a kind added, renamed or moved translates the query afresh.
 
 The gate proves that DAWGS can **translate** a query, and tells which `allShortestPaths` answer
 PostgreSQL would give. It does not prove that PostgreSQL would run the SQL without an error: some
@@ -3133,14 +3321,17 @@ comparisons (`cypherCompare`, `typedOrderingServed`).
 expression evaluation and the value model (`Env.AllShortestPerPair`, `Env.Ctx`,
 `evalArithmeticTyped`, `parseFloat8Text`, `likeNeedle`, `inCastProperty`, `hasKindedNeighbor`,
 `evalListLiteralEquality`, `untypedCoalesce`, `evalCoalesceV1`, `parseLikePattern`).
-[`names_v1.go`](internal/engine/interpret/names_v1.go): `v1RawColumnName`, `PGColumnNameV1`.
+[`names_v1.go`](internal/engine/interpret/names_v1.go): `v1RawColumnName`, `PGColumnNameV1`,
+`orderByNamesV1`.
 [`regexfast.go`](internal/engine/interpret/regexfast.go): `RegexMatcher`, `PgRegexCompatible`,
 `pgBracketsAndBoundsAgree`, `pgFoldSubject`. [`serve_cypher.go`](internal/engine/serve_cypher.go):
 budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
 `projectionValueKindsAs`, `projectsTextColumn`, `buildCypherRowsResult`, `materializeNodeAs`,
 `mapCypherJSONObjectValue`. [`values_v1.go`](internal/engine/values_v1.go): `normalizeNumbersV1`,
 `decodeJSONV1`, `materializeScalarV1`, `mapJSONNodeCompositeV1`, `mapJSONPathCompositeV1`.
-[`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`.
+[`keys_v1.go`](internal/engine/keys_v1.go): `translatedColumnNames`,
+`translatedOrderFollowsAliases`. [`gate_cache.go`](internal/engine/gate_cache.go): `gateCache`,
+`translateForVerdict`.
 [`gate.go`](internal/engine/gate.go): `translateGate`, `textTranslationOptions`, `harnessSemantics`,
 `snapshotKindMapper`.
 
@@ -3162,7 +3353,8 @@ failures. BloodTrail avoids that entirely:
 
 1. While a write runs, its observer records only **which keys it touched**: node ids, node
    objectids, edge ids, and edges identified by (start id, end id, kind) or by (start objectid, end
-   objectid, kind).
+   objectid, kind) -- or, for an upsert whose endpoints are not both plain objectid strings, by
+   one identity property and value per endpoint ([§12.3](#123-reading-back)).
 2. After PostgreSQL commits, the engine **reads those keys back** from PostgreSQL on a separate
    connection, which sees only committed data.
 3. A key whose row exists becomes an **upsert** carrying its complete post-commit state. A key whose
@@ -3243,9 +3435,10 @@ in a way that may have taken effect records a fallback instead ([§5.5](#55-the-
 | Batch `DeleteNode`, `DeleteRelationship`, `UpdateNodes` | The ids |
 | Batch `UpdateNodeBy` (ingest's node upsert) | The `objectid`, if the identity properties are exactly `["objectid"]`; otherwise a fallback |
 | Batch `CreateRelationship`, `CreateRelationshipByIDs` | The (start, end, kind) triple; a batch insert does not return the new id |
-| Batch `UpdateRelationshipBy` (ingest's edge upsert) | The (start objectid, end objectid, kind) triple and both objectids, if both endpoints are identified by exactly `["objectid"]`; otherwise a fallback |
+| Batch `UpdateRelationshipBy` (ingest's edge upsert) | The (start objectid, end objectid, kind) triple and both objectids, if both endpoints are identified by exactly `["objectid"]` with a string value; otherwise, if each endpoint is identified by one property with a plain lowercase name and a value JSON can encode, the triple and both endpoints as identity keys ([§12.3](#123-reading-back)); otherwise, or if the edge carries identity properties of its own, a fallback |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | The criteria (after success) |
-| `Run`, `WipeGraph`, `SetDefaultGraph`, `Raw`, `WithGraph`, data-changing Cypher in a write transaction | A fallback |
+| `Run`, `WipeGraph`, `Raw`, `WithGraph`, data-changing Cypher in a write transaction | A fallback |
+| `SetDefaultGraph` | Nothing, if the default graph afterwards is the first one or the one before it, and any view was loaded from it; otherwise a fallback ([§5.3](#53-the-wrapper)) |
 | Any write made through a *read* transaction ([§5.4](#54-the-read-side)) | A fallback |
 
 Recording a key *before* the write runs is safe even if the write then fails, because read-back
@@ -3269,7 +3462,7 @@ write path's own pool ([§5.2](#52-registration-and-open)): a mid-batch `Commit`
 batch still holds a connection from BloodHound's pool, and a second connection from that pool is
 what saturated writers once waited on each other for. `$1` is the driver's current default graph,
 and a read-back whose default graph is not the one the view holds is an error, so a fallback: its
-rows belong to another replica. Switching the default graph through the driver records a fallback
+rows belong to another replica. Changing the default graph through the driver records a fallback
 anyway ([§12.5](#125-fallback)); this check does not depend on that.
 
 ```sql
@@ -3480,6 +3673,56 @@ the edge is served (`TestPartiallyCommittedFailedBatchEdgeIsFoundByItsEndpoint`)
 sides -- a fan-out of exactly 5,000 edges read and staged, one more falling back -- are a test too
 (`TestEdgeFanoutCapFallsBackRatherThanStagingAPartialSet`).
 
+**Endpoints named by another property.** BloodHound upserts a group member SharpHound could not
+resolve to a SID (a `DN=` member) with its start identified by `distinguishedname`, not `objectid`,
+and the identity values it puts into both endpoints' properties are the structs it parsed the
+member into, not strings. The observer records such an endpoint as an *identity key*: one property
+name, restricted to plain lowercase identifiers because it is written into the SQL below as a
+literal, and the value as DAWGS encodes it into the row (`nodeUpsertIdentityFor`,
+`RecordEdgeTripleByIdentity`). Read-back resolves it by asking PostgreSQL two questions before it
+looks anything up (`readBackNodesByIdentity`):
+
+```sql
+-- the text properties->>'k' yields for each value, computed by PostgreSQL
+SELECT u.v::jsonb #>> '{}' FROM unnest($1::text[]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord
+-- could DAWGS's upsert by this property have touched a node at all? (planned, never executed)
+EXPLAIN (COSTS OFF) INSERT INTO "node_<graph id>" (graph_id, kind_ids, properties)
+       VALUES (0, '{}', '{}') ON CONFLICT ((properties->>'k')) DO NOTHING
+-- only if it could: the nodes, through that same unique index
+SELECT id, kind_ids, properties, properties->>'k' FROM node WHERE graph_id = $1
+       AND properties->>'k' = ANY($2::text[])
+```
+
+The first is what lets a struct value be compared at all: jsonb renders an object in a canonical
+form of its own, which no Go encoder promises to match, so the engine does not try. The second is
+DAWGS's own upsert statement, an `INSERT ... ON CONFLICT` on that expression
+(`identityConflictTarget`, pinned against each DAWGS build by
+`TestIdentityArbiterProbesDawgsOwnUpsert`, as is DAWGS's refusal to put upserts naming different
+identity properties into one statement, `TestDawgsRefusesMixedIdentitySetsInOneUpsert`): PostgreSQL
+plans it only when a unique index matches the conflict target and refuses it with `42P10` otherwise,
+before touching a row. So a property no unique index covers names no node the write touched, and is
+never looked up -- which is what keeps it from scanning the node table under `applyMu`
+(`TestIdentityKeyedUpsertReadsBackWhatPostgreSQLHolds` records every property looked up). Planning
+that INSERT takes the partition's `RowExclusiveLock`, so during a non-concurrent `CREATE INDEX` on
+it such an apply waits until the read-back bound and falls back. Nothing indexes
+`distinguishedname`. On a 1,000,000-node partition (1.4 GB) the direct lookup was a parallel
+sequential scan reading about 166,000 buffers (1.3 GB): 127-166 ms of execution in `EXPLAIN
+ANALYZE`, and 93-158 ms timed through pgx (the best of five runs, in two sessions). The probed path
+resolves a `DN=` member's two identities in about 1.0 ms at best and 1.5-1.7 ms on average, timed
+through pgx over 20 runs (`identityArbiter`). With an arbiter index, each value matches at most one
+row, and a batch that returns more is an error. The triples then get the objectid path's answers
+(`identityTripleKeys`): both endpoints resolved are queried by key in the first pass, one resolved
+is an endpoint fan-out merged with the others, and neither falls back for a clean commit
+(`unresolvableIdentityEndpointFallback`) and is skipped for a failed one. The View is not consulted:
+an endpoint PostgreSQL does not name is found through the other endpoint's fan-out, never through
+what the replica happens to hold. DAWGS does not in fact execute BloodHound's upsert of such a
+member -- it rejects the struct identity, or the mix of identity properties in one flush, before any
+SQL, and the batch reports an error -- so in practice read-back finds nothing to stage for it, which
+is exactly what PostgreSQL holds; recording a fallback for it instead rebuilt the whole replica
+after every upload carrying one (`TestDNMemberUploadKeepsTheReplicaServing`). On the
+1,000,000-node benchmark stack, an upload carrying a `DN=` member left the replica serving, with no
+fallback and no rebuild, where the previous build fell back and rebuilt it.
+
 Kind names and kind ids are resolved on this same pool, out of the kind table itself (`kindCatalog`,
 `pgKindCatalog`), rather than through DAWGS's kind mapper. That mapper answers from an in-process
 cache, but a name or id the cache lacks makes DAWGS v0.x re-read the whole kind table through a
@@ -3547,6 +3790,10 @@ the engine to FALLBACK.
 13. **Publish** the view with one atomic pointer store, and log `bloodtrail: write-through applied`.
 14. **Maintenance**: merge the segment stack if it has more than 32 segments, and start a background
     compaction if the delta has grown large ([§14.1](#141-compaction)).
+15. **Clean point**: if no write is open, export a PostgreSQL snapshot and pair it with the view
+    now current ([§8.4](#84-completing-the-answer)). A write that touched nothing returns at step 6
+    through this step too. The connection the snapshot is exported on is made, when one is needed,
+    before step 1 and outside `applyMu`.
 
 Only then does the write call return to BloodHound. Because `applyMu` is held across the read-back's
 round trip to PostgreSQL, applies happen strictly one at a time. The PostgreSQL writes themselves,
@@ -3584,9 +3831,11 @@ background task loads a completely fresh replica ([Section
 7](#7-loading-the-replica-from-postgresql)). The engine returns to SERVING the moment that load is
 adopted, and logs `bloodtrail: fallback exited`. The triggers are:
 
-- **Free-form or retargeted writes.** `Run`, `WipeGraph`, `SetDefaultGraph`; any `Raw` call in a
-  write transaction; `WithGraph` inside a write path (recorded on the call itself, whatever the
-  target); a Cypher `Query` in a write transaction that `cypherMutates` classifies as changing data.
+- **Free-form or retargeted writes.** `Run`, `WipeGraph`, a `SetDefaultGraph` that changes the
+  default graph, or keeps one that no published view was loaded from ([§5.3](#53-the-wrapper));
+  any `Raw` call in a write transaction; `WithGraph` inside a write path (recorded on the call
+  itself, whatever the target); a Cypher `Query` in a write transaction that `cypherMutates`
+  classifies as changing data.
   That classifier uses DAWGS's default parser settings, which reject updating clauses, `$parameters`
   and procedure calls alike, so a parameterized read inside a *write* transaction is also classified
   as changing data. That errs on the safe side. A builder `Query` (or a node builder's `Fetch`)
@@ -3596,13 +3845,17 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   purely by edge kind; and a kind-only relationship delete that failed in PostgreSQL.
 - **Ingest-shaped batch writes with no usable key**: a batch `CreateNode` with neither an id nor a
   text objectid; an `UpdateNodeBy` identified by anything other than exactly `objectid`; an
-  `UpdateRelationshipBy` whose endpoints are not both identified that way. BloodHound's ingest keys
-  its upserts by `objectid`, so in practice these do not occur; but an upstream change in how ingest
-  identifies objects would route writes here, safely but slowly.
+  `UpdateRelationshipBy` whose endpoints are not each identified by one property with a plain
+  lowercase name and a value JSON can encode, or whose edge carries identity properties of its own.
+  BloodHound's ingest keys its upserts by `objectid`, and its one other shape, a group member it
+  could not resolve, is read back by identity ([§12.3](#123-reading-back)), so in practice these do
+  not occur; but an upstream change in how ingest identifies objects would route writes here,
+  safely but slowly.
 - **A key read-back cannot resolve**: an `UpdateRelationshipBy` that committed cleanly, one of whose
-  endpoint objectids matches no row in PostgreSQL and names no node the view holds either. Read-back
-  records this one itself, after its queries have all succeeded ([§12.3](#123-reading-back)); it
-  takes a re-key racing an endpoint the replica has never seen.
+  endpoint objectids matches no row in PostgreSQL and names no node the view holds either -- or,
+  for identity keys, which never consult the view, neither of whose endpoint identities PostgreSQL
+  names a node for. Read-back records this one itself, after its queries have all succeeded
+  ([§12.3](#123-reading-back)); it takes a re-key racing an endpoint the replica has never seen.
 - **A delete too large to stage**: a kind-scoped delete whose candidates, with their edges, could
   stage more than the larger of 65,536 entries and a sixteenth of the view's nodes plus edges
   ([§12.1](#121-record-the-keys-then-read-back-the-truth)). Read-back records this one itself,
@@ -3633,15 +3886,33 @@ parsing and staging are where the data is touched. Neither case advances the dou
 the fast retry is back for whatever outcome comes next. The startup load and fallback recovery
 share one flag, so at most one retry-until-adopted loop runs at a time; when a loop finishes it
 re-checks the state, so a write that re-entered FALLBACK just as a load was adopted is not left
-stranded.
+stranded. A loop also ends once another adoption has done its job (`rebuildLoopNeeded`): a view is
+published, the engine serves, the watermark trust generations agree, and every request for a load
+(`startFallbackRebuild` counts them, `rebuildRequests`) has been served by an adoption whose load
+began after it -- the last because a snapshot save asks for a rebuild while the engine serves, a
+request no serving state records ([§14.2](#142-the-snapshot-file)). It checks before each attempt
+and after one that was not adopted, and exits through a re-check that relaunches for a fallback, a
+trust generation or a request that arrived as it was leaving (`endSupersededLoop`); a load of its
+own still in flight is refused at adoption, under `applyMu`. A loop that ends by adopting its own
+load re-checks only the state and the generations, as before: a snapshot save's request counted
+after that load began is dropped, and costs that one save until the next refusal asks again.
+Before this, a loop running when a manual `RebuildNow` was adopted loaded the whole graph again and
+adopted a second time, replacing the View a query had captured -- or, under a stream of writes that
+kept refusing its loads, reloaded every 30 s for as long as they lasted
+(`TestALoopsLoadIsNotAdoptedOnceAnotherAdoptionEndedTheFallback`,
+`TestALoopRefusedByWritesStopsOnceAnotherAdoptionEndedTheFallback`). Only tests and the path
+benchmark call `RebuildNow`; in production the loops are the only adopters.
 
 **Code.** [`apply.go`](internal/engine/apply.go): `Apply`, `fallBackOnApplyPanic`,
 `buildApplySegment`, `kindLookup`, `tombstoneNodeWithCascade`, `viewCandidates`,
-`collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`.
+`collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`,
+`rebuildLoopNeeded`, `endSupersededLoop`.
 [`changes.go`](internal/engine/changes.go) (`ChangeSet`),
 [`changes_scope.go`](internal/engine/changes_scope.go) (`WriteScope`),
 [`readback.go`](internal/engine/readback.go) (`readBack`, `rereadByID`, `resolveCriteriaKinds`,
-`resolveKindIDs`, `resolveUnknownKinds`, `kindCatalog`, `pgKindCatalog`).
+`resolveKindIDs`, `resolveUnknownKinds`, `kindCatalog`, `pgKindCatalog`),
+[`readback_identity.go`](internal/engine/readback_identity.go) (`readBackNodesByIdentity`,
+`identityArbiter`, `identityComparisonTexts`, `identityTripleKeys`).
 [`write_observer.go`](write_observer.go): what each observer records
 (`recordBatchCreateNodeIdentity`, `recordNodeUpsertIdentity`, `recordRelationshipUpsertIdentity`,
 `nodeIDsFromCriteria`, `relationshipDeleteScope`, `edgeKindsFromCriteria`, `cypherMutates`).
@@ -4087,9 +4358,13 @@ written to a temporary name and renamed, and costs the next boot a full load.
 
 At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.go)):
 
-1. **Wait for the default graph.** `Open` must return before BloodHound can call `AssertSchema`, and
-   only `AssertSchema` establishes the default graph, so every startup polls briefly (every 100 ms,
-   logged as `boot load waiting for the default graph`).
+1. **Wait for the default graph.** `Open` must return before BloodHound can name its default graph,
+   which only its `AssertSchema` (or, with its migrations disabled, its `SetDefaultGraph`) does, so
+   every startup polls briefly (every 100 ms, logged as `boot load waiting for the default graph`).
+   `SetDefaultGraph` writes nothing and replaces no replica, so it settles as a write with no effect
+   ([§5.3](#53-the-wrapper)), recorded in the boot buffer below by its counter alone. Recording a
+   fallback for it, as the driver once did, rejected the file on every such start
+   (`TestOpenWithMigrationsDisabledLoadsSnapshotFile`).
 2. **Confirm the dialect.** The startup self-check ([§5.2](#52-registration-and-open)) runs now
    that DAWGS's schema exists, unless a load already decided it. A rejection turns the engine off
    for good and ends the goroutine before anything is loaded.
@@ -4290,7 +4565,7 @@ project checks that in four layers.
 
 ### 16.1 Unit tests
 
-About 1,270 unit tests in 192 files cover every component on its own: the data structures (including
+About 1,320 unit tests in 203 files cover every component on its own: the data structures (including
 randomized tests that compare the overlay fast paths with a slow, obviously correct walk, edge by
 edge, and folded bases with the layered views they came from), the search engine (bidirectional
 search checked against brute force, the depth ceiling, buffer reuse), the recognizers, the
@@ -4300,7 +4575,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (299 tests in 121 files, behind the `integration` build tag) runs against a
+The integration suite (344 tests in 130 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,
@@ -4312,10 +4587,10 @@ corpus runs on.
 | Suite | What it covers |
 |---|---|
 | DAWGS corpus | The conformance cases of the DAWGS version the test is built against (375 in v0.8.0 to v0.9.3, 405 in v1.0.x, including v1.0's cases whose parameters name fixture nodes), against their expected results; a minimum number must be served. A write case that carries post-state checks (two in v1.0.x) also checks, inside its rolled-back transaction, the exact nodes and relationships the write left behind |
-| Pre-built corpus | All 228 active entries (153 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The whole set is then repeated after a round of writes applied through write-through, with no reload allowed |
+| Pre-built corpus | All 228 active entries (153 distinct queries) of BloodHound's pre-built and selector lists, on a deterministic BloodHound-shaped graph. Node ids, edge ids and values must match PostgreSQL, and **every query must be answered by BloodTrail** (the list of allowed declines is empty). Four queries whose tied shortest paths are legitimately ambiguous are compared by node set only. The 22 `shortestPath` queries are then compared once more through strategy D of [§9.3](#93-the-search-strategies), which the fixture is too small to reach unaided (a test-only budget override sends them there); exactly 14 of them, those with two or more nodes on each side, must name strategy D on their served line. The whole set is then repeated after a round of writes applied through write-through, with no reload allowed, strategy D's pass included |
 | Random Cypher | 200 randomly generated queries over a small graph full of awkward values: missing vs `null`, special characters, JSON-looking text, negative numbers, lists. Answers must match, or both sides must fail with the same error; every fifth query is followed by a random write |
 | Aggregates and text semantics | Added with v0.1.2: `RETURN` aggregates compared row for row **including Go value types**; and 20 text predicates over mixed-type values (numbers and lists where text is expected), each of which must either decline or match PostgreSQL exactly, with "PostgreSQL fails but BloodTrail answered" counted as a failure. Column names are compared by a separate keys-parity suite |
-| Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; and the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies). Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |
+| Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies); and strategy D on the three pre-built texts it exists for, under a `LIMIT` at every level boundary, on a graph with unique shortest paths (compared path for path) and one full of ties, where under DAWGS v0.x the engine must also return PostgreSQL's count of pairs at every depth, and under v1.0 stock PostgreSQL refuses the query on a low traversal budget; on a text with a property condition on both ends, which v0.x searches pair by pair, under the `LIMIT` contract only (in both, every run through strategy D must name it on its served line, and every reference run strategy B); and on 80 random `shortestPath` texts over random graphs with self-loops and parallel edges, each run under five `LIMIT` settings, no `LIMIT` among them, under the `LIMIT` contract, where every served line must name a strategy and at least 80% of them strategy D, since a side with a single node goes to strategy A or B. Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |
 | Later parity fixes | One differential per class of difference a later review of the whole codebase found, each written to fail before its fix: number semantics (integer widths and overflow, float literals, the cast a property gets from its partner, float underflow, integers beyond 2⁵³ and non-canonical spellings), the regular-expression dialect, `IN` lists with non-literal elements, `split` with a `null` separator, node variables compared with scalars, `ORDER BY` name resolution, `OPTIONAL MATCH` shapes, re-mentioned nodes, pattern predicates (by clause, and over self-loops), parenthesised `LIKE` anchors, zero-length paths and zero upper bounds, shortest-path endpoint and binding rules, named branching chains under `LIMIT`, text and object-valued columns, and cancelled requests; plus one catalogue check that reads the server's reserved key words and fails if the `ORDER BY` name guard (`pgReservedWords`) lacks any of them |
 | Random paths | 200 shortest-path questions on random graphs with self-loops and parallel edges |
 | Builder matrix | Every builder shape BloodTrail recognizes, on hand-made and random graphs |
@@ -4925,16 +5200,20 @@ in the [README](README.md).
   failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
   these rules decline more than strictly necessary, by design.
 - **Plan-dependent PostgreSQL errors.** For a `shortestPath` without `s <> t`, DAWGS v0.x (v0.8.0
-  through v0.9.3) checks for a start that is also an end with a test that reads only the edge, so
-  whether PostgreSQL raises the error (22023) depends on its query plan, and it raises it more
-  widely than BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where
-  it fails, BloodTrail still answers, with what v0.x's own search gives on a plan that does not
-  trip the check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also
-  DAWGS v1.0's answer, since v1.0 restricts the check to edges leaving a start and answers, and
-  v1.0 is the independent reference a test compares it with. On a small graph the failing plan is
-  the one PostgreSQL always picks, so there such a query fails on every run, not only on some plans,
-  whenever an end node has an outgoing edge of the pattern's kinds
-  ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
+  through v0.9.3) checks for a start that is also an end with a test that reads only the edge of its
+  first step: when it searches from the start side, whether an end node has an outgoing edge of the
+  pattern's kinds; when it searches from the end side, as for the pre-built "Shortest paths to
+  Domain Admins from Kerberoastable users", whether a start node has an incoming one. So whether
+  PostgreSQL raises the error (22023) depends on its query plan, and it raises it more widely than
+  BloodTrail's decline rule covers. Where PostgreSQL answers, the answers agree. Where it fails,
+  BloodTrail still answers, with what v0.x's own search gives on a plan that does not trip the
+  check, pinned by hand-computed rows. For a `shortestPath` within 15 steps that is also DAWGS
+  v1.0's answer, since v1.0 restricts the check to the nodes the search starts from and answers;
+  v1.0 is the independent reference a test compares it with, and the engine's decline rule covers
+  every case it refuses. The plan, and so the error, follows the tables' statistics: on a small
+  graph a query whose end nodes hold sessions answered before `ANALYZE` and failed after it, and the
+  same query from 3 users to 2,000 computers answered where from 2,000 users to 3 computers it
+  failed ([§11.7](#117-executing-the-pattern)). The same holds for a condition that fails on a row
   BloodTrail never examines, because no candidate source proposes it (a node of another kind, say):
   PostgreSQL may evaluate the condition there and fail the query, depending on its plan
   ([§11.4](#114-components-and-anchors)).
@@ -4956,22 +5235,40 @@ in the [README](README.md).
   tied shortest paths (below; a test pins it, [§16.2](#162-differential-tests-against-postgresql)),
   and where its own budgets run out it declines, and PostgreSQL refuses as it would without
   BloodTrail.
-- **Shortest paths between two large endpoint sets.** The path search has no strategy for many
-  starts and many ends ([§9.3](#93-the-search-strategies)): when the starts and ends are not both
-  few enough for the pair budget and neither side fits the side budget, it declines, whatever the
-  query's `LIMIT` or depth bound. For a Cypher query the interpreter raises each budget to the
-  number of whole-graph searches its remaining work budget covers, where that is larger
+- **Shortest paths between two large endpoint sets.** When the starts and ends are not both few
+  enough for the pair budget and neither side fits the side budget
+  ([§9.3](#93-the-search-strategies)), only a `shortestPath` in Cypher is still searched, by
+  strategy D, level by level from the smaller side until its `LIMIT` is reached; an
+  `allShortestPaths` of that shape declines, whatever its `LIMIT` or depth bound, and so does a
+  builder query, which has no work budget. For a Cypher query the interpreter raises each budget to
+  the number of whole-graph searches its remaining work budget covers, where that is larger
   (`strategyBudgetOverrides`, [§11.9](#119-budgets)): about 80 on a graph of a million nodes and 2.4
   million edges, which lifts the side budget of 16 but not the pair budget of 4,096. Three pre-built
-  queries meet this on such a graph, each searching from every node: "Shortest paths to Tier Zero /
-  High Value targets", in both variants, and "Shortest paths to systems trusted for unconstrained
-  delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
-  [Section 17](#17-performance)). They go to PostgreSQL under either dialect. Under BloodHound
-  v9.9.0 (DAWGS v0.9.3, which stops a search at 15 hops) PostgreSQL answered them in 0.12 to 0.35 s
-  on that graph. Under v9.10.1 (DAWGS v1.0.2, no depth cap) it took up to about a minute and then
-  answered, or refused the query on its traversal budget (`54000`), which BloodHound reports as an
-  error: what it does without BloodTrail too. On the pre-built corpus's own graph
-  ([§16.2](#162-differential-tests-against-postgresql)) the engine serves all three.
+  queries are beyond both on such a graph, each searching from every node: "Shortest paths to Tier
+  Zero / High Value targets", in both variants, and "Shortest paths to systems trusted for
+  unconstrained delegation" (141 and 4,422 targets on a `bench/shgen` graph of that size,
+  [Section 17](#17-performance)). They used to go to PostgreSQL under either dialect; strategy D now
+  answers them. On that graph under BloodHound v9.10.1, measured one arm at a time on AC power and
+  checked against a breadth-first oracle over PostgreSQL's own edges, it answers "Shortest paths to
+  systems trusted for unconstrained delegation" with 1,000 rows in 415 ms of engine time, where
+  PostgreSQL without the engine fails on its traversal limit (`54000`) after about 53 s, and each
+  "Shortest paths to Tier Zero / High Value targets" query with 1,000 rows in 18 to 19 ms, identical
+  by digest to PostgreSQL's own answer. Under v9.9.0 (the `legacy` dialect, 15-hop cap) it serves
+  both Tier Zero queries too, and their answers pass the oracle. Under BloodHound v9.9.0 (DAWGS
+  v0.9.3, which takes the `LIMIT` into its search and stops at 15 hops) PostgreSQL answered them in
+  0.12 to 0.35 s on that graph. Under v9.10.1 (DAWGS v1.0.2, which finds every pair before applying
+  the `LIMIT`, with no depth cap) it took up to about a minute and then answered, or refused the
+  query on its traversal budget (`54000`), which BloodHound reports as an error: what it does
+  without BloodTrail too. Strategy D still declines where its search outgrows the work budget, or
+  its answer the live-row budget: without their `LIMIT`, these queries have far more pairs than that
+  budget allows. Trying has a cost where the `LIMIT` never fills: with a start set narrowed by a
+  property (users of one name, say), most nodes a search reaches are not starts, and strategy D can
+  spend the whole work budget, 2²⁸ units, before it declines to PostgreSQL, where the same query
+  used to go to PostgreSQL at once. Its rounds cost up to one full search from each node it searches
+  from per hop to the farthest node that one reaches, plus one, on one thread. That is the bound; on
+  the million-node graph it was not approached: a start set narrowed by a property whose `LIMIT`
+  never fills (783 pairs within the depth cap, under `LIMIT 1000` and under `LIMIT 100000`) was
+  answered in full in about 0.3 s, and one whose `LIMIT` fills in 0.22 s.
 - **Other PostgreSQL errors BloodTrail answers.** Where PostgreSQL fails a query while running it,
   on some rows, BloodTrail may still answer a shape it serves anyway, and only where a test pins the
   answer to an independent reference: another DAWGS release that answers the query, or a
@@ -4989,10 +5286,12 @@ in the [README](README.md).
   PostgreSQL refuses), even where no candidate would reach it; the empty list below is the one
   exception.
 - **Integers beyond 64 bits under DAWGS v1.0.** v1.0 fails a query whose answer holds one, such as
-  `RETURN n` for a node holding 10000000000000000000. Its property writes refuse such a number, but
-  a database upgraded from an earlier release, or written by SQL, can hold one. Where BloodTrail
-  serves the query it answers instead, with the number as a float, as DAWGS v0.x returned it
-  ([§11.2](#112-matching-dawgss-semantics)).
+  `RETURN n` for a node holding 10000000000000000000, or −9223372036854776000, the canonical
+  spelling of −2⁶³. Its property writes refuse such a number, but a database upgraded from an
+  earlier release, or written by SQL, can hold one. Where BloodTrail serves the query it answers
+  instead, with the number as a float, as DAWGS v0.x returned it
+  ([§11.2](#112-matching-dawgss-semantics)); a test pins both sides, so a DAWGS release that starts
+  answering these queries shows up as a difference.
 - **An empty list under DAWGS v1.0.** v1.0 writes `n IN []` for a node variable as an expression
   PostgreSQL cannot type, so the query fails (SQLSTATE `42P18`). BloodTrail answers it as DAWGS
   v0.x did, with no rows for `n IN []` and every row for `NOT n IN []`; a test pins that answer,
@@ -5008,8 +5307,10 @@ in the [README](README.md).
 - **Edge properties stay in PostgreSQL**, so every served answer that contains edges pays a round
   trip to fetch them; pathfinding answers fetch nodes too. That round trip runs on the engine's own
   four-connection pool, so a burst of such reads queues for those connections. And because those
-  rows must agree with the view the rest of the answer came from, such an answer is declined while
-  any write is in flight, which during an upload or analysis is most of the time
+  rows must agree with the view the rest of the answer came from, they are read inside a snapshot
+  PostgreSQL took when the last `Apply` ended with no write open, and such an answer is declined
+  while a write is open and no such snapshot is held: during the first write after an idle spell,
+  while writes overlap, and once one write has been open five minutes
   ([§8.4](#84-completing-the-answer)).
 - **Cancellation is checked in batches, not per row.** Every served read declines a request whose
   context is already done, and one cancelled while it runs stops at the next check of whatever was
@@ -5062,7 +5363,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `the database's ctype is not vetted for case mapping beyond ASCII` | Info | The startup case-mapping check (`checkCaseMapping`) found a provider, ctype, encoding or C library (`library_version`) other than a vetted libc UTF-8 one: `toLower()`/`toUpper()` over non-ASCII text, or with `case_mapping` `none` every case mapping and `(?i)`, go to PostgreSQL ([§11.2](#112-matching-dawgss-semantics)) |
 | `could not read the database's ctype, case mapping goes to PostgreSQL` | Warn | That check failed (with `error`) in a way no later run gets past, or could still not reach PostgreSQL on the self-check's last attempt: every query that maps case goes to PostgreSQL for the life of the process ([§11.2](#112-matching-dawgss-semantics)) |
 | `path engine served` | Info | A pathfinding request was answered from memory |
-| `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `builder engine served`, `cypher engine served` | Debug | A builder or Cypher query was answered from memory; a Cypher query that ran a shortest-path search also names the `strategy` that answered it (`pairs`, `small_side` or `levels`, [§9.3](#93-the-search-strategies)): the engine serves at most one `shortestPath` or `allShortestPaths` pattern per query, so that is its search's strategy, and a query without one names none |
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
 | `write-through applied` | Debug | A committed write was applied to the replica |
 | `segment stack merged` | Debug | More than 32 segments were merged into one |
@@ -5071,6 +5372,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | A background load, the boot's attempt to start from the snapshot file, or a compaction panicked (with `panic` and `stack`); the engine enters FALLBACK with reason `snapshot rebuild panicked: …` / `snapshot file boot panicked: …` / `compaction panicked: …` and keeps retrying the load. The file whose boot panicked is deleted |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted; `trigger` is `startup`, `fallback` or `manual` |
 | `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited to once per 10 minutes |
+| `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A retry loop's load, or the loop itself, was no longer needed, because another rebuild had been adopted (`rebuildLoopNeeded`, [§12.5](#125-fallback)) |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
 | `snapshot file loaded` / `rejected` / `written` | Info | The file was used (with `replayed_writes` and `lineage`) / not used (with `reason`, or `error` for an unreadable or older-version file) / saved (with `watermark`, `lineage`, `node_id_seq`, `edge_id_seq`) |
 | `snapshot file rejected`, reason `watermark lineage changed since the file was written` | Info | The file names another lineage than PostgreSQL's. Expected on the first boot after `bloodtrail install`, and against a different or reset database |
@@ -5086,6 +5388,9 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file write failed` | Warn | A save failed (`step` is `fold` or `write`); a failed directory sync after the rename is reported here too, with the complete file already in place |
 | `the write path's own connection pool could not be created` | Warn | Logged once; watermark bumps and read-backs run on BloodHound's pool instead, where a write holding a connection can wait on another's ([§5.2](#52-registration-and-open)) |
 | `served reads that need PostgreSQL rows keep declining: the write path has looked open, unchanged, for a long time` | Warn | At most once a minute, after five minutes in which no write applied or resolved while answers holding edges or paths declined (`unchanged_for`, `declines`, `writes_in_flight`, `unsettled_bump_failures`, `apply_epoch`); a count stuck above zero with no write running means a write was never resolved, and such answers go to PostgreSQL until it is resolved or the process restarts ([§8.4](#84-completing-the-answer)) |
+| `could not export a PostgreSQL snapshot for served reads` | Warn | At most once every 30 seconds, at Debug otherwise (`clean point export failed`): a connection or export was refused, and is retried after 30 seconds, or a connection that had exported was lost, and is replaced at the next `Apply`, the one that found it making no clean point. Answers that need PostgreSQL's rows decline while a write is open and no snapshot is held ([§8.4](#84-completing-the-answer)) |
+| `clean point made` / `clean point export failed` / `clean point snapshot refused` | Debug | A snapshot was exported and paired with the view (`duration`, the cost at the end of that `Apply`) / a connection or export failed within 30 seconds of the last Warn-level line / a read's import was refused and it took the check instead ([§8.4](#84-completing-the-answer)) |
+| `answer completed inside a clean point` | Debug | A served answer read its PostgreSQL rows inside a clean point's snapshot; `write_open` is whether a write was open when it finished ([§8.4](#84-completing-the-answer)) |
 | `the serving path's own connection pool could not be created` | Warn | Logged once; served reads complete their answers on BloodHound's pool instead, where a read holding a connection can wait on another's ([§8.4](#84-completing-the-answer)) |
 | `watermark lineage DDL failed; no snapshot file will be written or adopted` | Warn | The `lineage` column could not be added; the counter still works |
 | `could not read the watermark lineage; no snapshot file will be written from this rebuild` | Warn | A full load could not read the lineage; its replica is used but never saved |
@@ -5112,8 +5417,11 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/background_panic.go`](internal/engine/background_panic.go) | Recovering a panic in a background rebuild, the snapshot-file boot or compaction into FALLBACK |
 | [`internal/engine/changes.go`](internal/engine/changes.go), [`changes_scope.go`](internal/engine/changes_scope.go) | `ChangeSet` and `WriteScope`: what a write touched |
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
+| [`internal/engine/readback_identity.go`](internal/engine/readback_identity.go) | Reading back endpoints an upsert named by a property other than a plain objectid string: the comparison texts and arbiter-index probe PostgreSQL answers |
+| [`internal/engine/edgekey.go`](internal/engine/edgekey.go) | Looking edges up by (start, end, kind) for read-back and hydration: the statement, the unique key's layout read from the catalog, and the default graph's own edge partition |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
+| [`internal/engine/cleanpoint.go`](internal/engine/cleanpoint.go) | Clean points: the PostgreSQL snapshot held for the current view, and reads inside it |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |
 | [`internal/engine/dialect/`](internal/engine/dialect) | The dialect table: which DAWGS versions get the `legacy` and `v1` rules, the linked version read from the build information (or, in a Go 1.26 test binary, from a DAWGS function's source path), and the expansion depth cap per dialect |
@@ -5122,10 +5430,11 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/persist.go`](internal/engine/persist.go) | Saving (stamping counter, lineage and sequence positions) and invalidating the snapshot file |
 | [`internal/engine/compact.go`](internal/engine/compact.go) | Segment-stack collapse and background compaction |
 | [`internal/engine/gate.go`](internal/engine/gate.go) | The translate gate, and reading which all-shortest-paths function a translation calls |
+| [`internal/engine/gate_cache.go`](internal/engine/gate_cache.go) | Reusing a query text's gate verdict while every input of its translation is unchanged |
 | [`internal/engine/serve_builder.go`](internal/engine/serve_builder.go) | Query-builder serving |
 | [`internal/engine/serve_cypher.go`](internal/engine/serve_cypher.go) | Cypher budgets, result building, column typing |
 | [`internal/engine/values_v1.go`](internal/engine/values_v1.go) | The DAWGS v1.0 value rules: number types, decoding stored JSON by spelling, the v1.0 object mapper |
-| [`internal/engine/keys_v1.go`](internal/engine/keys_v1.go) | Reading DAWGS v1.0's column names off a query's translation |
+| [`internal/engine/keys_v1.go`](internal/engine/keys_v1.go) | Reading DAWGS v1.0's column names, and what an `ORDER BY` name sorts by, off a query's translation |
 | [`internal/engine/hydrate.go`](internal/engine/hydrate.go) | Fetching node and edge properties for answers |
 | [`internal/engine/result.go`](internal/engine/result.go), [`rowresult.go`](internal/engine/rowresult.go) | Result cursors handed back to DAWGS |
 | [`internal/engine/snapshot/`](internal/engine/snapshot) | `Snapshot`, `Builder`, `PropStore`, read indexes, value shapes and number spellings, `Segment`, `View`, `Fold`, the file format (version 3, with a header that can be read on its own) and its validation |

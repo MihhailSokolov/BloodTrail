@@ -43,6 +43,7 @@ import (
 	"github.com/specterops/dawgs/ops"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
@@ -1201,6 +1202,7 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 	if undelegated > 0 {
 		t.Errorf("anti-vacuity: %d of %d active, non-allowlisted queries were not served by the engine (see the per-query failures above), want 0", undelegated, len(queries))
 	}
+	runCorpusShortestPathsByLevels(t, ctx, buf, bt, oracleDB, queries)
 
 	// The probe entry: both drivers must fail, and identically.
 	t.Run("probe/"+probe.Name, func(t *testing.T) {
@@ -1261,10 +1263,87 @@ func TestPrebuiltCorpusDifferential(t *testing.T) {
 				t.Errorf("anti-vacuity (write-through rerun): %d of %d active, non-allowlisted queries were not served by the engine after the mutation preamble, want 0", wtUndelegated, len(queries))
 			}
 
+			runCorpusShortestPathsByLevels(t, ctx, buf, bt, oracleDB, queries)
+
 			assertRebuildCountUnchanged(t, d, rebuilds, t.Name())
 			assertNoNewFallback(t, buf, fallbacks, t.Name())
 		})
 	}
+}
+
+// runCorpusShortestPathsByLevels compares every shortestPath query of the
+// corpus again, with the strategy budget override at one: on this small
+// fixture the production budgets always let strategy A or B answer, and the
+// override sends every one of these queries with two or more nodes on each
+// side to strategy D (traverse's strategyLevels) instead, the strategy the
+// large-graph declines of three of them now reach. The comparison is the
+// suite's own, served and exact (LIMIT 1000 cuts none of these answers here),
+// so it checks strategy D on BloodHound's real shapes, and, in the
+// write-through rerun, over an overlay. Each served line must name the
+// strategy that served it, and exactly corpusLevelsServed of the queries must
+// have been served by strategy D; the rest have a single node on one side,
+// which strategy B (or A) still takes.
+func runCorpusShortestPathsByLevels(t *testing.T, ctx context.Context, buf *lockedBuffer, bt, oracleDB graph.Database, queries []corpusQuery) {
+	t.Helper()
+	t.Run("levels", func(t *testing.T) {
+		restore := interpret.SetStrategyBudgetOverrideForTest(1)
+		defer restore()
+		compared := 0
+		var byLevels []string
+		for _, q := range queries {
+			if !strings.Contains(q.query, "shortestPath(") {
+				continue
+			}
+			q := q
+			key := corpusQueryKey(q)
+			compared++
+			t.Run(key, func(t *testing.T) {
+				before := len(buf.String())
+				runOneCorpusQueryComparison(t, ctx, buf, bt, oracleDB, q, key)
+				strategies := corpusServedStrategies(buf.String()[before:])
+				if len(strategies) != 1 {
+					t.Fatalf("%d served lines, want 1 naming its strategy: %v", len(strategies), strategies)
+				}
+				switch strategies[0] {
+				case "levels":
+					byLevels = append(byLevels, key)
+				case "small_side", "pairs":
+				default:
+					t.Fatalf("served line names strategy %q", strategies[0])
+				}
+			})
+		}
+		if compared < 20 {
+			t.Errorf("compared %d shortestPath queries, want at least 20: the corpus changed", compared)
+		}
+		if len(byLevels) != corpusLevelsServed {
+			t.Errorf("strategy D served %d of the %d shortestPath queries, want %d: %v", len(byLevels), compared, corpusLevelsServed, byLevels)
+		}
+	})
+}
+
+// corpusLevelsServed is how many of the corpus's shortestPath queries the
+// strategy budget override of one sends to strategy D on the corpus fixture:
+// those with two or more nodes on each side.
+const corpusLevelsServed = 14
+
+var corpusServedStrategyAttr = regexp.MustCompile(`strategy=(\S+)`)
+
+// corpusServedStrategies lists the strategy each "cypher engine served" line
+// in logs names, "" for one that names none.
+func corpusServedStrategies(logs string) []string {
+	var out []string
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, cypherServedMarker) {
+			continue
+		}
+		strategy := ""
+		if m := corpusServedStrategyAttr.FindStringSubmatch(line); m != nil {
+			strategy = m[1]
+		}
+		out = append(out, strategy)
+	}
+	return out
 }
 
 // runOneCorpusQueryComparison runs q's own query text against bt (checking

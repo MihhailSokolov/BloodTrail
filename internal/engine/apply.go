@@ -205,6 +205,9 @@ const (
 // generations, so no Apply call has to reason about whether some other
 // write's failure has been made good yet.
 func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
+	// Before applyMu: the clean point's connection is made here, if it is
+	// needed, so connecting never holds up another write (prepareCleanPoint).
+	e.prepareCleanPoint(ctx)
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	// Deferred after the unlock, so it runs first, still under applyMu, as
@@ -264,6 +267,7 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 		// A write that touched nothing this package tracks (e.g. a
 		// transaction that only read). There is nothing to publish, and
 		// publishing an empty segment would only grow the segment stack.
+		e.markCleanPoint(ctx)
 		return
 	}
 
@@ -352,6 +356,10 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 	// compaction -- see compact.go's maintainAfterPublish for why both need
 	// to run inside this same critical section.
 	e.maintainAfterPublish(ctx, newView)
+
+	// Last, so a collapse above is the View paired. Called here and at the
+	// empty-write return only, never deferred: see markCleanPoint.
+	e.markCleanPoint(ctx)
 }
 
 // fallBackOnApplyPanic, deferred by Apply, turns a panic anywhere in Apply
@@ -900,6 +908,7 @@ func kindsIntersect(have, want []snapshot.KindID) bool {
 // Callers hold applyMu; nothing here acquires it (the rebuild goroutine
 // acquires it later, on its own, when it publishes).
 func (e *Engine) enterFallback(ctx context.Context, reason string) {
+	e.withdrawCleanPoints()
 	if e.state.CompareAndSwap(stateServing, stateFallback) {
 		e.cfg.Log.WarnContext(ctx, "bloodtrail: fallback entered", slog.String("reason", reason))
 	}
@@ -914,7 +923,12 @@ func (e *Engine) enterFallback(ctx context.Context, reason string) {
 // will adopt a snapshot and end both jobs at once (adoptRebuiltView adopts,
 // and clears fallback, regardless of which trigger asked for the rebuild
 // that succeeds).
+//
+// Every call counts itself in rebuildRequests first, launch or not, so the
+// loop that is running knows a load beginning after this call is still
+// wanted (rebuildLoopNeeded).
 func (e *Engine) startFallbackRebuild() {
+	e.rebuildRequests.Add(1)
 	if !e.claimRebuildLoop() {
 		return
 	}
@@ -998,6 +1012,14 @@ func (e *Engine) claimRebuildLoop() bool {
 // call) ends the fallback too rather than leaving the engine declining
 // behind an already-trustworthy replica.
 //
+// The loop also ends once nothing needs it any more (rebuildLoopNeeded),
+// checked before each attempt and after one that was not adopted: another
+// adoption -- a manual RebuildNow -- can end the fallback and serve every
+// request while this loop loads, and without the check the loop would load
+// the whole graph again and adopt a second time, or, under a stream of
+// writes that keeps refusing its loads, reload on its backoff for as long as
+// the writes continue. That exit goes through endSupersededLoop.
+//
 // The adopted case hands off to finishFallbackRebuild rather than clearing
 // fallbackRebuilding itself -- see that function's doc for the stranding
 // race it closes. The other two return points (context cancelled, either at
@@ -1011,6 +1033,10 @@ func (e *Engine) runFallbackRebuild() {
 	for {
 		if e.bgCtx.Err() != nil {
 			e.fallbackRebuilding.Store(false)
+			return
+		}
+		if !e.rebuildLoopNeeded() {
+			e.endSupersededLoop()
 			return
 		}
 
@@ -1027,6 +1053,11 @@ func (e *Engine) runFallbackRebuild() {
 			// adoptRebuiltView already flipped the state back to serving and
 			// logged the "fallback exited" marker.
 			e.finishFallbackRebuild()
+			return
+		}
+		if !e.rebuildLoopNeeded() {
+			// Another adoption did this loop's job while it loaded.
+			e.endSupersededLoop()
 			return
 		}
 
@@ -1250,6 +1281,49 @@ func relaunchAfterAdoption(state int32, settledGen, resolvedGen uint64) relaunch
 		return relaunchTrust
 	}
 	return relaunchNone
+}
+
+// rebuildLoopNeeded reports whether a retry-until-adopted rebuild loop still
+// has a job: no view has been published yet (boot load), the engine is in
+// FALLBACK, a watermark trust generation is unresolved (relaunchAfterAdoption's
+// two conditions), or a request for a load (startFallbackRebuild) has not yet
+// been served by an adoption whose load began after it -- the one way to see
+// a request no serving state records, such as a snapshot save's
+// (saveSnapshotProbe, noteSkippedCompactionSave, persist.go).
+//
+// False means another adoption has already done the loop's job, typically a
+// manual RebuildNow: both loops then exit (endSupersededLoop), and a load of
+// theirs still in flight is refused at adoption (adoptRebuiltViewFrom). A
+// fallback, a generation or a request that arrives just after a check said
+// no lost its claim to the exiting loop; endSupersededLoop's own re-check is
+// what relaunches for it.
+func (e *Engine) rebuildLoopNeeded() bool {
+	return e.snap.Load() == nil ||
+		relaunchAfterAdoption(e.state.Load(), e.settledDirtyGen.Load(), e.resolvedDirtyGen.Load()) != relaunchNone ||
+		e.rebuildRequests.Load() > e.rebuildRequestsServed.Load()
+}
+
+// endSupersededLoop is a rebuild loop's exit once rebuildLoopNeeded said no.
+// It releases the gate through finishFallbackRebuild, whose re-check
+// relaunches for a fallback or a trust generation that raced the exit, and
+// then makes the same check for a request: one counted after the loop's
+// last look lost its claim to this loop and would otherwise wait for nobody.
+// That request is already counted, so the relaunch claims the gate directly
+// rather than through startFallbackRebuild, which would count it again; and
+// it claims nothing when finishFallbackRebuild has just relaunched a loop,
+// which serves the request as well.
+//
+// The adopted exit (finishFallbackRebuild alone) makes no such check, as
+// before: a request counted after the adopting load began -- a snapshot
+// save's, the only kind no serving state records -- is dropped there, and
+// costs that one save; the next refusal asks again. It stays counted, which
+// only keeps a later loop from ending early.
+func (e *Engine) endSupersededLoop() {
+	e.cfg.Log.DebugContext(e.bgCtx, "bloodtrail: rebuild loop ended: another adoption already did its job")
+	e.finishFallbackRebuild()
+	if e.rebuildRequests.Load() > e.rebuildRequestsServed.Load() && e.claimRebuildLoop() {
+		go e.runFallbackRebuild()
+	}
 }
 
 // fallbackBudgetRetryInterval is the recovery goroutine's retry cadence for

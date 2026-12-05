@@ -66,6 +66,11 @@ const readbackEdgeFanoutCap = readbackObjectIDChunk
 // value: a fallback reason reaches enterFallback's log line.
 const unresolvableOIDEndpointFallback = "read-back: both objectid-keyed endpoints of a clean commit's edge resolve to no node"
 
+// unresolvableIdentityEndpointFallback is unresolvableOIDEndpointFallback for
+// an identity-keyed triple (ChangeSet.EdgeTriplesByIdentity): a clean commit
+// neither of whose endpoint identities PostgreSQL names a node for.
+const unresolvableIdentityEndpointFallback = "read-back: both identity-keyed endpoints of a clean commit's edge resolve to no node"
+
 // edgeFanoutCapFallback is the other half of step 5's fail-closed answer: a
 // deferred triple whose one nameable endpoint carries more edges of that
 // kind than readbackEdgeFanoutCap lets a single query return, so its edge
@@ -99,7 +104,7 @@ const unresolvedTripleKind int16 = -1
 // shape hydrateNodes' own row scan uses (kindIDs straight off the kind_ids
 // column, propsJSON the jsonb column's wire bytes, undecoded) -- read-back
 // hands the applier raw material to build a delta segment from, rather than
-// a fully hydrated graph.Node the way hydratePaths' callers need.
+// a fully hydrated graph.Node the way a served path needs (pathRows.assemble).
 type nodeState struct {
 	id        uint64
 	kindIDs   []int16
@@ -201,7 +206,7 @@ type readbackResult struct {
 // that gets a transient error back is expected to decide whether/how to
 // retry on its own.
 //
-// Five independent lookups of the keys cs recorded, each described in more
+// Six independent lookups of the keys cs recorded, each described in more
 // detail on its own helper, then one re-read of the View's candidates:
 //
 //  1. cs.NodeIDs() by database id (readBackNodesByID) -- an id absent from
@@ -250,6 +255,19 @@ type readbackResult struct {
 //     has no anchor to ask on, and that -- together with a fan-out larger
 //     than readbackEdgeFanoutCap -- is where this method records a fallback
 //     of its own ON cs; see "The fallbacks this records" below.
+//  6. cs.NodeIdentities() and cs.EdgeTriplesByIdentity(): endpoints an
+//     upsert named by one property other than a plain objectid string
+//     (readBackNodesByIdentity). PostgreSQL computes the text each value
+//     compares as, and is asked whether dawgs' upsert could have touched a
+//     node through that property at all -- an ON CONFLICT target only a
+//     unique index makes plannable (identityArbiter); a property no such
+//     index covers names nothing the write touched and is not looked up, so
+//     an index-less property never costs a scan of the node table. The
+//     triples then take (5)'s three answers (identityTripleKeys): both
+//     endpoints resolved join the first batch pass, one resolved is a
+//     fan-out, neither is unnameable (unresolvableIdentityEndpointFallback,
+//     gated like (5)'s). The View is not consulted: an endpoint PostgreSQL
+//     does not name is found through the other endpoint's fan-out.
 //
 // Then the candidates (viewCandidates): the View rows cs's write may have
 // removed without naming them by key -- every node or edge a kind-scoped
@@ -300,8 +318,10 @@ type readbackResult struct {
 // It is not gated on the write's outcome: a delta that size cannot be built
 // whatever the write reported.
 //
-// The other two come from (5)'s second pass, and both are gated on the
-// write NOT having failed (cs.WriteIncomplete()):
+// The other two come from (5)'s second pass (and (6), which counts its own
+// unnameable triples under unresolvableIdentityEndpointFallback and merges
+// its fan-outs into (5)'s), and both are gated on the write NOT having failed
+// (cs.WriteIncomplete()):
 //
 //   - unresolvableOIDEndpointFallback, for a triple NEITHER of whose
 //     endpoint objectids is named by (2) or by view (rekeyedTripleKeys'
@@ -421,6 +441,14 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		nodesByID[ns.id] = ns
 	}
 
+	identRows, identToIDs, err := readBackNodesByIdentity(ctx, pool, graphID, graphModel.Partitions.Node.Name, cs.NodeIdentities())
+	if err != nil {
+		return nil, err
+	}
+	for _, ns := range identRows {
+		nodesByID[ns.id] = ns
+	}
+
 	edgesByID := make(map[uint64]edgeState)
 
 	edgeIDs := cs.EdgeIDs()
@@ -439,12 +467,16 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 
 	triples := cs.EdgeTriples()
 	oidTriples := cs.EdgeTriplesByObjectID()
+	identTriples := cs.EdgeTriplesByIdentity()
 
-	kindNames := make([]graph.Kind, 0, len(triples)+len(oidTriples))
+	kindNames := make([]graph.Kind, 0, len(triples)+len(oidTriples)+len(identTriples))
 	for _, t := range triples {
 		kindNames = append(kindNames, t.Kind)
 	}
 	for _, t := range oidTriples {
+		kindNames = append(kindNames, t.Kind)
+	}
+	for _, t := range identTriples {
 		kindNames = append(kindNames, t.Kind)
 	}
 	resolvedTripleKinds, err := resolveKindIDs(ctx, catalog, view, kindNames)
@@ -491,6 +523,10 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 			}
 		}
 	}
+
+	// Step 6's triples: both endpoints resolved join this first pass; the
+	// rest wait for the fan-out below (identityTripleKeys).
+	identFanouts, identUnnameable := identityTripleKeys(identToIDs, resolvedTripleKinds, identTriples, pending, absentTriples)
 
 	pendingKeys := make([]edgeKey, 0, len(pending))
 	for k := range pending {
@@ -559,6 +595,7 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		// re-keyed. Only ever reached by a write that raced a re-key of one
 		// of its own endpoints, or by one that failed before creating them.
 		rekeyed, fanouts, unnameable := rekeyedTripleKeys(view, nodesByID, oidToIDs, resolvedTripleKinds, deferredOIDTriples, pending, absentTriples)
+		fanouts = mergeFanouts(fanouts, identFanouts)
 
 		foundRekeyed, err := readBackEdgesByTriple(ctx, pool, graphID, edgeKeys, rekeyed)
 		if err != nil {
@@ -607,6 +644,9 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		if incomplete, _ := cs.WriteIncomplete(); !incomplete {
 			if unnameable > 0 {
 				cs.RecordFallback(unresolvableOIDEndpointFallback)
+			}
+			if identUnnameable > 0 {
+				cs.RecordFallback(unresolvableIdentityEndpointFallback)
 			}
 			if overCap {
 				cs.RecordFallback(edgeFanoutCapFallback)
