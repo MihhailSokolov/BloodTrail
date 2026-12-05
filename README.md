@@ -6,14 +6,15 @@ analysis and every other graph query stay fast on large Active Directory environ
 and ordinary hardware.
 
 Shortest paths, the structural queries BloodHound's own code issues, and a broad surface
-of Cypher -- including every pre-built query the UI ships, and OpenGraph data -- are
-served from an in-memory replica that is kept in sync with PostgreSQL write by write.
+of Cypher -- including the pre-built queries the UI ships (on a large graph, all but a few
+shortest-path searches), and OpenGraph data -- are served from an in-memory replica that
+is kept in sync with PostgreSQL write by write.
 Anything the engine cannot answer exactly as PostgreSQL would is delegated to PostgreSQL,
 so apart from a few narrow documented cases
 ([below](#what-is-accelerated-and-what-is-not);
 [WHITEPAPER.md §19](WHITEPAPER.md#19-limitations) lists them) the only difference you
-should see is latency. On a 1M-node forest, every shipped query plus a set of adversarial
-ones runs in 7.9s instead of 85.6s ([BENCHMARK.md](BENCHMARK.md)).
+should see is latency. On a 1M-node forest under BloodHound v9.7.0, every shipped query plus
+a set of adversarial ones runs in 7.9s instead of 85.6s ([BENCHMARK.md](BENCHMARK.md)).
 
 How it works, from the background up, is in [WHITEPAPER.md](WHITEPAPER.md).
 
@@ -45,8 +46,9 @@ curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download
 - [Quick start](#quick-start)
 - [Why](#why)
 - [How it works](#how-it-works)
-- [Installing](#installing) -- [operating notes](#operating-notes),
-  [memory target](#set-a-memory-target), [fast restarts](#fast-restarts-the-snapshot-directory)
+- [Installing](#installing) -- [upgrading](#upgrading-bloodtrail),
+  [operating notes](#operating-notes), [memory target](#set-a-memory-target),
+  [fast restarts](#fast-restarts-the-snapshot-directory)
 - [Configuration](#configuration)
 - [Log markers](#log-markers)
 - [What is accelerated, and what is not](#what-is-accelerated-and-what-is-not) --
@@ -153,7 +155,9 @@ A stalled connection then ends with a message saying what to try, not a hang.
   setting BloodHound reads (the `database_switch` row, else `bhe_graph_driver`) names
   `bloodtrail`, that the container's *current* run logged `BloodTrail driver active`, and
   that the API answers. It reads the setting from the `app-db` service, so that service
-  must be reachable.
+  must be reachable. When the current run's log says the engine is off (the driver line
+  reports `engine` false, or an `engine disabled` error), it warns, quoting the line,
+  without failing: every query then goes to PostgreSQL.
 - **The smoke test.** Passing `--admin-password` (or setting `BLOODTRAIL_ADMIN_PASSWORD`)
   adds an ingest-and-search smoke test to that verification. **It is for test and staging
   deployments only**: it permanently ingests a fictional `TESTLAB.LOCAL` domain into the
@@ -163,6 +167,73 @@ A stalled connection then ends with a message saying what to try, not a hang.
   this run's upload reached the graph, so the smoke test is reported as **INCONCLUSIVE**:
   a warning, not a pass, and not a failure (exit status 0). Delete the `TESTLAB.LOCAL`
   domain first to get a result.
+
+### Upgrading BloodTrail
+
+`install` refuses to run over an existing installation, and the override file pins the
+installed release's image, so moving to a newer BloodTrail release -- or to a BloodHound
+release the installed one publishes no image for, such as v9.10.x under v0.2.x -- is a
+rollback followed by an install. Roll back with `--keep-postgres`, so that BloodHound
+comes back on the PostgreSQL graph BloodTrail has kept, with everything ingested while
+it ran:
+
+1. Roll back, keeping the PostgreSQL graph:
+
+   ```sh
+   curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download/install.sh | sh -s -- rollback --keep-postgres
+   ```
+
+   This restores the original image and compose files like a plain rollback, but writes
+   the `database_switch` row as `pg`, so the original image starts on the PostgreSQL
+   graph instead of the graph the deployment had before the install. `--keep-postgres`
+   needs a CLI newer than v0.2.2, which the one-liner is: it runs the latest release.
+2. To upgrade BloodHound as well, do it the usual way now: set `BLOODHOUND_TAG` in
+   `.env` (or the image in your compose file) to the new release, run
+   `docker compose pull` and `docker compose up -d`, and wait for BloodHound to answer.
+   It stays on PostgreSQL. Ingestion can go on meanwhile; it lands in PostgreSQL.
+3. Install the new release:
+
+   ```sh
+   curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download/install.sh | sh -s -- install
+   ```
+
+   It finds the deployment on PostgreSQL and needs no migration.
+
+- **After the upgrade, rollback returns to PostgreSQL.** The new install started from
+  PostgreSQL, so its own plain rollback brings the original image back on the
+  PostgreSQL graph, not on the Neo4j graph from before the first install, which stays
+  as it was then.
+- **`--keep-postgres` refuses, before changing anything,** when the PostgreSQL graph
+  may not be one BloodTrail kept: an install that never switched the deployment to
+  BloodTrail (one that stopped during or after its migration) may have left part of a
+  migration there. An install that migrates records in PostgreSQL that its migration
+  has started, and clears that record only together with its switch to BloodTrail, so
+  the record survives a rollback and keeps refusing. Roll back without
+  `--keep-postgres` then. If you know the record is stale because the PostgreSQL graph
+  is complete -- you restored it from a dump of a complete graph, say -- clear it, with
+  your own user and database if they differ:
+
+  ```sh
+  docker compose exec app-db psql -U bloodhound -d bloodhound -c 'delete from bloodtrail_migration'
+  ```
+
+  That is safe only for a graph you know to be whole: the record is all that stops
+  `--keep-postgres`, and a reinstall's refusal, from treating a half-filled graph as
+  the one BloodTrail kept.
+- **If you already rolled back the plain way**, the deployment is back on its Neo4j
+  graph from before the install, and the reinstall refuses the PostgreSQL graph. When
+  BloodTrail's watermark table is in the database and no migration into it is recorded
+  as unfinished, the refusal points to `rollback --keep-postgres`, which undoes the
+  refused install (it has changed nothing but take a backup) and brings BloodHound back
+  on the PostgreSQL graph; then install again. Anything ingested since the plain
+  rollback went into Neo4j and stays there. `--replace-postgres-graph` would discard the
+  PostgreSQL graph instead. That check proves less than it may seem: the watermark table
+  only shows that a BloodTrail server ran against the database at some point, and the
+  record of an unfinished migration is kept only by installers from this release on.
+  It cannot rule out a graph that a failed migration by an older release left, or one
+  changed since without BloodTrail; if you know of either, replace the graph instead.
+- A deployment that was on PostgreSQL before its first install comes back on it with a
+  plain rollback too, so either kind of rollback works for it.
 
 ### Operating notes
 
@@ -175,13 +246,26 @@ A stalled connection then ends with a message saying what to try, not a hang.
   post-migration Neo4j recount cannot be read at all. It takes the first count before
   changing anything, which needs `cypher-shell` and `NEO4J_AUTH` (as
   `<user>/<password>`) in the `graph-db` service; without them it stops right there.
+- **The migration runs through BloodHound's tool API**, which is not published on the
+  host: the installer reaches it from a throwaway `curl` container on one of the
+  `bloodhound` service's Compose networks (the default one when the service is on it),
+  at the port of its `bhe_metrics_port` setting (2112 by default), and asks it for the
+  migrator's state before it changes anything. A `bloodhound` service with a
+  `network_mode` (`host`, `none`, `service:...`), or a `bhe_metrics_port` on loopback,
+  cannot be reached that way, and the installer says so up front. A migration still
+  running past `--migration-timeout`, or when you interrupt the installer, is cancelled
+  on the server.
 - **Run one BloodHound API server per database.** BloodTrail only sees writes made
   through its own driver. A write made directly against PostgreSQL (`psql`, a second,
   unpatched server) is invisible to the replica. A second BloodTrail server is detected:
   each one then logs `snapshot file not written` (Warn) and saves no snapshot file until a
   rebuild loads the other's writes.
-- **Connections.** BloodTrail uses BloodHound's own connection pool, plus a pool of two
-  connections of its own for its write path, opened on the first write.
+- **Connections.** BloodTrail uses BloodHound's own connection pool, plus two small pools
+  of its own: two connections for its write path, opened on the first write, and four for
+  the reads that complete a served answer (edge properties, pathfinding's nodes and
+  edges), opened on the first such read. Allow for up to six connections beyond
+  BloodHound's pool when sizing PostgreSQL's `max_connections`
+  ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)).
 - **Put your own settings in your own compose files.** Set `BLOODTRAIL_*` variables and
   `GOMEMLIMIT` on the `bloodhound` service in your compose file or its override file,
   not in `docker-compose.bloodtrail.yml`: install rewrites that file and rollback
@@ -251,12 +335,14 @@ A stalled connection then ends with a message saying what to try, not a hang.
   `COMPOSE_FILE` file (or, with no entry, the compose file the install was given) is not
   in the directory of `.env`, a restart from rollback could recreate a service with its
   data on a different host path. Rollback then does everything else, ending the watermark
-  lineage among it, and tells you that BloodTrail is still running: restart with your own
-  `docker compose up -d` from the directory you usually run it in. Because the lineage
-  ended while BloodTrail still ran, a snapshot file it saves after reloading in that
-  window names the new lineage and would stay adoptable after the stock image writes the
-  graph. So once the original image is running, end the lineage again (rollback prints
-  the `psql` command; see the
+  lineage among it, and tells you that the deployment is still running as it was: restart
+  it with your own `docker compose up -d` and then `docker compose restart bloodhound`,
+  from the directory you usually run it in (`up -d` leaves a container whose
+  configuration has not changed running, as it is after an install that stopped once the
+  migration had run; see below). Because the lineage ended while BloodTrail still ran, a
+  snapshot file it saves after reloading in that window names the new lineage and would
+  stay adoptable after the stock image writes the graph. So once the original image is
+  running, end the lineage again (rollback prints the `psql` command; see the
   [snapshot directory](#fast-restarts-the-snapshot-directory)), or delete the snapshot
   file before starting BloodTrail any way other than `bloodtrail install`, which ends it
   itself.
@@ -264,15 +350,38 @@ A stalled connection then ends with a message saying what to try, not a hang.
   deployment that was running Neo4j, that is the Neo4j graph as it was: anything
   ingested while BloodTrail was active went into PostgreSQL and stays there, invisible
   to the restored deployment. Re-ingest it, or reinstall with
-  `--replace-postgres-graph` to migrate the current Neo4j graph again.
+  `--replace-postgres-graph` to migrate the current Neo4j graph again. To stay on the
+  PostgreSQL graph instead, roll back with `--keep-postgres`
+  ([Upgrading BloodTrail](#upgrading-bloodtrail)).
+- **Rollback restarts the `bloodhound` service when `docker compose up -d` leaves its
+  container running.** BloodHound reads the driver setting only when it starts, and its
+  migrator's last step switches the running server to PostgreSQL in memory as well as
+  writing the setting. An install that stops after the migration but before it switches
+  the image (a count that came up short, say) therefore leaves a container that the
+  restored configuration does not change, still serving the half-migrated PostgreSQL
+  graph; the restart is what puts it back on Neo4j.
 - A second install after a rollback is refused while the earlier migration's graph is
   still in PostgreSQL, because BloodHound's migrator would layer the new graph on top of
   the old one instead of replacing it. `--replace-postgres-graph` clears it first; the
-  backup taken at the start of that install holds the state it replaced.
+  backup taken at the start of that install holds the state it replaced. When
+  BloodTrail's watermark table shows that BloodTrail ran against that graph and no
+  migration into it is recorded as unfinished, the refusal also points to
+  `--keep-postgres` ([Upgrading BloodTrail](#upgrading-bloodtrail)), which keeps it.
 - `status` prints both the image the compose files name and the image the container is
   actually running, which differ while an install or rollback is half done.
-- **Expect ingest to take longer.** Keeping the replica current adds roughly a quarter
-  to write time (19-34% measured, [`bench/applybench`](bench/applybench)).
+- **Expect ingest to take longer.** Keeping the replica current adds time to every
+  write: 19-34% in [`bench/applybench`](bench/applybench). A whole BloodHound ingest
+  has cost far more than that: on the 1M-node graph from [`bench/shgen`](bench/shgen)
+  under BloodHound v9.10.1, ingest took 837 s against stock's 160-166 s, about five
+  times as long. Most of the extra time was one statement, the read-back of each batch
+  of written edges, which PostgreSQL looked up through the index on each edge's end
+  node, so a batch of edges into a group as large as Domain Users read all of the
+  group's existing members once per edge. That lookup now probes each edge on its own
+  through the edge table's unique key, whatever PostgreSQL's statistics say, for every
+  unique-key layout DAWGS has shipped (on any other, BloodTrail logs a warning and
+  keeps the old lookup; [WHITEPAPER §12.3](WHITEPAPER.md#123-reading-back)). Measured
+  again on the same graph, ingest takes 297 s under BloodHound v9.10.1, about 1.8 times
+  stock's, and 286 s under v9.9.0, where BloodTrail v0.2.2 took 593-1,018 s.
 
 ### Set a memory target
 
@@ -315,6 +424,12 @@ a large graph. Setting `BLOODTRAIL_SNAPSHOT_DIR` lets it reuse a saved copy inst
   The first boot after `bloodtrail install` always rebuilds, and so, once, does the first
   boot after an upgrade that changes the file's format, as every upgrade from v0.1.2 or
   earlier does: the older file is refused and rebuilt.
+- **The shutdown save needs time.** It takes about 30 s at 5 million nodes, and only
+  starts once BloodHound has stopped its own services, which it gives up to a minute.
+  Docker kills a stopping container after 10 s by default, so the installer's override
+  gives the `bloodhound` service a `stop_grace_period` of 120 s, unless your own
+  configuration gives it at least that when you install. A save cut short writes no file
+  and costs the next boot a full load.
 - **Rollback and reinstall keep this safe on their own.** Both end the lineage, so a
   file saved before a rollback is never adopted after the stock image has written the
   graph, wherever `BLOODTRAIL_SNAPSHOT_DIR` is configured. `--replace-postgres-graph`
@@ -347,7 +462,7 @@ malformed value stops startup with an error naming the variable.
 | `BLOODTRAIL_SNAPSHOT_DIR` | unset | Directory for the snapshot file ([fast restarts](#fast-restarts-the-snapshot-directory)). Unset disables it: no file is read or written |
 | `BLOODTRAIL_COMPACT_ENTRIES` | `65536` | How many changed entries the write-through delta may hold before a background compaction folds it into a new base. `0` means no bound on this dimension |
 | `BLOODTRAIL_COMPACT_BYTES` | `512MiB` | The same bound in approximate bytes. `0` means no bound; `0` on both disables compaction |
-| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback |
+| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback. Each write's estimate includes the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge above the replica logged at load, so leave at least that margin |
 | `BLOODTRAIL_LOG_LEVEL` | unset | `debug`, `info`, `warn` or `error`. Only ever *widens* which BloodTrail lines are visible, on top of BloodHound's own logging; unset or empty is a no-op |
 
 ## Log markers
@@ -359,8 +474,11 @@ set or BloodHound's own log level is debug.
 | Marker | Level | Meaning |
 |---|---|---|
 | `BloodTrail driver active` | Info | The driver started (the installer's verification waits for this line from the container's current run) |
+| `dawgs version not recognised, engine disabled` | Error | The image links a dawgs version the engine has no rules for (`dawgs`); the engine stays off and every query goes to PostgreSQL |
+| `dawgs behaviour does not match the expected rules, engine disabled` | Error | The startup check found dawgs behaving unlike the rules picked for its version (`mismatches`); the engine stays off for the rest of the process and every query goes to PostgreSQL |
 | `path engine served` | Info | A shortest-path request was answered from memory |
 | `builder engine served` / `cypher engine served` | Debug | A builder or Cypher query was answered from memory |
+| `served reads that need PostgreSQL rows keep declining: ...` | Warn | At most once a minute: for five minutes no write has applied or resolved while answers holding edges or paths went to PostgreSQL. A `writes_in_flight` or `unsettled_bump_failures` stuck above zero with no write running means a write was never resolved; such answers keep going to PostgreSQL until a restart ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer)) |
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |
@@ -387,7 +505,12 @@ set or BloodHound's own log level is debug.
 
 ## What is accelerated, and what is not
 
-Served from memory whenever the engine is up to date:
+Served from memory whenever the engine is up to date, except that an answer which
+contains edges -- a pathfinding answer that finds a path, and a Cypher answer that
+returns an edge or a path -- is completed with rows read from PostgreSQL, and goes to
+PostgreSQL altogether while any write is in flight, which in practice is all of an upload
+and the analysis after it ([WHITEPAPER.md §8.4](WHITEPAPER.md#84-completing-the-answer),
+[§19](WHITEPAPER.md#19-limitations)):
 
 - `GET /api/v2/graphs/shortest-path` (BloodHound's pathfinding).
 - The structural builder queries behind entity panels, analysis and tagging: counts, id
@@ -398,7 +521,15 @@ Served from memory whenever the engine is up to date:
   property conditions, variable-length patterns, `shortestPath`/`allShortestPaths` (as the
   only pattern before any `WITH`), `OPTIONAL MATCH`, `WITH`, `COUNT`/`COLLECT`,
   `DISTINCT`, numeric `ORDER BY`, `LIMIT`.
-  Every pre-built and selector query BloodHound v9.6.0 ships is served.
+  Every pre-built and selector query BloodHound v9.10.1 ships is in that subset, and the
+  test suite's differential against PostgreSQL serves every one on its BloodHound-shaped
+  graph. On a large graph, though, a shortest-path search beyond the engine's search
+  budgets goes to PostgreSQL. Today that is "Shortest paths to Tier Zero / High Value
+  targets" (both variants) and "Shortest paths to systems trusted for unconstrained
+  delegation", which search from every node to more targets than those budgets cover
+  ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)). On a million-node graph BloodHound
+  v9.9 answers them from PostgreSQL in under half a second; v9.10.1 takes about a minute,
+  or fails, as it does without BloodTrail.
 
 Always answered by PostgreSQL (correct, just not faster):
 
@@ -407,6 +538,10 @@ Always answered by PostgreSQL (correct, just not faster):
 - Anything whose answer depends on PostgreSQL behaviour the engine does not reproduce
   exactly, such as sorting text (collation) or returning a value PostgreSQL types as an
   exact decimal.
+- `toLower()`/`toUpper()` over non-ASCII text unless the database's ctype is a vetted libc
+  UTF-8 one (`en_US.utf8`, the `postgres` image's default, on glibc 2.35 to 2.41, read on
+  PostgreSQL 15 or later), and every case mapping, `(?i)` included, on a Turkic locale or when
+  the startup check of the database's ctype could not run.
 - Builder queries that filter or project properties, that use `Offset` or `Limit`, or
   that sort by anything other than edge id.
 - Every query -- Cypher, builder and shortest path -- on a database that holds more than
@@ -429,7 +564,11 @@ re-keyed, or the nameable one a hub above that bound -- the upsert costs a reloa
 than a missing row, except when its own batch later failed, where its edge stays out of the
 replica until a later write names it or a reload, because read-back can see that a failed
 batch committed something but never which of its keys did (an endpoint the replica already
-holds is followed through the re-key either way).
+holds is followed through the re-key either way). Of several equally short paths, a
+`shortestPath` may return a different one than PostgreSQL. And under dawgs v1.0
+(BloodHound v9.10 on), BloodTrail answers some queries PostgreSQL fails while running
+them: one past dawgs' traversal budget, which BloodTrail does not apply, a node holding an
+integer beyond 64 bits (returned as a float), and `n IN []` on a node.
 
 Out of scope today: interpreting mutating Cypher and arbitrary update/delete criteria
 (both trigger a fallback rebuild), cache coherence across more than one BloodTrail
@@ -446,11 +585,12 @@ data does, so BloodTrail needs nothing OpenGraph-specific:
   objectid-keyed node and edge upserts, including stub endpoints and an AD node gaining
   the source kind through a hybrid edge.
 - **Reads are served from memory**: Cypher over custom kinds and every OpenGraph value
-  type, variable-length paths, `shortestPath`, both `allShortestPaths` answers (PostgreSQL
-  gives every pair's own shortest paths when both endpoints carry a property or id
-  constraint, and only the overall shortest paths otherwise; BloodTrail reads which one
-  applies from DAWGS's own translation of the query), aggregates, and the pathfinding
-  endpoint with an extension's traversable kinds.
+  type, variable-length paths, `shortestPath`, both `allShortestPaths` answers (under
+  dawgs v0.x, PostgreSQL gives every pair's own shortest paths when both endpoints carry a
+  property or id constraint, and only the overall shortest paths otherwise; under v1.0,
+  BloodHound v9.10 on, always every pair's own; BloodTrail reads which one applies from
+  DAWGS's own translation of the query), aggregates, and the pathfinding endpoint with an
+  extension's traversable kinds.
 - **Deletes replay incrementally**: "Clear database" by source kind, of sourceless data,
   and by edge kind.
 - **Still answered by PostgreSQL**: a query naming a kind no row carries yet (such as a
@@ -470,9 +610,16 @@ a quarter more ingest time ([BENCHMARK.md](BENCHMARK.md#opengraph), [bench/oggen
 Developed and continuously validated against `github.com/specterops/bloodhound`
 **v9.6.0** and `github.com/specterops/dawgs` `v0.8.0` (`0ea9646`). CI also runs the unit
 and integration suites against every other dawgs version a supported BloodHound release
-resolves to in its image (v0.8.1 for v9.7.1, v0.9.0 for v9.8.0 and v0.9.3 for v9.9.0
-today), and an image build fails when a release would ship a dawgs version that is
-neither of those nor listed as tested.
+resolves to in its image (v0.8.1 for v9.7.1, v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to
+v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1 today), and an image build fails when a
+release would ship a dawgs version that is neither of those nor listed as tested.
+
+dawgs v1.0 changed what some Cypher returns, so the engine reproduces the rules of the
+dawgs version it is linked against: the v0.x rules for v0.8.0 to v0.9.3, the v1.0 rules
+for v1.0.0 and v1.0.2. It picks them from the linked version and checks them against
+PostgreSQL at startup; a dawgs version it does not list, or a check that disagrees, turns
+the engine off with an Error log line (see [Log markers](#log-markers)), and every query
+then goes to PostgreSQL.
 
 **Supported upstream tags** are every stable BloodHound CE release from **v9.6.0** on
 -- derived from upstream's own release list by `build/upstream-tags.sh`, not written
@@ -484,7 +631,7 @@ CLI installs it only once a BloodTrail release has published its
 `<upstream>-bt<version>` image; until then `--image <upstream>` selects the alias, which
 may be an unreleased build. The validation levels differ, deliberately:
 
-- **v9.6.0** and the **newest supported tag** (v9.9.0 today) are the tags CI validates
+- **v9.6.0** and the **newest supported tag** (v9.10.1 today) are the tags CI validates
   most deeply: the full install-and-rollback e2e runs against both on every change,
   alongside the patch-application guard.
 - **Tags in between** (v9.7.0 was verified end to end by hand on 2026-09-12) get the

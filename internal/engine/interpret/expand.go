@@ -21,10 +21,12 @@
 //   - Depth counts EDGES, not nodes: the recursive member's join condition
 //     is `path.depth < $max_depth` (checked BEFORE taking the next edge),
 //     so the deepest row a recursive CTE like this ever emits carries
-//     exactly max_depth edges. max_depth is Step.Range.Max when the
-//     relationship pattern carried an explicit upper bound (buildStep
-//     already resolved this, even past 15 -- see plan.go's MaxExpansionDepth
-//     doc), else MaxExpansionDepth itself (a bare `*`/`*1..`/`*..`).
+//     exactly max_depth edges. max_depth is Step.Range.Max: the explicit
+//     upper bound when the relationship pattern carried one (even past 15),
+//     else the dialect's cap, which buildStep resolved (a bare
+//     `*`/`*1..`/`*..`) -- 15 under dawgs v0.x, none under v1.0, where the
+//     walk is bounded by the work and live-row budgets instead (see
+//     trailWalk's doc).
 //   - Min-depth is a POST-FILTER: the recursive CTE has no way to "start
 //     emitting only once N edges have been walked" (every recursion level
 //     is a candidate row by construction); pg's translation instead adds a
@@ -71,7 +73,7 @@
 //     row, so this file enumerates all of them rather than collapsing by
 //     (root, terminal) pair.
 //   - CROSS-STEP uniqueness in a mixed fixed/var-length chain is asymmetric
-//     (pinned from translate/traversal.go's
+//     under dawgs v0.x (pinned from translate/traversal.go's
 //     previousRelationshipUniquenessConstraint /
 //     expansionPreviousRelationshipUniquenessConstraint and verified against
 //     generated SQL): a fixed step's edge is excluded from every
@@ -79,7 +81,10 @@
 //     (`e_fixed != all (path)` is emitted whichever of the two comes first),
 //     while two variable-length steps' trails may legally share an edge (the
 //     constraint builders skip preceding expansions entirely). Implemented
-//     via Row's two separate edge sets -- see Row.trailEdges' doc.
+//     via Row's two separate edge sets -- see Row.trailEdges' doc. dawgs
+//     v1.0 keeps two trails apart too (`not s3.path && s0.ep0`), across the
+//     whole MATCH clause (Step.EdgeScope), so under dialect.V1 a trail also
+//     avoids the edges of earlier trails.
 //   - Undirected var-length cannot occur: plan.go's buildStep already
 //     rejects it at plan time, so Step.Direction is always
 //     graph.DirectionOutbound whenever Step.Range != nil, and FromSym is
@@ -139,11 +144,13 @@ package interpret
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/traverse"
 )
@@ -188,19 +195,103 @@ var ErrSelfEndpoint = errors.New("interpret: self endpoint")
 
 // --- var-length trail expansion --------------------------------------------
 
-// trailFrame is one partial (or complete) trail on expandVarLengthComponent's
-// explicit DFS stack: nodes[len(nodes)-1] is the walk's current frontier
-// node, edges[i] is the EdgeRef taken from nodes[i] to nodes[i+1].
-// Fresh slices are allocated per pushed frame (mirroring
-// traverse/bfs.go's enumerate/pairEnumerate, the existing precedent for this
-// exact iterative-stack-instead-of-recursion shape in this codebase); trails
-// are capped at Range.Max (documented as small -- MaxExpansionDepth is 15
-// unless a query explicitly asks for deeper), so the repeated copying this
-// implies is a deliberate "small slices, linear containment" tradeoff,
-// not a hidden hot loop.
+// trailFrame is one entry on a trail walk's explicit DFS stack (both
+// expandVarLengthTrailsForSeed's and expandVarLengthTrailsToSeed's): the node
+// a hop reached, the edge it took, and how many hops into the trail it sits
+// -- 0 for the walk's own start, which has no edge. A frame does not hold the
+// trail that leads to it; the walk's one trailWalk does (see enter), the same
+// shape traverse/bfs.go's enumerate uses.
 type trailFrame struct {
+	node  snapshot.NodeID
+	edge  EdgeRef
+	depth int
+}
+
+// trailWalk is the trail a walk is currently on: nodes[i] reached by
+// edges[i-1], in the order the walk discovered them. Each frame used to carry
+// its own copy of its trail, which made a frame cost O(depth) and pushing all
+// of a node's neighbours cost O(depth * degree). That was harmless while dawgs
+// capped an unbounded pattern at 15 hops; under dawgs v1.0 there is no cap,
+// and over a dense graph the copies alone exhausted memory long before the
+// work budget refused the walk.
+//
+// What the budgets were sized for is a trail of at most deepTrailHops-1 hops,
+// so past that the walk pays for the length (trailDepthUnits): every
+// candidate edge examined at depth d costs d/deepTrailHops more work units,
+// since checking it against the trail scans d edges; a row emitted at depth d
+// costs as much more work and holds as many live rows (workMeter.holdTrail),
+// since it copies its trail; and each frame on the stack past that depth
+// holds one live row until it is popped. Those live rows and the row set
+// being built share the one MaxLiveRows bound (workMeter.checkLive). A trail
+// dawgs v0.x's cap allows costs exactly what it always did.
+type trailWalk struct {
 	nodes []snapshot.NodeID
 	edges []EdgeRef
+}
+
+// enter makes f the end of the walk. The stack is LIFO, so when f is popped
+// the first f.depth entries of nodes are still its ancestors: every frame
+// popped since f was pushed sits at least as deep as f, so it overwrote only
+// the positions from f.depth on.
+func (w *trailWalk) enter(f trailFrame) {
+	w.nodes = append(w.nodes[:f.depth], f.node)
+	if f.depth == 0 {
+		w.edges = w.edges[:0]
+	} else {
+		w.edges = append(w.edges[:f.depth-1], f.edge)
+	}
+}
+
+// deepTrailHops is the trail length from which a walk pays for the length
+// itself (see trailWalk's doc). It is one more than dawgs v0.x's 15-hop cap,
+// so a pattern with no written upper bound costs nothing extra under Legacy.
+const deepTrailHops = 16
+
+// trailDepthUnits is what one candidate edge or emitted row at depth hops
+// costs beyond its ordinary charge: one unit per deepTrailHops hops.
+func trailDepthUnits(depth int) int64 {
+	return int64(depth / deepTrailHops)
+}
+
+// holdTrailFrame accounts a frame pushed at depth hops: one live row once the
+// trail is deepTrailHops long (see trailWalk's doc). releaseTrailFrame undoes
+// it when the frame is popped.
+func holdTrailFrame(meter *workMeter, depth int) error {
+	if depth < deepTrailHops {
+		return nil
+	}
+	return meter.holdTrail(1)
+}
+
+func releaseTrailFrame(meter *workMeter, depth int) {
+	if depth >= deepTrailHops {
+		meter.releaseTrail(1)
+	}
+}
+
+// chargeTrailRow is the cost of emitting a row at depth hops: the one work
+// unit every row costs, and for a deep trail the units of its copied trail,
+// in work and in live rows.
+func chargeTrailRow(meter *workMeter, depth int) error {
+	units := trailDepthUnits(depth)
+	if err := meter.spend(1 + units); err != nil {
+		return err
+	}
+	if units == 0 {
+		return nil
+	}
+	return meter.holdTrail(units)
+}
+
+// chargeTrailCandidates is the cost of checking n candidate edges at depth
+// hops against the trail (containsFwd scans it): nothing extra for a trail
+// shorter than deepTrailHops.
+func chargeTrailCandidates(meter *workMeter, depth, n int) error {
+	units := trailDepthUnits(depth)
+	if units == 0 {
+		return nil
+	}
+	return meter.spend(units * int64(n))
 }
 
 // containsFwd reports whether any edge in edges already carries c's own
@@ -388,6 +479,19 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 	}
 	minDepth, maxHops := step.Range.Min, step.Range.Max
 
+	// Under dialect.V1 this trail may not share an edge with an earlier
+	// variable-length step's trail of the same scope either: dawgs v1.0
+	// enumerates the second trail on its own and keeps only the pairs that do
+	// not overlap (`not s3.path && s0.ep0`), which drops exactly the trails
+	// that pass through a used edge -- the ones this walk never extends. Each
+	// candidate is then also checked against the seed's trail edges, so the
+	// walk charges for scanning them as it does for its own trail.
+	trailsApart := env.Dialect == dialect.V1
+	seedTrailScan := 0
+	if trailsApart {
+		seedTrailScan = len(seed.trailEdges)
+	}
+
 	var out []*Row
 
 	if minDepth == 0 && nodeSatisfiesConstraint(env, toNC, root) {
@@ -414,13 +518,16 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		return out, nil
 	}
 
-	stack := []trailFrame{{nodes: []snapshot.NodeID{root}}}
+	var walk trailWalk
+	stack := []trailFrame{{node: root}}
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		releaseTrailFrame(meter, cur.depth)
+		walk.enter(cur)
 
-		depth := len(cur.edges)
-		curNode := cur.nodes[depth]
+		depth := cur.depth
+		curNode := cur.node
 
 		if depth >= 1 && depth >= minDepth && nodeSatisfiesConstraint(env, toNC, curNode) {
 			nr := cloneRow(seed)
@@ -428,15 +535,16 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			// Record the trail's own edges so a later FIXED step of the same
 			// chain cannot resolve to one of them (dawgs emits `e.id != all
 			// (path)` for the expansion preceding a fixed step); a later
-			// var-length step's own trail deliberately does NOT consult this
-			// set -- see Row.trailEdges' doc for the full pinned contract.
-			for _, e := range cur.edges {
-				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
+			// var-length step's own trail consults this set only under
+			// dialect.V1 -- see Row.trailEdges' doc for the full pinned
+			// contract.
+			for _, e := range walk.edges {
+				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
-					Nodes: append([]snapshot.NodeID(nil), cur.nodes...),
-					Edges: append([]EdgeRef(nil), cur.edges...),
+					Nodes: append([]snapshot.NodeID(nil), walk.nodes...),
+					Edges: append([]EdgeRef(nil), walk.edges...),
 				}
 				if step.Reversed {
 					// This trail was walked FromSym (traversal source) to
@@ -451,7 +559,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := meter.spend(1); err != nil {
+			if err := chargeTrailRow(meter, depth); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
@@ -468,20 +576,26 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 		if err != nil {
 			return nil, err
 		}
+		if err := chargeTrailCandidates(meter, depth+seedTrailScan, len(cands)); err != nil {
+			return nil, err
+		}
 		for _, c := range cands {
 			if !edgeKindOK(step.EdgeKinds, c.kind) {
 				continue
 			}
-			if containsFwd(env, cur.edges, c) {
+			if containsFwd(env, walk.edges, c) {
 				continue
 			}
-			// An edge a FIXED step of the same pattern already consumed is
+			// An edge a FIXED step of the same scope already consumed is
 			// off-limits to this trail (dawgs emits `e_fixed != all (path)`
 			// regardless of which side of the expansion the fixed step sits
 			// on); seed carries exactly those edges in usedEdges. Edges used
-			// by ANOTHER var-length step's trail are deliberately not
-			// excluded -- see Row.trailEdges' doc.
-			if seed.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			// by ANOTHER var-length step's trail are excluded only under
+			// dialect.V1 (trailsApart) -- see Row.trailEdges' doc.
+			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
+				continue
+			}
+			if trailsApart && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 
@@ -495,18 +609,10 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 				}
 			}
 
-			nextNodes := make([]snapshot.NodeID, depth+2)
-			copy(nextNodes, cur.nodes)
-			nextNodes[depth+1] = c.other
-
-			nextEdges := make([]EdgeRef, depth+1)
-			copy(nextEdges, cur.edges)
-			nextEdges[depth] = edgeRefFor(env.Snap, c)
-
-			stack = append(stack, trailFrame{
-				nodes: nextNodes,
-				edges: nextEdges,
-			})
+			if err := holdTrailFrame(meter, depth+1); err != nil {
+				return nil, err
+			}
+			stack = append(stack, trailFrame{node: c.other, edge: edgeRefFor(env.Snap, c), depth: depth + 1})
 		}
 	}
 
@@ -852,8 +958,24 @@ func expandVarLengthComponentReverse(env *Env, meter *workMeter, part *Part, ste
 // residual and keeps the cap off. With no residual filter, the first N rows
 // are as good an answer as any other N -- the same latitude an unordered
 // LIMIT already gives every other path in this package.
+//
+// The walk's component must also be the Part's only one, the rule the
+// chunked LIMIT driver applies too (limitEligibleComponent). A WHERE is not
+// the only thing downstream that can reject a row: under dialect.V1 the
+// comma-separated patterns of one MATCH share an EdgeScope, so the join that
+// merges a sibling component drops every pair whose rows use one edge
+// (sharesScopedEdge), and which trails it drops depends on the sibling's
+// rows, which this walk never sees. Capped at LIMIT, a walk whose first
+// trails all ran through the sibling's edge handed the join nothing it could
+// keep, and the query served no rows where PostgreSQL returns LIMIT of them.
+// Under Legacy a scope never spans two components, but a sibling with no
+// rows empties the answer anyway and one with rows multiplies it, so the
+// cap buys little there and is not worth a dialect split.
 func reverseTrailRowCap(meter *workMeter, part *Part, step *Step) int {
 	if !meter.limitTargetSet || meter.limitTarget <= 0 {
+		return 0
+	}
+	if len(groupComponents(part)) != 1 {
 		return 0
 	}
 	if !noResidualWhere(part, step, enforcedConjuncts{fromPredicates: true, toPredicates: true}) {
@@ -923,18 +1045,6 @@ func trailContinuationSet(env *Env, step *Step, outgoing bool) []snapshot.NodeID
 	return ids
 }
 
-// reverseTrailFrame is one partial (or complete) trail on
-// expandVarLengthTrailsToSeed's explicit DFS stack, the mirror image of
-// trailFrame: nodes[0] is the walk's own seed (the pattern's FAR endpoint),
-// nodes[len(nodes)-1] is the frontier node currently under consideration as
-// the pattern's NEAR endpoint, and edges[i] is the EdgeRef traversed from
-// nodes[i+1] to nodes[i] -- i.e. both slices run in BACKWARD-DISCOVERY order,
-// the exact reverse of the pattern's own FromSym-to-ToSym order.
-type reverseTrailFrame struct {
-	nodes []snapshot.NodeID
-	edges []EdgeRef
-}
-
 // expandVarLengthTrailsToSeed grows exactly one FAR-endpoint seed row backward
 // across step, producing one output row per emitted trail -- the mirror image
 // of expandVarLengthTrailsForSeed, and required to emit precisely the same set
@@ -990,6 +1100,15 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		return nil, err
 	}
 	minDepth, maxHops := step.Range.Min, step.Range.Max
+
+	// The forward walker's trail-vs-trail rule and its charge (see
+	// expandVarLengthTrailsForSeed): a no-op while a reverse seed is always a
+	// fresh row with no trail edges.
+	trailsApart := env.Dialect == dialect.V1
+	seedTrailScan := 0
+	if trailsApart {
+		seedTrailScan = len(seed.trailEdges)
+	}
 
 	// A node binds the near endpoint only if it satisfies fromNC COMPLETELY:
 	// kinds, ids and objectid anchor, and every pushed single-symbol WHERE
@@ -1056,16 +1175,24 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		return out, nil
 	}
 
-	stack := []reverseTrailFrame{{nodes: []snapshot.NodeID{terminal}}}
+	// The walk's trailWalk runs in BACKWARD-DISCOVERY order here: nodes[0] is
+	// the walk's own seed (the pattern's FAR endpoint), the last node is the
+	// one under consideration as the pattern's NEAR endpoint, and edges[i] is
+	// the edge traversed from nodes[i+1] to nodes[i] -- the exact reverse of
+	// the pattern's own FromSym-to-ToSym order.
+	var walk trailWalk
+	stack := []trailFrame{{node: terminal}}
 	for len(stack) > 0 {
 		if rowCap > 0 && len(out) >= rowCap {
 			break
 		}
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		releaseTrailFrame(meter, cur.depth)
+		walk.enter(cur)
 
-		depth := len(cur.edges)
-		curNode := cur.nodes[depth]
+		depth := cur.depth
+		curNode := cur.node
 
 		emit := false
 		if depth >= 1 && depth >= minDepth {
@@ -1082,16 +1209,16 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			// Row.trailEdges' doc. Unreachable in a mixed chain today (only
 			// standalone single-step components take this route), recorded
 			// anyway so both walkers keep identical bookkeeping.
-			for _, e := range cur.edges {
-				nr.markTrailEdge(step.Pattern, edgeRefIdentity(env.Snap, e))
+			for _, e := range walk.edges {
+				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
-					Nodes: append([]snapshot.NodeID(nil), cur.nodes...),
-					Edges: append([]EdgeRef(nil), cur.edges...),
+					Nodes: append([]snapshot.NodeID(nil), walk.nodes...),
+					Edges: append([]EdgeRef(nil), walk.edges...),
 				}
 				if !step.Reversed {
-					// cur.nodes/cur.edges run in backward-discovery order (the
+					// The walk runs in backward-discovery order (the
 					// far endpoint first), so pattern order -- which runs
 					// FromSym to ToSym -- is their exact reverse. A step whose
 					// original Cypher pattern used a backward arrow then needs
@@ -1103,7 +1230,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := meter.spend(1); err != nil {
+			if err := chargeTrailRow(meter, depth); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
@@ -1120,18 +1247,25 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 		if err != nil {
 			return nil, err
 		}
+		if err := chargeTrailCandidates(meter, depth+seedTrailScan, len(cands)); err != nil {
+			return nil, err
+		}
 		for _, c := range cands {
 			if !edgeKindOK(step.EdgeKinds, c.kind) {
 				continue
 			}
-			if containsFwd(env, cur.edges, c) {
+			if containsFwd(env, walk.edges, c) {
 				continue
 			}
-			// Mirror of the forward walker's fixed-edge exclusion -- see
-			// Row.trailEdges' doc. A reverse seed is always a fresh row today
-			// (standalone components only), so this is a no-op until a caller
-			// ever hands this walker a row carrying fixed-step edges.
-			if seed.edgeUsed(step.Pattern, candidateIdentity(env.Snap, c)) {
+			// Mirror of the forward walker's fixed-edge exclusion, and under
+			// dialect.V1 its trail-edge one -- see Row.trailEdges' doc. A
+			// reverse seed is always a fresh row today (standalone components
+			// only), so both are no-ops until a caller ever hands this walker
+			// a row carrying earlier steps' edges.
+			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
+				continue
+			}
+			if trailsApart && seed.trailEdgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
 
@@ -1149,19 +1283,15 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 				}
 			}
 
-			nextNodes := make([]snapshot.NodeID, depth+2)
-			copy(nextNodes, cur.nodes)
-			nextNodes[depth+1] = c.other
-
-			nextEdges := make([]EdgeRef, depth+1)
-			copy(nextEdges, cur.edges)
-			nextEdges[depth] = edgeRefFor(env.Snap, c)
-
-			stack = append(stack, reverseTrailFrame{
-				nodes: nextNodes,
-				edges: nextEdges,
-			})
+			if err := holdTrailFrame(meter, depth+1); err != nil {
+				return nil, err
+			}
+			stack = append(stack, trailFrame{node: c.other, edge: edgeRefFor(env.Snap, c), depth: depth + 1})
 		}
+	}
+	// A walk the row cap stopped leaves frames behind; they hold nothing now.
+	for _, f := range stack {
+		releaseTrailFrame(meter, f.depth)
 	}
 
 	return out, nil
@@ -1275,9 +1405,16 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		return nil, ErrSelfEndpoint
 	}
 
-	maxDepth := 0
+	// The hop bound is the pattern's own: buildStep resolved a missing upper
+	// bound to the dialect's cap (15 under dawgs v0.x, none under v1.0).
+	// traverse reads a zero MaxDepth as 15, so it is always set here, and a
+	// bound that is not positive declines rather than meaning "no bound".
+	maxDepth := env.Dialect.ExpansionDepthCap()
 	if step.Range != nil {
 		maxDepth = step.Range.Max
+	}
+	if maxDepth <= 0 {
+		return nil, errUnsupportedStep
 	}
 
 	sideBudget, pairBudget := strategyBudgetOverrides(meter, env.Snap)
@@ -1304,7 +1441,14 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		if rowCap <= 0 {
 			return nil, ErrBudget
 		}
-		q.Limit = int(shortestPathLimit(int64(rowCap)+1, meter, part, step, enforcedConjuncts{
+		// The search's own traversal is work like any other walk's, so it
+		// runs within what the query has left and is charged below. Before,
+		// nothing reached the meter but the rows: PairBudget and SideBudget
+		// decide only whether a strategy is tried, and strategy A at its
+		// default of 4096 pairs walked hundreds of times MaxWork on a large
+		// graph, served, with the meter none the wiser.
+		q.WorkLimit = meter.budget.MaxWork - meter.work
+		q.Limit = int(shortestPathLimit(rowCapPlusOne(rowCap), meter, part, step, enforcedConjuncts{
 			fromPredicates: rootsEnforced,
 			toPredicates:   terminalsEnforced,
 			// traverse drops the self-pair itself (ExcludeSelf, above)
@@ -1312,13 +1456,19 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			endpointInequality: step.HasExplicitEndpointInequality,
 		}))
 		q.MemoryLimit = memLimit
+		q.ScratchLimit = shortestPathScratchLimit(env.Dialect, rowCap, maxDepth)
 	}
 
-	dense, err := traverse.AllShortestPaths(env.Snap, q)
+	dense, work, err := traverse.AllShortestPathsCounted(env.Snap, q)
 	if err != nil {
-		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrMemoryLimit) {
+		// ErrWorkLimit wraps ErrTooLarge; it is named for the reader.
+		if errors.Is(err, traverse.ErrTooLarge) || errors.Is(err, traverse.ErrWorkLimit) ||
+			errors.Is(err, traverse.ErrMemoryLimit) {
 			return nil, ErrBudget
 		}
+		return nil, err
+	}
+	if err := meter.spend(work); err != nil {
 		return nil, err
 	}
 	if !unbounded && len(dense) > rowCap {
@@ -1501,13 +1651,75 @@ func shortestPathBudget(meter *workMeter, maxDepth int) (rowCap int, memLimit ui
 		rowCap = live
 	}
 
+	return rowCap, shortestPathBytes(rowCap, maxDepth), false
+}
+
+// shortestPathScratchLimit is the traverse.Query.ScratchLimit for a component
+// whose shortestPathBudget is rowCap and whose hop bound is maxDepth: the room
+// strategy B's distance buffers may reserve.
+//
+// The buffers are 5 bytes per node of the whole snapshot per small-side
+// node, however long the paths, while memLimit is sized for output, by the
+// deepest path the query can return. Under dawgs v1.0 that depth is the
+// 127-hop clamp for an unbounded pattern, and an explicit `*1..N` can ask
+// for as much: 6.6 times the room the same budgets give a path of 15 hops,
+// so on a sparse graph the reservation refused nothing -- at the production
+// budgets, up to about 1.3 GB of buffers. So under dialect.V1 the buffers
+// get the room of a path of at most traverse.MaxDepth hops, the bound an
+// unbounded pattern has under dawgs v0.x, or of the pattern's own bound when
+// that is shallower. Path output keeps the bound's own room (memLimit).
+//
+// Under dialect.Legacy this is exactly memLimit, as it has always been: the
+// reservation is taken before any output exists, so a scratch cap equal to
+// the memory limit refuses precisely what the memory limit alone did.
+func shortestPathScratchLimit(d dialect.Dialect, rowCap, maxDepth int) uint64 {
+	if d == dialect.V1 && maxDepth > traverse.MaxDepth {
+		maxDepth = traverse.MaxDepth
+	}
+	return shortestPathBytes(rowCap, maxDepth)
+}
+
+// rowCapPlusOne is rowCap+1, the enumeration cutoff shortestPathLimit narrows
+// from, saturating at math.MaxInt64: with no live-row cap rowCap is the whole
+// remaining work, and at math.MaxInt64 the plain sum wrapped negative, which
+// traverse reads as no Limit and shortestPathLimit as no room for the query's
+// own LIMIT -- so that LIMIT stopped being pushed into the search.
+func rowCapPlusOne(rowCap int) int64 {
+	if int64(rowCap) == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(rowCap) + 1
+}
+
+// shortestPathBytes is what rowCap+1 paths of at most maxDepth hops are
+// charged by traverse's memBudget (bfs.go's enumerate/pairEnumerate: 12
+// bytes per node plus 48 per path).
+//
+// The bound is reckoned as traverse reads it: zero as traverse.MaxDepth
+// (expandShortestPathComponent never passes zero; it declines a bound that
+// is not positive), and no deeper than MaxRepresentableDepth, since no path
+// traverse returns is longer than that whatever the bound (it declines a
+// search that would need more). The bound of an unbounded pattern under V1,
+// math.MaxInt32, is no path length at all.
+//
+// The product saturates at math.MaxUint64 rather than wrapping: with no
+// live-row cap, rowCap is the remaining work, and a work budget near
+// math.MaxInt64 wrapped it -- to zero, which traverse reads as no limit at
+// all, or to a few hundred bytes, which declines everything.
+func shortestPathBytes(rowCap, maxDepth int) uint64 {
 	depth := maxDepth
 	if depth <= 0 {
 		depth = traverse.MaxDepth
 	}
+	if depth > traverse.MaxRepresentableDepth {
+		depth = traverse.MaxRepresentableDepth
+	}
 	bytesPerPath := uint64(depth+1)*12 + 48
-
-	return rowCap, uint64(rowCap+1) * bytesPerPath, false
+	paths := uint64(rowCap) + 1
+	if paths > math.MaxUint64/bytesPerPath {
+		return math.MaxUint64
+	}
+	return paths * bytesPerPath
 }
 
 // shortestPathLimit resolves the traverse.Query.Limit value for one
@@ -1616,28 +1828,30 @@ func shortestPathLimit(rowCapPlusOne int64, meter *workMeter, part *Part, step *
 //
 // The per-run cost estimate is snap.NodeCount()+snap.EdgeCount() work
 // units: a single strategySmallSide BFS run visits at most every node and
-// every directed edge once (bfsFrom's own worst case), the same
-// adjacency-slot-inspection unit meter.spend already charges elsewhere in
-// this package, so remaining MaxWork divided by that estimate is a
-// unit-correct bound on how many such runs the query's own budget can
-// afford.
+// every directed edge once (bfsFrom's own worst case), in the unit traverse
+// counts its work in and meter.spend charges everywhere else in this
+// package, so remaining MaxWork divided by that estimate is how many such
+// runs the query's own budget can afford. strategyPairs' per-pair cost is
+// estimated the same way, which is looser than it looks: pairShortest
+// (bfs.go) runs a bidirectional meet-in-the-middle search (phase 1, worst
+// case comparable to one full BFS) and then, once the distance is known, two
+// more depth-capped BFS runs (phase 2) -- up to about three full-graph BFS
+// runs a pair.
 //
-// strategyPairs' own per-pair cost is reused for PairBudget from the exact
-// same estimate, but that reuse is looser than a literal reading of "one
-// full-graph BFS" would suggest -- pairShortest (bfs.go) runs a bounded
-// bidirectional meet-in-the-middle search (phase 1, worst case comparable
-// to one full BFS) and then, once the distance is known, TWO more full,
-// depth-capped bfsFrom calls to populate both distance buffers for
-// enumeration (phase 2) -- roughly 2-4x one full-graph BFS worst case
-// overall, not the <=1x this comment previously (incorrectly) claimed. The
-// arithmetic below is unchanged by this correction: PairBudget is still
-// only ever widened past traverse's own package default, never narrowed,
-// so nothing here regresses today's behavior -- but "safely bounds" is too
-// strong a claim for what is actually a same-order-of-magnitude estimate,
-// not a tight one; a query whose real per-pair cost sits at the upper end
-// of that 2-4x range can still spend a small multiple of the override this
-// function computes before meter.spend's own accounting (the actual
-// enforcement mechanism) catches up.
+// Neither override bounds anything; they only decide which strategy is
+// tried. What bounds the search is traverse.Query.WorkLimit, which
+// expandShortestPathComponent sets to the same remaining MaxWork: traverse
+// counts every node it expands and every adjacency slot it inspects, stops
+// at its next check once past the limit (ErrWorkLimit, so ErrBudget here),
+// and reports what it did, which the meter is then charged. Before that
+// limit existed, nothing the search did reached the meter, and the floors
+// below let strategy A search its default of 4096 pairs over any graph --
+// hundreds of times MaxWork on a large one, served. That is also why the
+// floors stay: narrowing PairBudget to the whole-graph runs MaxWork affords
+// (about 80 on a graph of a million nodes) would decline every multi-pair
+// query whose searches are local and cheap, which the work limit serves, in
+// exchange only for declining an expensive one before its work rather than
+// at the limit.
 func strategyBudgetOverrides(meter *workMeter, snap *snapshot.View) (sideBudget, pairBudget int) {
 	if meter.budget.MaxWork <= 0 {
 		return 0, 0
@@ -1883,26 +2097,13 @@ func kindsEndpointBitmap(env *Env, kinds []snapshot.KindID) *snapshot.Bitset {
 // overlap test) rather than traverse.SelfEndpointConflict's additional
 // out-degree>0 requirement: see ErrSelfEndpoint's own doc comment for why
 // this package's self-endpoint rule must stay exactly what it always was.
-// Iterates whichever side Count(total) reports as smaller and probes it
-// against the other via Has, so a Bits-vs-Bits or Bits-vs-IDs pair costs at
-// most the smaller side's own population, and neither side is ever
-// materialized purely to run this check.
+// traverse.EndpointsIntersect does the work: it iterates whichever side
+// Count(total) reports as smaller and probes it against the other via Has,
+// so a Bits-vs-Bits or Bits-vs-IDs pair costs at most the smaller side's own
+// population, and neither side is ever materialized purely to run this
+// check.
 func endpointsIntersect(snap *snapshot.View, roots, terminals traverse.Endpoint) bool {
-	total := snap.NodeCount()
-	small, big := roots, terminals
-	if terminals.Count(total) < roots.Count(total) {
-		small, big = terminals, roots
-	}
-
-	found := false
-	small.Iterate(snap, func(id snapshot.NodeID) bool {
-		if big.Has(id) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+	return traverse.EndpointsIntersect(snap, roots, terminals)
 }
 
 // kindLevelSelfEndpoint reports whether a node could trip dawgs' primer

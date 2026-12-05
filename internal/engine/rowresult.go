@@ -8,6 +8,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/channels"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
@@ -121,21 +122,34 @@ func (c *feedCursor[T]) Chan() chan T {
 // rowResult implements graph.Result over a relIterator (serve_builder.go's
 // shared rel-query scan), rendering each matching relationship as a row
 // shaped by proj (recognize.RowProjection). It is TryRelQueryRows'
-// pull-based counterpart to pathResult (result.go): Next() advances it
-// directly, in place, with no feeder goroutine and no channel -- unlike
-// TryAllShortestPaths' already-computed graph.PathSet, a row here is read
-// live off the snapshot's CSR arrays (via it) exactly as the caller pulls,
-// which is the same synchronous, no-buffering shape a real driver.Result
-// implementation gives ops.FetchByQuery's own `for results.Next() {
-// results.Scan(...) }` loop and, one level up, dawgs' own container.
-// FetchDirectedGraph and traversal.shallowFetchRelationships (see this
-// type's tests, which drive it exactly the way those two do).
+// pull-based counterpart to the feed cursors above: Next() advances it
+// directly, in place, with no feeder goroutine and no channel -- a row here
+// is read live off the snapshot's CSR arrays (via it) exactly as the caller
+// pulls, which is the same synchronous, no-buffering shape a real
+// driver.Result implementation gives ops.FetchByQuery's own `for
+// results.Next() { results.Scan(...) }` loop and, one level up, dawgs' own
+// container.FetchDirectedGraph and traversal.shallowFetchRelationships (see
+// this type's tests, which drive it exactly the way those two do).
+//
+// Every row is PostgreSQL's row for the same query on the linked dawgs
+// version: the same column names (rowKeys), and values of the same Go types
+// pgx hands dawgs' result -- int64 ids, a node's kinds as a []any of kind
+// names in stored order, a relationship's kind as a string -- so the result
+// maps through dawgs' own default value mapper exactly as PostgreSQL's does
+// (TestBuilderRowProjectionsMatchPostgreSQL pins all three projections
+// against PostgreSQL).
 //
 // The zero value is not useful; construct with newRowResult.
 type rowResult struct {
 	snap *snapshot.View
 	it   relIterator
 	proj recognize.RowProjection
+
+	// keys are the projection's column names, PostgreSQL's (rowKeys). Keys
+	// reports them only once a row has been read, as PostgreSQL's result
+	// does: it takes them from the first row it reads.
+	keys     []string
+	keysRead bool
 
 	// ctx is the request's context, nil for none (the zero value, which a
 	// test constructing a bare rowResult relies on). Next consults it every
@@ -144,24 +158,23 @@ type rowResult struct {
 	ctx       context.Context
 	unchecked int
 
-	// kindNames resolves a snapshot.KindID (a far node's own carried kind,
-	// for ProjectionStepOutbound/StepInbound, or the traversed
-	// relationship's kind, same two projections) to its graph.Kind name.
-	// TryRelQueryRows resolves this fully before ever calling newRowResult
-	// (see its own doc), so Values() never has anything left that could
-	// fail -- a missing entry (never expected, since every KindID the kind
-	// table names, up to snap.MaxKindID, is resolved regardless of proj, and
-	// every kind a row carries is named there) reads as a nil graph.Kind
-	// rather than panicking. Left nil for ProjectionStartEnd, which needs no
-	// kind names at all.
-	kindNames map[snapshot.KindID]graph.Kind
+	// kindNames names a snapshot.KindID (a far node's own carried kind, for
+	// ProjectionStepOutbound/StepInbound, or the traversed relationship's
+	// kind, same two projections). TryRelQueryRows resolves every kind it
+	// could need before ever calling newRowResult (see its own doc), so
+	// Values() never has anything left that could fail. Left nil for
+	// ProjectionStartEnd, which needs no kind names at all.
+	kindNames map[snapshot.KindID]string
 
 	// cur/valid hold the most recent relEdge Next() advanced to, and
-	// whether one exists -- Values() returns nil unless valid, mirroring
-	// pathResult's identical "before the first Next() or past the last one"
-	// contract.
+	// whether one exists -- Values() returns nil unless valid.
 	cur   relEdge
 	valid bool
+
+	// done records that Next has returned false -- the scan is exhausted,
+	// the request was cancelled, or Close was called -- after which it
+	// returns false for good, as PostgreSQL's result does.
+	done bool
 
 	// err is the request's cancellation, once Next has stopped on one. It is
 	// the only error a rowResult can ever report; see Error.
@@ -169,17 +182,52 @@ type rowResult struct {
 }
 
 // newRowResult wraps it as a graph.Result, projecting each relEdge it
-// produces into the row shape proj names. See rowResult's doc for kindNames'
-// contract; snap resolves a relEdge's dense start/end NodeIDs and a far
-// node's own kinds back to database ids and graph.Kind names. ctx is the
+// produces into the row shape proj names, with d's column names. See
+// rowResult's doc for kindNames' contract (a missing entry renders as an
+// empty name); snap resolves a relEdge's dense start/end NodeIDs and a far
+// node's own kinds back to database ids and kind names. ctx is the
 // request's context (nil for none), which Next honors as the PostgreSQL
 // cursor this stands in for does.
-func newRowResult(ctx context.Context, snap *snapshot.View, it relIterator, proj recognize.RowProjection, kindNames map[snapshot.KindID]graph.Kind) graph.Result {
-	return &rowResult{snap: snap, it: it, proj: proj, kindNames: kindNames, ctx: ctx}
+func newRowResult(ctx context.Context, snap *snapshot.View, it relIterator, proj recognize.RowProjection, kindNames map[snapshot.KindID]graph.Kind, d dialect.Dialect) graph.Result {
+	var names map[snapshot.KindID]string
+	if kindNames != nil {
+		names = make(map[snapshot.KindID]string, len(kindNames))
+		for id, kind := range kindNames {
+			if kind != nil {
+				names[id] = kind.String()
+			}
+		}
+	}
+	return &rowResult{snap: snap, it: it, proj: proj, keys: rowKeys(proj, d), kindNames: names, ctx: ctx}
+}
+
+// rowKeys returns PostgreSQL's column names for proj on dialect d's dawgs.
+// dawgs v0.x names each column after the SQL expression it translates the
+// RETURN item to -- "id" for an id, "array" for a node's kind-name array,
+// "kind_name" for a relationship's kind -- while dawgs v1.0 names it after
+// the Cypher projection item itself, over the builder's fixed variables s,
+// e and r.
+func rowKeys(proj recognize.RowProjection, d dialect.Dialect) []string {
+	if d == dialect.V1 {
+		switch proj {
+		case recognize.ProjectionStepOutbound:
+			return []string{"id(e)", "labels(e)", "id(r)", "type(r)"}
+		case recognize.ProjectionStepInbound:
+			return []string{"id(s)", "labels(s)", "id(r)", "type(r)"}
+		default:
+			return []string{"id(s)", "id(e)"}
+		}
+	}
+	switch proj {
+	case recognize.ProjectionStepOutbound, recognize.ProjectionStepInbound:
+		return []string{"id", "array", "id", "kind_name"}
+	default:
+		return []string{"id", "id"}
+	}
 }
 
 // Next advances to the next matching relationship, reporting whether one
-// exists.
+// exists. Once it has returned false it keeps returning false.
 //
 // Every cancelCheckInterval rows it first consults the request's context and
 // stops there if it is done, recording the cancellation for Error(): unlike
@@ -187,47 +235,44 @@ func newRowResult(ctx context.Context, snap *snapshot.View, it relIterator, proj
 // pulls, so nothing else would ever notice that the request behind it is
 // gone, and the rows would keep coming where PostgreSQL's cursor fails.
 func (r *rowResult) Next() bool {
+	if r.done {
+		return false
+	}
 	if r.ctx != nil {
 		if r.unchecked++; r.unchecked >= cancelCheckInterval {
 			r.unchecked = 0
 			if err := r.ctx.Err(); err != nil {
 				r.err = err
-				r.valid = false
+				r.valid, r.done = false, true
 				return false
 			}
 		}
 	}
 
 	edge, ok := r.it.next()
-	r.cur, r.valid = edge, ok
+	r.cur, r.valid, r.done = edge, ok, !ok
+	if ok {
+		r.keysRead = true
+	}
 	return ok
 }
 
-// Keys names each projection's columns. Consumers of a rowResult (dawgs'
-// container.FetchDirectedGraph and traversal.shallowFetchRelationships)
-// drive Scan()/Values() positionally and never call Keys() at all -- these
-// names exist purely so a rowResult remains a well-formed graph.Result on
-// its own terms, matching the column count and rough shape query.Returning
-// itself would have produced (see recognize.RowProjection's doc for the
-// exact FunctionInvocation each column mirrors).
+// Keys names each projection's columns as PostgreSQL does (rowKeys), from
+// the first row on: nil before any row has been read, and on a result with
+// no rows, as PostgreSQL's result reports them.
 func (r *rowResult) Keys() []string {
-	switch r.proj {
-	case recognize.ProjectionStepOutbound:
-		return []string{"end_id", "end_kinds", "rel_id", "rel_kind"}
-	case recognize.ProjectionStepInbound:
-		return []string{"start_id", "start_kinds", "rel_id", "rel_kind"}
-	default:
-		return []string{"start_id", "end_id"}
+	if !r.keysRead {
+		return nil
 	}
+	return r.keys
 }
 
-// Values returns the current row's values, shaped by proj (see
-// TryRelQueryRows' doc for the exact contract): []any{graph.ID(start),
-// graph.ID(end)} for ProjectionStartEnd; []any{graph.ID(farID),
-// graph.Kinds(farKinds), graph.ID(edgeID), graph.Kind(edgeKind)} for a step
-// projection, far being the end for StepOutbound and the start for
-// StepInbound. Calling Values() before any Next() call, or after Next() has
-// returned false, returns nil, matching pathResult's identical convention.
+// Values returns the current row's values, shaped by proj, as PostgreSQL
+// returns them: []any{int64(start), int64(end)} for ProjectionStartEnd;
+// []any{int64(farID), []any{kind names...}, int64(edgeID), edgeKindName}
+// for a step projection, far being the end for StepOutbound and the start
+// for StepInbound. Calling Values() before any Next() call, or after Next()
+// has returned false, returns nil.
 func (r *rowResult) Values() []any {
 	if !r.valid {
 		return nil
@@ -235,21 +280,21 @@ func (r *rowResult) Values() []any {
 
 	switch r.proj {
 	case recognize.ProjectionStartEnd:
-		return []any{graph.ID(r.snap.GraphID(r.cur.start)), graph.ID(r.snap.GraphID(r.cur.end))}
+		return []any{int64(r.snap.GraphID(r.cur.start)), int64(r.snap.GraphID(r.cur.end))}
 
 	case recognize.ProjectionStepOutbound:
 		return []any{
-			graph.ID(r.snap.GraphID(r.cur.end)),
+			int64(r.snap.GraphID(r.cur.end)),
 			r.nodeKinds(r.cur.end),
-			graph.ID(r.cur.edgeID),
+			int64(r.cur.edgeID),
 			r.kindNames[r.cur.kind],
 		}
 
 	case recognize.ProjectionStepInbound:
 		return []any{
-			graph.ID(r.snap.GraphID(r.cur.start)),
+			int64(r.snap.GraphID(r.cur.start)),
 			r.nodeKinds(r.cur.start),
-			graph.ID(r.cur.edgeID),
+			int64(r.cur.edgeID),
 			r.kindNames[r.cur.kind],
 		}
 
@@ -258,32 +303,33 @@ func (r *rowResult) Values() []any {
 	}
 }
 
-// nodeKinds resolves dense's own carried kinds (snap.KindOffsets/NodeKinds)
-// to their graph.Kind names via r.kindNames, for a step projection's far-
-// node kinds column.
-func (r *rowResult) nodeKinds(dense snapshot.NodeID) graph.Kinds {
+// nodeKinds renders dense's own carried kinds (snap.KindIDsOf, in stored
+// order) as PostgreSQL's kind-name array: a []any of strings, empty and
+// non-nil for a node with no kind.
+func (r *rowResult) nodeKinds(dense snapshot.NodeID) []any {
 	nodeKindIDs := r.snap.KindIDsOf(dense)
-	kinds := make(graph.Kinds, 0, len(nodeKindIDs))
+	kinds := make([]any, 0, len(nodeKindIDs))
 	for _, kindID := range nodeKindIDs {
 		kinds = append(kinds, r.kindNames[kindID])
 	}
 	return kinds
 }
 
-// Mapper returns a graph.ValueMapper built from mapRowIDValue,
-// mapRowKindsValue, and mapRowKindValue -- see those functions' docs for why
-// dawgs' own defaultMapValue (graph/mapper.go), despite nominally handling
-// *graph.ID/*graph.Kinds/*graph.Kind targets, does not actually recognize an
-// already-typed graph.ID/graph.Kinds/graph.Kind raw value the way Values()
-// above produces one, and so cannot be relied on alone here.
+// Mapper returns dawgs' default value mapper. The values are PostgreSQL's
+// own raw types (Values), and on those PostgreSQL's mapper (dawgs'
+// pg.NewValueMapper) and the default one agree: an int64 id maps through
+// AsNumeric, a []any of kind names through AsKinds, and a kind-name string
+// to a graph.Kind. The pg mapper's own cases (composites, kind ids as
+// int16) never match these values, and the default mapper reads no kind
+// cache.
 func (r *rowResult) Mapper() graph.ValueMapper {
-	return graph.NewValueMapper(mapRowIDValue, mapRowKindsValue, mapRowKindValue)
+	return graph.NewValueMapper()
 }
 
 // Scan is graph.Result's deprecated convenience method, implemented via
-// graph.ScanNextResult -- the same shape pathResult.Scan uses, and the one
-// every real consumer (container.FetchDirectedGraph, traversal.
-// shallowFetchRelationships) actually calls.
+// graph.ScanNextResult -- the one every real consumer
+// (container.FetchDirectedGraph, traversal.shallowFetchRelationships)
+// actually calls.
 func (r *rowResult) Scan(targets ...any) error {
 	return graph.ScanNextResult(r, targets...)
 }
@@ -298,78 +344,10 @@ func (r *rowResult) Error() error {
 	return r.err
 }
 
-// Close is a no-op: a rowResult holds no external resource (cursor,
-// connection, file, goroutine) to release -- Next() reads directly off the
-// snapshot's already-resident CSR arrays via r.it.
-func (r *rowResult) Close() {}
-
-// mapRowIDValue is rowResult's explicit MapFunc for a *graph.ID target.
-// dawgs' own defaultMapValue (graph/mapper.go) has a *ID case, but it goes
-// through AsNumeric[ID], which type-switches on rawValue's own dynamic type
-// against the driver's raw scalar types (uint64, int64, string, ...) --
-// never against graph.ID itself, since a live database driver never hands
-// back an already-boxed graph.ID. A rowResult row, by contrast, is built
-// entirely from already-typed Go values (Values() above literally
-// constructs a graph.ID), so rawValue's dynamic type here is graph.ID
-// itself, which AsNumeric's switch does not match; defaultMapValue would
-// therefore silently decline every row's id column without this -- see
-// rowresult_test.go's TestDefaultValueMapperDoesNotHandleEngineNativeTypes,
-// which pins this exact failure mode down directly against graph.
-// NewValueMapper() with no MapFuncs added, so a future dawgs upgrade that
-// changes defaultMapValue's behavior is caught rather than silently
-// relied upon.
-func mapRowIDValue(rawValue, target any) bool {
-	id, isID := rawValue.(graph.ID)
-	if !isID {
-		return false
-	}
-	idTarget, isIDTarget := target.(*graph.ID)
-	if !isIDTarget {
-		return false
-	}
-	*idTarget = id
-	return true
-}
-
-// mapRowKindsValue is rowResult's explicit MapFunc for a *graph.Kinds
-// target. dawgs' own defaultMapValue has a *Kinds case, but it goes through
-// AsKinds, which requires rawValue's dynamic type to be exactly []any (a
-// raw, not-yet-typed driver value) via SliceOf[string] -- never a
-// graph.Kinds ([]graph.Kind) value already boxed as one, which is exactly
-// what Values() above produces (r.nodeKinds returns a graph.Kinds). See
-// mapRowIDValue's doc for the same "already-typed value, not a raw driver
-// value" root cause.
-func mapRowKindsValue(rawValue, target any) bool {
-	kinds, isKinds := rawValue.(graph.Kinds)
-	if !isKinds {
-		return false
-	}
-	kindsTarget, isKindsTarget := target.(*graph.Kinds)
-	if !isKindsTarget {
-		return false
-	}
-	*kindsTarget = kinds
-	return true
-}
-
-// mapRowKindValue is rowResult's explicit MapFunc for a *graph.Kind target.
-// dawgs' own defaultMapValue has a *Kind case, but it requires rawValue's
-// dynamic type to be exactly string (a raw driver value it then wraps via
-// graph.StringKind) -- never a value that already implements the graph.Kind
-// interface, which is exactly what r.kindNames stores and Values() above
-// returns directly. The type assertion here is against the graph.Kind
-// interface itself, so it succeeds for any concrete Kind implementation
-// (graph.StringKind or otherwise), unlike defaultMapValue's exact-string
-// check. See mapRowIDValue's doc for the same root cause.
-func mapRowKindValue(rawValue, target any) bool {
-	kind, isKind := rawValue.(graph.Kind)
-	if !isKind {
-		return false
-	}
-	kindTarget, isKindTarget := target.(*graph.Kind)
-	if !isKindTarget {
-		return false
-	}
-	*kindTarget = kind
-	return true
+// Close ends the result: Next returns false from here on, as PostgreSQL's
+// result does once its rows are closed. A rowResult holds no external
+// resource (cursor, connection, file, goroutine) to release -- Next() reads
+// directly off the snapshot's already-resident CSR arrays via r.it.
+func (r *rowResult) Close() {
+	r.valid, r.done = false, true
 }

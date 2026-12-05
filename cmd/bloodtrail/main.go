@@ -27,6 +27,7 @@ Usage:
   bloodtrail status   [flags]   show what is installed
   bloodtrail verify   [flags]   run the post-install checks
   bloodtrail rollback [flags]   restore the original image and driver
+                                (--keep-postgres: stay on the PostgreSQL graph, to upgrade)
 
 Run "bloodtrail <command> -h" for the flags of a command.
 `
@@ -47,13 +48,13 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "install":
-		err = run(ctx, os.Args[2:], installer.Install)
+		err = run(ctx, os.Args[1], os.Args[2:], installer.Install)
 	case "status":
-		err = run(ctx, os.Args[2:], installer.Status)
+		err = run(ctx, os.Args[1], os.Args[2:], installer.Status)
 	case "verify":
-		err = run(ctx, os.Args[2:], installer.Verify)
+		err = run(ctx, os.Args[1], os.Args[2:], installer.Verify)
 	case "rollback":
-		err = run(ctx, os.Args[2:], installer.Rollback)
+		err = run(ctx, os.Args[1], os.Args[2:], installer.Rollback)
 	case "-h", "--help", "help":
 		fmt.Printf(usage, version)
 		return
@@ -74,8 +75,8 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string, cmd func(context.Context, installer.Deps, installer.Options) error) error {
-	opts, err := parseFlags(args, os.Stderr)
+func run(ctx context.Context, command string, args []string, cmd func(context.Context, installer.Deps, installer.Options) error) error {
+	opts, err := parseFlags(command, args, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
 	}
@@ -97,13 +98,17 @@ func run(ctx context.Context, args []string, cmd func(context.Context, installer
 	return cmd(ctx, deps, opts)
 }
 
-// parseFlags parses a command's flags, reporting problems on errOut. It
+// parseFlags parses the flags of command, reporting problems on errOut. It
 // returns flag.ErrHelp for -h, and errUsage for anything malformed --
 // including any argument left over after the flags. No command takes a
 // positional argument, and the flag package stops at the first one it meets,
 // so `rollback ./bh --yes --compose-file /x.yml` used to run a rollback that
 // had silently dropped both flags (no --yes, the default compose file).
-func parseFlags(args []string, errOut io.Writer) (installer.Options, error) {
+//
+// The flags are common to every command, except --keep-postgres, which only
+// rollback defines: anywhere else it would be accepted and do nothing, and
+// `install --keep-postgres` reads as if it kept something.
+func parseFlags(command string, args []string, errOut io.Writer) (installer.Options, error) {
 	fs := flag.NewFlagSet("bloodtrail", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var opts installer.Options
@@ -117,6 +122,10 @@ func parseFlags(args []string, errOut io.Writer) (installer.Options, error) {
 	fs.BoolVar(&opts.Yes, "yes", false, "do not ask for confirmation")
 	fs.BoolVar(&opts.ReplacePostgresGraph, "replace-postgres-graph", false,
 		"clear a graph an earlier migration left in PostgreSQL instead of refusing to migrate on top of it")
+	if command == "rollback" {
+		fs.BoolVar(&opts.KeepPostgres, "keep-postgres", false,
+			"bring the original image back on the PostgreSQL graph BloodTrail has kept, instead of the graph the deployment had before the install (the first step of an upgrade)")
+	}
 	fs.DurationVar(&opts.MigrationTimeout, "migration-timeout", 6*time.Hour, "how long to wait for the Neo4j to PostgreSQL migration")
 	fs.DurationVar(&opts.VerifyTimeout, "verify-timeout", 20*time.Minute, "how long to wait for the API and the smoke test")
 	if err := fs.Parse(args); err != nil {

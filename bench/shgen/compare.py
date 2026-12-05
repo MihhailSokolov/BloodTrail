@@ -13,9 +13,9 @@ also checked against each other: every later report must record, for every
 query of the first, the same result_signature and result_size, the same error
 (or none), and no disagreement among the query's own repeats. Anything else is
 listed after the tables and the exit status is 1. (bench.py records both; the
-shgen bench.py records only a node count, which is then all that is compared.
-A query with LIMIT and no ORDER BY may legitimately return different rows on
-two engines: give it an ORDER BY.)
+shgen bench.py records only a node count, which is then all that is compared,
+its repeats included. A query with LIMIT and no ORDER BY may legitimately
+return different rows on two engines: give it an ORDER BY.)
 """
 import json, sys
 

@@ -22,12 +22,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
 // DriverName is the value BloodHound's graph_driver setting selects.
@@ -77,17 +80,38 @@ var Version = "dev"
 // explicit override here none of the five would ever reach engine.Apply().
 // OptimizeStorage and AssertSchema/kind assertion are deliberately left
 // promoted unmodified: neither one changes graph data the engine's replica
-// would have to reflect.
+// would have to reflect. AssertSchema does set the default graph, but only
+// the first time one is set: dawgs records a driver's default graph once
+// (SchemaManager.setDefaultGraph returns early once one is set, in every
+// supported version), and no replica is loaded before then, so it never
+// changes the graph a View mirrors
+// (TestAssertSchemaCannotRetargetTheDefaultGraph).
 type Driver struct {
 	*pg.Driver
 	settings Settings
 	engine   *engine.Engine
+
+	// graphQueryMemoryLimit is the dawgs.Config.GraphQueryMemoryLimit Open
+	// built the embedded driver with, which is what every one of its
+	// transactions reports from GraphQueryMemoryLimit. A read wrapper reports
+	// it without opening a PostgreSQL transaction (pgRead).
+	graphQueryMemoryLimit size.Size
+
+	// log is the logger Open built for the engine (buildLogger), which the
+	// driver's own logging uses too. nil for a Driver a unit test builds,
+	// which logs to slog.Default().
+	log *slog.Logger
 
 	// pgOverride, when non-nil, stands in for the embedded driver in every
 	// call backend makes. Only unit tests set it: the outcomes the overrides
 	// below branch on (a write that failed after it may have committed, a
 	// delegate that ran) cannot be produced on demand by a live PostgreSQL.
 	pgOverride pgBackend
+
+	// servingOverride, when non-nil, stands in for engine in the read
+	// wrappers ReadTransaction hands out. Only unit tests set it, to have a
+	// read served without a loaded replica.
+	servingOverride servingEngine
 }
 
 // pgBackend is the slice of *pg.Driver the overrides below call through.
@@ -108,6 +132,15 @@ func (d *Driver) backend() pgBackend {
 	return d.Driver
 }
 
+// serving is the engine the read wrappers consult, or servingOverride when
+// a test set one.
+func (d *Driver) serving() servingEngine {
+	if d.servingOverride != nil {
+		return d.servingOverride
+	}
+	return d.engine
+}
+
 // Settings returns the driver's parsed configuration.
 func (s *Driver) Settings() Settings {
 	return s.settings
@@ -116,6 +149,11 @@ func (s *Driver) Settings() Settings {
 func init() {
 	dawgs.Register(DriverName, Open)
 }
+
+// linkedDialect is dialect.Linked, called through a variable so a test can
+// stand in a dawgs version the table does not know. Production code never
+// reassigns it.
+var linkedDialect = dialect.Linked
 
 // debugOverrideHandler lets an explicitly-set BLOODTRAIL_LOG_LEVEL force
 // additional log levels through slog.Default()'s existing handler without
@@ -187,6 +225,15 @@ func buildLogger(settings Settings, base slog.Handler) *slog.Logger {
 
 // Open is the dawgs.DriverConstructor for BloodTrail. It requires the same
 // dawgs.Config BloodHound builds for the PostgreSQL driver, pool included.
+//
+// The engine answers with the rules of the dawgs version this binary links
+// (dialect.Linked). A version missing from the dialect table turns the engine
+// off -- delegate mode, exactly as BLOODTRAIL_ENGINE=off: no replica is
+// loaded and every call goes to PostgreSQL -- and with the engine configured
+// on, Open logs that at Error, naming the version. A known version is
+// confirmed later by the engine itself, which runs the startup self-check
+// (engine.CheckDialect) once dawgs' schema exists and before its first load;
+// a mismatch turns the engine off for good.
 func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	settings, err := SettingsFromEnv(os.LookupEnv)
 	if err != nil {
@@ -210,8 +257,23 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 
 	logger := buildLogger(settings, slog.Default().Handler())
 
+	rules := linkedDialect()
+	if settings.Engine && rules == dialect.Unknown {
+		version, _ := dialect.LinkedDawgsVersion()
+		logger.ErrorContext(ctx, "bloodtrail: dawgs version not recognised, engine disabled",
+			slog.String("dawgs", version),
+		)
+	}
+
+	// Every way rules can end up Unknown disables the engine here, in one
+	// place: an engine that cannot say whose answers it reproduces has no use
+	// for a replica. The serving paths' own Unknown checks (reason "dialect")
+	// stay behind this as a second line.
+	enabled := settings.Engine && rules != dialect.Unknown
+
 	eng := engine.New(pgDriver, cfg.Pool, engine.Config{
-		Enabled:        settings.Engine,
+		Enabled:        enabled,
+		Dialect:        rules,
 		MemoryLimit:    settings.MemoryLimit,
 		SnapshotDir:    settings.SnapshotDir,
 		CompactEntries: settings.CompactEntries,
@@ -225,7 +287,7 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 	eng.Start(context.Background())
 
 	mode := "delegate"
-	if settings.Engine {
+	if enabled {
 		mode = "engine"
 	}
 
@@ -233,38 +295,124 @@ func Open(ctx context.Context, cfg dawgs.Config) (graph.Database, error) {
 		slog.String("version", Version),
 		slog.String("mode", mode),
 		slog.String("backend", pg.DriverName),
-		slog.Bool("engine", settings.Engine),
+		slog.Bool("engine", enabled),
 	)
 
-	return &Driver{Driver: pgDriver, settings: settings, engine: eng}, nil
+	return &Driver{Driver: pgDriver, settings: settings, engine: eng, graphQueryMemoryLimit: cfg.GraphQueryMemoryLimit, log: logger}, nil
 }
 
-// ReadTransaction opens a read transaction on the embedded PostgreSQL driver
-// and hands txDelegate a wrappedTransaction, giving every read a chance to
-// be served from the in-memory engine instead. A fresh wrapper is
-// constructed on every invocation of the inner delegate below -- including a
-// retried invocation, should the embedded driver ever retry a
-// TransactionDelegate -- so wrapper state (declined) never leaks from one
-// invocation to another.
+// ReadTransaction runs txDelegate with a wrappedTransaction, giving every
+// read a chance to be served from the in-memory engine instead of the
+// embedded PostgreSQL driver. The driver's own read transaction is opened
+// only when something first needs PostgreSQL -- a query the engine declines,
+// a write, Raw, a builder query it does not serve -- with ctx and options
+// unchanged, so a read the engine answers whole never opens one and pays
+// none of its per-transaction set-up (pgRead's doc). txDelegate itself runs
+// on the calling goroutine, and what it returns is what the driver's own
+// delegate returns, so the driver commits or rolls back on it as before; the
+// call then returns what the driver's ReadTransaction did, or, if nothing
+// opened it, what txDelegate returned (or a refused open's error, below).
+//
+// So whatever the driver's ReadTransaction checks before it runs its
+// delegate is checked only then too. An option it cannot render (one that
+// replaces the driver configuration, say) no longer fails this call before
+// txDelegate runs: it fails the first call that needs PostgreSQL, then this
+// call with the same error, and a read the engine answers whole never meets
+// it.
+//
+// A fresh wrapper is constructed for every invocation of txDelegate -- the
+// first, and a retried one, should the embedded driver ever invoke its
+// delegate again (pgRead.finish) -- so wrapper state (declined) never leaks
+// from one invocation to another.
 //
 // Every wrapper carries ctx, so an engine-served read honors the caller's
 // cancellation and deadline exactly as a PostgreSQL read would
-// (wrappedTransaction.ctx's doc). The wrappers also share one readWrites,
-// which is built outside the delegate -- unlike declined, a write is durable
-// the moment it runs, so it must survive a retried invocation -- and
-// settled after the call whatever it returned (readWrites' doc: dawgs' pg
-// ReadTransaction is not read-only, and a write through it has to reach the
-// replica like any other).
+// (wrappedTransaction.ctx's doc); a ctx already done when PostgreSQL is first
+// needed fails that call with ctx's error, and so this call too, and never
+// opens the driver's transaction (pgRead.open). The wrappers also share one
+// readWrites, which is built outside the delegate -- unlike declined, a write
+// is durable the moment it runs, so it must survive a retried invocation --
+// and settled after the call whatever it returned, once the driver's own
+// transaction has closed (readWrites' doc: dawgs' pg ReadTransaction is not
+// read-only, and a write through it has to reach the replica like any
+// other).
 //
 // The settle is deferred so it also runs while a panic from the delegate
 // unwinds through here: the writes it made are just as durable, and the
-// panic, which is never recovered here, reaches the caller unchanged.
+// panic, which is never recovered here, reaches the caller unchanged, after
+// the driver's own transaction has closed without committing
+// (pgRead.abandon). A panic in the driver's own ReadTransaction reaches the
+// caller with its own value too, raised from the call that opened it or
+// from here; its stack, which only its own goroutine has, is logged at Error
+// (pgRead.run).
+//
+// Every wrapper also carries whether options leave the read autocommit or in
+// a READ WRITE REPEATABLE READ or SERIALIZABLE transaction
+// (readIsolationStable): under dawgs v1.0 PostgreSQL refuses shortest-path
+// queries in any other explicit transaction, so the engine declines them
+// there.
 func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	writes := &readWrites{eng: d.engine, ctx: ctx}
 	defer writes.settle()
-	return d.backend().ReadTransaction(ctx, func(tx graph.Transaction) error {
-		return txDelegate(&wrappedTransaction{Transaction: tx, engine: d.engine, ctx: ctx, writes: writes})
-	}, options...)
+	stable := readIsolationStable(options)
+	read := &pgRead{backend: d.backend(), ctx: ctx, options: options, memoryLimit: d.graphQueryMemoryLimit, log: d.log}
+	wrap := func(tx graph.Transaction) *wrappedTransaction {
+		return &wrappedTransaction{Transaction: tx, pg: read, engine: d.serving(), ctx: ctx, writes: writes, stableOrAutocommit: stable}
+	}
+
+	returned := false
+	defer func() {
+		if !returned {
+			read.abandon()
+		}
+	}()
+	err := read.finish(txDelegate(wrap(nil)), func(tx graph.Transaction) error {
+		return txDelegate(wrap(tx))
+	})
+	returned = true
+	return err
+}
+
+// readIsolationStable reports whether a ReadTransaction opened with options
+// runs autocommit or in a READ WRITE REPEATABLE READ or SERIALIZABLE
+// transaction. It applies options to a fresh pg.Config the way the pg
+// driver's renderConfig does (read-only access, no isolation level) and reads
+// what they leave. dawgs v1.0 opens an explicit transaction exactly when an
+// isolation level is set, with the access mode the options leave: its own
+// OptionSetTransactionIsolation switches REPEATABLE READ and SERIALIZABLE to
+// READ WRITE, but a hand-built option can set either level and keep READ
+// ONLY. PostgreSQL refuses shortest-path queries in a READ ONLY transaction
+// (engine.shortestPathTxStable), and v1.0.0 also prepares its shortest-path
+// workspaces inside a READ ONLY one, so only no isolation level (autocommit,
+// where the access mode is never used) or REPEATABLE READ/SERIALIZABLE with
+// any access mode but READ ONLY counts as stable. An option that panics or
+// replaces the driver config leaves the read's isolation unknown, which
+// counts as not stable. dawgs v0.x reads with the same Config, and the engine
+// ignores the verdict under it.
+func readIsolationStable(options []graph.TransactionOption) (stable bool) {
+	defer func() {
+		if recover() != nil {
+			stable = false
+		}
+	}()
+
+	cfg := graph.TransactionConfig{DriverConfig: &pg.Config{Options: pgx.TxOptions{AccessMode: pgx.ReadOnly}}}
+	for _, option := range options {
+		if option != nil {
+			option(&cfg)
+		}
+	}
+	pgCfg, ok := cfg.DriverConfig.(*pg.Config)
+	if !ok || pgCfg == nil {
+		return false
+	}
+	switch pgCfg.Options.IsoLevel {
+	case "":
+		return true
+	case pgx.RepeatableRead, pgx.Serializable:
+		return pgCfg.Options.AccessMode != pgx.ReadOnly
+	}
+	return false
 }
 
 // WriteTransaction runs txDelegate against the embedded PostgreSQL driver --
@@ -296,9 +444,11 @@ func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.Transacti
 // SUCCESSFUL delegate arose in the embedded driver's own final Commit, whose
 // outcome is ambiguous (the write may be durable); that branch records a
 // fallback and Applies instead -- unless the transaction wrote nothing at
-// all, see resolveWriteTransactionFailure's doc. observer can be nil here
-// only if d.Driver.WriteTransaction's own delegate closure never ran at all
-// (never observed in the pinned pg driver, but checked defensively).
+// all, see resolveWriteTransactionFailure's doc. observer is nil only if
+// d.Driver.WriteTransaction's own delegate closure never ran at all, which
+// every supported dawgs version does only on an error it returns before
+// opening the transaction (no configuration, no connection); both branches
+// check it all the same, and the success branch then has nothing to apply.
 //
 // observer is declared once, outside the delegate closure below, then
 // reconstructed fresh inside it on every invocation -- matching
@@ -315,19 +465,18 @@ func (d *Driver) ReadTransaction(ctx context.Context, txDelegate graph.Transacti
 //
 // Forward-looking guard note, watermark protocol specifically: "a fresh
 // scope per invocation" is exactly what would ORPHAN a bump if
-// d.Driver.WriteTransaction (the embedded pg driver) ever retried
-// txDelegate internally -- e.g. on a serialization failure -- rather than
-// only ever invoking it once per call, as the pinned dawgs pg driver is
-// believed to today (unverified against its source, the same caveat
-// observingTransaction.Commit's own doc already carries for a different
-// retry question). A retried attempt #2 would construct its own fresh
-// WriteScope (line below), ensureBumped its own eager bump, and overwrite
-// the `observer` variable this method reads -- so attempt #1's own bump,
-// if it landed before the retry, would never be resolved by the success or
-// error branch below at all: its e.inflightBumps entry would never be
-// retired, permanently breaking watermarkConverged (watermark.go's own
-// doc), and its counter value would never be recorded in e.appliedWatermark's
-// ledger.
+// d.Driver.WriteTransaction (the embedded pg driver) ever retried txDelegate
+// internally -- e.g. on a serialization failure -- rather than invoking it
+// at most once per call, as every supported dawgs version does
+// (SchemaManager.WriteTransaction, v0.8.0 through v1.0.2: acquire, begin,
+// run the delegate once, commit). A retried attempt #2 would construct its
+// own fresh WriteScope (line below), ensureBumped its own eager bump, and
+// overwrite the `observer` variable this method reads -- so attempt #1's own
+// bump, if it landed before the retry, would never be resolved by the
+// success or error branch below at all: its e.inflightBumps entry would
+// never be retired, permanently breaking watermarkConverged (watermark.go's
+// own doc), and its counter value would never be recorded in
+// e.appliedWatermark's ledger.
 //
 // A second, independent consequence of the same orphaning: if attempt #1's
 // bump instead FAILED (rather than succeeded), its scope's bump-failure mark
@@ -388,7 +537,9 @@ func (d *Driver) WriteTransaction(ctx context.Context, txDelegate graph.Transact
 		resolveWriteTransactionFailure(ctx, d.engine, observer, delegateErr, err)
 		return err
 	}
-	d.engine.Apply(ctx, observer.scope)
+	if observer != nil {
+		d.engine.Apply(ctx, observer.scope)
+	}
 	return nil
 }
 
@@ -573,8 +724,9 @@ func settleBatchOutcome(scope *engine.WriteScope, err error) {
 // recovery), then gives the engine one best-effort chance to persist its
 // current View to a snapshot file (engine.SaveSnapshot) while the embedded
 // PostgreSQL driver -- and therefore its connection pool -- is still open,
-// then closes the engine's write-path pool (engine.CloseWritePool) and
-// finally that driver, so no engine goroutine outlives the driver.
+// then closes the engine's write-path and serving-path pools
+// (engine.CloseWritePool, engine.CloseServeReadPool) and finally that
+// driver, so no engine goroutine outlives the driver.
 //
 // SaveSnapshot's own error is deliberately ignored here, not just left
 // unlogged: it already logs (Warn) any failure itself, and a snapshot file
@@ -631,6 +783,7 @@ func (d *Driver) Close(ctx context.Context) error {
 	// Only now: an Apply the save waited for may have been reading back on
 	// the write path's pool (engine.Stop's doc).
 	d.engine.CloseWritePool()
+	d.engine.CloseServeReadPool()
 
 	return d.Driver.Close(ctx)
 }
@@ -800,17 +953,18 @@ func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.
 	eng.Apply(ctx, scope)
 }
 
-// SetDefaultGraph retargets the embedded PostgreSQL driver's default graph
-// and notifies the engine of the write once it completes successfully. See
-// Run's doc for why an override is needed at all: pg.Driver.SetDefaultGraph
-// resolves internally to the *pg.Driver's own ReadTransaction
-// (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a concrete,
-// same-package call that never reaches this package's own WriteTransaction
-// override, so without this override the engine would keep serving
-// snapshots -- and this driver's own mapKind/mapKindNames lookups
-// (internal/engine's KindMapper seam) would keep resolving kind names --
-// built against whichever graph was default *before* this call,
-// potentially indefinitely.
+// SetDefaultGraph asks the embedded PostgreSQL driver to retarget its
+// default graph and notifies the engine of the write once it completes
+// successfully. See Run's doc for why an override is needed at all:
+// pg.Driver.SetDefaultGraph resolves internally to the *pg.Driver's own
+// ReadTransaction (drivers/pg/manager.go's SchemaManager.SetDefaultGraph), a
+// concrete, same-package call that never reaches this package's own
+// WriteTransaction override. Every supported dawgs version records a
+// driver's default graph once and ignores a later one
+// (SchemaManager.setDefaultGraph), and the engine only ever serves from a
+// driver whose default graph is set, so today the call changes nothing the
+// replica mirrors; the fallback below is a precaution against a dawgs that
+// honoured it, at the cost of one rebuild.
 //
 // A ChangeSet fallback is recorded, exactly like Run/WipeGraph (so Apply
 // rebuilds rather than guesses): retargeting the default graph changes

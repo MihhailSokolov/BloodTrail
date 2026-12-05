@@ -287,3 +287,34 @@ func TestSettleBatchOutcomeMarksOnlyAFailedBatch(t *testing.T) {
 		})
 	}
 }
+
+// skippingPGBackend is a pgBackend whose WriteTransaction returns nil without
+// ever running its delegate. No supported dawgs version does that -- each
+// runs the delegate exactly once, or returns an error before it -- so it
+// stands for a version that would.
+type skippingPGBackend struct{ panickingPGBackend }
+
+func (*skippingPGBackend) WriteTransaction(context.Context, graph.TransactionDelegate, ...graph.TransactionOption) error {
+	return nil
+}
+
+// TestWriteTransactionWhoseDelegateNeverRanAppliesNothing pins the success
+// branch's nil check: a WriteTransaction that succeeds without its delegate
+// having run made no write, so there is no scope to apply, where reading the
+// missing observer's scope used to panic.
+func TestWriteTransactionWhoseDelegateNeverRanAppliesNothing(t *testing.T) {
+	eng := disabledEngine()
+	d := &Driver{engine: eng, pgOverride: &skippingPGBackend{}}
+	before := eng.ApplyCount()
+
+	if recovered := writePathPanicValueOf(func() {
+		if err := d.WriteTransaction(context.Background(), func(graph.Transaction) error { return nil }); err != nil {
+			t.Errorf("WriteTransaction: %v", err)
+		}
+	}); recovered != nil {
+		t.Fatalf("WriteTransaction panicked: %v", recovered)
+	}
+	if eng.ApplyCount() != before {
+		t.Fatal("Apply ran for a write whose delegate never ran")
+	}
+}

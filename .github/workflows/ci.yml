@@ -7,14 +7,16 @@ on:
   merge_group:
 permissions:
   contents: read
+# Third-party actions are pinned to a full commit SHA, with the release it
+# belongs to noted beside it; build/test-workflows.sh checks every one.
 jobs:
   # Without timeout-minutes a hung step runs for GitHub's default 360 minutes,
   # and ci-ok, which waits for every other job, cannot report until it ends.
-  # The two long jobs are bounded at about three times their normal run: `test`
-  # takes about 7 minutes; `dawgs` takes about 2 to clone and tidy every
-  # supported release, then about 6.5 per dawgs version it runs the same two
-  # suites against (15 minutes for two versions in October 2026, so about 22
-  # for the three it runs now), and grows by that much with each version listed.
+  # The long jobs are bounded at about three times their normal run: `test`
+  # takes about 7 minutes; each `dawgs` matrix leg (one dawgs version, both
+  # suites) takes about 7 to 10, so 30. `dawgs-versions`, which resolves every
+  # supported release, takes about 2 to 5 (bound 15). The legs run in parallel,
+  # so adding a dawgs version adds a leg, not wall-clock time.
   # The short ones -- a release list, a shallow clone per release, ci-ok's own
   # check -- get a bound of minutes, so a hung clone fails instead of holding
   # ci-ok.
@@ -28,14 +30,14 @@ jobs:
         ports: ["55432:5432"]
         options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
       # The integration tag is the repository's only build tag and it only
       # ever adds files, so this one run lints the untagged code as well as the
       # integration tests and fixtures the tag brings in. Without it those
       # files were never linted. Keep in step with `make lint`.
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with: { version: v2.13.2, args: --build-tags integration }
       - run: go test -race ./...
       - run: go test -race -tags integration -count=1 -p 1 ./...
@@ -50,7 +52,8 @@ jobs:
       # The Python benchmark harnesses have tests of their own (standard library only).
       - name: benchmark harness tests
         run: make test-bench-scripts
-      # build/build-image.sh's dawgs check and build/dawgs-suites.sh, against stand-ins for git, go and docker.
+      # build/build-image.sh's dawgs check and build/dawgs-suites.sh, against stand-ins for git, go and docker,
+      # and these workflows' key shell steps and action pins (build/test-workflows.sh).
       - name: build script tests
         run: make test-build-scripts
   upstreams:
@@ -59,7 +62,7 @@ jobs:
     outputs:
       tags: ${{ steps.list.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Every supported upstream release, derived from upstream's own release
       # list (build/upstream-tags.sh), so a new BloodHound release is guarded
       # from the next CI run on rather than whenever someone edits a list.
@@ -83,7 +86,7 @@ jobs:
         # at least this apply-check per change (see README "Upstream versions").
         upstream: ${{ fromJson(needs.upstreams.outputs.tags) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Apply the patch to ${{ matrix.upstream }}
         run: |
           git clone --depth 1 --branch ${{ matrix.upstream }} https://github.com/SpecterOps/BloodHound.git /tmp/upstream
@@ -92,16 +95,42 @@ jobs:
   # supported upstream release: upstream's own pin, or the driver's when that is
   # higher. `test` runs the suites against the version go.mod names; v9.7.1 pins
   # a newer one, and its image shipped a dawgs no suite had ever run against.
-  # This job runs them against every OTHER version the supported releases
-  # resolve to. It fails for a release that resolves a dawgs that is neither
-  # go.mod's nor in dawgs_tested_versions in build/build-image.sh (the rule that
-  # also stops the release and weekly image builds, which run no suite of their
-  # own), and for one whose resolved dawgs differs from its own pin without
+  # dawgs-versions lists every OTHER version the supported releases resolve to,
+  # and `dawgs` runs the suites against each, one matrix leg per version. The
+  # list step fails for a release that resolves a dawgs that is neither go.mod's
+  # nor in dawgs_tested_versions in build/build-image.sh (the rule that also
+  # stops the release and weekly image builds, which run no suite of their own),
+  # and for one whose resolved dawgs differs from its own pin without
   # dawgs_shift_reason listing why (see build/README.md).
-  dawgs:
+  dawgs-versions:
     needs: upstreams
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 15
+    outputs:
+      versions: ${{ steps.list.outputs.versions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      - id: list
+        env:
+          TAGS: ${{ needs.upstreams.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
+        # Assigned before it is echoed, so a failing --list fails this step
+        # instead of publishing an empty list.
+        run: |
+          versions=$(./build/dawgs-suites.sh --list "$TAGS")
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+  # Skipped when there is no extra version; ci-ok counts that as success.
+  dawgs:
+    needs: dawgs-versions
+    if: needs.dawgs-versions.outputs.versions != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dawgs: ${{ fromJson(needs.dawgs-versions.outputs.versions) }}
     services:
       postgres:
         image: postgres:18
@@ -109,12 +138,11 @@ jobs:
         ports: ["55432:5432"]
         options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
-      - run: ./build/dawgs-suites.sh "$TAGS"
+      - run: ./build/dawgs-suites.sh --dawgs "${{ matrix.dawgs }}"
         env:
-          TAGS: ${{ needs.upstreams.outputs.tags }}
           BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
   # The one check the branch ruleset should require, instead of the jobs
   # above. It runs whatever they did (always()) and passes only if every one of
@@ -125,7 +153,7 @@ jobs:
   # its value). Add every new job to needs below.
   ci-ok:
     if: always()
-    needs: [test, upstreams, patch-guard, dawgs]
+    needs: [test, upstreams, patch-guard, dawgs-versions, dawgs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -134,4 +162,6 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          printf '%s\n' "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null
+          # `dawgs` is skipped, which is fine, when there is no extra dawgs version;
+          # it is also skipped when dawgs-versions fails, which is checked here too.
+          printf '%s\n' "$NEEDS" | jq -e 'length > 0 and all(to_entries[]; .value.result == "success" or (.key == "dawgs" and .value.result == "skipped"))' > /dev/null

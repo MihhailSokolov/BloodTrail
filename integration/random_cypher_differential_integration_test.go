@@ -170,6 +170,32 @@ func randomCypherNodeProperties(i int) *graph.Properties {
 	return props
 }
 
+// randomCypherFixtureSchema is the schema loadRandomCypherFixture writes its
+// fixture under: the two kind alphabets in graphtest.GraphName, which is also
+// the default graph.
+//
+// DefaultGraph must be set here, not left to whatever graphtest.OpenPG
+// asserted on its own separate throwaway driver instance: AssertSchema's
+// default-graph selection is per-driver in-memory state (pg.Driver.
+// SetDefaultGraph/AssertDefaultGraph), not database-wide, and neither bt
+// nor oracle (both opened fresh via dawgs.Open) has one of its own until it
+// asserts this schema -- see internal/graphtest/corpusfixture.go's
+// CorpusSchema doc for the identical reasoning.
+func randomCypherFixtureSchema() graph.Schema {
+	nodeKinds := make(graph.Kinds, len(randomCypherNodeKindNames))
+	for i, name := range randomCypherNodeKindNames {
+		nodeKinds[i] = graph.StringKind(name)
+	}
+	edgeKinds := make(graph.Kinds, len(randomCypherEdgeKindNames))
+	for i, name := range randomCypherEdgeKindNames {
+		edgeKinds[i] = graph.StringKind(name)
+	}
+	return graph.Schema{
+		Graphs:       []graph.Graph{{Name: graphtest.GraphName, Nodes: nodeKinds, Edges: edgeKinds}},
+		DefaultGraph: graph.Graph{Name: graphtest.GraphName},
+	}
+}
+
 // loadRandomCypherFixture seeds randomCypherFixtureNodeCount nodes (kinds
 // A/B/C, properties per randomCypherNodeProperties) and their edges through
 // oracle -- writing through the plain pg driver, not the bloodtrail driver
@@ -187,31 +213,16 @@ func randomCypherNodeProperties(i int) *graph.Properties {
 // would have produced, so the var-length chain templates always have at
 // least one of each to traverse.
 //
+// oracle must already have randomCypherFixtureSchema asserted; it is asserted
+// before bt opens (openAssertedOracle says why).
+//
 // Returns the database ids of the 40 generated nodes, in generation order.
 func loadRandomCypherFixture(t *testing.T, bt *bloodtrail.Driver, oracle *pg.Driver) []graph.ID {
 	t.Helper()
 	ctx := context.Background()
 
-	nodeKinds := make(graph.Kinds, len(randomCypherNodeKindNames))
-	for i, name := range randomCypherNodeKindNames {
-		nodeKinds[i] = graph.StringKind(name)
-	}
-	edgeKinds := make(graph.Kinds, len(randomCypherEdgeKindNames))
-	for i, name := range randomCypherEdgeKindNames {
-		edgeKinds[i] = graph.StringKind(name)
-	}
-
-	// DefaultGraph must be set here, not left to whatever graphtest.OpenPG
-	// asserted on its own separate throwaway driver instance: AssertSchema's
-	// default-graph selection is per-driver in-memory state (pg.Driver.
-	// SetDefaultGraph/AssertDefaultGraph), not database-wide, and neither bt
-	// nor oracle (both opened fresh via dawgs.Open) has asserted one of its
-	// own yet -- see internal/graphtest/corpusfixture.go's CorpusSchema doc
-	// for the identical reasoning.
-	schema := graph.Schema{
-		Graphs:       []graph.Graph{{Name: graphtest.GraphName, Nodes: nodeKinds, Edges: edgeKinds}},
-		DefaultGraph: graph.Graph{Name: graphtest.GraphName},
-	}
+	schema := randomCypherFixtureSchema()
+	nodeKinds, edgeKinds := schema.Graphs[0].Nodes, schema.Graphs[0].Edges
 
 	// Asserted on bt's own embedded *pg.Driver instance too, not just
 	// oracle: each instance keeps its own in-memory kind-id cache (same
@@ -219,9 +230,6 @@ func loadRandomCypherFixture(t *testing.T, bt *bloodtrail.Driver, oracle *pg.Dri
 	// AssertSchema call).
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert adversarial fixture schema on bloodtrail driver: %v", err)
-	}
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert adversarial fixture schema on oracle driver: %v", err)
 	}
 
 	// Start's boot-load goroutine (driver.go) races the node/edge creation
@@ -936,6 +944,12 @@ func TestRandomCypherDifferential(t *testing.T) {
 	_, pool := graphtest.OpenPG(t, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	rawOracle := openAssertedOracle(t, ctx, cfg, randomCypherFixtureSchema())
+	oracle, ok := rawOracle.(*pg.Driver)
+	if !ok {
+		t.Fatalf("expected *pg.Driver, got %T", rawOracle)
+	}
+
 	rawBT, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
@@ -945,17 +959,6 @@ func TestRandomCypherDifferential(t *testing.T) {
 	d, ok := rawBT.(*bloodtrail.Driver)
 	if !ok {
 		t.Fatalf("expected *bloodtrail.Driver, got %T", rawBT)
-	}
-
-	rawOracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg oracle: %v", err)
-	}
-	defer func() { _ = rawOracle.Close(ctx) }()
-
-	oracle, ok := rawOracle.(*pg.Driver)
-	if !ok {
-		t.Fatalf("expected *pg.Driver, got %T", rawOracle)
 	}
 
 	graphtest.WipeGraph(t, oracle)

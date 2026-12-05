@@ -154,7 +154,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 		kinds := maskOf(3, 1, 2)
 		sc := newScratch(s.NodeCount())
 
-		deepest := bfsFrom(s, 6, false, kinds, MaxDepth, sc)
+		deepest := bfsFrom(s, 6, false, kinds, MaxDepth, sc, nil)
 		if deepest != 2 {
 			t.Fatalf("bfsFrom deepest = %d, want 2", deepest)
 		}
@@ -173,7 +173,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 
 		budget := &memBudget{}
 		sink := &pathSink{}
-		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true)
+		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)
@@ -195,7 +195,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 		kinds := maskOf(3, 1, 2, 3)
 		sc := newScratch(s.NodeCount())
 
-		deepest := bfsFrom(s, 6, false, kinds, MaxDepth, sc)
+		deepest := bfsFrom(s, 6, false, kinds, MaxDepth, sc, nil)
 		if deepest != 1 {
 			t.Fatalf("bfsFrom deepest = %d, want 1", deepest)
 		}
@@ -205,7 +205,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 
 		budget := &memBudget{}
 		sink := &pathSink{}
-		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true)
+		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)
@@ -220,11 +220,11 @@ func TestBFSAndEnumerate(t *testing.T) {
 		s := buildFixture(t)
 		kinds := maskOf(3, 1, 2)
 		sc := newScratch(s.NodeCount())
-		bfsFrom(s, 6, false, kinds, MaxDepth, sc)
+		bfsFrom(s, 6, false, kinds, MaxDepth, sc, nil)
 
 		budget := &memBudget{}
 		sink := &pathSink{}
-		err := enumerate(s, 0, sc, kinds, 1, budget, sink, true)
+		err := enumerate(s, 0, sc, kinds, 1, budget, sink, true, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)
@@ -256,7 +256,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 		kinds := maskOf(3, 1)
 		sc := newScratch(s.NodeCount())
 
-		deepest := bfsFrom(s, 9, false, kinds, MaxDepth, sc)
+		deepest := bfsFrom(s, 9, false, kinds, MaxDepth, sc, nil)
 		if deepest != 2 {
 			t.Fatalf("bfsFrom deepest = %d, want 2", deepest)
 		}
@@ -269,7 +269,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 
 		budget := &memBudget{}
 		sink := &pathSink{}
-		err := enumerate(s, 8, sc, kinds, 0, budget, sink, true)
+		err := enumerate(s, 8, sc, kinds, 0, budget, sink, true, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)
@@ -286,7 +286,7 @@ func TestBFSAndEnumerate(t *testing.T) {
 		kinds.SetAll()
 		sc := newScratch(s.NodeCount())
 
-		deepest := bfsFrom(s, 3, false, kinds, 2, sc)
+		deepest := bfsFrom(s, 3, false, kinds, 2, sc, nil)
 		if deepest != 2 {
 			t.Fatalf("bfsFrom deepest = %d, want 2", deepest)
 		}
@@ -305,11 +305,11 @@ func TestBFSAndEnumerate(t *testing.T) {
 		s := buildFixture(t)
 		kinds := maskOf(3, 1, 2)
 		sc := newScratch(s.NodeCount())
-		bfsFrom(s, 6, false, kinds, MaxDepth, sc)
+		bfsFrom(s, 6, false, kinds, MaxDepth, sc, nil)
 
 		budget := &memBudget{limit: 1}
 		sink := &pathSink{}
-		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true)
+		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true, nil)
 		out := sink.paths()
 		if !errors.Is(err, ErrMemoryLimit) {
 			t.Fatalf("err = %v, want ErrMemoryLimit", err)
@@ -323,11 +323,11 @@ func TestBFSAndEnumerate(t *testing.T) {
 		s := buildFixture(t)
 		kinds := maskOf(3, 1, 2, 3)
 		sc := newScratch(s.NodeCount())
-		bfsFrom(s, 0, false, kinds, MaxDepth, sc)
+		bfsFrom(s, 0, false, kinds, MaxDepth, sc, nil)
 
 		budget := &memBudget{}
 		sink := &pathSink{}
-		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true)
+		err := enumerate(s, 0, sc, kinds, 0, budget, sink, true, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)

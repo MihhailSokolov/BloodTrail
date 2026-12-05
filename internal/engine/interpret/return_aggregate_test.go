@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -187,7 +188,7 @@ func TestReturnAggregateUndeclaredVariableNotServed(t *testing.T) {
 	if !ok {
 		return
 	}
-	if rs, err := Execute(&Env{Snap: snap}, pq, generousBudget); err == nil {
+	if rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, pq, generousBudget); err == nil {
 		t.Fatalf("served %q: %+v", q, rs.Rows)
 	}
 }

@@ -5,9 +5,11 @@ package manifest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const (
@@ -49,6 +51,29 @@ type Manifest struct {
 	// BackupDir -- whether it had an entry -- and by what the line lists
 	// (restoreLegacyComposeFileEntry in internal/installer).
 	EnvComposeFileWritten []string `json:"env_compose_file_written,omitempty"`
+	// PostgresGraphChanged records whether the install has changed the
+	// PostgreSQL graph: false when the manifest is first saved, and set to
+	// true, and saved again, right before the install clears that graph
+	// (--replace-postgres-graph) or starts BloodHound's migration into it.
+	// `rollback --keep-postgres` keeps a graph the install never touched
+	// when BloodTrail ran against it before -- the graph an earlier install
+	// kept, left behind by a plain rollback -- and refuses one a migration
+	// that did not finish may have left half filled. Absent (nil) in
+	// manifests written before this was recorded.
+	PostgresGraphChanged *bool `json:"postgres_graph_changed,omitempty"`
+	// Switched records that the install wrote the database_switch row as
+	// the BloodTrail driver: any migration it ran had passed every check by
+	// then, and BloodTrail writes the PostgreSQL graph from that boot on.
+	// `rollback --keep-postgres` keeps the graph of an install that switched
+	// even when the row has been changed since. Absent (false) in manifests
+	// written before this was recorded, where the row itself is the record.
+	Switched bool `json:"switched,omitempty"`
+	// KeepPostgres records that a `rollback --keep-postgres` has started:
+	// it is saved before that rollback changes anything, and the rollback
+	// then writes the driver row as pg. A rerun after a failure finds pg
+	// there -- which is also what BloodHound's migrator leaves after an
+	// install that stopped -- and goes by this instead.
+	KeepPostgres bool `json:"keep_postgres,omitempty"`
 }
 
 // Path returns the manifest location for a compose project directory.
@@ -62,16 +87,65 @@ func Exists(projectDir string) bool {
 	return err == nil
 }
 
-// Save writes the manifest, creating .bloodtrail/ if needed.
+// Save writes the manifest, creating .bloodtrail/ if needed. The file is
+// replaced whole: written to a scratch file beside it, flushed, renamed over
+// it and the directory flushed, so that a crash or a full disk partway
+// through leaves the manifest as it was or as it is meant to be, never
+// truncated. Install and rollback save it again after they have changed the
+// deployment, and a manifest rollback cannot read leaves nothing to undo the
+// change with.
 func (m Manifest) Save(projectDir string) error {
-	if err := os.MkdirAll(filepath.Dir(Path(projectDir)), 0o755); err != nil {
+	dir := filepath.Dir(Path(projectDir))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating manifest directory: %w", err)
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding manifest: %w", err)
 	}
-	return os.WriteFile(Path(projectDir), append(data, '\n'), 0o644)
+	f, err := os.CreateTemp(dir, FileName+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("writing manifest: %w", err)
+	}
+	scratch := f.Name()
+	written := func() error {
+		if _, err := f.Write(append(data, '\n')); err != nil {
+			return err
+		}
+		if err := f.Chmod(0o644); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		return f.Close()
+	}()
+	if written != nil {
+		_ = f.Close()
+		_ = os.Remove(scratch)
+		return fmt.Errorf("writing manifest: %w", written)
+	}
+	if err := os.Rename(scratch, Path(projectDir)); err != nil {
+		_ = os.Remove(scratch)
+		return fmt.Errorf("writing manifest: %w", err)
+	}
+	return syncDir(dir)
+}
+
+// syncDir flushes the directory dir, which is what makes a rename in it
+// survive a crash. A file system that cannot flush a directory has nothing
+// more to offer, and is not an error.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, errors.ErrUnsupported) {
+		return fmt.Errorf("flushing %s: %w", dir, syncErr)
+	}
+	return closeErr
 }
 
 // Load reads the manifest.

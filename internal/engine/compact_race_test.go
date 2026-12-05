@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // raceStressBound is this test's own hard wall-clock cap: it must finish
@@ -165,6 +166,7 @@ func TestCompactRace(t *testing.T) {
 
 	e := New(nil, nil, Config{
 		Enabled: true,
+		Dialect: graphtest.TestDialect(),
 		// Small enough to also trigger organically well before every
 		// forced attempt below, so both trigger paths (threshold-driven
 		// and forced) exercise maybeStartCompaction's/runCompaction's CAS

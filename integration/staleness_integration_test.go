@@ -1183,6 +1183,7 @@ func TestCypherMultiGraphGuard(t *testing.T) {
 	// A second, unrelated graph with exactly one node -- enough for
 	// probeMultiGraph to flag Snapshot.MultiGraph true on the very next
 	// rebuild, no matter what the query below asks about.
+	graphtest.AssertGraph(t, pgDriver, cypherMultiGraphSecondGraphName)
 	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
 		tx = tx.WithGraph(graph.Graph{Name: cypherMultiGraphSecondGraphName})
 		_, err := tx.CreateNode(graph.NewProperties(), cypherMultiGraphSecondKind)

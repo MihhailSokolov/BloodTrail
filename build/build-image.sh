@@ -104,7 +104,10 @@ dawgs_shift_reason() {
 # does ci.yml's dawgs job, which resolves every supported release the same way,
 # until the version is listed. List it in the change whose dawgs job then runs the
 # suites against it (for every supported release that resolves to it), and merge
-# that only if they pass.
+# that only if they pass. The same change gives the version its row in the
+# engine's dialect table (internal/engine/dialect/dialect.go), whose unit test
+# TestTableMatchesTestedVersions fails until the table equals this list plus
+# go.mod's version; the engine turns itself off on a version the table lacks.
 #
 #   v0.8.0  what go.mod names; ci.yml's test job.
 #   v0.8.1  ci.yml's dawgs job, for the releases that pin it (v9.7.1). Checked when
@@ -127,7 +130,26 @@ dawgs_shift_reason() {
 #           mandatory MATCH bound (never NULL), and the rewritten predicates match
 #           the same rows in PostgreSQL 18. It needs Go 1.27.2, which `go get`
 #           switches to.
-dawgs_tested_versions() { echo "v0.8.0 v0.8.1 v0.9.0 v0.9.3"; }
+#   v1.0.0  ci.yml's dawgs job, for the releases that pin it (v9.10.0). Checked when
+#           it was listed: the unit and integration suites pass under it (10,398 runs,
+#           0 failures; 26 skipped, the same on v1.0.2). It changes semantics the
+#           engine reproduces: integer and float values, column names, typed
+#           comparisons, text and null rules, edge uniqueness, an uncapped expansion
+#           depth and a new allShortestPaths harness, plus a traversal budget the
+#           engine does not apply (PostgreSQL refuses where it answers). The engine
+#           follows them under a dialect it detects from the linked dawgs version
+#           (v0.8.0 to v0.9.3 keep the legacy rules; an unknown version turns the
+#           engine off) and confirms against PostgreSQL at startup, again turning
+#           itself off on any disagreement. It needs Go 1.27.3, which `go get`
+#           switches to.
+#   v1.0.2  ci.yml's dawgs job, for the releases that pin it (v9.10.1). Checked when
+#           it was listed: the unit and integration suites pass unchanged under it
+#           (10,398 runs, 0 failures, every test's outcome the same as under v1.0.0).
+#           It adds budgeted translations for allShortestPaths and for endpoint
+#           inequality on top of v1.0.0; the engine's dialect and startup self-check
+#           apply unchanged, and no served answer moves. v1.0.1 was never vetted and
+#           is not listed. It needs Go 1.27.3, which `go get` switches to.
+dawgs_tested_versions() { echo "v0.8.0 v0.8.1 v0.9.0 v0.9.3 v1.0.0 v1.0.2"; }
 
 # check_dawgs fails the build unless UPSTREAM_DAWGS and RESOLVED_DAWGS are equal or
 # the pair is listed in dawgs_shift_reason, and RESOLVED_DAWGS is this repository's

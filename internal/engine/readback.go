@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -16,10 +15,9 @@ import (
 
 // readbackNodeIDChunk caps how many node (or edge) database ids one direct
 // `id = ANY($2)` read-back query carries per round trip. It is not tied to
-// edgeBatchSize (hydrate.go's VALUES-list batch cap): a plain `= ANY($2)`
-// array parameter has none of the per-tuple bound-parameter cost a
-// VALUES-list triple query does, so a single query can carry far more ids
-// before hitting PostgreSQL's own limits.
+// edgeBatchSize (hydrate.go's triple batch, which bounds a join's planned
+// cost): a plain `= ANY($2)` lookup is one index probe per id, so a single
+// query can carry far more ids before hitting PostgreSQL's own limits.
 const readbackNodeIDChunk = 50_000
 
 // readbackObjectIDChunk caps how many "objectid" property values one
@@ -76,6 +74,15 @@ const unresolvableOIDEndpointFallback = "read-back: both objectid-keyed endpoint
 // the two happened -- this one is a graph shape (a hub endpoint), that one
 // is a race.
 const edgeFanoutCapFallback = "read-back: an objectid-keyed edge's one nameable endpoint carries more edges of that kind than read-back will scan"
+
+// candidateStagingFallback is the ChangeSet fallback reason readBack records
+// when the View rows a write may have removed without naming them -- a
+// kind-scoped delete's matches, and the nodes under an objectid found on no
+// row -- could stage more segment entries than candidateStagingBound allows:
+// a delete of most of the graph, whose delta would take several times the
+// replica's memory to build. The rebuild the fallback starts loads what
+// PostgreSQL still holds instead.
+const candidateStagingFallback = "read-back: the rows a delete may have removed are too many to stage as a delta"
 
 // unresolvedTripleKind marks an absentTriples entry whose kind name never
 // resolved to a KindID at all -- the same sentinel dawgs' own
@@ -217,9 +224,10 @@ type readbackResult struct {
 //     queried. A kind-table read that FAILS aborts readBack entirely
 //     instead of guessing -- see resolveKindIDs' own doc.
 //     Every triple whose kind does resolve is queried in one shared batch
-//     pass together with (5) below (readBackEdgesByTriple, adapted from
-//     hydrate.go's own edgeBatchQuery); a triple not found in the result is
-//     reported via absentTriples with its real, resolved kindID.
+//     pass together with (5) below (readBackEdgesByTriple, over the
+//     statement hydration uses too, edgeTripleSQL); a triple not found in
+//     the result is reported via absentTriples with its real, resolved
+//     kindID.
 //  5. cs.EdgeTriplesByObjectID() -- each endpoint objectid is resolved
 //     against (2)'s own result rather than queried again. A pair where both
 //     endpoints resolve is expanded into every (start id, end id)
@@ -281,9 +289,19 @@ type readbackResult struct {
 //
 // # The fallbacks this records
 //
-// This method MUTATES cs in two cases, and every caller must re-check
-// cs.HasFallback() after it returns. Both come from (5)'s second pass, and
-// both are gated on the write NOT having failed (cs.WriteIncomplete()):
+// This method MUTATES cs in three cases, and every caller must re-check
+// cs.HasFallback() after it returns.
+//
+// The first is candidateStagingFallback: the View candidates could stage
+// more segment entries than candidateStagingBound allows. The candidates are
+// then neither re-read nor staged, and the result is empty: the write is a
+// delete of most of the graph, and the rebuild the fallback starts loads the
+// little PostgreSQL still holds for less memory than the delta would take.
+// It is not gated on the write's outcome: a delta that size cannot be built
+// whatever the write reported.
+//
+// The other two come from (5)'s second pass, and both are gated on the
+// write NOT having failed (cs.WriteIncomplete()):
 //
 //   - unresolvableOIDEndpointFallback, for a triple NEITHER of whose
 //     endpoint objectids is named by (2) or by view (rekeyedTripleKeys'
@@ -361,6 +379,14 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		return nil, fmt.Errorf("engine: readBack: no default graph is set")
 	}
 	graphID := graphModel.ID
+	// The rows read here are layered onto view, which holds one graph, its
+	// base's. A default graph that has moved away from it would stage another
+	// graph's rows into this replica, so that is an error, and a fallback,
+	// instead. Driver.SetDefaultGraph already records a fallback for the
+	// switch itself; this holds whatever else could make the two differ.
+	if view != nil && graphID != view.Base().GraphID {
+		return nil, fmt.Errorf("engine: readBack: the default graph is %d, the view's is %d", graphID, view.Base().GraphID)
+	}
 
 	result := &readbackResult{}
 	nodesByID := make(map[uint64]nodeState)
@@ -369,8 +395,8 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 	// running while its caller still holds one of e.pool's connections (a
 	// mid-batch Commit), and a second connection from that pool is what
 	// saturated writers waited on each other for (writePathPool).
-	pool := e.writePool.get(e.pool, e.cfg.Log)
-	catalog := pgKindCatalog{pool: pool}
+	pool := e.writePool.db(e.pool, e.cfg.Log)
+	catalog := pgKindCatalog{db: pool}
 
 	nodeIDs := cs.NodeIDs()
 	foundByID, err := readBackNodesByID(ctx, pool, graphID, nodeIDs)
@@ -471,7 +497,17 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		pendingKeys = append(pendingKeys, k)
 	}
 
-	foundTriples, err := readBackEdgesByTriple(ctx, pool, graphID, pendingKeys)
+	// How the triple statement looks this graph's edges up: the unique key's
+	// column order, read once and then kept, and the graph's own partition
+	// (edgeTripleSQL); only asked for when there is a triple to look up:
+	// now, or in step 5's second pass, whose keys come from the deferred
+	// triples alone.
+	var edgeKeys edgeTripleLookup
+	if len(pendingKeys) > 0 || len(deferredOIDTriples) > 0 {
+		edgeKeys = e.edgeTripleLookup(ctx, pool, graphID)
+	}
+
+	foundTriples, err := readBackEdgesByTriple(ctx, pool, graphID, edgeKeys, pendingKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -495,9 +531,16 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 				absentObjectIDs = append(absentObjectIDs, oid)
 			}
 		}
-		candidates, err := collectViewCandidates(view, criteriaKinds, cs, absentObjectIDs)
+		candidates, err := collectViewCandidates(view, criteriaKinds, cs, absentObjectIDs, candidateStagingBound(view))
 		if err != nil {
 			return nil, err
+		}
+		if candidates.over {
+			// Too many to stage (candidateStagingBound), whatever the
+			// write reported: nothing is read back or staged, and the
+			// rebuild the fallback starts loads PostgreSQL's own state.
+			cs.RecordFallback(candidateStagingFallback)
+			return &readbackResult{}, nil
 		}
 
 		result.absentNodeIDs, err = rereadByID(candidates.nodeIDs(), nodesByID, result.absentNodeIDs,
@@ -517,7 +560,7 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		// of its own endpoints, or by one that failed before creating them.
 		rekeyed, fanouts, unnameable := rekeyedTripleKeys(view, nodesByID, oidToIDs, resolvedTripleKinds, deferredOIDTriples, pending, absentTriples)
 
-		foundRekeyed, err := readBackEdgesByTriple(ctx, pool, graphID, rekeyed)
+		foundRekeyed, err := readBackEdgesByTriple(ctx, pool, graphID, edgeKeys, rekeyed)
 		if err != nil {
 			return nil, err
 		}
@@ -877,13 +920,13 @@ type kindCatalog interface {
 // the way the node and edge read-backs are: both are bounded by how many
 // kinds exist at all, and a kind id is a smallint.
 type pgKindCatalog struct {
-	pool *pgxpool.Pool
+	db planSafeDB
 }
 
 func (c pgKindCatalog) idsByName(ctx context.Context, names []string) (map[string]int16, error) {
 	out := make(map[string]int16, len(names))
 
-	rows, err := c.pool.Query(ctx, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", names)
+	rows, err := c.db.Query(ctx, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", names)
 	if err != nil {
 		return nil, fmt.Errorf("engine: readBack: query kinds by name: %w", err)
 	}
@@ -909,7 +952,7 @@ func (c pgKindCatalog) idsByName(ctx context.Context, names []string) (map[strin
 func (c pgKindCatalog) namesByID(ctx context.Context, ids []int16) (map[int16]string, error) {
 	out := make(map[int16]string, len(ids))
 
-	rows, err := c.pool.Query(ctx, "SELECT id, name FROM kind WHERE id = ANY($1::int2[])", ids)
+	rows, err := c.db.Query(ctx, "SELECT id, name FROM kind WHERE id = ANY($1::int2[])", ids)
 	if err != nil {
 		return nil, fmt.Errorf("engine: readBack: query kinds by id: %w", err)
 	}
@@ -1143,7 +1186,7 @@ func resolveKindIDs(ctx context.Context, catalog kindCatalog, view *snapshot.Vie
 // apart from absent, not to assume every named key still exists. The result
 // is sized for one chunk up front, not for every id: re-reading a mass
 // delete's candidates (rereadByID) names many ids of which few still exist.
-func readBackNodesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []uint64) (map[uint64]nodeState, error) {
+func readBackNodesByID(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]nodeState, error) {
 	out := make(map[uint64]nodeState, min(len(ids), readbackNodeIDChunk))
 
 	for lo := 0; lo < len(ids); lo += readbackNodeIDChunk {
@@ -1151,7 +1194,7 @@ func readBackNodesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, i
 		if hi > len(ids) {
 			hi = len(ids)
 		}
-		if err := readBackNodesByIDBatch(ctx, pool, graphID, ids[lo:hi], out); err != nil {
+		if err := readBackNodesByIDBatch(ctx, db, graphID, ids[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -1161,13 +1204,13 @@ func readBackNodesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, i
 
 // readBackNodesByIDBatch runs one `id = ANY($2)` query over a single batch,
 // writing results into out.
-func readBackNodesByIDBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []uint64, out map[uint64]nodeState) error {
+func readBackNodesByIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []uint64, out map[uint64]nodeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
 	}
 
-	rows, err := pool.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
+	rows, err := db.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query nodes by id: %w", err)
 	}
@@ -1200,7 +1243,7 @@ func readBackNodesByIDBatch(ctx context.Context, pool *pgxpool.Pool, graphID int
 // value(s) it actually carries, read out of the row's own decoded property
 // bag rather than assumed from which batch it was queried in (a single
 // batch can carry many distinct objectid values at once).
-func readBackNodesByObjectID(ctx context.Context, pool *pgxpool.Pool, graphID int32, objectIDs []string) ([]nodeState, map[string][]uint64, error) {
+func readBackNodesByObjectID(ctx context.Context, db planSafeDB, graphID int32, objectIDs []string) ([]nodeState, map[string][]uint64, error) {
 	var rows []nodeState
 	oidToIDs := make(map[string][]uint64)
 
@@ -1209,7 +1252,7 @@ func readBackNodesByObjectID(ctx context.Context, pool *pgxpool.Pool, graphID in
 		if hi > len(objectIDs) {
 			hi = len(objectIDs)
 		}
-		if err := readBackNodesByObjectIDBatch(ctx, pool, graphID, objectIDs[lo:hi], &rows, oidToIDs); err != nil {
+		if err := readBackNodesByObjectIDBatch(ctx, db, graphID, objectIDs[lo:hi], &rows, oidToIDs); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1220,8 +1263,8 @@ func readBackNodesByObjectID(ctx context.Context, pool *pgxpool.Pool, graphID in
 // readBackNodesByObjectIDBatch runs one `properties->>'objectid' =
 // ANY($2::text[])` query over a single batch, appending every matching row
 // to *rows and indexing it into oidToIDs by its own decoded objectid value.
-func readBackNodesByObjectIDBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []string, rows *[]nodeState, oidToIDs map[string][]uint64) error {
-	r, err := pool.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND properties->>'objectid' = ANY($2::text[])", graphID, batch)
+func readBackNodesByObjectIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []string, rows *[]nodeState, oidToIDs map[string][]uint64) error {
+	r, err := db.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 AND properties->>'objectid' = ANY($2::text[])", graphID, batch)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query nodes by objectid: %w", err)
 	}
@@ -1280,7 +1323,7 @@ func objectIDFromProps(propsJSON []byte) (string, bool) {
 
 // readBackEdgesByID is readBackNodesByID's edge equivalent, over the `edge`
 // table's own id column.
-func readBackEdgesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, ids []uint64) (map[uint64]edgeState, error) {
+func readBackEdgesByID(ctx context.Context, db planSafeDB, graphID int32, ids []uint64) (map[uint64]edgeState, error) {
 	out := make(map[uint64]edgeState, min(len(ids), readbackNodeIDChunk))
 
 	for lo := 0; lo < len(ids); lo += readbackNodeIDChunk {
@@ -1288,7 +1331,7 @@ func readBackEdgesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, i
 		if hi > len(ids) {
 			hi = len(ids)
 		}
-		if err := readBackEdgesByIDBatch(ctx, pool, graphID, ids[lo:hi], out); err != nil {
+		if err := readBackEdgesByIDBatch(ctx, db, graphID, ids[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -1298,13 +1341,13 @@ func readBackEdgesByID(ctx context.Context, pool *pgxpool.Pool, graphID int32, i
 
 // readBackEdgesByIDBatch runs one `id = ANY($2)` query over a single batch
 // of edge ids, writing results into out.
-func readBackEdgesByIDBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []uint64, out map[uint64]edgeState) error {
+func readBackEdgesByIDBatch(ctx context.Context, db planSafeDB, graphID int32, batch []uint64, out map[uint64]edgeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
 	}
 
-	rows, err := pool.Query(ctx, "SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
+	rows, err := db.Query(ctx, "SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1 AND id = ANY($2)", graphID, queryIDs)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query edges by id: %w", err)
 	}
@@ -1328,12 +1371,12 @@ func readBackEdgesByIDBatch(ctx context.Context, pool *pgxpool.Pool, graphID int
 }
 
 // readBackEdgesByTriple fetches every edge in keys from graphID, in batches
-// of at most edgeBatchSize triples (hydrate.go's own VALUES-list cap, reused
-// here since it's the same query shape and the same PostgreSQL bound-
-// parameter budget applies), keyed by (start, end, kind). Unlike
+// of at most edgeBatchSize triples (hydrate.go's own batch, reused here
+// since it is the same statement), keyed by (start, end, kind). lookup is
+// how the statement reads the graph's edges (edgeTripleSQL). Unlike
 // hydrateEdges, a triple absent from the result is not an error -- the
 // caller reports it via absentTriples instead.
-func readBackEdgesByTriple(ctx context.Context, pool *pgxpool.Pool, graphID int32, keys []edgeKey) (map[edgeKey]edgeState, error) {
+func readBackEdgesByTriple(ctx context.Context, db planSafeDB, graphID int32, lookup edgeTripleLookup, keys []edgeKey) (map[edgeKey]edgeState, error) {
 	out := make(map[edgeKey]edgeState, len(keys))
 
 	for lo := 0; lo < len(keys); lo += edgeBatchSize {
@@ -1341,7 +1384,7 @@ func readBackEdgesByTriple(ctx context.Context, pool *pgxpool.Pool, graphID int3
 		if hi > len(keys) {
 			hi = len(keys)
 		}
-		if err := readBackEdgeTripleBatch(ctx, pool, graphID, keys[lo:hi], out); err != nil {
+		if err := readBackEdgeTripleBatch(ctx, db, graphID, lookup, keys[lo:hi], out); err != nil {
 			return nil, err
 		}
 	}
@@ -1349,15 +1392,13 @@ func readBackEdgesByTriple(ctx context.Context, pool *pgxpool.Pool, graphID int3
 	return out, nil
 }
 
-// readBackEdgeTripleBatch runs one batch of edgeBatchQuery (hydrate.go) --
-// the same (start_id, end_id, kind_id) IN (VALUES ...) shape hydrateEdges
-// itself queries with, reused as-is rather than duplicated -- discarding the
-// properties column it also selects (read-back's edgeState carries no
-// properties; see its own doc for why).
-func readBackEdgeTripleBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, batch []edgeKey, out map[edgeKey]edgeState) error {
-	sql, args := edgeBatchQuery(graphID, batch)
-
-	rows, err := pool.Query(ctx, sql, args...)
+// readBackEdgeTripleBatch runs edgeTripleSQL -- the statement hydrateEdges
+// queries with too -- over one batch, without the properties column:
+// read-back's edgeState carries no properties (see its own doc for why), and
+// without them the unique key dawgs v0.8.1 and later declare, which includes
+// the edge's id, covers every column the statement reads.
+func readBackEdgeTripleBatch(ctx context.Context, db planSafeDB, graphID int32, lookup edgeTripleLookup, batch []edgeKey, out map[edgeKey]edgeState) error {
+	rows, err := db.Query(ctx, edgeTripleSQL(lookup, false), edgeTripleArgs(lookup, graphID, batch)...)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query edges by triple: %w", err)
 	}
@@ -1367,9 +1408,8 @@ func readBackEdgeTripleBatch(ctx context.Context, pool *pgxpool.Pool, graphID in
 		var (
 			id, start, end int64
 			kind           snapshot.KindID
-			properties     map[string]any // discarded: readBack needs no edge properties
 		)
-		if err := rows.Scan(&id, &start, &end, &kind, &properties); err != nil {
+		if err := rows.Scan(&id, &start, &end, &kind); err != nil {
 			return fmt.Errorf("engine: readBack: scan edge by triple: %w", err)
 		}
 
@@ -1403,10 +1443,12 @@ func readBackEdgeTripleBatch(ctx context.Context, pool *pgxpool.Pool, graphID in
 //	SELECT id, start_id, end_id, kind_id FROM edge
 //	 WHERE graph_id = $1 AND end_id = ANY($2) AND kind_id = $3 LIMIT $4
 //
-// dawgs' schema declares `edge (start_id, kind_id) include (id, end_id)` and
-// `edge (end_id, kind_id) include (id, start_id)` (query/sql/schema_up.sql),
-// so either side is an index-only scan on the graph's own partition, with
-// the four columns scanned here covered by the index.
+// dawgs' schema declares `edge (end_id, kind_id) include (id, start_id)`
+// and, for the start side, `edge (start_id, kind_id) include (id, end_id)`
+// in v0.8.0 and the unique key `(start_id, kind_id, end_id, graph_id)
+// include (id)` from v0.8.1 (query/sql/schema_up.sql), so either side is an
+// index-only scan on the graph's own partition, with the four columns
+// scanned here covered by the index.
 //
 // Ids are chunked at readbackNodeIDChunk like every other `= ANY($2)`
 // read-back query, and each chunk carries LIMIT readbackEdgeFanoutCap + 1
@@ -1421,7 +1463,7 @@ func readBackEdgeTripleBatch(ctx context.Context, pool *pgxpool.Pool, graphID in
 // The result is ordered by edge id, deduplicated by it: one edge can satisfy
 // two fan-outs at once (an endpoint that is some triple's start and
 // another's end).
-func readBackEdgesByEndpoint(ctx context.Context, pool *pgxpool.Pool, graphID int32, fanouts []endpointFanout) ([]edgeState, bool, error) {
+func readBackEdgesByEndpoint(ctx context.Context, db planSafeDB, graphID int32, fanouts []endpointFanout) ([]edgeState, bool, error) {
 	if len(fanouts) == 0 {
 		return nil, false, nil
 	}
@@ -1436,7 +1478,7 @@ func readBackEdgesByEndpoint(ctx context.Context, pool *pgxpool.Pool, graphID in
 			if hi > len(fanout.ids) {
 				hi = len(fanout.ids)
 			}
-			if err := readBackEdgeEndpointBatch(ctx, pool, graphID, fanout.side, fanout.kindID, fanout.ids[lo:hi], group); err != nil {
+			if err := readBackEdgeEndpointBatch(ctx, db, graphID, fanout.side, fanout.kindID, fanout.ids[lo:hi], group); err != nil {
 				return nil, false, err
 			}
 			if len(group) > readbackEdgeFanoutCap {
@@ -1465,7 +1507,7 @@ func readBackEdgesByEndpoint(ctx context.Context, pool *pgxpool.Pool, graphID in
 // past the cap is what distinguishes "this fan-out fits" from "this fan-out
 // is over the cap", and no ORDER BY is needed for that, since which rows
 // come back is irrelevant to a fan-out that is going to be discarded.
-func readBackEdgeEndpointBatch(ctx context.Context, pool *pgxpool.Pool, graphID int32, side edgeEndpointSide, kindID int16, batch []uint64, out map[uint64]edgeState) error {
+func readBackEdgeEndpointBatch(ctx context.Context, db planSafeDB, graphID int32, side edgeEndpointSide, kindID int16, batch []uint64, out map[uint64]edgeState) error {
 	queryIDs := make([]int64, len(batch))
 	for i, id := range batch {
 		queryIDs[i] = int64(id)
@@ -1473,7 +1515,7 @@ func readBackEdgeEndpointBatch(ctx context.Context, pool *pgxpool.Pool, graphID 
 
 	sql := fmt.Sprintf("SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1 AND %s = ANY($2) AND kind_id = $3 LIMIT $4", side.column())
 
-	rows, err := pool.Query(ctx, sql, graphID, queryIDs, kindID, readbackEdgeFanoutCap+1)
+	rows, err := db.Query(ctx, sql, graphID, queryIDs, kindID, readbackEdgeFanoutCap+1)
 	if err != nil {
 		return fmt.Errorf("engine: readBack: query edges by endpoint: %w", err)
 	}

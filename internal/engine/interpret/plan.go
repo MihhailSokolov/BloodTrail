@@ -31,26 +31,14 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
-
-// MaxExpansionDepth mirrors dawgs' own translateDefaultMaxTraversalDepth: the
-// hop cap (edges, not nodes) applied to a variable-length relationship
-// pattern that has no explicit upper bound (`*1..`, `*..`, bare `*`). An
-// explicit upper bound in the query text (`*1..5`) always overrides this,
-// even if it is larger than 15 -- see buildStep.
-//
-// This constant's natural home would be the engine package, alongside
-// maxCypherRows/maxCypherWork/edgePropsBatchSize (engine/serve_cypher.go),
-// but this package sits below the engine in the import graph (the engine
-// imports interpret, never the reverse), so the authoritative copy must
-// live here, exported and self-contained -- the budget-constants doc in
-// engine/serve_cypher.go explains the same constraint from its side.
-const MaxExpansionDepth = 15
 
 // --- Query IR ---------------------------------------------------------------
 
@@ -67,9 +55,10 @@ const (
 
 // Range is a variable-length relationship pattern's inclusive [Min, Max] hop
 // bound, counting edges (not nodes) -- e.g. `*1..3` is {Min:1,Max:3}, bare
-// `*` or `*..` is {Min:1,Max:MaxExpansionDepth}, `*0..` is {Min:0,Max:
-// MaxExpansionDepth}. A fixed-length (non-variable) relationship step has a
-// nil *Range on its Step, not a Range{1,1}.
+// `*` or `*..` is {Min:1,Max:cap}, `*0..` is {Min:0,Max:cap}, where cap is
+// the plan's dialect.Dialect.ExpansionDepthCap (see buildStep). A
+// fixed-length (non-variable) relationship step has a nil *Range on its
+// Step, not a Range{1,1}.
 type Range struct {
 	Min, Max int
 }
@@ -84,8 +73,10 @@ type Range struct {
 // (variable-length): an undirected variable-length pattern is rejected by
 // the planner (mirrors dawgs' own translate-time rejection, "unsupported
 // expansion direction"). A fixed-length step (Range == nil) may additionally
-// carry DirectionBoth, meaning "walk both CSR directions and require the two
-// endpoints differ" -- the executor's job, not this package's.
+// carry DirectionBoth, meaning "walk both CSR directions", with the two
+// endpoints required to differ under dialect.Legacy and a self-loop matched
+// once under dialect.V1 -- the executor's job (exec.go's adjacency), not this
+// package's.
 type Step struct {
 	FromSym, EdgeSym, ToSym string
 	Direction               graph.Direction
@@ -140,12 +131,40 @@ type Step struct {
 
 	// Pattern numbers the path pattern -- one comma-separated pattern part
 	// of one MATCH clause -- this Step was written in, unique across the
-	// whole Query. Relationship uniqueness holds among the Steps of one
-	// pattern only: dawgs emits `e1.id != e0.id` (and `!= all (path)` for a
-	// variable-length step) between a pattern's own Steps and nothing
-	// across patterns or MATCH clauses, so the executor keys its used-edge
-	// bookkeeping (Row.usedEdges) by it.
+	// whole Query and drawn in written order (finalizeShortestPaths reads
+	// that order).
 	Pattern int
+
+	// EdgeScope numbers the set of Steps whose relationships must all be
+	// different edges, unique across the whole Query. The executor keys its
+	// used-edge bookkeeping (Row.usedEdges, Row.trailEdges) by it. Which
+	// Steps share one is the dialect's relationship-uniqueness rule, which
+	// addPatternPart applies (drawEdgeScope):
+	//
+	//   - dialect.Legacy: one pattern part, so EdgeScope equals Pattern.
+	//     dawgs v0.x emits `e1.id != e0.id` (and `!= all (path)` for a
+	//     variable-length step) between a pattern's own Steps and nothing
+	//     across patterns or MATCH clauses, nor between two variable-length
+	//     steps.
+	//   - dialect.V1: one MATCH clause, every comma-separated pattern of it,
+	//     connected or not. dawgs v1.0 emits the same constraints against
+	//     every earlier relationship of the clause, and between two
+	//     variable-length steps too (`not s3.path && s0.ep0`).
+	//
+	// The V1 scope was probed against PostgreSQL under dawgs v1.0.0 and
+	// v1.0.2, with v0.9.3 as the control. One edge x->b, x labelled A and C:
+	// `(a:A)-[:E]->(b), (c:C)-[:E]->(b)` and `(a:A)-[:E]->(b), (c:C)-[:E]->(d)`
+	// match it under v0.9.3 only, also with either step variable-length; two
+	// MATCH clauses, `MATCH ... OPTIONAL MATCH`, a MATCH after a WITH and a
+	// pattern predicate over the matched edge reuse it under both. Over
+	// a->b, b->c, c->b, `(a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` counts 4
+	// under v0.9.3 and 3 under v1.0, also written `..., (y)-[:E*1..2]->(z)`,
+	// and 4 under both as two MATCH clauses. A shortestPath pattern shares
+	// its clause's scope too (a comma pattern reusing its edge returns
+	// nothing under v1.0), but no other pattern can share a clause with one
+	// here: it must be the only pattern of its query part
+	// (addShortestPathPart, finalizeShortestPaths).
+	EdgeScope int
 }
 
 // NodeConstraint accumulates everything Plan determined about one pattern
@@ -398,7 +417,18 @@ type ProjectionOutput struct {
 	// duplicate detection and planOrder's alias resolution both key off the
 	// name ORDER BY can actually reference, and pg's own placeholder is not
 	// referenceable from Cypher.
+	//
+	// This is the name under dialect.Legacy; a plan made under dialect.V1
+	// leaves it empty and sets OutputNameV1 instead. projectionKeys picks.
 	OutputName string
+
+	// OutputNameV1 is the column name under dialect.V1, set only by a plan
+	// made under it. dawgs v1.0 aliases every RETURN item: an explicit alias
+	// as written, case kept, and an unaliased item by its own Cypher text
+	// (`n.name`, `count(distinct n)`, `toLower(n.name)`), decoded and
+	// truncated as PostgreSQL reads the alias -- see v1RawColumnName and
+	// PGColumnNameV1.
+	OutputNameV1 string
 }
 
 // Projection is the compiled RETURN clause: Distinct is RETURN DISTINCT
@@ -497,6 +527,11 @@ type Query struct {
 	// runWithStage the explicit WITH boundary uses -- one grouping
 	// implementation, not two.
 	ReturnGroup *WithClause
+
+	// CaseMapped is set when the query maps case anywhere -- toLower(),
+	// toUpper() or a `(?i)` regular expression (caseMappedQuery) -- so that
+	// Execute can decline it outright under CaseMappingNone.
+	CaseMapped bool
 }
 
 // --- Plan entry point ---------------------------------------------------
@@ -514,19 +549,31 @@ type Query struct {
 // label/relationship-type/kind-matcher names to snapshot.KindID); it must be
 // non-nil, matching the invariant that Snapshot.Kinds is never nil after
 // Build.
-func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) {
+//
+// d is the dawgs dialect whose answers the plan must reproduce. Plan declines
+// every query under dialect.Unknown: an unvetted dawgs version may answer any
+// shape differently.
+func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (result *Query, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, ok = nil, false
 		}
 	}()
 
+	if d == dialect.Unknown {
+		return nil, false
+	}
 	if q == nil || snap == nil || snap.Kinds() == nil || q.SingleQuery == nil {
 		return nil, false
 	}
 
 	stages, ok := planStages(q.SingleQuery)
 	if !ok {
+		return nil, false
+	}
+	// Variable-length shapes the running dawgs answers wrongly or cannot
+	// run: declined rather than modelled.
+	if expansionSuffixDiverges(stages, d) {
 		return nil, false
 	}
 
@@ -536,15 +583,21 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) 
 	numericScalars := map[string]bool{}
 	textScalars := map[string]bool{}
 	patternSeq := 0
+	legacyOrOpen := false
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, known, numericScalars, textScalars, st.reading)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
 
 		if st.with != nil {
+			// planWith serves no shadowing item today; this keeps a wider
+			// one from serving what dawgs v1.0 cannot translate.
+			if d == dialect.V1 && shadowedBindingReferencedV1(nextKnown, st.with.Projection) {
+				return nil, false
+			}
 			wc, outputKnown, ok := planWith(nextKnown, st.with)
 			if !ok {
 				return nil, false
@@ -588,7 +641,10 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) 
 			if orderByNameMisresolved(known, st.ret) {
 				return nil, false
 			}
-			ret, returnGroup, groupKnown, ok := desugarReturnAggregates(known, st.ret)
+			if d == dialect.V1 && shadowedBindingReferencedV1(known, st.ret.Projection) {
+				return nil, false
+			}
+			ret, returnGroup, groupKnown, ok := desugarReturnAggregates(known, st.ret, d)
 			if !ok {
 				return nil, false
 			}
@@ -605,7 +661,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) 
 				numericScalars = numericScalarSet(*returnGroup)
 				textScalars = textScalarSet(*returnGroup)
 			}
-			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, textScalars, ret)
+			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, textScalars, ret, d)
 			if !ok {
 				return nil, false
 			}
@@ -620,6 +676,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View) (result *Query, ok bool) 
 				Limit:       limit,
 				Regexes:     regexes,
 				ReturnGroup: returnGroup,
+				CaseMapped:  caseMappedQuery(q, regexes),
 			}, true
 		}
 	}
@@ -839,6 +896,24 @@ type partBuilder struct {
 	// every partBuilder of one Plan call shares it.
 	patternSeq *int
 
+	// legacyOrOpen records, across the whole Query in clause order, that an
+	// earlier WHERE may have left dawgs v0.x's translator with its OR depth
+	// raised, so that it no longer splits a later WHERE's top-level AND
+	// (legacyWhereOpensOr). Shared like patternSeq.
+	legacyOrOpen *bool
+
+	// depthCap is the hop bound a variable-length pattern with no upper
+	// bound resolves to: the plan's dialect.Dialect.ExpansionDepthCap. See
+	// buildStep.
+	depthCap int
+
+	// dialect is the plan's dialect, which decides how Steps share an
+	// EdgeScope (drawEdgeScope). clauseScope is the EdgeScope of the MATCH
+	// clause being walked under dialect.V1, or 0 before the clause's first
+	// pattern part has drawn one; beginClause resets it.
+	dialect     dialect.Dialect
+	clauseScope int
+
 	// shortestSteps indexes pb.chains entries produced by a shortestPath/
 	// allShortestPaths pattern, for the post-WHERE endpoint-constraint and
 	// HasExplicitEndpointInequality finalize pass.
@@ -879,8 +954,9 @@ type partBuilder struct {
 // partBuilder.numericScalars' own doc -- likewise non-empty only after a
 // WITH boundary). It returns the built Part and this Part's own final
 // symbol table (carried forward as-is unless the caller applies a WITH on
-// top of it).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause) (Part, map[string]symKind, bool) {
+// top of it). d is the plan's dialect, for the relationship-uniqueness scope
+// (Step.EdgeScope).
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -889,6 +965,9 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     patternSeq,
+		legacyOrOpen:   legacyOrOpen,
+		depthCap:       depthCap,
+		dialect:        d,
 	}
 
 	var whereConjuncts []cypher.Expression
@@ -911,6 +990,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		if len(m.Pattern) == 0 {
 			return Part{}, nil, false
 		}
+		pb.beginClause()
 		for _, pp := range m.Pattern {
 			if !pb.addPatternPart(pp) {
 				return Part{}, nil, false
@@ -918,6 +998,9 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		}
 		if m.Where != nil {
 			for _, top := range m.Where.GetAll() {
+				if d == dialect.Legacy && !pb.legacyWhereCasts(top) {
+					return Part{}, nil, false
+				}
 				whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 			}
 		}
@@ -1019,6 +1102,9 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		numericScalars: numericScalars,
 		textScalars:    textScalars,
 		patternSeq:     outer.patternSeq,
+		legacyOrOpen:   outer.legacyOrOpen,
+		depthCap:       outer.depthCap,
+		dialect:        outer.dialect,
 		multiClause:    true,
 		// Anonymous nodes go on numbering from the mandatory side's: a
 		// counter restarted here named the optional `(:G)` like the
@@ -1032,6 +1118,10 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	// the mandatory Part's symbols made every one of them look shared, so a
 	// genuinely disjoint OPTIONAL MATCH (nothing in common, hence a
 	// null-padded product) was accepted and served instead of declined.
+	//
+	// The OPTIONAL MATCH is a clause of its own, whose edges the mandatory
+	// clause's do not constrain.
+	pb.beginClause()
 	for _, pp := range rc.Match.Pattern {
 		if !pb.addPatternPart(pp) {
 			return Part{}, nil, false
@@ -1085,6 +1175,9 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	var whereConjuncts []cypher.Expression
 	if rc.Match.Where != nil {
 		for _, top := range rc.Match.Where.GetAll() {
+			if pb.dialect == dialect.Legacy && !pb.legacyWhereCasts(top) {
+				return Part{}, nil, false
+			}
 			whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 		}
 	}
@@ -1321,8 +1414,8 @@ func flattenTopLevelConjuncts(expr cypher.Expression) []cypher.Expression {
 
 // declareSymbol registers sym as kind, or -- if sym is already known within
 // this Part -- confirms it was declared with the *same* kind. This is what
-// implements "duplicate variable reuse... joins by identity" for node (and
-// path) variables: a node pattern variable bound more than once (e.g.
+// implements "duplicate variable reuse... joins by identity" for node
+// variables: a node pattern variable bound more than once (e.g.
 // `(a)-->(b), (b)-->(a)` reusing "a" and "b", or the same node pattern
 // appearing in two sequential MATCH clauses) is supported, with the
 // executor required to resolve every occurrence to the *same* concrete
@@ -1335,7 +1428,8 @@ func flattenTopLevelConjuncts(expr cypher.Expression) []cypher.Expression {
 // which rejects any second occurrence outright (this package implements no
 // general, name-driven relationship-identity join the way node reuse gets
 // -- see buildStep's doc, which also covers the narrower, closing-Step-only
-// edge-uniqueness check the executor does implement).
+// edge-uniqueness check the executor does implement). Nor to path
+// variables, which declarePathSymbol binds with the same outright rejection.
 func (pb *partBuilder) declareSymbol(sym string, kind symKind) bool {
 	if existing, ok := pb.known[sym]; ok {
 		return existing == kind
@@ -1354,6 +1448,23 @@ func (pb *partBuilder) declareEdgeSymbol(sym string) bool {
 		return false
 	}
 	pb.known[sym] = symEdge
+	return true
+}
+
+// declarePathSymbol registers sym as a named path variable, rejecting
+// outright if sym already names anything -- a node, an edge, or another path,
+// whether from an earlier pattern of the same MATCH, an earlier MATCH clause,
+// or the mandatory side of an OPTIONAL MATCH. A path is not an identity that
+// two patterns can join on: dawgs builds the path value from whichever
+// pattern assigns it last and never compares the two, so `p = A, p = B` (or
+// the same name in two clauses) is B's path, unjoined, where binding both
+// patterns' steps to one PathSym returned A's path, or A and B spliced into
+// one when they share a node.
+func (pb *partBuilder) declarePathSymbol(sym string) bool {
+	if _, exists := pb.known[sym]; exists {
+		return false
+	}
+	pb.known[sym] = symPath
 	return true
 }
 
@@ -1416,7 +1527,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 	pathSym := ""
 	if part.Variable != nil && part.Variable.Symbol != "" {
 		pathSym = part.Variable.Symbol
-		if !pb.declareSymbol(pathSym, symPath) {
+		if !pb.declarePathSymbol(pathSym) {
 			return false
 		}
 	}
@@ -1446,6 +1557,10 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 
 	stepsBefore := len(pb.chains)
 	pattern := pb.nextPattern()
+	scope, ok := pb.drawEdgeScope(pattern)
+	if !ok {
+		return false
+	}
 
 	for i := 1; i+1 < len(part.PatternElements); i += 2 {
 		rel, isRel := part.PatternElements[i].AsRelationshipPattern()
@@ -1461,12 +1576,14 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 			return false
 		}
 		// An undirected relationship is served only as a pattern's first
-		// step between two different variables, the one shape dawgs lowers
-		// to "either direction, endpoints differ" -- the Step's own
-		// DirectionBoth contract. Past the first step it joins both of the
+		// step between two different variables, the one shape dawgs v0.x
+		// lowers to "either direction, endpoints differ" -- the Step's own
+		// DirectionBoth contract. Past the first step v0.x joins both of the
 		// next edge's endpoints to the far node without excluding the near
 		// one, so `(a)-->(b)--(c)` also returns every c = b; and over one
-		// variable, `(a)--(a)`, it matches every edge touching a.
+		// variable, `(a)--(a)`, it matches every edge touching a. dawgs v1.0
+		// lowers both to its first-step rule (either direction, a self-loop
+		// once), but they stay declined under both dialects.
 		if rel.Direction == graph.DirectionBoth && (i > 1 || fromSym == toSym) {
 			return false
 		}
@@ -1475,6 +1592,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 			return false
 		}
 		step.Pattern = pattern
+		step.EdgeScope = scope
 		pb.chains = append(pb.chains, step)
 		fromSym = toSym
 	}
@@ -1497,6 +1615,33 @@ func (pb *partBuilder) nextPattern() int {
 	}
 	*pb.patternSeq++
 	return *pb.patternSeq
+}
+
+// beginClause starts a MATCH clause (mandatory or OPTIONAL): the next pattern
+// part draws a fresh EdgeScope under dialect.V1 (drawEdgeScope). Every clause
+// walk calls it before adding the clause's first pattern part.
+func (pb *partBuilder) beginClause() {
+	pb.clauseScope = 0
+}
+
+// drawEdgeScope returns the Step.EdgeScope for the pattern part nextPattern
+// just numbered pattern, under pb's dialect: the part's own number under
+// dialect.Legacy, and under dialect.V1 the number of its MATCH clause's first
+// pattern part, which the first call after beginClause records in
+// pb.clauseScope -- as unique across the Query as any pattern number. Any
+// other dialect declines, rather than inherit either rule.
+func (pb *partBuilder) drawEdgeScope(pattern int) (int, bool) {
+	switch pb.dialect {
+	case dialect.Legacy:
+		return pattern, true
+	case dialect.V1:
+		if pb.clauseScope == 0 {
+			pb.clauseScope = pattern
+		}
+		return pb.clauseScope, true
+	default:
+		return 0, false
+	}
 }
 
 // addShortestPathPart processes a shortestPath()/allShortestPaths()
@@ -1557,7 +1702,7 @@ func (pb *partBuilder) addShortestPathPart(part *cypher.PatternPart) bool {
 	pathSym := ""
 	if part.Variable != nil && part.Variable.Symbol != "" {
 		pathSym = part.Variable.Symbol
-		if !pb.declareSymbol(pathSym, symPath) {
+		if !pb.declarePathSymbol(pathSym) {
 			return false
 		}
 	}
@@ -1567,6 +1712,9 @@ func (pb *partBuilder) addShortestPathPart(part *cypher.PatternPart) bool {
 		return false
 	}
 	step.Pattern = pb.nextPattern()
+	if step.EdgeScope, ok = pb.drawEdgeScope(step.Pattern); !ok {
+		return false
+	}
 	pb.chains = append(pb.chains, step)
 	pb.shortestSteps = append(pb.shortestSteps, len(pb.chains)-1)
 	return true
@@ -1707,9 +1855,17 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		if rel.Range.StartIndex != nil {
 			min = int(*rel.Range.StartIndex)
 		}
-		max := MaxExpansionDepth
+		// With no upper bound written, the dialect's own cap applies: 15
+		// hops for dawgs v0.x (translateDefaultMaxTraversalDepth), none for
+		// v1.0, whose traversal budget bounds the search instead. A written
+		// upper bound always wins, even past 15, because dawgs honours it
+		// too. A cap of zero (dialect.Unknown, which Plan already declines)
+		// declines here as well rather than reading as "no bound".
+		max := pb.depthCap
 		if rel.Range.EndIndex != nil {
 			max = int(*rel.Range.EndIndex)
+		} else if max <= 0 {
+			return Step{}, false
 		}
 		if min < 0 || max < 0 {
 			return Step{}, false
@@ -2079,7 +2235,7 @@ func (pb *partBuilder) extractRegexAnchor(sym string, conjunct cypher.Expression
 		// signature; its default-value test is written for the string
 		// operators and cannot decide a regex. The real check is below, once
 		// the pattern is compiled, and `coalesced` is what forces it.
-		name, pattern, ok = coalescePropOpLiteral(left, right, sym, snapshot.StringEquals)
+		name, pattern, ok = coalescePropOpLiteral(pb.dialect, left, right, sym, snapshot.StringEquals)
 		coalesced = ok
 	}
 	if !ok {
@@ -2185,7 +2341,7 @@ func (pb *partBuilder) extractStringAnchor(sym string, conjunct cypher.Expressio
 	name, operand, ok := propOpLiteral(left, right, sym)
 	coalesced := false
 	if !ok {
-		name, operand, ok = coalescePropOpLiteral(left, right, sym, match)
+		name, operand, ok = coalescePropOpLiteral(pb.dialect, left, right, sym, match)
 		coalesced = ok
 	}
 	if !ok {
@@ -2197,11 +2353,12 @@ func (pb *partBuilder) extractStringAnchor(sym string, conjunct cypher.Expressio
 		}
 	}
 	// A parenthesised property, `(sym.prop) STARTS WITH 'a_b'`, is not a
-	// plain property to dawgs, so the needle reaches LIKE unescaped
+	// plain property to dawgs v0.x, so the needle reaches LIKE unescaped
 	// (likeNeedle): _ and % are wildcards, and narrowing on the needle
 	// itself would miss `aXb2`. Narrow on a literal run every match carries
-	// instead, as likeCoalesceAnchor does.
-	if !coalesced && match != snapshot.StringEquals && likeNeedle(left, right) {
+	// instead, as likeCoalesceAnchor does. dawgs v1.0 escapes the needle,
+	// so under dialect.V1 the needle itself is what every match carries.
+	if !coalesced && match != snapshot.StringEquals && likeNeedle(pb.dialect, left, right) {
 		lp, parsed := likeNeedlePattern(match, operand)
 		if !parsed {
 			return
@@ -2623,7 +2780,7 @@ func literalValue(expr cypher.Expression) (any, bool) {
 // a superset of the matches -- which is the contract every candidate source
 // here owes. If the default DID satisfy it, absent nodes would match and the
 // population would be SHORT, which is a wrong answer rather than a slow one.
-func coalescePropOpLiteral(propSide, litSide cypher.Expression, sym string, match snapshot.StringMatch) (name, operand string, ok bool) {
+func coalescePropOpLiteral(d dialect.Dialect, propSide, litSide cypher.Expression, sym string, match snapshot.StringMatch) (name, operand string, ok bool) {
 	fi, isFunc := unwrapParens(propSide).(*cypher.FunctionInvocation)
 	if !isFunc || fi == nil || strings.ToLower(fi.Name) != "coalesce" || len(fi.Arguments) != 2 {
 		return "", "", false
@@ -2653,7 +2810,7 @@ func coalescePropOpLiteral(propSide, litSide cypher.Expression, sym string, matc
 	if err != nil {
 		return "", "", false
 	}
-	if match != snapshot.StringEquals && likeNeedle(propSide, litSide) {
+	if match != snapshot.StringEquals && likeNeedle(d, propSide, litSide) {
 		return likeCoalesceAnchor(pl.Symbol, defLit, match, decoded)
 	}
 	if !coalesceDefaultRejects(defLit, match, decoded) {
@@ -2959,6 +3116,9 @@ func objectIDEqualsLiteral(propSide, litSide cypher.Expression, sym string) (str
 // item), which pushdown/RETURN-item bookkeeping then reads to learn which
 // symbols the just-validated expression referenced.
 func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool) bool {
+	if predicatePosition && !boolTypedPredicateTerm(expr) {
+		return false
+	}
 	switch e := expr.(type) {
 	case nil:
 		return true
@@ -3037,6 +3197,258 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 	default:
 		return false
 	}
+}
+
+// boolTypedPredicateTerm reports whether expr, standing in predicate position
+// (a WHERE conjunct, or an operand of the AND/OR/NOT/parentheses above one),
+// is something dawgs gives the SQL type boolean. PostgreSQL rejects any other
+// type there while it analyses the statement (42804, "argument of WHERE/AND/
+// NOT must be type boolean"), whatever the data -- so a query the evaluator
+// would answer with the value's truthiness, or with no rows at all when no
+// candidate reaches evaluation, is an error in PostgreSQL.
+//
+// The boolean-shaped terms are a comparison, a kind matcher, a pattern
+// predicate and the logical operators over them (each checked recursively).
+// Of the value-shaped ones, dawgs gives boolean type only to:
+//
+//   - a plain property lookup, `n.enabled` and `NOT n.enabled`, which it
+//     casts: `((p ->> 'enabled'))::bool`. In parentheses, `(n.enabled)`,
+//     the cast is not applied and the property stays `->>` text. dawgs v0.x
+//     also leaves it text inside an AND or OR unless the operand beside it
+//     is boolean-typed (`n.a OR n.b`); planPart declines those under
+//     dialect.Legacy before this runs (legacyPropertiesCast), since the
+//     WHERE's own parentheses decide it and this sees conjuncts already
+//     flattened;
+//   - a boolean or null literal (`WHERE true`, `WHERE null`);
+//   - a coalesce() whose literal arguments are booleans, which dawgs casts
+//     to bool (`coalesce(n.enabled, false)`), parenthesised or not.
+//
+// Everything else declines: a variable (a node or edge is a composite, a
+// WITH alias its column's type), a number, string or list literal, id(),
+// size(), labels(), split(), toLower(), toUpper(), type(), a coalesce() of
+// any other type, arithmetic, a unary sign and a datetime() accessor (a
+// numeric).
+func boolTypedPredicateTerm(expr cypher.Expression) bool {
+	switch e := expr.(type) {
+	case nil, *cypher.Negation, *cypher.Conjunction, *cypher.Disjunction, *cypher.ExclusiveDisjunction,
+		*cypher.Comparison, *cypher.KindMatcher, *cypher.PatternPredicate:
+		return true
+	case *cypher.Parenthetical:
+		// What is inside is checked in its own turn, except a property read,
+		// which the parentheses keep from being cast.
+		return e != nil && !propertyRead(e)
+	case *cypher.PropertyLookup:
+		return isPlainPropertyLookup(e)
+	case *cypher.Literal:
+		if e == nil {
+			return false
+		}
+		if e.Null {
+			return true
+		}
+		_, isBool := e.Value.(bool)
+		return isBool
+	case *cypher.FunctionInvocation:
+		if e == nil || strings.ToLower(e.Name) != cypher.CoalesceFunction {
+			return false
+		}
+		kind, ok := coalesceCastKind(e)
+		return ok && kind == coalesceBool
+	default:
+		return false
+	}
+}
+
+// legacyWhereCasts reports whether dawgs v0.x casts every plain property
+// that stands as a condition in where -- one WHERE expression, as written,
+// met in clause order -- to boolean, as boolTypedPredicateTerm assumes, and
+// records whether this WHERE leaves dawgs' OR depth raised for the WHEREs
+// after it (legacyWhereOpensOr).
+func (pb *partBuilder) legacyWhereCasts(where cypher.Expression) bool {
+	split := pb.legacyOrOpen == nil || !*pb.legacyOrOpen
+	if pb.legacyOrOpen != nil && legacyWhereOpensOr(where) {
+		*pb.legacyOrOpen = true
+	}
+	return legacyPropertiesCast(where, split)
+}
+
+// legacyWhereOpensOr reports whether dawgs v0.x may leave its OR depth raised
+// once it has translated where. Its ExpressionTreeTranslator, one per query,
+// counts the AND and OR operators it enters (conjunctionDepth,
+// disjunctionDepth) and counts them back down as it completes each one --
+// except where it takes one apart into separate conditions:
+// CompleteBinaryExpression returns early for an AND outside parentheses and
+// any OR, and for an OR outside parentheses and any AND, without the
+// decrement (v0.8.0 expression.go:1371-1386; v0.9.3 the same around 1466).
+// The first leaves conjunctionDepth raised, which no later WHERE's casts
+// notice. The second -- a WHERE whose whole condition is an OR, outside
+// parentheses (`WHERE n.v = 1 OR n.w = 2`, `WHERE NOT n.a OR n.b`) --
+// leaves disjunctionDepth raised for the rest of the query: every later
+// WHERE's top-level AND, in a later MATCH, an OPTIONAL MATCH or after a
+// WITH, is then kept whole as a chain instead of split (`MATCH (m) WHERE
+// m.a AND m.b` becomes `(m ->> 'a') and (m ->> 'b')`, neither cast). That
+// OR keeps its count only while conjunctionDepth is zero, so one after an
+// earlier split AND does not; this ignores that and treats every such OR as
+// raising it, which only declines more.
+func legacyWhereOpensOr(where cypher.Expression) bool {
+	d, ok := where.(*cypher.Disjunction)
+	return ok && d != nil
+}
+
+// legacyPropertiesCast reports whether dawgs v0.x casts every plain property
+// that stands as a condition in where. v1.0 casts every one; v0.x casts a
+// property only in these places (dumped from dawgs v0.8.0 and v0.9.3):
+//
+//   - as a whole condition: the whole WHERE, or, when split (see
+//     legacyWhereOpensOr for when it is not), an operand of the WHERE's own
+//     AND outside parentheses, which dawgs takes apart into separate
+//     conditions and casts one by one (`WHERE n.a AND n.b`);
+//   - directly under NOT, wherever the NOT stands (`n.a OR NOT n.b`);
+//   - as an operand of an OR, or of an AND it keeps whole (one in
+//     parentheses, below an OR or NOT, or a top-level one it does not
+//     split), only when the operand paired with it is itself
+//     boolean-typed (legacyBooleanTyped). dawgs nests an N-operand chain to
+//     the right, `a OR (b OR (c OR d))`, and casts a property by the type of
+//     what it is paired with: every operand but the last two is paired with
+//     the rest of the chain, which is boolean, and the last two with each
+//     other. So in `n.a OR n.b OR n.c OR n.d` only a and b are cast, and
+//     `n.a OR n.b` casts neither.
+//
+// An uncast property is `->>` text, which PostgreSQL refuses as an operand
+// of AND, OR or NOT while it analyses the statement (42804), whatever the
+// data. A null literal in those operand positions declines too: next to a
+// property it leaves it uncast, and declining it everywhere costs nothing a
+// query needs.
+func legacyPropertiesCast(where cypher.Expression, split bool) bool {
+	if c, ok := where.(*cypher.Conjunction); ok && c != nil && split {
+		for _, conjunct := range c.GetAll() {
+			if !legacyCastsWithin(conjunct) {
+				return false
+			}
+		}
+		return true
+	}
+	return legacyCastsWithin(where)
+}
+
+// legacyCastsWithin checks expr, which stands where dawgs casts a plain
+// property itself (a whole condition, or the operand of a NOT): a property
+// there is fine, and any AND or OR inside is checked operand by operand.
+func legacyCastsWithin(expr cypher.Expression) bool {
+	switch e := expr.(type) {
+	case *cypher.Parenthetical:
+		// A parenthesised property is never cast, and boolTypedPredicateTerm
+		// declines it; anything else in parentheses is read as it stands.
+		return e != nil && legacyCastsWithin(e.Expression)
+	case *cypher.Negation:
+		return e != nil && legacyCastsWithin(e.Expression)
+	case *cypher.Conjunction:
+		return e != nil && legacyChainCasts(e.GetAll())
+	case *cypher.Disjunction:
+		return e != nil && legacyChainCasts(e.GetAll())
+	default:
+		return true
+	}
+}
+
+// legacyChainCasts checks the operands of an AND or OR dawgs keeps whole: a
+// plain property is served only when the operand dawgs pairs it with is
+// boolean-typed (see legacyPropertiesCast), a null literal never, and every
+// other operand is checked in its own right.
+func legacyChainCasts(operands []cypher.Expression) bool {
+	n := len(operands)
+	for i, operand := range operands {
+		switch {
+		case isNullLiteral(operand):
+			return false
+		case isPlainPropertyLookup(operand):
+			var paired bool
+			switch {
+			case i < n-2:
+				paired = true // the rest of the chain, an AND or OR
+			case i == n-2:
+				paired = legacyBooleanTyped(operands[n-1])
+			case i == n-1 && n >= 2:
+				paired = legacyBooleanTyped(operands[n-2])
+			}
+			if !paired {
+				return false
+			}
+		default:
+			if !legacyCastsWithin(operand) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// legacyBooleanTyped reports whether dawgs v0.x infers boolean for expr as
+// the operand a property is paired with, so that it casts the property.
+// dawgs' InferExpressionType (hinting.go) types as boolean an AND, an OR, a
+// NOT and the SQL operators =, <, <=, >, >=, IN (`= any`), LIKE and ILIKE;
+// a regular-expression match (`~`), `<>`, a null and a property are not, and
+// a pattern predicate's subquery is not trusted to be. In Cypher that is
+// another AND or OR, a NOT, a kind matcher, a boolean literal, a boolean
+// coalesce(), and these comparisons (each dumped from dawgs v0.8.0 and
+// v0.9.3, in parentheses or not): `=`, `<`, `<=`, `>`, `>=`, `IN`,
+// `STARTS WITH`, `ENDS WITH` and `CONTAINS` (LIKE), and `IS [NOT] NULL`
+// (a parenthesised OR or AND). `<>` is boolean only where dawgs rewrites it
+// into such an expression: a plain property against a string literal,
+// `n.p <> 'x'`, becomes `(... <> 'x' or jsonb_typeof(...) <> 'string' and
+// ...)`; `n.p <> n.q` and `n.p <> null` stay a bare `<>`, which leaves the
+// paired property text. `=~` never is: `n.a OR n.p =~ 'x'` leaves n.a text.
+func legacyBooleanTyped(expr cypher.Expression) bool {
+	switch e := unwrapParens(expr).(type) {
+	case *cypher.Conjunction, *cypher.Disjunction, *cypher.Negation, *cypher.KindMatcher:
+		return e != nil
+	case *cypher.Literal:
+		if e == nil || e.Null {
+			return false
+		}
+		_, isBool := e.Value.(bool)
+		return isBool
+	case *cypher.FunctionInvocation:
+		if e == nil || strings.ToLower(e.Name) != cypher.CoalesceFunction {
+			return false
+		}
+		kind, ok := coalesceCastKind(e)
+		return ok && kind == coalesceBool
+	case *cypher.Comparison:
+		if e == nil || len(e.Partials) != 1 || e.Partials[0] == nil {
+			return false
+		}
+		switch right := e.Partials[0].Right; e.Partials[0].Operator {
+		case cypher.OperatorEquals, cypher.OperatorLessThan, cypher.OperatorLessThanOrEqualTo,
+			cypher.OperatorGreaterThan, cypher.OperatorGreaterThanOrEqualTo, cypher.OperatorIn,
+			cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains,
+			cypher.OperatorIs, cypher.OperatorIsNot:
+			return true
+		case cypher.OperatorNotEquals:
+			return (isPlainPropertyLookup(e.Left) && isStringLiteral(right)) ||
+				(isStringLiteral(e.Left) && isPlainPropertyLookup(right))
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// isStringLiteral reports whether expr, as written, is a string literal.
+func isStringLiteral(expr cypher.Expression) bool {
+	lit, ok := expr.(*cypher.Literal)
+	if !ok || lit == nil || lit.Null {
+		return false
+	}
+	_, isString := lit.Value.(string)
+	return isString
+}
+
+// isNullLiteral reports whether expr, parentheses aside, is the null literal.
+func isNullLiteral(expr cypher.Expression) bool {
+	lit, ok := unwrapParens(expr).(*cypher.Literal)
+	return ok && lit != nil && lit.Null
 }
 
 func (pb *partBuilder) checkExprList(exprs []cypher.Expression, predicatePosition bool) bool {
@@ -3328,7 +3740,7 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 			// with an escaped LIKE when the needle reads no row), which
 			// needs a text subject:
 			// `(n.v + 1) STARTS WITH 'a'` is `bigint ~~ unknown`.
-			if !pb.textOperand(left) || !likeNeedleServed(partial.Operator, left, partial.Right) {
+			if !pb.textOperand(left) || !likeNeedleServed(pb.dialect, partial.Operator, left, partial.Right) {
 				return false
 			}
 		default:
@@ -3402,9 +3814,17 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 // s0.i0`, both `text < integer` -- errors PostgreSQL raises before reading
 // a row. Arithmetic over the alias does carry a type, so `n.x < days * 1`
 // casts.
+//
+// All of the above is dialect.Legacy. dawgs v1.0 casts nothing here: a
+// comparison with a property operand is cypher_compare over the stored JSON
+// values, which never raises an error, and two statically numeric operands
+// compare natively as before (typedOrderingServed).
 func (pb *partBuilder) relationalComparisonSafe(left, right cypher.Expression) bool {
 	leftNumeric := isStaticallyNumericScalar(left, pb.numericScalars)
 	rightNumeric := isStaticallyNumericScalar(right, pb.numericScalars)
+	if pb.dialect == dialect.V1 {
+		return typedOrderingServed(left, right, leftNumeric, rightNumeric)
+	}
 	switch {
 	case leftNumeric && rightNumeric:
 		return true
@@ -3821,10 +4241,12 @@ func classesComparable(a, b sqlClass) bool {
 }
 
 // textOperand reports whether a string predicate (STARTS WITH, ENDS WITH,
-// CONTAINS, =~) can take expr as its subject: an operand PostgreSQL has as
-// text -- a plain property's `->>`, a text-typed expression, an untyped
-// coalesce() (text on its own) -- rather than a number, boolean or array,
-// which `~~`/`~` reject (`bigint ~~ unknown`).
+// CONTAINS, =~) can take expr as its subject, or toLower(), toUpper() and
+// split() as an argument: an operand PostgreSQL has as text -- a plain
+// property's `->>`, a text-typed expression, an untyped coalesce() (text on
+// its own) -- rather than a number, boolean or array, which `~~`/`~`,
+// lower()/upper() and string_to_array() reject (`bigint ~~ unknown`,
+// `lower(bigint)`).
 func (pb *partBuilder) textOperand(expr cypher.Expression) bool {
 	if isPlainPropertyLookup(expr) {
 		return true
@@ -3843,9 +4265,10 @@ func (pb *partBuilder) textOperand(expr cypher.Expression) bool {
 // dawgs puts into a LIKE pattern unescaped (eval.go's likeNeedle) makes a
 // pattern PostgreSQL accepts: one ending in an unpaired backslash -- `ENDS
 // WITH 'a\\'` against toLower() is `like '%a\'` -- is an error there. The
-// evaluator matches every other such pattern the way LIKE does.
-func likeNeedleServed(op cypher.Operator, subject, needle cypher.Expression) bool {
-	if !likeNeedle(subject, needle) {
+// evaluator matches every other such pattern the way LIKE does. Under
+// dialect.V1 no needle is unescaped, so every one is served.
+func likeNeedleServed(d dialect.Dialect, op cypher.Operator, subject, needle cypher.Expression) bool {
+	if !likeNeedle(d, subject, needle) {
 		return true
 	}
 	sop, known := stringOpFor(op)
@@ -4446,7 +4869,13 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		return true
 
 	case cypher.ToLowerFunction, cypher.ToUpperFunction:
-		return len(fi.Arguments) == 1 && pb.checkExpr(fi.Arguments[0], false)
+		// dawgs calls lower()/upper(), which PostgreSQL has for text only:
+		// over a number, boolean, node or array (`toLower(1)`,
+		// `toLower(id(n))`, `toLower(n)`, a count alias) it fails the
+		// statement while analysing it (42883), whatever the data -- where
+		// the evaluator, erroring only when a row reached it, answered no
+		// rows when none did.
+		return len(fi.Arguments) == 1 && pb.textOperand(fi.Arguments[0]) && pb.checkExpr(fi.Arguments[0], false)
 
 	case cypher.CoalesceFunction:
 		// Only the shapes evalCoalesce reproduces dawgs' casts for.
@@ -4471,7 +4900,12 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		return pb.checkExpr(pl, false)
 
 	case cypher.StringSplitToArrayFunction:
-		return len(fi.Arguments) == 2 && pb.checkExpr(fi.Arguments[0], false) && pb.checkExpr(fi.Arguments[1], false)
+		// string_to_array(text, text): either argument of another type is
+		// the same analysis-time 42883 as toLower()'s (`split(n, ',')`,
+		// `split(n.x, 1)`).
+		return len(fi.Arguments) == 2 &&
+			pb.textOperand(fi.Arguments[0]) && pb.textOperand(fi.Arguments[1]) &&
+			pb.checkExpr(fi.Arguments[0], false) && pb.checkExpr(fi.Arguments[1], false)
 
 	default:
 		return false
@@ -4539,6 +4973,12 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 //     arithmetic).
 func (pb *partBuilder) checkArithmetic(ae *cypher.ArithmeticExpression) bool {
 	if ae == nil || !pb.checkExpr(ae.Left, false) {
+		return false
+	}
+	// dawgs v1.0 computes arithmetic over a coalesce() with
+	// cypher_arithmetic, from the runtime values; the evaluator does not
+	// reproduce it (coalesceArithmeticV1).
+	if pb.dialect == dialect.V1 && coalesceArithmeticV1(ae) {
 		return false
 	}
 	// Each numeric step is computed at the type PostgreSQL resolves it to
@@ -4892,8 +5332,12 @@ func isAggregateName(name string) bool {
 // it does by aliasing every rewritten item explicitly and letting
 // ProjectionOutput.OutputName carry pg's name.
 //
+// Under dialect.V1 the alias carried is the one dawgs v1.0 writes for the
+// original item (v1RawColumnName: `count(n)`, `n.name`, or the explicit
+// alias), which planReturn then reads as PostgreSQL does.
+//
 // Returns (ret, nil, nil, true) unchanged when RETURN has no aggregate.
-func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return) (*cypher.Return, *WithClause, map[string]symKind, bool) {
+func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return, d dialect.Dialect) (*cypher.Return, *WithClause, map[string]symKind, bool) {
 	if ret == nil || ret.Projection == nil || ret.Projection.All {
 		return ret, nil, nil, true
 	}
@@ -4923,6 +5367,9 @@ func desugarReturnAggregates(known map[string]symKind, ret *cypher.Return) (*cyp
 		// pg's own column name for this item, computed from the ORIGINAL
 		// expression before it is swapped out.
 		outName, ok := aggregateOutputName(item)
+		if d == dialect.V1 {
+			outName, ok = v1RawColumnName(item)
+		}
 		if !ok {
 			return nil, nil, nil, false
 		}
@@ -5088,8 +5535,11 @@ func aggregateOutputName(item *cypher.ProjectionItem) (string, bool) {
 // isStaticallyNumericScalar admission needs this exactly like
 // relationalComparisonSafe's WHERE-side check does, for a RETURN item
 // referencing a carried numeric alias, however deeply nested inside
-// arithmetic); both empty when there was no preceding WITH.
-func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars, textScalars map[string]bool, ret *cypher.Return) (Projection, []OrderKey, int64, int64, bool) {
+// arithmetic); both empty when there was no preceding WITH. d decides how
+// each column is named (ProjectionOutput.OutputName, OutputNameV1); under
+// dialect.V1 an unaliased item is servable whatever its shape, since dawgs
+// v1.0 names it by its own text.
+func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars, textScalars map[string]bool, ret *cypher.Return, d dialect.Dialect) (Projection, []OrderKey, int64, int64, bool) {
 	if ret == nil || ret.Projection == nil {
 		return Projection{}, nil, 0, -1, false
 	}
@@ -5099,7 +5549,7 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 	}
 
 	pb := &partBuilder{snap: snap, known: known, regexes: map[string]*regexp.Regexp{},
-		numericScalars: numericScalars, textScalars: textScalars}
+		numericScalars: numericScalars, textScalars: textScalars, dialect: d}
 
 	var items []ProjectionOutput
 	projectedAliases := map[string]bool{}
@@ -5148,6 +5598,22 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 		}
 
 		name, ok := projectionName(item)
+		var outputNameV1 string
+		if d == dialect.V1 {
+			raw, named := v1RawColumnName(item)
+			if !named {
+				return Projection{}, nil, 0, -1, false
+			}
+			if outputNameV1, named = PGColumnNameV1(raw); !named {
+				return Projection{}, nil, 0, -1, false
+			}
+			if !ok {
+				// projectionName names an alias, a variable and a property
+				// lookup only; dawgs v1.0 names every item, and the item is
+				// known by that name here too.
+				name, ok = raw, true
+			}
+		}
 		if !ok || projectedAliases[name] {
 			return Projection{}, nil, 0, -1, false
 		}
@@ -5170,20 +5636,23 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 			}
 		}
 
-		outputName := name
-		if item.Alias == nil || item.Alias.Symbol == "" {
-			// An unaliased property lookup reaches PostgreSQL with no SQL
-			// alias, so pg names the column `?column?` -- see
-			// ProjectionOutput.OutputName's doc. A bare variable is the other
-			// unaliased shape Plan accepts, and dawgs DOES alias that one to
-			// the symbol itself.
-			if _, isProp := unwrapParens(item.Expression).(*cypher.PropertyLookup); isProp {
-				outputName = pgPlaceholderColumn
+		var outputName string
+		if d != dialect.V1 {
+			outputName = name
+			if item.Alias == nil || item.Alias.Symbol == "" {
+				// An unaliased property lookup reaches PostgreSQL with no SQL
+				// alias, so pg names the column `?column?` -- see
+				// ProjectionOutput.OutputName's doc. A bare variable is the other
+				// unaliased shape Plan accepts, and dawgs DOES alias that one to
+				// the symbol itself.
+				if _, isProp := unwrapParens(item.Expression).(*cypher.PropertyLookup); isProp {
+					outputName = pgPlaceholderColumn
+				}
 			}
-		}
-		if outputName != pgPlaceholderColumn {
-			if outputName, ok = pgColumnName(outputName); !ok {
-				return Projection{}, nil, 0, -1, false
+			if outputName != pgPlaceholderColumn {
+				if outputName, ok = pgColumnName(outputName); !ok {
+					return Projection{}, nil, 0, -1, false
+				}
 			}
 		}
 
@@ -5192,6 +5661,7 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 			Expr:         item.Expression,
 			BareCallKind: bareCallKind(item.Expression),
 			OutputName:   outputName,
+			OutputNameV1: outputNameV1,
 		})
 	}
 
@@ -5238,14 +5708,17 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 }
 
 // pgColumnName returns the column name PostgreSQL reports for a projection
-// dawgs aliases as `name`. dawgs writes the alias UNQUOTED (`select s0.n0 as
-// adminCount`), and pg folds an unquoted identifier to lower case, so the
-// caller sees `admincount` -- the engine used to report the Cypher spelling.
-// The folding is ASCII-only, as pg's downcase_identifier is for a multibyte
-// encoding. A backticked alias reaches pg with its backticks, which is a
-// syntax error there, so it is refused.
+// dawgs v0.x aliases as `name`. dawgs writes the alias UNQUOTED (`select
+// s0.n0 as adminCount`), and pg folds an unquoted identifier to lower case,
+// so the caller sees `admincount` -- the engine used to report the Cypher
+// spelling. The folding is ASCII-only, as pg's downcase_identifier is for a
+// multibyte encoding, and it is followed by the lexer's truncation to 63
+// bytes at a character boundary (truncatePGIdentifier), so a 70-character
+// alias is reported by its first 63. A backticked alias reaches pg with its
+// backticks, which is a syntax error there, so it is refused; so is text
+// that is not UTF-8, which pg would refuse in the query itself.
 func pgColumnName(name string) (string, bool) {
-	if strings.ContainsRune(name, '`') {
+	if strings.ContainsRune(name, '`') || !utf8.ValidString(name) {
 		return "", false
 	}
 	b := []byte(name)
@@ -5254,7 +5727,7 @@ func pgColumnName(name string) (string, bool) {
 			b[i] = c + ('a' - 'A')
 		}
 	}
-	return string(b), true
+	return truncatePGIdentifier(string(b)), true
 }
 
 func skipExpr(s *cypher.Skip) cypher.Expression {
@@ -5476,7 +5949,10 @@ func containsArithmetic(expr cypher.Expression) bool {
 // makes it float8: dawgs casts it `::float8` to match the float literal.
 // Without one the literals keep PostgreSQL's own type, numeric -- `1.5 *
 // 2.0` is a numeric 3.0, not the float64 this package computes -- and a
-// datetime() accessor is numeric too.
+// datetime() accessor is numeric too. The engine's projectsFloat8
+// (serve_cypher.go) relies on this: it types every arithmetic RETURN item as
+// a float8 column, which holds only because Plan serves no other arithmetic
+// item, so a change here must keep the two in step.
 func isFloat8Arithmetic(expr cypher.Expression) bool {
 	sawFloat, sawProperty := false, false
 	var walk func(cypher.Expression) bool
@@ -5712,8 +6188,13 @@ func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projected
 
 // orderByNameMisresolved reports whether ret's ORDER BY names a column that
 // dawgs resolves differently from planOrder, which sorts by whichever RETURN
-// item carries the name. dawgs' SQL (dumped per shape) resolves a bare
-// ORDER BY name the other way round:
+// item carries the name. dawgs v0.x's SQL (dumped per shape) resolves a bare
+// ORDER BY name the other way round, as the two bullets below describe.
+// dawgs v1.0 sorts by the alias, as planOrder does (`order by u`, `order by
+// g`), resolves a parenthesised alias to its expression, and quotes an alias
+// that folding would change, so under dialect.V1 those shapes are
+// answerable (a reserved word still reaches PostgreSQL unquoted); the check
+// runs under every dialect all the same, an over-decline there.
 //
 //   - A name the MATCH or WITH scope binds -- a node, an edge, or a carried
 //     COUNT, COLLECT or constant -- sorts by that binding, whatever a RETURN

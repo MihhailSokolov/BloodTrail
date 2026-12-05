@@ -92,6 +92,32 @@ func openPool(t *testing.T, ctx context.Context, dsn string) *pgxpool.Pool {
 	return pool
 }
 
+// openAssertedOracle opens a plain pg driver on cfg, the oracle a test
+// compares BloodTrail against, and asserts schema on it. t.Cleanup closes it,
+// which also closes cfg.Pool (pg.Driver.Close), after the test's own deferred
+// BloodTrail Close has run.
+//
+// Call it before dawgs.Open(ctx, bloodtrail.DriverName, ...). dawgs v1.0's
+// AssertSchema runs its schema DDL in one transaction that takes ACCESS
+// EXCLUSIVE locks on graph, node and edge, and an open engine may be loading
+// its snapshot at that moment. internal/engine's loadSnapshot orders its
+// locks so that the two cannot deadlock
+// (TestSnapshotLoadDoesNotDeadlockWithSchemaDDL); asserting the oracle first
+// keeps the tests that compare against it from depending on that.
+func openAssertedOracle(t *testing.T, ctx context.Context, cfg dawgs.Config, schema graph.Schema) graph.Database {
+	t.Helper()
+
+	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
+	if err != nil {
+		t.Fatalf("open pg oracle: %v", err)
+	}
+	t.Cleanup(func() { _ = oracle.Close(context.Background()) })
+	if err := oracle.AssertSchema(ctx, schema); err != nil {
+		t.Fatalf("assert schema on pg oracle: %v", err)
+	}
+	return oracle
+}
+
 func schemaFromDatasets(t *testing.T) graph.Schema {
 	t.Helper()
 	var nodeKinds, edgeKinds graph.Kinds
@@ -185,6 +211,10 @@ func TestBloodTrailMatchesPostgresDriver(t *testing.T) {
 
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: openPool(t, ctx, dsn)}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
@@ -196,7 +226,6 @@ func TestBloodTrailMatchesPostgresDriver(t *testing.T) {
 		t.Fatalf("expected *bloodtrail.Driver, got %T", bt)
 	}
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
@@ -207,21 +236,18 @@ func TestBloodTrailMatchesPostgresDriver(t *testing.T) {
 	// below could silently run PostgreSQL-vs-PostgreSQL (delegation) and
 	// prove nothing -- exactly the weakness the 2026-09-13 sweep flagged in
 	// this file. Rebuild deterministically and require SERVING.
+	//
+	// The rebuild loop already running finishes first (waitForRebuildLoop):
+	// Open's boot load, which waits for the default graph AssertSchema
+	// creates, and which the fallback's recovery joins. Left running, it
+	// adopted its own View after RebuildNow's, and the first query, which
+	// needs PostgreSQL's rows, declined.
+	waitForRebuildLoop(t, d)
 	if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual_test"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
 	if _, fresh := bloodtrail.TestingEngine(d).Fresh(); !fresh {
 		t.Fatal("engine is not serving immediately after RebuildNow")
-	}
-
-	// A plain pg driver on the same pool and data is the oracle.
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
 	}
 
 	for _, eq := range equivalenceQueries {

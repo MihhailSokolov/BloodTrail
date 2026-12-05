@@ -32,7 +32,7 @@ func TestWritePathPoolOutlivesStopUntilTheShutdownSave(t *testing.T) {
 	graphtest.WipeGraph(t, pgDriver)
 
 	dir := t.TempDir()
-	eng := New(pgDriver, pool, Config{Enabled: true, SnapshotDir: dir, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir, Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, eng)
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
@@ -222,7 +222,7 @@ func TestStopLeavesAnInFlightReadBackItsPoolAndTheSaveKeepsItsFile(t *testing.T)
 	}
 
 	dir := t.TempDir()
-	eng := New(pgDriver, pool, Config{Enabled: true, SnapshotDir: dir, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir, Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, eng)
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)

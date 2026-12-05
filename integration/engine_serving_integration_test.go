@@ -15,7 +15,6 @@ import (
 
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/container"
-	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/graphcache"
 	"github.com/specterops/dawgs/query"
@@ -412,27 +411,20 @@ func TestEngineServesFromLiveDriver(t *testing.T) {
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	ids := loadDatasets(t, ctx, bt)
-
-	// A plain pg driver on the same pool and data is the oracle.
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	// --- Phase 1: FetchAllShortestPaths via the Criteria API, waiting for
 	// the engine's first build.
@@ -513,26 +505,20 @@ func TestEngineOffDelegatesEverythingAndNeverServes(t *testing.T) {
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	ids := loadDatasets(t, ctx, bt)
-
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	got := shortestPathsViaCriteria(t, ctx, bt, ids["c0"], ids["c10"])
 	want := shortestPathsViaCriteria(t, ctx, oracle, ids["c0"], ids["c10"])
@@ -754,27 +740,20 @@ func TestNodeQueryServesFromLiveDriver(t *testing.T) {
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	loadDatasets(t, ctx, bt)
-
-	// A plain pg driver on the same pool and data is the oracle.
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	// TraversalNode is carried by every one of traversal_shapes.json's 45
 	// nodes (testdata/dawgs/traversal_shapes.json), so a bare kind filter
@@ -852,27 +831,20 @@ func TestContainerFetchDirectedGraphServesFromLiveDriver(t *testing.T) {
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	loadDatasets(t, ctx, bt)
-
-	// A plain pg driver on the same pool and data is the oracle.
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	// traversal_shapes.json's ChainEdge kind: a straight 10-hop chain
 	// c0->c1->...->c10, giving an unambiguous 10-edge answer.
@@ -930,26 +902,20 @@ func TestTraversalLightweightDriverBreadthFirstServesFromLiveDriver(t *testing.T
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	ids := loadDatasets(t, ctx, bt)
-
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	// traversal_shapes.json's FanoutEdge tree: f0 fans out through f1..f3 and
 	// f1a..f3b to a third level (f1a1..f3b1) -- 15 reachable descendants,
@@ -1021,27 +987,20 @@ func TestRelationshipStructuralFetchesServeFromLiveDriver(t *testing.T) {
 	pool := openPool(t, ctx, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	// A plain pg driver on the same pool and data is the oracle.
+	schema := schemaFromDatasets(t)
+	oracle := openAssertedOracle(t, ctx, cfg, schema)
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
 	}
 	defer func() { _ = bt.Close(ctx) }()
 
-	schema := schemaFromDatasets(t)
 	if err := bt.AssertSchema(ctx, schema); err != nil {
 		t.Fatalf("assert schema: %v", err)
 	}
 	loadDatasets(t, ctx, bt)
-
-	// A plain pg driver on the same pool and data is the oracle.
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, schema); err != nil {
-		t.Fatalf("assert schema on pg: %v", err)
-	}
 
 	kind := graph.StringKind("ChainEdge")
 

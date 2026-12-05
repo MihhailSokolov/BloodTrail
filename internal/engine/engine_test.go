@@ -4,10 +4,12 @@ package engine
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestServeStateRequiresSnapshotAndServingState drives Engine's private
@@ -130,10 +132,41 @@ func TestTryAllShortestPathsDeclinesWhenDisabled(t *testing.T) {
 }
 
 func TestTryAllShortestPathsDeclinesWithNoSnapshot(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	if _, served := e.TryAllShortestPaths(context.Background(), nil, recognize.PathQuery{}); served {
 		t.Fatalf("TryAllShortestPaths served before RebuildNow ever ran")
+	}
+}
+
+// TestKindNamesByIDAnswersFromTheView pins kindNamesByID's View-first path:
+// an id the current View's kind table names -- the base's or one a delta
+// segment registered -- is answered from it, in the order asked and
+// repeats included, and never reaches PostgreSQL. The engine here has no pg
+// driver, so a lookup that went there would panic.
+func TestKindNamesByIDAnswersFromTheView(t *testing.T) {
+	e := New(nil, nil, Config{})
+
+	base := &snapshot.Snapshot{Kinds: snapshot.NewKindTable(map[snapshot.KindID]string{1: "User", 3: "Group"})}
+	sb := &snapshot.SegmentBuilder{}
+	sb.AddKind(7, "Computer")
+	view := snapshot.NewView(base).WithSegment(sb.Build())
+	if !view.Overlay() {
+		t.Fatal("view.Overlay() = false, want true")
+	}
+	e.snap.Store(view)
+
+	got, err := e.kindNamesByID(context.Background(), []snapshot.KindID{7, 1, 7, 3})
+	if err != nil {
+		t.Fatalf("kindNamesByID: %v", err)
+	}
+	if want := []string{"Computer", "User", "Computer", "Group"}; !reflect.DeepEqual(got.Strings(), want) {
+		t.Fatalf("kindNamesByID(7, 1, 7, 3) = %v, want %v", got.Strings(), want)
+	}
+
+	got, err = e.kindNamesByID(context.Background(), nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("kindNamesByID(no ids) = (%v, %v), want (empty, nil)", got, err)
 	}
 }
 

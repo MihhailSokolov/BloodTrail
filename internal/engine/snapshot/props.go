@@ -145,6 +145,35 @@ func (p *PropStore) NodeMap(n NodeID) map[string]any {
 	return m
 }
 
+// nodeMapExact is View.PropNodeMapExact over the base store.
+func (p *PropStore) nodeMapExact(n NodeID, decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+	lo, hi := p.nodeOffsets[n], p.nodeOffsets[n+1]
+	return propMapExact(p.entries[lo:hi], p.names, p.arena, p.decode, decodeJSON)
+}
+
+// propMapExact builds the bag View.PropNodeMapExact describes from one
+// node's entries. names and arena are those of the store the entries come
+// from, and decode is that store's own decoder, for every value but a list,
+// an object, or a number stored in a non-canonical spelling.
+func propMapExact(entries []propEntry, names []string, arena []byte, decode func(propEntry) any, decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+	m := make(map[string]any, len(entries))
+	for _, e := range entries {
+		switch e.kind {
+		case propKindNumberNonCanonical:
+			return nil, false
+		case propKindArray, propKindObject:
+			v, err := decodeJSON(arena[e.ref : e.ref+e.len])
+			if err != nil {
+				return nil, false
+			}
+			m[names[e.prop]] = v
+		default:
+			m[names[e.prop]] = decode(e)
+		}
+	}
+	return m, true
+}
+
 // NodeByObjectID returns ONE node whose `objectid` property has the exact
 // string value v, and whether any match was found. Only nodes whose
 // objectid value is a JSON string are indexed; a numeric or otherwise

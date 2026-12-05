@@ -10,8 +10,10 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -33,6 +35,7 @@ import (
 func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
+	v1 := graphtest.TestDialect() == dialect.V1
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
@@ -76,7 +79,7 @@ func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -154,7 +157,9 @@ func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 		{chain + `RETURN g.name AS name, count(u) AS c ORDER BY c DESC`, true},
 		{chain + `RETURN g, count(u) AS g2 ORDER BY g2 DESC`, true},
 		{`MATCH (g:OBGroup) RETURN g.v AS gv ORDER BY gv`, true},
-		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g.v`, true},
+		// dawgs v1.0 sorts by `i0.properties`, a table no FROM names
+		// (42P01): see TestTryCypherShadowedBindingFollowsTheDialect.
+		{`MATCH (g:OBGroup) RETURN g.v AS g ORDER BY g.v`, !v1},
 		{`MATCH (g:OBGroup) RETURN id(g) AS i ORDER BY i DESC`, true},
 		{`MATCH (g:OBGroup) RETURN id(g) AS name ORDER BY name`, true},
 		{`MATCH (g:OBGroup) RETURN id(g) AS value ORDER BY value DESC`, true},
@@ -202,4 +207,97 @@ func TestTryCypherOrderByNameResolutionMatchesOracle(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTryCypherShadowedBindingFollowsTheDialect: once a projection item is
+// aliased with the name of a node or relationship it does not itself project
+// (`RETURN g.v AS g`), dawgs v1.0 resolves every later reference to that name
+// -- in a later item, an aggregate's argument or the ORDER BY -- to the
+// alias's own identifier, which no FROM clause names: `select ((s0.n0).
+// properties -> 'v') as g from s0 order by (i0.properties -> 'v')`, 42P01
+// ("missing FROM-clause entry for table i0"). PostgreSQL raises it while
+// analysing the statement, so it fails whatever the graph holds -- over a
+// kind no node carries too (asserted below) -- which makes it a translation
+// defect: the engine declines these under V1 rather than answer what
+// dawgs v1.0 cannot translate. dawgs v0.x keeps the binding (`order by
+// ((s0.n0).properties -> 'v')`), and the engine serves its answer.
+// Referencing the binding before the shadowing item, or aliasing a variable
+// as itself, keeps the binding under both.
+func TestTryCypherShadowedBindingFollowsTheDialect(t *testing.T) {
+	pgDriver, _, eng, _ := seedPlannerShapeGraph(t, []plannerShapeNode{
+		{kinds: []string{"SbUser"}, props: map[string]any{"name": "u1"}},
+		{kinds: []string{"SbUser"}, props: map[string]any{"name": "u2"}},
+		{kinds: []string{"SbGroup"}, props: map[string]any{"name": "g1", "v": 5}},
+		{kinds: []string{"SbGroup"}, props: map[string]any{"name": "g2", "v": 1}},
+	}, []plannerShapeEdge{{0, 2, "SbMemberOf"}, {1, 2, "SbMemberOf"}, {1, 3, "SbMemberOf"}})
+	v1 := graphtest.TestDialect() == dialect.V1
+
+	// legacy marks the shapes the engine serves under Legacy; it declines
+	// the others there for reasons of their own (a sort key it does not
+	// project, a WITH that renames).
+	shadowed := []struct {
+		query  string
+		legacy bool
+	}{
+		{`MATCH (g:SbGroup) RETURN g.v AS g ORDER BY g.v`, true},
+		{`MATCH (g:SbGroup) RETURN g.v AS g ORDER BY g.v DESC LIMIT 1`, true},
+		{`MATCH (g:SbGroup) RETURN g.v AS g, g.name AS n`, true},
+		{`MATCH (u:SbUser)-[:SbMemberOf]->(g:SbGroup) RETURN g.name AS u, count(u) AS c ORDER BY c`, true},
+		{`MATCH (u:SbUser)-[r:SbMemberOf]->(g:SbGroup) RETURN u.name AS r, type(r) AS t`, true},
+		{`MATCH (g:SbGroup) RETURN g.v AS g ORDER BY toLower(g.name)`, false},
+		{`MATCH (g:SbGroup) RETURN id(g) AS g ORDER BY id(g)`, false},
+		{`MATCH (g:SbGroup) RETURN DISTINCT g.v AS g ORDER BY g.v`, false},
+		{`MATCH (g:SbGroup) WITH g.v AS g, g.name AS n RETURN g, n`, false},
+	}
+	var cases []typedCase
+	for _, tc := range shadowed {
+		cases = append(cases, typedCase{tc.query, tc.legacy && !v1})
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, cases)
+	if v1 {
+		// 42P01, or 42703 where the alias lands in a column position
+		// (`count(i0)`): either way a statement PostgreSQL rejects before
+		// reading a row.
+		refused := []string{
+			`MATCH (g:SbNoSuchKind) RETURN g.v AS g ORDER BY g.v`,
+			`MATCH (g:SbNoSuchKind) RETURN g.v AS g, g.name AS n`,
+		}
+		for _, tc := range shadowed {
+			refused = append(refused, tc.query)
+		}
+		for _, q := range refused {
+			if _, pgErr := servedOracleRows(t, pgDriver, q); sqlstateClass(pgErr) != "42" {
+				t.Errorf("%s: PostgreSQL returned error %v, want a class 42 SQLSTATE", q, pgErr)
+			}
+		}
+		for _, tc := range shadowed {
+			if rows, served := servedTypedRows(t, pgDriver, eng, tc.query); served {
+				t.Errorf("%s: served %v under V1, want a decline", tc.query, rows)
+			}
+		}
+	}
+
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (g:SbGroup) RETURN g.name AS n, g.v AS g`, true},
+		{`MATCH (g:SbGroup) RETURN g AS g ORDER BY g.v`, true},
+		{`MATCH (g:SbGroup) RETURN g.v AS gv ORDER BY g.v`, true},
+		{`MATCH (u:SbUser)-[:SbMemberOf]->(g:SbGroup) RETURN u.name AS g, count(u) AS c ORDER BY c`, true},
+	})
+}
+
+// servedOracleRows runs query through the plain pg driver and returns its
+// rendered rows or its error.
+func servedOracleRows(t *testing.T, pgDriver *pg.Driver, query string) ([]string, error) {
+	t.Helper()
+	var (
+		rows []string
+		qerr error
+	)
+	if err := pgDriver.ReadTransaction(context.Background(), func(tx graph.Transaction) error {
+		rows, qerr = renderTypedRows(tx.Query(query, map[string]any{}))
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadTransaction (oracle): %v", err)
+	}
+	return rows, qerr
 }

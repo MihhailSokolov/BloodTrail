@@ -13,6 +13,7 @@ import (
 	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // quietCompactTestLogger discards engine log output during this file's
@@ -108,6 +109,7 @@ func TestCompactionTriggersExactlyOnceAndMatchesUncompactedStack(t *testing.T) {
 
 	e := New(nil, nil, Config{
 		Enabled:        true,
+		Dialect:        graphtest.TestDialect(),
 		CompactEntries: 3, // crossed on the 4th one-entry segment below
 		Log:            quietCompactTestLogger(),
 	})
@@ -158,7 +160,7 @@ func TestAdoptCompactionRebasesSegmentsAddedDuringFold(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	seg1 := newNodeSegment(t, 300)
@@ -210,7 +212,7 @@ func TestAdoptCompactionDiscardsWhenBaseSwapped(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	seg := newNodeSegment(t, 400)
@@ -268,7 +270,7 @@ func TestCompactionSurvivesLowIDTailAcrossTwoCompactions(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t) // ids 1-3
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	// Tx B (id 501) commits first.
@@ -346,7 +348,7 @@ func TestAdoptCompactionDiscardsWhenNotServing(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	seg := newNodeSegment(t, 500)
@@ -380,7 +382,7 @@ func TestAdoptCompactionDiscardsWhenSegmentTailCollapsed(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	seg := newNodeSegment(t, 600)
@@ -419,7 +421,7 @@ func TestCollapseSegmentStackIfNeededCollapsesPastMaxSegments(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
 
-	e := New(nil, nil, Config{Enabled: true, Log: quietCompactTestLogger()})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: quietCompactTestLogger()})
 	e.snap.Store(baseView)
 
 	reference := baseView

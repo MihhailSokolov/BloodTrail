@@ -5,6 +5,8 @@ package interpret
 import (
 	"errors"
 	"testing"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 )
 
 // TestCarriedPartChargesItsMatchBeforeCloning: the WITH boundary's cross
@@ -28,7 +30,7 @@ func TestCarriedPartChargesItsMatchBeforeCloning(t *testing.T) {
 
 	// Under the cap: the match and its clones are both served.
 	meter := &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: groups + 1}}
-	rows, err := runCarriedPart(&Env{Snap: snap}, part, meter, seed)
+	rows, err := runCarriedPart(&Env{Dialect: dialect.Legacy, Snap: snap}, part, meter, seed)
 	if err != nil {
 		t.Fatalf("runCarriedPart under a %d-row cap: %v", groups+1, err)
 	}
@@ -39,7 +41,7 @@ func TestCarriedPartChargesItsMatchBeforeCloning(t *testing.T) {
 	// Over the cap: refused, and refused on the match rather than on the
 	// clone set the old order had already allocated.
 	meter = &workMeter{budget: Budgets{MaxRows: 1_000_000, MaxLiveRows: groups - 1}}
-	rows, err = runCarriedPart(&Env{Snap: snap}, part, meter, seed)
+	rows, err = runCarriedPart(&Env{Dialect: dialect.Legacy, Snap: snap}, part, meter, seed)
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("runCarriedPart = (%d rows, %v) under a %d-row cap, want ErrBudget", len(rows), err, groups-1)
 	}

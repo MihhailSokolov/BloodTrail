@@ -22,6 +22,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
@@ -73,11 +74,13 @@ func stopEngineAndCloseWritePool(eng *Engine) {
 // diffCase is one differential-test table entry: a recognize.PathQuery the
 // engine must serve, with allowEmpty opting out of the "oracle found
 // nothing" vacuousness guard for the cases that are supposed to have zero
-// paths (disconnected pair, unknown id).
+// paths (disconnected pair, unknown id). declineUnderV1, when set, is the
+// reason the engine must decline the query with instead under dawgs v1.0.
 type diffCase struct {
-	name       string
-	pq         recognize.PathQuery
-	allowEmpty bool
+	name           string
+	pq             recognize.PathQuery
+	allowEmpty     bool
+	declineUnderV1 string
 }
 
 // TestTryAllShortestPathsDifferential is the core differential evidence: for
@@ -89,11 +92,18 @@ type diffCase struct {
 // FetchAllShortestPaths -- never calling into the engine's own resolution
 // code -- per (start, end) pair, exactly as BloodHound's API queries
 // PostgreSQL today (recognize.FromCriteria's documented shape).
+//
+// Under dawgs v1.0.2, FetchAllShortestPaths refuses a pair whose start is its
+// end with SQLSTATE 22023 even when the node has no outgoing edge (v0.x and
+// v1.0.0 answer such a pair with nothing), so a case whose endpoint sets
+// share a node has no per-pair oracle there: under v1.0 the engine declines
+// it (self_endpoint, servePathQuery), which hands the caller whichever answer
+// the linked dawgs gives.
 func TestTryAllShortestPathsDifferential(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
 
-	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	pgDriver, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
@@ -101,10 +111,19 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 		ids[k] = v
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	logs := &lockedBuffer{}
+	// The engine's pool reports every statement the engine sends, on it and
+	// on the serving path's own pool derived from it.
+	tracked, sent := tracedPool(t, dsn)
+	eng := New(pgDriver, tracked, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
+
+	// Every served answer below hydrates its edges by triple, through the
+	// layout the engine reads from the catalog (edgeTripleSQL); nothing has
+	// asked for it yet.
+	assertEngineEdgeKeyLayout(t, eng, false)
 
 	cases := []diffCase{
 		{
@@ -135,12 +154,25 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 			// Exercises resolveKindsEndpoint's multi-kind intersection
 			// (every traversal_shapes.json node carries two kinds; Kinds:
 			// [TraversalNode, DiamondNode] must narrow to exactly d0..d4)
-			// paired against an explicit-id end, multi-pair ModeAll.
+			// paired against an explicit-id end, multi-pair ModeAll. d4 is
+			// both a start and the end, and has no outgoing edge.
 			name: "multi-kind intersection start x explicit-id end, ModeAll",
 			pq: recognize.PathQuery{
 				Start: recognize.Endpoint{Kinds: graph.Kinds{graph.StringKind("TraversalNode"), graph.StringKind("DiamondNode")}},
 				End:   recognize.Endpoint{IDs: []graph.ID{ids["d4"]}},
 				Mode:  recognize.ModeAll,
+			},
+			declineUnderV1: reasonSelfEndpoint,
+		},
+		{
+			// The same intersection with the self pair excluded (what a
+			// Cypher `s <> e` asks for), so it is served under every dawgs.
+			name: "multi-kind intersection start x explicit-id end, self pair excluded, ModeAll",
+			pq: recognize.PathQuery{
+				Start:       recognize.Endpoint{Kinds: graph.Kinds{graph.StringKind("TraversalNode"), graph.StringKind("DiamondNode")}},
+				End:         recognize.Endpoint{IDs: []graph.ID{ids["d4"]}},
+				Mode:        recognize.ModeAll,
+				ExcludeSelf: true,
 			},
 		},
 		{
@@ -228,10 +260,29 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.declineUnderV1 != "" && graphtest.TestDialect() != dialect.Legacy {
+				before := len(logs.String())
+				var served bool
+				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+					_, served = eng.TryAllShortestPaths(ctx, tx, tc.pq)
+					return nil
+				}); err != nil {
+					t.Fatalf("ReadTransaction: %v", err)
+				}
+				if served {
+					t.Fatalf("TryAllShortestPaths served, want declined under dawgs v1.0")
+				}
+				matches := declineReasonAttr.FindAllStringSubmatch(logs.String()[before:], -1)
+				if len(matches) != 1 || matches[0][1] != tc.declineUnderV1 {
+					t.Fatalf("decline reasons = %v, want exactly one %q", matches, tc.declineUnderV1)
+				}
+				return
+			}
+
 			startIDs := oracleEndpointIDs(t, ctx, pgDriver, tc.pq.Start)
 			endIDs := oracleEndpointIDs(t, ctx, pgDriver, tc.pq.End)
 
-			oracleByPair := oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, tc.pq.EdgeKinds)
+			oracleByPair := oraclePathsByPair(t, ctx, pgDriver, startIDs, endIDs, tc.pq.EdgeKinds, tc.pq.ExcludeSelf)
 
 			var (
 				engineOut graph.PathSet
@@ -259,6 +310,13 @@ func TestTryAllShortestPathsDifferential(t *testing.T) {
 			}
 		})
 	}
+
+	assertEngineEdgeKeyLayout(t, eng, true)
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	assertTripleStatementsReadPartition(t, sent, graphModel.Partitions.Edge.Name)
 }
 
 // TestTryAllShortestPathsDeclinesInFallback covers the one condition that
@@ -280,7 +338,7 @@ func TestTryAllShortestPathsDeclinesInFallback(t *testing.T) {
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -349,7 +407,7 @@ func TestStartBootLoadsSnapshotWithoutDatapipeStatus(t *testing.T) {
 		t.Fatalf("drop datapipe_status: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 
 	eng.Start(ctx)
 	defer stopEngineAndCloseWritePool(eng)
@@ -431,7 +489,7 @@ func TestStartBootLoadLogsNoFallbackEntered(t *testing.T) {
 	buf := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: logger})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: logger})
 
 	eng.Start(ctx)
 	defer stopEngineAndCloseWritePool(eng)
@@ -481,7 +539,10 @@ func TestStartBootLoadLogsNoFallbackEntered(t *testing.T) {
 // engine that declined unconditionally on any same-node query, without
 // checking for an outgoing edge, would diverge from PostgreSQL here in the
 // opposite direction: needlessly falling back for a request it could have
-// served correctly itself.
+// served correctly itself. That holds for dawgs v0.x. dawgs v1.0.2 refuses
+// every same-node pair, sink or not (SQLSTATE 22023), while v1.0.0 still
+// answers a sink's with nothing, so under v1.0 the engine declines it too,
+// handing the caller whichever answer the linked dawgs gives.
 func TestTryAllShortestPathsDeclinesSelfEndpoint(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
@@ -491,7 +552,7 @@ func TestTryAllShortestPathsDeclinesSelfEndpoint(t *testing.T) {
 
 	ids := graphtest.LoadDataset(t, pgDriver, hydrateFixturePath)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -548,6 +609,12 @@ func TestTryAllShortestPathsDeclinesSelfEndpoint(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("ReadTransaction: %v", err)
+	}
+	if graphtest.TestDialect() != dialect.Legacy {
+		if sinkSelfServed {
+			t.Fatalf("TryAllShortestPaths served a same-node query on a sink node (c10, c10) under dawgs v1.0, want declined -- v1.0.2 refuses every same-node pair")
+		}
+		return
 	}
 	if !sinkSelfServed {
 		t.Fatalf("TryAllShortestPaths declined a same-node query on a sink node (c10, c10), want served -- PostgreSQL's guard never fires when the shared node has no outgoing edge")
@@ -636,8 +703,10 @@ func intersectIDs(sets [][]graph.ID) []graph.ID {
 // query shape BloodHound's API builds for FetchAllShortestPaths (see
 // recognize.FromCriteria's doc) against the plain pg driver -- never the
 // engine -- and returns the non-empty results keyed by pair, so ModeOne
-// comparisons can check per-pair depth and path membership.
-func oraclePathsByPair(t *testing.T, ctx context.Context, pgDriver *pg.Driver, startIDs, endIDs []graph.ID, edgeKinds graph.Kinds) map[[2]graph.ID]graph.PathSet {
+// comparisons can check per-pair depth and path membership. excludeSelf
+// skips the pairs whose start is their end, as a query's ExcludeSelf (a
+// Cypher `s <> e`) does.
+func oraclePathsByPair(t *testing.T, ctx context.Context, pgDriver *pg.Driver, startIDs, endIDs []graph.ID, edgeKinds graph.Kinds, excludeSelf bool) map[[2]graph.ID]graph.PathSet {
 	t.Helper()
 
 	out := make(map[[2]graph.ID]graph.PathSet)
@@ -645,6 +714,9 @@ func oraclePathsByPair(t *testing.T, ctx context.Context, pgDriver *pg.Driver, s
 	err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
 		for _, s := range startIDs {
 			for _, e := range endIDs {
+				if excludeSelf && s == e {
+					continue
+				}
 				criteria := []graph.Criteria{
 					query.Equals(query.StartID(), s),
 					query.Equals(query.EndID(), e),

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -54,7 +55,9 @@ const (
 // Created from the main pool's own configuration on first use, minus the
 // pg driver's connection hooks (its composite-type registration, which the
 // write path's plain SQL never reads, and whose release hook would destroy
-// every connection made before the schema exists). Closed by
+// every connection made before the schema exists), and with an exec mode
+// that never caches a plan in place of pgx's default (planSafeExecMode).
+// Closed by
 // CloseWritePool, after the shutdown save (Driver.Close); from then on get
 // hands out the main pool again, which is what a write racing shutdown used
 // before this pool existed.
@@ -84,6 +87,14 @@ type writePathPool struct {
 	pool   *pgxpool.Pool
 	closed bool
 
+	// mode is pool's connections' default exec mode (planSafeExecMode),
+	// set together with pool.
+	mode pgx.QueryExecMode
+
+	// mainMode is the exec mode a statement that falls back to the main
+	// pool is sent in there, read once.
+	mainMode mainPoolMode
+
 	// warned records that the Warn below has already been logged, so a
 	// pool that cannot be created does not log once per write-path
 	// statement for the rest of the process's life. The creation itself is
@@ -101,15 +112,30 @@ type writePathPool struct {
 // exists to remove, so the first failure is logged at Warn with its error
 // (see warned). log may be nil, for a test that constructs this type
 // directly.
+//
+// A statement run on this pool's connections is never planned generically
+// (planSafeExecMode is their default exec mode); one run on main is, unless
+// it carries that mode itself, which is what db is for.
 func (w *writePathPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool {
+	return w.db(main, log).pool
+}
+
+// db is get together with the exec mode a statement has to be sent in on
+// the pool get returns for PostgreSQL to plan it for its actual parameters
+// every time (planSafeExecMode). On this pool that is the connections' own
+// default already; on main it usually is not, so every statement sent
+// through the result carries it (planSafeDB.Query) rather than main's
+// configuration being changed for BloodHound's own statements. The zero
+// planSafeDB, for a nil main, holds no pool.
+func (w *writePathPool) db(main *pgxpool.Pool, log *slog.Logger) planSafeDB {
 	if main == nil {
-		return nil
+		return planSafeDB{}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if w.closed {
-		return main
+		return w.mainMode.db(main)
 	}
 	if w.pool == nil {
 		cfg := main.Config()
@@ -119,6 +145,7 @@ func (w *writePathPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool 
 		cfg.MaxConnIdleTime = writePathPoolIdleTime
 		cfg.AfterConnect = nil
 		cfg.AfterRelease = nil
+		cfg.ConnConfig.DefaultQueryExecMode = planSafeExecMode(cfg.ConnConfig)
 		pool, err := newWritePathPool(context.Background(), cfg)
 		if err != nil {
 			if log != nil && !w.warned {
@@ -128,11 +155,106 @@ func (w *writePathPool) get(main *pgxpool.Pool, log *slog.Logger) *pgxpool.Pool 
 					slog.Any("error", err),
 				)
 			}
-			return main
+			return w.mainMode.db(main)
 		}
-		w.pool = pool
+		w.pool, w.mode = pool, cfg.ConnConfig.DefaultQueryExecMode
 	}
-	return w.pool
+	return planSafeDB{pool: w.pool, mode: w.mode}
+}
+
+// mainPoolDB is main with the exec mode a plan-safe statement needs there
+// (planSafeExecMode): where the write path's statements (db) and the
+// serving path's (serveReadPool.get) go when their own pool is closed or
+// cannot be created. It reads main's configuration, which pgxpool copies
+// whole on every call; those two read it through a mainPoolMode instead.
+func mainPoolDB(main *pgxpool.Pool) planSafeDB {
+	return planSafeDB{pool: main, mode: planSafeExecMode(main.Config().ConnConfig)}
+}
+
+// mainPoolMode remembers mainPoolDB's exec mode for the last main pool it
+// was asked about. A pool's configuration does not change once the pool is
+// created, so the mode is read once per main pool rather than once per
+// statement that falls back to it. Not safe for concurrent use: its owner's
+// mutex guards it.
+type mainPoolMode struct {
+	pool *pgxpool.Pool
+	mode pgx.QueryExecMode
+}
+
+// db is mainPoolDB(main), its mode read from main only when main is not the
+// pool it was last read for.
+func (m *mainPoolMode) db(main *pgxpool.Pool) planSafeDB {
+	if m.pool != main {
+		m.pool, m.mode = main, mainPoolDB(main).mode
+	}
+	return planSafeDB{pool: main, mode: m.mode}
+}
+
+// planSafeDB is a pool and the exec mode every statement this package runs
+// on it is sent in, so that PostgreSQL plans each for its actual parameters
+// every time (planSafeExecMode): the write path's own pool or the main pool
+// it falls back to (writePathPool.db), and likewise the serving path's
+// (serveReadPool.get). The zero planSafeDB holds no pool.
+type planSafeDB struct {
+	pool *pgxpool.Pool
+	mode pgx.QueryExecMode
+}
+
+// Query is pool.Query in db's exec mode.
+func (db planSafeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return db.pool.Query(ctx, sql, append([]any{db.mode}, args...)...)
+}
+
+// QueryRow is pool.QueryRow in db's exec mode.
+func (db planSafeDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return db.pool.QueryRow(ctx, sql, append([]any{db.mode}, args...)...)
+}
+
+// planSafeExecMode returns the exec mode a write-path or serving-path
+// statement runs in on a connection configured by cc: cc's own default,
+// unless that default is pgx's QueryExecModeCacheStatement, which is
+// replaced.
+//
+// QueryExecModeCacheStatement prepares each statement under a name and keeps
+// it for the life of the connection. Once PostgreSQL has planned a named
+// statement five times for its actual parameters, it also makes a generic
+// plan, for no parameter values in particular, and uses that from then on
+// whenever its estimated cost is below the custom plans' average. The
+// generic plan is costed for the table as it was when it was made, and is
+// not costed again as the table grows, only replaced when something
+// invalidates it (an ANALYZE of the table, say). This pool's two long-lived
+// connections run a statement for the sixth time early in an ingest, while
+// the edge table is smallest, and the cheapest plan for a small table is a
+// hash join that reads the whole partition: kept while the ingest grows the
+// table, it read 2.4 M edges for every 500-triple read-back batch, 1.3 s
+// against about 1 ms for the index lookup a fresh plan makes. The serving
+// path's pool (serveReadPool) is as small and as long-lived, and a served
+// answer's hydration runs the same edge-batch statement and two lookups by
+// id, so its statements run in this mode too.
+//
+// The replacement sends every statement as the unnamed statement, which
+// PostgreSQL plans afresh for its parameters on each execution:
+// QueryExecModeCacheDescribe, which caches only a statement's parameter and
+// result types and so stays one round trip, or QueryExecModeDescribeExec, a
+// round trip more, when cc disables the description cache that mode needs.
+// Both decode results exactly as QueryExecModeCacheStatement does. Parsing
+// the statement on every execution costs about half a millisecond more on a
+// 500-triple batch than executing a prepared one.
+//
+// Any other configured mode is kept: none of them names a statement, and a
+// deployment chose it (QueryExecModeSimpleProtocol for a connection pooler,
+// say). A server-side plan_cache_mode would also do, but as a connection
+// parameter it fails the connection on a pooler that refuses unknown
+// startup parameters, and it cannot be given to BloodHound's own pool, which
+// these statements fall back to, without changing every statement there.
+func planSafeExecMode(cc *pgx.ConnConfig) pgx.QueryExecMode {
+	if cc.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		return cc.DefaultQueryExecMode
+	}
+	if cc.DescriptionCacheCapacity > 0 {
+		return pgx.QueryExecModeCacheDescribe
+	}
+	return pgx.QueryExecModeDescribeExec
 }
 
 // close closes the pool, without waiting for a statement still running on

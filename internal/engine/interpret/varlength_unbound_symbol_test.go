@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -38,7 +39,7 @@ import (
 func TestVarLengthTrailWalksRejectUnboundSymbol(t *testing.T) {
 	for viewName, snap := range branchingChainViews(t) {
 		t.Run(viewName, func(t *testing.T) {
-			env := &Env{Snap: snap}
+			env := &Env{Dialect: dialect.Legacy, Snap: snap}
 			part := &planQuery(t, snap, `MATCH (u:User)-[:MemberOf*1..2]->(g:Group) RETURN u, g`).Parts[0]
 			step := &part.Chains[0]
 			if step.Range.Max == 0 {

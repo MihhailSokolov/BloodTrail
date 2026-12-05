@@ -11,6 +11,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -64,7 +65,7 @@ func planQuery(t *testing.T, snap *snapshot.View, query string) *Query {
 	if err != nil {
 		t.Fatalf("ParseCypher(%q): %v", query, err)
 	}
-	q, ok := Plan(rq, snap)
+	q, ok := Plan(rq, snap, dialect.Legacy)
 	if !ok {
 		t.Fatalf("Plan(%q): not served", query)
 	}
@@ -75,7 +76,7 @@ func planQuery(t *testing.T, snap *snapshot.View, query string) *Query {
 func mustExec(t *testing.T, snap *snapshot.View, query string, b Budgets) *ResultSet {
 	t.Helper()
 	q := planQuery(t, snap, query)
-	rs, err := Execute(&Env{Snap: snap}, q, b)
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, CaseMapping: CaseMappingUnicode}, q, b)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", query, err)
 	}
@@ -249,7 +250,7 @@ func TestExecObjectIDAnchor(t *testing.T) {
 	// A tiny work budget that a 51-node full scan could never satisfy still
 	// succeeds: proof the objectid anchor (not a kind-bitmap scan) is what
 	// actually ran.
-	rs, err := Execute(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.objectid = 'target-oid' RETURN n`), Budgets{MaxRows: 10, MaxWork: 10})
+	rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.objectid = 'target-oid' RETURN n`), Budgets{MaxRows: 10, MaxWork: 10})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -375,7 +376,7 @@ func TestExecMaxRowsBudget(t *testing.T) {
 		t.Fatalf("sanity check: got %d rows, want 5", len(rs.Rows))
 	}
 
-	_, err := Execute(&Env{Snap: snap}, planQuery(t, snap, query), Budgets{MaxRows: 2, MaxWork: 1_000_000})
+	_, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), Budgets{MaxRows: 2, MaxWork: 1_000_000})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("Execute with MaxRows=2: err = %v, want ErrBudget", err)
 	}
@@ -386,7 +387,7 @@ func TestExecMaxRowsBudget(t *testing.T) {
 func TestExecMaxWorkBudget(t *testing.T) {
 	snap, _ := manyUsersSnapshot(t, 50)
 
-	_, err := Execute(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n`), Budgets{MaxRows: 1000, MaxWork: 3})
+	_, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n`), Budgets{MaxRows: 1000, MaxWork: 3})
 	if !errors.Is(err, ErrBudget) {
 		t.Fatalf("Execute with MaxWork=3 over 51 nodes: err = %v, want ErrBudget", err)
 	}
@@ -1102,7 +1103,7 @@ func TestExecChainNamedVarLengthStepDeclines(t *testing.T) {
 	)
 
 	q := planQuery(t, snap, `MATCH (a:X)-[r:X*1..]->(b:X)-[:Y]->(c:X) RETURN a`)
-	_, err := Execute(&Env{Snap: snap}, q, generousBudget)
+	_, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, generousBudget)
 	if err == nil {
 		t.Fatalf("Execute with named var-length step inside chain: expected error, got nil")
 	}
@@ -1159,7 +1160,7 @@ func TestRefactorCharacterization(t *testing.T) {
 func TestRunComponentFromDispatchMatchesRunComponent(t *testing.T) {
 	check := func(t *testing.T, snap *snapshot.View, query, anchorSym string) {
 		t.Helper()
-		env := &Env{Snap: snap}
+		env := &Env{Dialect: dialect.Legacy, Snap: snap}
 		part := &planQuery(t, snap, query).Parts[0]
 		comps := groupComponents(part)
 		if len(comps) != 1 {
@@ -1285,5 +1286,5 @@ func planNoFail(t *testing.T, snap *snapshot.View, query string) (*Query, bool) 
 	if err != nil {
 		return nil, false
 	}
-	return Plan(rq, snap)
+	return Plan(rq, snap, dialect.Legacy)
 }

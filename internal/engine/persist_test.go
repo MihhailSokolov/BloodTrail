@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // TestSaveSnapshotPreconditionsForRequiresEveryCondition pins
@@ -73,7 +74,7 @@ func TestSaveSnapshotWriteTakesBackAFileWhoseWriteReportedAnError(t *testing.T) 
 	path := filepath.Join(dir, "graph-1.btsnap")
 
 	var logged bytes.Buffer
-	e := New(nil, nil, Config{Enabled: true, SnapshotDir: dir, Log: slog.New(slog.NewTextHandler(&logged, nil))})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir, Log: slog.New(slog.NewTextHandler(&logged, nil))})
 	snap, err := snapshot.NewBuilder(1).Build()
 	if err != nil {
 		t.Fatalf("build snapshot: %v", err)

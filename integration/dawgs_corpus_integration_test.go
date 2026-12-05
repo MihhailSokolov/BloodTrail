@@ -14,9 +14,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Adapted from specterops/dawgs integration/cypher_test.go (v0.8.0) to run
-// against the bloodtrail driver; case files and datasets are read from the
-// Go module cache.
+// Adapted from specterops/dawgs integration/cypher_test.go (v0.8.0, plus the
+// node parameters of v1.0's) to run against the bloodtrail driver; case files
+// and datasets are read from the Go module cache, from the dawgs version
+// linked into the test binary.
 
 //go:build integration
 
@@ -33,14 +34,17 @@
 // # What this runs
 //
 // dawgs' own integration test suite ships a Cypher conformance corpus --
-// integration/testdata/cases/*.json (30 files, ~375 cases covering
-// aggregation, expansion, pattern predicates, quantifiers, shortest paths,
-// temporal values, updates, and more) alongside the datasets they run
-// against (integration/testdata/*.json) -- exercised by
-// integration/cypher_test.go's TestCypher. That file carries a
-// manual_integration build tag and lives in package integration, so it
-// cannot be imported directly; this file adapts it to run the same corpus
-// against *bloodtrail.Driver instead of a bare pg/neo4j driver.
+// integration/testdata/cases/*.json (30 files and 375 cases in v0.8.0
+// through v0.9.3, 34 files and 405 cases in v1.0.x, covering aggregation,
+// expansion, pattern predicates, quantifiers, shortest paths, temporal
+// values, updates, and more) alongside the datasets they run against
+// (integration/testdata/*.json) -- exercised by integration/cypher_test.go's
+// TestCypher. That file carries a manual_integration build tag and lives in
+// package integration, so it cannot be imported directly; this file adapts
+// it to run the same corpus against *bloodtrail.Driver instead of a bare
+// pg/neo4j driver. The corpus is the one of the dawgs version linked into
+// this test binary (locateDAWGSModuleDir), so a build against another dawgs
+// (go get, or go test -modfile) runs that version's own cases.
 //
 // Per dataset group, ClearGraph and LoadDataset write through the wrapped
 // driver (db, not a raw pg.Driver) before any case runs. ClearGraph's own
@@ -102,6 +106,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -110,9 +115,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/graph"
@@ -120,6 +127,7 @@ import (
 	"github.com/specterops/dawgs/opengraph"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
@@ -137,39 +145,256 @@ type caseFile struct {
 // Cases with a "fixture" field run in a write transaction that rolls back,
 // so the inline data doesn't persist.
 //
-// Verbatim from upstream's integration/cypher_test.go.
+// Verbatim from upstream's integration/cypher_test.go (v0.8.0), plus v1.0's
+// NodeParams, NodeListParams and PostAssertions. Upstream v1.0 also decodes
+// Params through testutil.Params, which expands "$type"-tagged values; that
+// is not ported, and since v1.0.0 and v1.0.2 tag no parameter,
+// resolveFixtureParams refuses one rather than run it unexpanded.
 type testCase struct {
 	Name    string           `json:"name"`
 	Cypher  string           `json:"cypher"`
 	Params  map[string]any   `json:"params,omitempty"`
 	Assert  json.RawMessage  `json:"assert"`
 	Fixture *opengraph.Graph `json:"fixture,omitempty"`
+
+	// NodeParams maps a parameter name to a fixture node identifier, and
+	// NodeListParams to a list of them. dawgs v1.0's shortest_bound.json
+	// binds $start_id and $end_id this way; resolveFixtureParams turns the
+	// identifiers into database ids. v0.x corpora never set either field.
+	NodeParams     map[string]string   `json:"node_params,omitempty"`
+	NodeListParams map[string][]string `json:"node_list_params,omitempty"`
+
+	// PostAssertions are state checks a fixture case runs after its own query
+	// and assertion, in the same transaction (runStateAssertions). dawgs
+	// v1.0.0 and v1.0.2 put them on two write cases: "relationship mutation
+	// assertions preserve every decoy" (mutation_post_state_inline.json),
+	// whose own assertion is only no_error, and "fan-out updates preserve
+	// rows through a later mutation" (update_row_stream_inline.json). v0.x
+	// corpora never set the field.
+	PostAssertions []stateAssertion `json:"post_assertions,omitempty"`
 }
 
-// locateDAWGSModuleDir finds the on-disk directory of the specterops/dawgs
-// module dependency this project already pins (go.mod), the same way `go`
-// itself resolves it, so the corpus and dataset files below are read
-// straight from the module cache rather than a vendored or hand-copied
-// duplicate that could drift from the pinned version.
-func locateDAWGSModuleDir(t *testing.T) string {
+// stateAssertion is one post-state check: a query run after the case's own
+// query has been drained, in the same transaction and against the same
+// fixture id map, and the assertion its result must meet.
+//
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), save for
+// Params being a plain map (see testCase's doc).
+type stateAssertion struct {
+	Name   string          `json:"name,omitempty"`
+	Cypher string          `json:"cypher"`
+	Params map[string]any  `json:"params,omitempty"`
+	Assert json.RawMessage `json:"assert"`
+}
+
+// resolveFixtureParams returns the parameters tc's query runs with: its
+// literal Params, plus every NodeParams/NodeListParams entry mapped to the
+// database id(s) idMap gives the named fixture node(s). An identifier idMap
+// lacks fails the test. Like upstream, it returns nil when there are no
+// parameters at all, which is what a v0.x case (Params only, or none)
+// passed before.
+//
+// Ported from upstream's integration/cypher_test.go (v1.0.2,
+// resolveFixtureParams), plus a refusal of testutil.Params' "$type"-tagged
+// values, which this harness does not expand: passing one through as a
+// plain map would run the case with the wrong value.
+func resolveFixtureParams(t *testing.T, tc testCase, idMap opengraph.IDMap) map[string]any {
 	t.Helper()
 
-	// Fatal, never skipped. dawgs is a hard go.mod dependency, so any
-	// environment that can compile this test can also resolve it -- and a
-	// skip here silently retires the whole ~375-case conformance corpus
-	// along with the dawgsCorpusServedFloor tally that exists to keep it
-	// from passing vacuously. A green run that asserted nothing is the one
-	// outcome this suite must not produce.
-	out, err := exec.CommandContext(context.Background(), "go", "list", "-m", "-f", "{{.Dir}}", "github.com/specterops/dawgs").Output()
-	if err != nil {
-		t.Fatalf("locate github.com/specterops/dawgs module directory: %v", err)
+	resolved := make(map[string]any, len(tc.Params)+len(tc.NodeParams)+len(tc.NodeListParams))
+	for name, value := range tc.Params {
+		if taggedParamValue(value) {
+			t.Fatalf("parameter %q is a tagged (\"$type\") value, which this harness does not expand", name)
+		}
+		resolved[name] = value
 	}
 
-	dir := strings.TrimSpace(string(out))
-	if dir == "" {
-		t.Fatal("github.com/specterops/dawgs module directory is empty: the corpus cannot be loaded, and skipping it would retire the whole conformance suite silently")
+	for name, fixtureID := range tc.NodeParams {
+		id, found := idMap[fixtureID]
+		if !found {
+			t.Fatalf("node parameter %q references unknown fixture ID %q", name, fixtureID)
+		}
+		resolved[name] = id.Int64()
 	}
-	return dir
+
+	for name, fixtureIDs := range tc.NodeListParams {
+		ids := make([]int64, len(fixtureIDs))
+		for idx, fixtureID := range fixtureIDs {
+			id, found := idMap[fixtureID]
+			if !found {
+				t.Fatalf("node list parameter %q references unknown fixture ID %q", name, fixtureID)
+			}
+			ids[idx] = id.Int64()
+		}
+		resolved[name] = ids
+	}
+
+	if len(resolved) == 0 {
+		return nil
+	}
+	return resolved
+}
+
+// taggedParamValue reports whether value holds, at any depth, an object with
+// a "$type" key: dawgs v1.0's testutil.Params encoding of a generated or
+// temporal value.
+func taggedParamValue(value any) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		if _, tagged := typed["$type"]; tagged {
+			return true
+		}
+		for _, nested := range typed {
+			if taggedParamValue(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, nested := range typed {
+			if taggedParamValue(nested) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dawgsModulePath is the module whose conformance corpus this file runs.
+const dawgsModulePath = "github.com/specterops/dawgs"
+
+// locateDAWGSModuleDir finds the on-disk directory of the dawgs module linked
+// into this test binary, and a label naming its version for the log.
+//
+// The version comes from the binary's own build information
+// (debug.ReadBuildInfo), a replace directive winning over the required
+// version, as dialect.LinkedDawgsVersion decides it. A test binary built by
+// Go 1.26 lists no module dependencies there, so when dawgs is not among
+// them the version comes from the source path the binary records for a
+// dawgs function (dialect.SourcePathDawgsVersion), as LinkedDawgsVersion
+// then reads it too. That is the dawgs every query in this test actually
+// runs through, whatever selected it: go.mod, `go get`
+// (build/dawgs-suites.sh), or `go test -modfile`. Asking `go list -m`
+// instead, as this function once did, reads go.mod and ignores -modfile, so
+// a v1.0 build silently ran the v0.8.0 corpus; it also fails outright under
+// GOFLAGS=-json.
+//
+// The directory is the module cache entry for that path and version
+// (GOMODCACHE from `go env -json`, which honours the environment and `go env
+// -w` alike and is unaffected by GOFLAGS=-json or -modfile), or the
+// replacement directory for a replace to a local path (a relative one taken
+// from the main module's root, as the go command does).
+//
+// Every failure is fatal and none falls back to another version: a skip
+// would silently retire the whole conformance corpus along with the
+// dawgsCorpusServedFloor tally that exists to keep it from passing
+// vacuously, and another version's corpus would test the wrong dawgs.
+func locateDAWGSModuleDir(t *testing.T) (dir, label string) {
+	t.Helper()
+
+	var dep *debug.Module
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, m := range info.Deps {
+			if m.Path == dawgsModulePath {
+				dep = m
+				break
+			}
+		}
+	}
+	fromSource := ""
+	if dep == nil {
+		version, ok := dialect.SourcePathDawgsVersion()
+		if !ok {
+			t.Fatalf("%s is not among the test binary's dependencies, and the source path of a linked dawgs function names no version (a local replace or vendoring): cannot tell which dawgs it links, so cannot pick its corpus", dawgsModulePath)
+		}
+		dep = &debug.Module{Path: dawgsModulePath, Version: version}
+		fromSource = ", read from a linked dawgs function's source path"
+	}
+
+	mod := dep
+	if dep.Replace != nil {
+		mod = dep.Replace
+	}
+	if mod.Version == "" {
+		// A replace to a local directory carries no version.
+		dir = mod.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(mainModuleRoot(t), dir)
+		}
+		label = fmt.Sprintf("%s (replaced by local directory %s)", dawgsModulePath, dir)
+	} else {
+		dir = filepath.Join(goModCache(t), escapeModulePart(mod.Path)+"@"+escapeModulePart(mod.Version))
+		label = mod.Path + "@" + mod.Version + fromSource
+		if dep.Replace != nil {
+			label = fmt.Sprintf("%s (replaced by %s)", dawgsModulePath, label)
+		}
+	}
+
+	caseDir := filepath.Join(dir, "integration", "testdata", "cases")
+	if fi, err := os.Stat(caseDir); err != nil || !fi.IsDir() {
+		t.Fatalf("the linked %s has no corpus at %s (stat: %v); `go mod download %s@%s` fetches the module", label, caseDir, err, mod.Path, mod.Version)
+	}
+	return dir, label
+}
+
+// goModCache returns GOMODCACHE as `go env -json` reports it. -json makes the
+// output unambiguous, and is what GOFLAGS=-json would ask for anyway.
+func goModCache(t *testing.T) string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "go", "env", "-json", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatalf("go env -json GOMODCACHE: %v", err)
+	}
+	var env struct {
+		GOMODCACHE string
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatalf("decode go env -json GOMODCACHE output %q: %v", out, err)
+	}
+	if env.GOMODCACHE == "" {
+		t.Fatal("go env reports an empty GOMODCACHE")
+	}
+	return env.GOMODCACHE
+}
+
+// mainModuleRoot returns the nearest directory at or above the working
+// directory (the package directory, under go test) that holds a go.mod: the
+// main module's root, which a relative replace path is relative to.
+func mainModuleRoot(t *testing.T) string {
+	t.Helper()
+
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("no go.mod at or above the working directory: cannot resolve a relative replace of dawgs")
+		}
+		dir = parent
+	}
+}
+
+// escapeModulePart applies the module cache's case encoding to a module path
+// or version: every upper-case letter becomes '!' and its lower-case form
+// (golang.org/x/mod/module.EscapePath and EscapeVersion).
+func escapeModulePart(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte('!')
+			b.WriteRune(r + ('a' - 'A'))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // corpusSchema parses every named dataset (via datasetPath) and returns a
@@ -287,9 +512,10 @@ const dawgsCorpusServedFloor = 70
 // (totalEngineServed) and asserts dawgsCorpusServedFloor at the end -- see
 // that constant's own doc.
 func TestDAWGSCorpus(t *testing.T) {
-	dawgsDir := locateDAWGSModuleDir(t)
+	dawgsDir, dawgsLabel := locateDAWGSModuleDir(t)
 
 	caseDir := filepath.Join(dawgsDir, "integration", "testdata", "cases")
+	t.Logf("DAWGS corpus: running the conformance corpus of %s, the dawgs this test binary links, from %s", dawgsLabel, caseDir)
 	files, err := filepath.Glob(filepath.Join(caseDir, "*.json"))
 	if err != nil {
 		t.Fatalf("glob case files in %s: %v", caseDir, err)
@@ -435,7 +661,11 @@ func TestDAWGSCorpus(t *testing.T) {
 			// started (see the package doc for why the two end up reading
 			// the same committed state either way, and why this call exists
 			// for determinism rather than to be the first thing that makes
-			// the engine servable here).
+			// the engine servable here). That recovery is waited out first
+			// (waitForRebuildLoop): still running, it adopts a View of its
+			// own after RebuildNow's, and a case that completes its answer
+			// from PostgreSQL across that change declines.
+			waitForRebuildLoop(t, d)
 			if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual"); err != nil {
 				t.Fatalf("RebuildNow (dataset %q): %v", ds, err)
 			}
@@ -525,6 +755,9 @@ func TestDAWGSCorpus(t *testing.T) {
 //	{"contains_edge": {start,end,kind,props}} — some row/path has a relationship matching all listed fields
 //	{"node_ids": ["a", "b"]}              — exact multiset of returned fixture node IDs, order-independent
 //	{"node_id_set": ["a", "b"]}           — exact set of returned fixture node IDs, order-independent
+//	{"node_records": [{id,kinds,props}]}     — exact returned nodes, including kinds and properties
+//	{"relationship_triples": [{start,end,kind}]} — exact returned relationship triples
+//	{"relationship_records": [{start,end,kind,props}]} — exact returned relationships and properties
 //	{"ordered_node_ids": ["a", "b"]}      — first returned node ID per row, preserving row order
 //	{"node_list_ids": [["a", "b"]]}       — exact multiset of returned node-list ID sequences
 //	{"path_node_ids": [["a", "b"]]}       — exact multiset of returned path node ID sequences
@@ -534,7 +767,11 @@ func TestDAWGSCorpus(t *testing.T) {
 //
 // Object assertions may combine multiple keys; every assertion must pass.
 //
-// Verbatim from upstream's integration/cypher_test.go.
+// Verbatim from upstream's integration/cypher_test.go (v0.8.0), plus v1.0.2's
+// node_records, relationship_triples and relationship_records, which dawgs
+// v1.0's post-state assertions use (testCase.PostAssertions). v1.0.2's
+// ordered_column_values and path_relationship_records are not ported: no
+// v1.0.0 or v1.0.2 case uses them, and an unknown key fails the test.
 func parseAssertion(t *testing.T, raw json.RawMessage) caseAssertion {
 	t.Helper()
 
@@ -604,6 +841,15 @@ func parseAssertion(t *testing.T, raw json.RawMessage) caseAssertion {
 		case "node_id_set":
 			assertions = append(assertions, assertNodeIDs(decodeAssertionValue[[]string](t, key, val), true))
 
+		case "node_records":
+			assertions = append(assertions, assertNodeRecords(decodeAssertionValue[[]nodeExpectation](t, key, val)))
+
+		case "relationship_triples":
+			assertions = append(assertions, assertRelationshipRecords(decodeAssertionValue[[]edgeExpectation](t, key, val), false))
+
+		case "relationship_records":
+			assertions = append(assertions, assertRelationshipRecords(decodeAssertionValue[[]edgeExpectation](t, key, val), true))
+
 		case "ordered_node_ids":
 			assertions = append(assertions, assertOrderedNodeIDs(decodeAssertionValue[[]string](t, key, val)))
 
@@ -644,14 +890,16 @@ func parseAssertion(t *testing.T, raw json.RawMessage) caseAssertion {
 
 // runReadOnly executes a test case against the pre-loaded dataset.
 //
-// Verbatim from upstream's integration/cypher_test.go.
+// Verbatim from upstream's integration/cypher_test.go (v0.8.0), save for
+// resolving the parameters against the dataset's ids as v1.0's does.
 func runReadOnly(t *testing.T, ctx context.Context, db graph.Database, idMap opengraph.IDMap, tc testCase, assertion caseAssertion) {
 	t.Helper()
 
 	var (
 		queryErrorObserved = false
+		params             = resolveFixtureParams(t, tc, idMap)
 		err                = db.ReadTransaction(ctx, func(tx graph.Transaction) error {
-			result := tx.Query(tc.Cypher, tc.Params)
+			result := tx.Query(tc.Cypher, params)
 			defer result.Close()
 			assertion.checkResult(t, result, newAssertionContext(idMap))
 			if assertion.expectQueryError {
@@ -671,24 +919,37 @@ func runReadOnly(t *testing.T, ctx context.Context, db graph.Database, idMap ope
 }
 
 // runWithFixture creates inline fixture data in a write transaction, runs the
-// query, checks the assertion, then rolls back so the data doesn't persist.
+// query, checks the assertion, runs the case's post-state assertions, then
+// rolls back so the data doesn't persist.
 //
-// Verbatim from upstream's integration/cypher_test.go, save for constructing
-// integration.Session directly (DB/Ctx only) instead of via integration.Open.
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), save for
+// constructing integration.Session directly (DB/Ctx only) instead of via
+// integration.Open.
+//
+// The post-state assertions run in the case's own write transaction on db,
+// the bloodtrail driver, exactly where upstream runs them on its own driver.
+// This harness has no oracle side. A write transaction's queries never reach
+// the engine (only a ReadTransaction's do: see this file's package doc), and
+// the rollback means Apply never sees the write, so the checks read
+// PostgreSQL's in-transaction state through bloodtrail's write transaction:
+// they verify what the case's write did through the driver BloodHound calls,
+// not the in-memory replica. They could not run on the replica: the write is
+// uncommitted, and a ReadTransaction would see the pre-fixture graph.
 func runWithFixture(t *testing.T, ctx context.Context, db graph.Database, tc testCase, assertion caseAssertion) {
 	t.Helper()
 
 	queryErrorObserved := false
 	session := &integration.Session{DB: db, Ctx: ctx}
 	err := session.WithRollbackFixture(t, tc.Fixture, true, func(tx graph.Transaction, idMap opengraph.IDMap) error {
-		result := tx.Query(tc.Cypher, tc.Params)
-		defer result.Close()
+		result := tx.Query(tc.Cypher, resolveFixtureParams(t, tc, idMap))
 		assertion.checkResult(t, result, newAssertionContext(idMap))
+		result.Close()
 		if assertion.expectQueryError {
 			queryErrorObserved = true
+			return nil
 		}
 
-		return nil
+		return runStateAssertions(t, tx, idMap, tc.PostAssertions)
 	})
 
 	if assertion.expectQueryError && queryErrorObserved && err != nil {
@@ -700,9 +961,47 @@ func runWithFixture(t *testing.T, ctx context.Context, db graph.Database, tc tes
 	}
 }
 
+// runStateAssertions executes and checks each postcondition query in the
+// fixture's transaction.
+//
+// Verbatim from upstream's integration/cypher_test.go (v1.0.2), plus the
+// tagged-parameter refusal resolveFixtureParams applies to a case's own
+// parameters.
+func runStateAssertions(t *testing.T, tx graph.Transaction, idMap opengraph.IDMap, assertions []stateAssertion) error {
+	t.Helper()
+
+	for idx, spec := range assertions {
+		name := spec.Name
+		if name == "" {
+			name = fmt.Sprintf("post assertion %d", idx+1)
+		}
+		if spec.Cypher == "" {
+			t.Fatalf("%s has no Cypher query", name)
+		}
+		for param, value := range spec.Params {
+			if taggedParamValue(value) {
+				t.Fatalf("%s: parameter %q is a tagged (\"$type\") value, which this harness does not expand", name, param)
+			}
+		}
+
+		check := parseAssertion(t, spec.Assert)
+		if check.expectQueryError {
+			t.Fatalf("%s may not expect a query error", name)
+		}
+
+		result := tx.Query(spec.Cypher, spec.Params)
+		check.checkResult(t, result, newAssertionContext(idMap))
+		result.Close()
+	}
+
+	return nil
+}
+
 // --- Assertion implementations ---
 //
-// Everything below is verbatim from upstream's integration/cypher_test.go.
+// Everything below is verbatim from upstream's integration/cypher_test.go
+// (v0.8.0), except the record assertions after edgeExpectation, which are
+// verbatim from v1.0.2's cypher_test.go and record_expectation_test.go.
 
 type caseAssertion struct {
 	check            resultAssertion
@@ -1101,6 +1400,160 @@ type edgeExpectation struct {
 	Kind  string         `json:"kind,omitempty"`
 	Props map[string]any `json:"props,omitempty"`
 }
+
+// --- Record assertions, from dawgs v1.0.2 ---
+
+// nodeExpectation describes the stable identity, kinds, and optional
+// properties required of a node result.
+type nodeExpectation struct {
+	ID    string         `json:"id"`
+	Kinds []string       `json:"kinds,omitempty"`
+	Props map[string]any `json:"props,omitempty"`
+}
+
+// UnmarshalJSON rejects misspelled record fields instead of losing assertions.
+func (s *nodeExpectation) UnmarshalJSON(raw []byte) error {
+	type record nodeExpectation
+	return decodeRecordExpectation(raw, (*record)(s))
+}
+
+// UnmarshalJSON rejects misspelled record fields instead of losing assertions.
+func (s *edgeExpectation) UnmarshalJSON(raw []byte) error {
+	type record edgeExpectation
+	return decodeRecordExpectation(raw, (*record)(s))
+}
+
+func decodeRecordExpectation(raw []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(target)
+}
+
+// assertNodeRecords compares returned nodes with expected fixture IDs, kinds,
+// and properties independent of order.
+func assertNodeRecords(expected []nodeExpectation) resultAssertion {
+	return func(t *testing.T, result queryResult, ctx assertionContext) {
+		t.Helper()
+
+		got := make([]string, 0, len(expected))
+		for _, row := range result.rows {
+			for _, rawValue := range row.values {
+				var node graph.Node
+				if result.mapper.Map(rawValue, &node) {
+					got = append(got, nodeRecordSignature(t, node, ctx))
+				}
+			}
+		}
+
+		want := make([]string, len(expected))
+		for idx, node := range expected {
+			want[idx] = expectedNodeRecordSignature(node)
+		}
+
+		assertStringMultiset(t, got, want, "node records")
+	}
+}
+
+// assertRelationshipRecords compares returned relationships with expected
+// records, optionally including properties.
+func assertRelationshipRecords(expected []edgeExpectation, includeProperties bool) resultAssertion {
+	return func(t *testing.T, result queryResult, ctx assertionContext) {
+		t.Helper()
+
+		relationships := collectRelationships(t, result)
+		got := make([]string, len(relationships))
+		for idx, relationship := range relationships {
+			got[idx] = relationshipRecordSignature(t, relationship, ctx, includeProperties)
+		}
+
+		want := make([]string, len(expected))
+		for idx, relationship := range expected {
+			want[idx] = expectedRelationshipRecordSignature(relationship, includeProperties)
+		}
+
+		assertStringMultiset(t, got, want, "relationship records")
+	}
+}
+
+// nodeRecordSignature renders a returned node into a stable fixture ID,
+// sorted kinds, and property signature.
+func nodeRecordSignature(t *testing.T, node graph.Node, ctx assertionContext) string {
+	t.Helper()
+
+	kinds := node.Kinds.Strings()
+	sort.Strings(kinds)
+
+	return strings.Join([]string{
+		ctx.fixtureID(t, node.ID),
+		strings.Join(kinds, ","),
+		propertyMapSignature(node.Properties.MapOrEmpty()),
+	}, "\x00")
+}
+
+// expectedNodeRecordSignature renders a node expectation in the same
+// canonical form as a returned node.
+func expectedNodeRecordSignature(node nodeExpectation) string {
+	kinds := append([]string(nil), node.Kinds...)
+	sort.Strings(kinds)
+
+	return strings.Join([]string{
+		node.ID,
+		strings.Join(kinds, ","),
+		propertyMapSignature(node.Props),
+	}, "\x00")
+}
+
+// relationshipRecordSignature renders a returned relationship into canonical
+// fixture endpoints, kind, and optional properties.
+func relationshipRecordSignature(t *testing.T, relationship graph.Relationship, ctx assertionContext, includeProperties bool) string {
+	t.Helper()
+
+	kind := ""
+	if relationship.Kind != nil {
+		kind = relationship.Kind.String()
+	}
+
+	parts := []string{
+		ctx.fixtureID(t, relationship.StartID),
+		ctx.fixtureID(t, relationship.EndID),
+		kind,
+	}
+	if includeProperties {
+		parts = append(parts, propertyMapSignature(relationship.Properties.MapOrEmpty()))
+	}
+
+	return strings.Join(parts, "\x00")
+}
+
+// expectedRelationshipRecordSignature renders a relationship expectation in
+// the same canonical form as a returned relationship.
+func expectedRelationshipRecordSignature(relationship edgeExpectation, includeProperties bool) string {
+	parts := []string{relationship.Start, relationship.End, relationship.Kind}
+	if includeProperties {
+		parts = append(parts, propertyMapSignature(relationship.Props))
+	}
+
+	return strings.Join(parts, "\x00")
+}
+
+// propertyMapSignature renders properties in key order using canonical scalar
+// signatures.
+func propertyMapSignature(properties map[string]any) string {
+	keys := make([]string, 0, len(properties))
+	for key := range properties {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, len(keys))
+	for idx, key := range keys {
+		parts[idx] = key + "=" + scalarSignature(properties[key])
+	}
+
+	return strings.Join(parts, "\x01")
+}
+
+// --- End of the record assertions ---
 
 func assertContainsEdge(expected edgeExpectation) resultAssertion {
 	return func(t *testing.T, result queryResult, ctx assertionContext) {

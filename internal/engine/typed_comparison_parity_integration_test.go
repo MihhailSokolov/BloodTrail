@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -48,7 +50,7 @@ func seedTypedGraph(t *testing.T, nodes []typedNode) (*pg.Driver, *Engine) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -313,5 +315,340 @@ func TestTryCypherNumericColumnsMatchOracle(t *testing.T) {
 		{`MATCH (n:NumCol) RETURN datetime().epochseconds, count(n)`, false},
 		{`MATCH (n:NumCol) RETURN 1.5 * 2.0 AS x`, false},
 		{`MATCH (n:NumCol) RETURN 2.5 + 1.5 AS x`, false},
+	})
+}
+
+// servedTypedRows serves query through the engine, reporting the rendered
+// rows (renderTypedRows) and whether it was served at all.
+func servedTypedRows(t *testing.T, pgDriver *pg.Driver, eng *Engine, query string) ([]string, bool) {
+	t.Helper()
+	ctx := context.Background()
+	var (
+		rows   []string
+		served bool
+		err    error
+	)
+	if txErr := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+		var result graph.Result
+		if result, served = eng.TryCypher(ctx, tx, query, nil); served {
+			rows, err = renderTypedRows(result)
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("ReadTransaction: %v", txErr)
+	}
+	if err != nil {
+		t.Fatalf("served result failed: %v", err)
+	}
+	return rows, served
+}
+
+// assertPostgresRefuses runs each query on PostgreSQL and requires it to fail
+// with sqlstate, so a case the engine declines because PostgreSQL refuses it
+// is checked against PostgreSQL rather than inferred from the decline.
+func assertPostgresRefuses(t *testing.T, pgDriver *pg.Driver, sqlstate string, queries []string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, q := range queries {
+		var qerr error
+		if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
+			_, qerr = renderTypedRows(tx.Query(q, map[string]any{}))
+			return nil
+		}); err != nil {
+			t.Fatalf("ReadTransaction (oracle): %v", err)
+		}
+		if qerr == nil || !strings.Contains(qerr.Error(), "SQLSTATE "+sqlstate) {
+			t.Errorf("%s: PostgreSQL returned error %v, want SQLSTATE %s", q, qerr, sqlstate)
+		}
+	}
+}
+
+// TestTryCypherTypedOrderingFollowsTheDialect: dawgs v0.x casts a property's
+// text to the other operand's type for `<` -- `(p ->> 'x')::int8 < 5`, so
+// the string "3" is 3 and matches -- while dawgs v1.0 compares the stored
+// JSON values, `cypher_compare(p -> 'x', to_jsonb(5)) < 0`, where a string
+// and a number are incomparable (NULL). Over 3, "3", 7 and "7" that is
+// {3, "3"} under Legacy and {3} under V1, both PostgreSQL's answer.
+func TestTryCypherTypedOrderingFollowsTheDialect(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"TordStep", map[string]any{"name": "int3", "x": 3}},
+		{"TordStep", map[string]any{"name": "str3", "x": "3"}},
+		{"TordStep", map[string]any{"name": "int7", "x": 7}},
+		{"TordStep", map[string]any{"name": "str7", "x": "7"}},
+	})
+	const query = `MATCH (n:TordStep) WHERE n.x < 5 RETURN n`
+
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{{query, true}})
+
+	got, served := servedTypedRows(t, pgDriver, eng, query)
+	want := byDialect([]string{"node:int3|", "node:str3|"}, []string{"node:int3|"})
+	if !served || !reflect.DeepEqual(got, want) {
+		t.Fatalf("served=%v rows %v, want %v", served, got, want)
+	}
+}
+
+// TestTryCypherPushedPredicateQualOrderMatchesOracle: PostgreSQL sorts a
+// scan's quals by estimated cost and fails a query on the first qual that
+// fails on a row it reaches, whatever order the query wrote. Under dawgs v0.x
+// `n.x IN [1, 2, 3] AND n.y < 5` is `(p ->> 'x')::int8 = any(array[1, 2,
+// 3]::int8[]) and (p ->> 'y')::int8 < 5`; the ANY over three elements costs
+// more, so the `< 5` cast runs first and fails on "abc" (22P02), though the
+// row the IN rejects is the only one holding it. The engine rejected that row
+// at the IN and served [ok]. predicatesAdmit now evaluates every pushed
+// predicate of a candidate under both dialects, so the cast's error declines
+// whichever order the conjuncts are written in. Under dawgs v1.0 the
+// comparison is cypher_compare, NULL for a string against a number, and
+// PostgreSQL answers [ok], which the engine serves.
+func TestTryCypherPushedPredicateQualOrderMatchesOracle(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"QualOrd", map[string]any{"name": "ok", "x": 1, "y": 1}},
+		{"QualOrd", map[string]any{"name": "bad", "x": 99, "y": "abc"}},
+	})
+	v1 := graphtest.TestDialect() == dialect.V1
+	queries := []string{
+		`MATCH (n:QualOrd) WHERE n.x IN [1, 2, 3] AND n.y < 5 RETURN n`,
+		`MATCH (n:QualOrd) WHERE n.y < 5 AND n.x IN [1, 2, 3] RETURN n`,
+	}
+	var cases []typedCase
+	for _, q := range queries {
+		cases = append(cases, typedCase{q, v1})
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, cases)
+	if v1 {
+		for _, q := range queries {
+			assertServedByDialect(t, pgDriver, eng, q, nil, []string{"node:ok|"})
+		}
+		return
+	}
+	assertPostgresRefuses(t, pgDriver, "22P02", queries)
+	for _, q := range queries {
+		if rows, served := servedTypedRows(t, pgDriver, eng, q); served {
+			t.Errorf("%s: served %v under Legacy, want a decline (PostgreSQL fails with 22P02)", q, rows)
+		}
+	}
+}
+
+// TestTryCypherTypedOrderingMatchesOracle compares `<`, `<=`, `>` and `>=`
+// over a property of every JSON type with PostgreSQL. Under dawgs v1.0
+// every ordered comparison with a property operand is cypher_compare
+// (cypherCompare): numbers by value, strings byte by byte (collate "C"),
+// booleans false first, lists element by element, and NULL for unlike
+// types, a JSON null, an object or a missing property -- never an error. So
+// each shape below is served under V1, the ones dawgs v0.x could not run
+// (a property against a string, a boolean, another property; a
+// parenthesised property) included. Under Legacy the same queries over this
+// data are cast errors in PostgreSQL, which the engine must decline.
+//
+// The second group may decline under either dialect -- a coalesce() or an
+// arithmetic operand, a list literal, a WITH-carried property, and a cast
+// PostgreSQL runs before the comparison and that fails -- but whatever is
+// served must be PostgreSQL's answer, Go types included.
+func TestTryCypherTypedOrderingMatchesOracle(t *testing.T) {
+	list := []any{"a", "b", "c", "d"}
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"TordAll", map[string]any{"name": "i3", "x": 3, "l": list}},
+		{"TordAll", map[string]any{"name": "f35", "x": 3.5, "l": list}},
+		{"TordAll", map[string]any{"name": "neg", "x": -5, "l": list}},
+		{"TordAll", map[string]any{"name": "frac", "x": 0.1, "l": list}},
+		{"TordAll", map[string]any{"name": "big", "x": 3000000000, "l": list}},
+		{"TordAll", map[string]any{"name": "s3", "x": "3", "l": list}},
+		{"TordAll", map[string]any{"name": "sa", "x": "a", "l": list}},
+		{"TordAll", map[string]any{"name": "sB", "x": "B", "l": list}},
+		{"TordAll", map[string]any{"name": "sE", "x": "é", "l": list}},
+		{"TordAll", map[string]any{"name": "sU", "x": "ü", "l": list}},
+		{"TordAll", map[string]any{"name": "sEmpty", "x": "", "l": list}},
+		{"TordAll", map[string]any{"name": "bt", "x": true, "l": list}},
+		{"TordAll", map[string]any{"name": "bf", "x": false, "l": list}},
+		{"TordAll", map[string]any{"name": "jn", "x": nil, "l": list}},
+		{"TordAll", map[string]any{"name": "miss", "l": list}},
+		{"TordAll", map[string]any{"name": "l1", "x": []any{1}, "l": list}},
+		{"TordAll", map[string]any{"name": "l12", "x": []any{1, 2}, "l": list}},
+		{"TordAll", map[string]any{"name": "la", "x": []any{"a"}, "l": list}},
+		{"TordAll", map[string]any{"name": "lmix", "x": []any{1, "a"}, "l": list}},
+		{"TordAll", map[string]any{"name": "lnull", "x": []any{nil}, "l": list}},
+		{"TordAll", map[string]any{"name": "obj", "x": map[string]any{"a": 1}, "l": list}},
+		{"TordAll", map[string]any{"name": "nol", "x": 2}},
+
+		{"TordPair", map[string]any{"name": "p34", "x": 3, "y": 4}},
+		{"TordPair", map[string]any{"name": "p43", "x": 4, "y": 3}},
+		{"TordPair", map[string]any{"name": "p33", "x": 3, "y": 3.0}},
+		{"TordPair", map[string]any{"name": "pf", "x": 1.5, "y": 2}},
+		{"TordPair", map[string]any{"name": "pab", "x": "a", "y": "b"}},
+		{"TordPair", map[string]any{"name": "paB", "x": "a", "y": "B"}},
+		{"TordPair", map[string]any{"name": "pnumstr", "x": 3, "y": "4"}},
+		{"TordPair", map[string]any{"name": "pbool", "x": false, "y": true}},
+		{"TordPair", map[string]any{"name": "plist", "x": []any{1}, "y": []any{1, 2}}},
+		{"TordPair", map[string]any{"name": "plistmix", "x": []any{1, "a"}, "y": []any{1, 2}}},
+		{"TordPair", map[string]any{"name": "plistdecide", "x": []any{1, "a"}, "y": []any{2, 2}}},
+		{"TordPair", map[string]any{"name": "pnull", "x": nil, "y": 1}},
+		{"TordPair", map[string]any{"name": "pmiss", "y": 1}},
+		{"TordPair", map[string]any{"name": "pobj", "x": map[string]any{"a": 1}, "y": map[string]any{"a": 2}}},
+
+		{"TordMask", map[string]any{"name": "m3", "x": 3}},
+		{"TordMask", map[string]any{"name": "mlist", "x": []any{"86400"}}},
+
+		{"TordRepA", map[string]any{"name": "ra1", "a": []any{1, 2, 3}, "b": []any{1}, "y": 1, "z": 1}},
+		{"TordRepA", map[string]any{"name": "ra2", "a": []any{1}, "b": []any{1, 2}, "y": "c", "z": []any{"q"}}},
+		{"TordRepB", map[string]any{"name": "rb1", "x": 3, "l": []any{1, 2}, "y": 1, "z": 1}},
+		{"TordRepB", map[string]any{"name": "rb2", "x": "a", "l": []any{1}, "y": "c", "z": []any{"q"}}},
+
+		{"TordBig", map[string]any{"name": "big2p53", "x": float64(9007199254740992)}},
+	})
+
+	v1 := graphtest.TestDialect() == dialect.V1
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:TordAll) WHERE n.x < 5 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x <= 3 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x > 3 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x >= 3.5 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE 5 > n.x RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < -2.5 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x >= 0.1 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x > 2147483647 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE NOT n.x < 5 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < 0 OR n.x > 3 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x > 0 AND n.x < 4 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE (n.x) < 5 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < 'b' RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x >= 'B' RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE 'b' > n.x RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x > 'é' RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x <= '' RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < true RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x >= false RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < null RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < id(n) RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < size(n.l) RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE size(n.l) >= n.x RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < size(n.l) * 2 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < datetime().epochseconds RETURN n`, v1},
+		{`WITH 4 AS k MATCH (n:TordAll) WHERE n.x < k RETURN n`, v1},
+		{`WITH 2.5 AS k MATCH (n:TordAll) WHERE n.x > k RETURN n`, v1},
+		{`WITH 2 AS k MATCH (n:TordAll) WHERE n.x < k * 2 RETURN n`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < 5 RETURN count(n)`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < 5 RETURN n.name, n.x`, v1},
+		{`MATCH (n:TordPair) WHERE n.x < n.y RETURN n`, v1},
+		{`MATCH (n:TordPair) WHERE n.x >= n.y RETURN n`, v1},
+		{`MATCH (n:TordPair) WHERE (n.x) <= (n.y) RETURN n`, v1},
+		{`MATCH (n:TordPair) WHERE NOT n.y > n.x RETURN n`, v1},
+		{`MATCH (a:TordPair), (b:TordPair) WHERE a.x < b.y RETURN a.name, b.name`, v1},
+		{`MATCH (n:TordAll) WHERE n.x < 5 AND n.name <> 'i3' RETURN n`, v1},
+
+		{`MATCH (n:TordAll) WHERE coalesce(n.x, 0) < 5 RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE coalesce(n.x, 'a') < 'b' RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE coalesce(n.x, 0.5) / 2 < 1 RETURN n`, false},
+		{`MATCH (n:TordAll) RETURN n.name, coalesce(n.x, 0.5) / 2`, false},
+		{`MATCH (n:TordAll) RETURN n.name, coalesce(n.x, 0) / 2`, false},
+		{`MATCH (n:TordAll) WHERE coalesce(n.x, 0) + 1 = 2 RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE n.x + 1 < 5 RETURN n`, false},
+		{`MATCH (n:TordPair) WHERE n.x < n.y + 1 RETURN n`, false},
+		{`MATCH (n:TordPair) WHERE n.x + n.y < 5 RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE n.x < [1, 2] RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE n.x < ['b'] RETURN n`, false},
+		{`MATCH (n:TordAll) WHERE toLower(n.name) < 'b' RETURN n`, false},
+		{`MATCH (n:TordAll) WITH n.x AS x WHERE x < 5 RETURN x`, false},
+		{`MATCH (n:TordAll) RETURN n.name, n.x < 5 AS b`, false},
+		{`MATCH (a:TordPair) OPTIONAL MATCH (b:TordPair) WHERE b.x < a.x RETURN a.name, b.name`, false},
+	})
+
+	// Queries PostgreSQL refuses under dawgs v1.0 (22P02, the IN's cast over
+	// a list): it runs the cypher_compare qual after the cheaper cast, and
+	// among cypher_compare quals the cheapest first, not the first written,
+	// so whatever order the engine picked, one of each pair hid the cast's
+	// error. predicatesAdmit evaluates every pushed predicate under V1 and
+	// declines all of them; the refusal itself is checked against
+	// PostgreSQL, not inferred from the engine's decline.
+	mustError := []string{
+		`MATCH (n:TordMask) WHERE n.x < 5 AND NOT n.x IN [-1.0, 0.0] RETURN n`,
+		`MATCH (n:TordMask) WHERE NOT n.x IN [-1.0, 0.0] AND n.x < 5 RETURN n`,
+		`MATCH (n:TordMask) WHERE (n.x < 5 OR n.x > 7) AND n.x IN [1.0] RETURN n`,
+		`MATCH (n:TordRepA) WHERE (n.y < 5 OR n.z IN [1.0]) AND size(n.a) > size(n.b) RETURN n`,
+		`MATCH (n:TordRepA) WHERE size(n.a) > size(n.b) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE n.x < size(n.l) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND n.x < size(n.l) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.x < 5 OR n.x > 7) AND (n.y < 5 OR n.z IN [1.0]) RETURN n`,
+		`MATCH (n:TordRepB) WHERE (n.y < 5 OR n.z IN [1.0]) AND (n.x < 5 OR n.x > 7) RETURN n`,
+	}
+	var mustErrorCases []typedCase
+	for _, q := range mustError {
+		mustErrorCases = append(mustErrorCases, typedCase{q, false})
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, mustErrorCases)
+	if v1 {
+		assertPostgresRefuses(t, pgDriver, "22P02", mustError)
+	}
+
+	// The literal 9007199254740993 and the stored 9007199254740992 are one
+	// float64; PostgreSQL's numeric tells them apart, so the engine must
+	// decline rather than compare the rounded literal.
+	for _, query := range []string{
+		`MATCH (n:TordBig) WHERE n.x >= 9007199254740993 RETURN n`,
+		`MATCH (n:TordBig) WHERE 9007199254740993 <= n.x RETURN n`,
+	} {
+		if rows, served := servedTypedRows(t, pgDriver, eng, query); served {
+			t.Errorf("%s: served %v, want a decline", query, rows)
+		}
+	}
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:TordBig) WHERE n.x >= 9007199254740992 RETURN n`, v1},
+	})
+}
+
+// TestTryCypherTypedOrderingOverOverlayMatchesOracle runs the typed
+// comparisons over values a committed write left in a delta segment, the
+// steady state of a live BloodHound: a number rewritten as a string, a
+// string as a list, and a key the base never held. Each must compare as
+// PostgreSQL's cypher_compare does under V1 (and decline or match under
+// Legacy).
+func TestTryCypherTypedOrderingOverOverlayMatchesOracle(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	var written []*graph.Node
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for _, props := range []map[string]any{
+			{"name": "o1", "x": 1},
+			{"name": "o2", "x": 2},
+			{"name": "o3", "x": 3},
+		} {
+			n, err := tx.CreateNode(graph.AsProperties(props), graph.StringKind("TordOvl"))
+			if err != nil {
+				return err
+			}
+			written = append(written, n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed graph: %v", err)
+	}
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+	if err := eng.RebuildNow(ctx, "manual"); err != nil {
+		t.Fatalf("RebuildNow: %v", err)
+	}
+
+	scope := NewWriteScope()
+	for i, patch := range []string{
+		`{"x": "1", "fresh": 2}`,
+		`{"x": ["b"], "fresh": "a"}`,
+	} {
+		if _, err := pool.Exec(ctx, `update node set properties = properties || $2::jsonb where id = $1`, int64(written[i].ID), patch); err != nil {
+			t.Fatalf("rewrite node: %v", err)
+		}
+		scope.Changes().RecordNodeID(written[i].ID)
+	}
+	eng.Apply(ctx, scope)
+	if snap, serving := eng.serveState(); snap == nil || !snap.Overlay() || !serving {
+		t.Fatalf("the rewrites did not leave the engine serving an overlay; this test would be vacuous")
+	}
+
+	v1 := graphtest.TestDialect() == dialect.V1
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:TordOvl) WHERE n.x < 5 RETURN n`, v1},
+		{`MATCH (n:TordOvl) WHERE n.x >= '1' RETURN n`, v1},
+		{`MATCH (n:TordOvl) WHERE n.x > ['a'] RETURN n`, false},
+		{`MATCH (n:TordOvl) WHERE n.fresh > 1 RETURN n`, v1},
+		{`MATCH (n:TordOvl) WHERE n.fresh < n.x RETURN n`, v1},
 	})
 }

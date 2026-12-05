@@ -33,6 +33,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -110,31 +111,75 @@ func (m snapshotKindMapper) AssertKinds(context.Context, graph.Kinds) ([]int16, 
 // input tree, and a panic during a gate check must never propagate out and
 // take down the query-serving path the same way an ordinary translation
 // error would not.
-func translateGateOK(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View) bool {
-	_, ok := translateGate(ctx, q, snap)
+func translateGateOK(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) bool {
+	_, ok := translateGate(ctx, q, snap, d)
 	return ok
 }
 
 // translateGate is translateGateOK that also hands back the translation, for
 // a caller that needs to know what PostgreSQL will do with it (see
-// harnessSemantics). It translates with the optimizer setting the pg driver
-// itself compiles with (pg.OptimizedTranslationEnabled, drivers/pg/
-// compiler.go), since the optimizer is what picks a shortest-path harness.
-func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View) (result translate.Result, ok bool) {
+// harnessSemantics). q is Cypher text and d the dialect the engine serves:
+// it translates with the options the pg driver of d translates Cypher text
+// with (textTranslationOptions), since the optimizer is what picks a
+// shortest-path harness and, under dialect.V1, can name a column
+// (translatedColumnNames).
+func translateGate(ctx context.Context, q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (result translate.Result, ok bool) {
+	// translateAsPG recovers a panic in the translator; this covers reading
+	// snap.
 	defer func() {
 		if recover() != nil {
 			result, ok = translate.Result{}, false
 		}
 	}()
 
+	result, err := translateAsPG(ctx, q, snapshotKindMapper{kinds: snap.Kinds()}, int32(snap.Base().GraphID), d)
+	return result, err == nil
+}
+
+// translateAsPG translates q, Cypher text, through dawgs' own translator with
+// the options the pg driver of d translates Cypher text with
+// (textTranslationOptions), never binding parameters. A panic inside the
+// translator comes back as an error.
+func translateAsPG(ctx context.Context, q *cypher.RegularQuery, mapper pgsql.KindMapper, graphID int32, d dialect.Dialect) (result translate.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = translate.Result{}, fmt.Errorf("bloodtrail: translator panic: %v", r)
+		}
+	}()
+
+	return translate.TranslateWithOptions(ctx, q, mapper, nil, graphID, textTranslationOptions(d))
+}
+
+// textTranslationOptions is what the pg driver of dialect d translates
+// Cypher text (transaction.Query) with. Every caller of translateAsPG
+// translates Cypher text: TryCypher the text handed to
+// wrappedTransaction.Query, which is what reaches the pg driver's Query on
+// a decline, and the startup self-check its constant probe texts. No builder
+// query is translated here: the builder serving paths (serve_builder.go,
+// TryAllShortestPaths) translate nothing.
+//
+//   - dialect.V1 (dawgs v1.0.0, v1.0.2): transaction.Query translates with
+//     the optimizer on, whatever pg.SetOptimizedTranslation says. v1.0.0
+//     calls translate.Translate, which uses translate.DefaultOptions; v1.0.2
+//     calls TranslateWithOptions on DefaultOptions, varying only
+//     DisableBudgetedAllShortestPaths (set in an explicit transaction below
+//     REPEATABLE READ, where TryCypher declines every shortest path,
+//     shortestPathTxStable). A traversal policy's
+//     TranslateWithProductionOptions optimizes too. The setting reaches only
+//     builder queries (drivers/pg/compiler.go).
+//   - dialect.Legacy (dawgs v0.8.0 to v0.9.3): transaction.Query compiles
+//     through SchemaManager.compileText, which follows
+//     pg.OptimizedTranslationEnabled, so this does too.
+//   - Unknown has no rules and serves nothing; it gets Legacy's choice.
+func textTranslationOptions(d dialect.Dialect) translate.Options {
+	if d == dialect.V1 {
+		return translate.DefaultOptions()
+	}
 	options := translate.Options{OptimizerMode: translate.OptimizerDisabled}
 	if pg.OptimizedTranslationEnabled() {
 		options.OptimizerMode = translate.OptimizerEnabled
 	}
-
-	mapper := snapshotKindMapper{kinds: snap.Kinds()}
-	result, err := translate.TranslateWithOptions(ctx, q, mapper, nil, int32(snap.Base().GraphID), options)
-	return result, err == nil
+	return options
 }
 
 // allShortestSemantics is how PostgreSQL resolves a query's allShortestPaths()
@@ -152,36 +197,130 @@ const (
 	allShortestPerPair
 	// allShortestMixed: the query has harnesses of both kinds.
 	allShortestMixed
+	// allShortestUnknown: the query calls an all-shortest-paths function
+	// whose answer the engine does not reproduce (dialect.V1 only).
+	allShortestUnknown
 )
 
-// harnessSemantics classifies every asp harness call in stmt.
-// bidirectional_asp_harness resolves pairs one by one exactly when its
-// eighth argument, the pair filter, is non-empty (use_pair_filter in
-// drivers/pg/query/sql/schema_up.sql, dawgs v0.8.0); the translator passes
-// that argument only when it builds a pair filter (boundEndpointFilter
-// Parameters, translate/expansion.go). unidirectional_asp_harness and a
-// filterless bidirectional_asp_harness both stop at the query's first
-// satisfied depth.
-func harnessSemantics(stmt pgsql.Statement) allShortestSemantics {
+// harnessSemantics classifies every all-shortest-paths function call in
+// stmt under d's rules. The same function name can mean different answers
+// in different dialects (S5 below), so d decides, never the name alone.
+//
+// dialect.Legacy (dawgs v0.x): bidirectional_asp_harness resolves pairs one
+// by one exactly when its eighth argument, the pair filter, is non-empty
+// (use_pair_filter in drivers/pg/query/sql/schema_up.sql, dawgs v0.8.0); the
+// translator passes that argument only when it builds a pair filter
+// (boundEndpointFilterParameters, translate/expansion.go).
+// unidirectional_asp_harness and a filterless bidirectional_asp_harness both
+// stop at the query's first satisfied depth. No other name is classified.
+//
+// dialect.V1 (dawgs v1.0). Which functions v1.0.0's and v1.0.2's translators
+// emit was read off every query the engine served under dawgs v0.9.3 in a
+// corpus of the Cypher BloodTrail and DAWGS carry (65 allShortestPaths and 83
+// shortestPath queries); each function's answer was then pinned by running
+// PostgreSQL on fixtures whose pairs sit at different distances (r0/r4/r6/r7
+// -> t9 at 3/2/1/1 hops; a0/a1 -> z0/z1 at 1/2/4/2 hops with a z0 -> z1
+// edge), in autocommit (how BloodHound reads), in an explicit REPEATABLE READ
+// transaction, and in an explicit READ COMMITTED one:
+//
+//	function (shapes it is emitted for)     v1.0.0          v1.0.2          READ COMMITTED
+//	unidirectional_asp_harness_v2           per pair        per pair        refused
+//	  (unbounded: kind-only, one-sided
+//	  property or id, and both sides
+//	  bound, on v1.0.2 only otherwise than
+//	  by an equality or IN on each)
+//	unidirectional_asp_harness (S5)         per pair        per pair        refused
+//	  (bounded *1..n; v0.x's SQL text,
+//	  v1.0's body)
+//	all_shortest_paths_dag_v2               not emitted     per pair        not emitted
+//	  (v1.0.2, autocommit/REPEATABLE READ:
+//	  an equality or IN on a property or
+//	  id on both sides, bounded or not)
+//	bidirectional_asp_harness               see below       see below       refused
+//	  (bounded, both sides bound; on
+//	  v1.0.2 outside READ COMMITTED only
+//	  when a side is bound otherwise:
+//	  STARTS WITH, s <> t, an earlier MATCH)
+//	all_shortest_paths_dag                  not probed      not emitted     refused
+//	  (v1.0.0: bounded, an id on each
+//	  side; v1.0.2: READ COMMITTED only)
+//	any other all_shortest_paths_* name     never seen translated; declined
+//
+// Per pair means traverse.ModeAllPerPair's answer: every shortest path of
+// every pair, each at its own length (unidirectional_asp_harness no longer
+// exits at the first satisfied depth but records resolved pairs in
+// dawgs_asp_resolved_v2 and keeps expanding). REPEATABLE READ answered
+// exactly as autocommit for every shape. An explicit transaction below
+// REPEATABLE READ is READ ONLY under v1.0, and every shortest-path function
+// creates temporary tables, so PostgreSQL refuses every shortestPath and
+// allShortestPaths query there (SQLSTATE 25006); TryCypher declines those
+// before it gets here (shortestPathTxStable). shortestPath's functions
+// (unidirectional_sp_harness_v2, unidirectional_sp_harness,
+// bidirectional_sp_harness) still answer one path per pair, as under v0.x.
+//
+// bidirectional_asp_harness's body is v0.x's (byte for byte the same in
+// v1.0.0 and v1.0.2), and resolves pairs one by one, but both translators
+// assemble each returned path with ordered_edge_ids_to_path from the Cypher
+// start node: when the translator walks the pattern from its end
+// (the more selective side), a path of more than one hop comes back in
+// end-first order, ordered_edge_ids_to_path yields NULL, and PostgreSQL's
+// answer silently loses it. Only a call whose depth bound is a literal 1 is
+// classified (every answer is then one hop, and per pair and overall
+// coincide); any other is allShortestUnknown, as is all_shortest_paths_dag
+// and every all-shortest-paths name the table does not list, so the query
+// declines.
+//
+// Any other dialect has no rules here and gets allShortestUnknown, so a new
+// dialect never inherits V1's by default.
+//
+// The gate tests (TestTranslateGateAllShortestSemantics,
+// TestHarnessSemanticsRules) pin the names and rules, and the integration
+// suites (TestShortestPathLevelParity, TestV1AllShortestPathsServedAndMatch)
+// the answers against PostgreSQL.
+func harnessSemantics(stmt pgsql.Statement, d dialect.Dialect) allShortestSemantics {
 	semantics := allShortestNone
 	note := func(s allShortestSemantics) {
-		if semantics == allShortestNone || semantics == s {
+		switch {
+		case semantics == allShortestUnknown || s == allShortestUnknown:
+			semantics = allShortestUnknown
+		case semantics == allShortestNone || semantics == s:
 			semantics = s
-		} else {
+		default:
 			semantics = allShortestMixed
 		}
 	}
 
+	if d != dialect.Legacy && d != dialect.V1 {
+		// A dialect without rules of its own here must not inherit another's.
+		return allShortestUnknown
+	}
+
 	for _, call := range functionCalls(stmt) {
-		switch call.Function {
-		case pgsql.FunctionUnidirectionalASPHarness:
-			note(allShortestOverall)
-		case pgsql.FunctionBidirectionalASPHarness:
-			if len(call.Parameters) >= 8 && nonEmptyTextArgument(call.Parameters[7]) {
+		if d == dialect.Legacy {
+			switch call.Function {
+			case pgsql.FunctionUnidirectionalASPHarness:
+				note(allShortestOverall)
+			case pgsql.FunctionBidirectionalASPHarness:
+				if len(call.Parameters) >= 8 && nonEmptyTextArgument(call.Parameters[7]) {
+					note(allShortestPerPair)
+				} else {
+					note(allShortestOverall)
+				}
+			}
+			continue
+		}
+
+		switch name := string(call.Function); {
+		case name == "unidirectional_asp_harness", name == "unidirectional_asp_harness_v2", name == "all_shortest_paths_dag_v2":
+			note(allShortestPerPair)
+		case name == "bidirectional_asp_harness":
+			if len(call.Parameters) >= 5 && isIntegerLiteral(call.Parameters[4], 1) {
 				note(allShortestPerPair)
 			} else {
-				note(allShortestOverall)
+				note(allShortestUnknown)
 			}
+		case strings.Contains(name, "_asp_"), strings.HasPrefix(name, "all_shortest_paths"):
+			note(allShortestUnknown)
 		}
 	}
 	return semantics
@@ -248,6 +387,35 @@ func nonEmptyTextArgument(expr pgsql.Expression) bool {
 	case *pgsql.Literal:
 		text, isText := typed.Value.(string)
 		return isText && text != ""
+	}
+	return false
+}
+
+// isIntegerLiteral reports whether expr is the integer literal want
+// (possibly wrapped in a type cast).
+func isIntegerLiteral(expr pgsql.Expression, want int64) bool {
+	var value any
+	switch typed := expr.(type) {
+	case pgsql.TypeCast:
+		return isIntegerLiteral(typed.Expression, want)
+	case *pgsql.TypeCast:
+		return isIntegerLiteral(typed.Expression, want)
+	case pgsql.Literal:
+		value = typed.Value
+	case *pgsql.Literal:
+		value = typed.Value
+	default:
+		return false
+	}
+	switch n := value.(type) {
+	case int:
+		return int64(n) == want
+	case int16:
+		return int64(n) == want
+	case int32:
+		return int64(n) == want
+	case int64:
+		return n == want
 	}
 	return false
 }

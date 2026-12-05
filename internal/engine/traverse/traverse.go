@@ -2,37 +2,45 @@
 
 // Package traverse implements kind-filtered BFS and shortest-path
 // enumeration over an in-memory snapshot.Snapshot. Its semantics mirror
-// BloodHound's PostgreSQL path-finding driver: traversals never exceed
-// MaxDepth hops, zero-length paths are never produced, and parallel edges
-// admitted under different allowed kinds yield distinct co-minimal paths.
+// BloodHound's PostgreSQL path-finding driver: traversals never exceed the
+// query's hop bound (Query.MaxDepth), zero-length paths are never produced,
+// and parallel edges admitted under different allowed kinds yield distinct
+// co-minimal paths.
 package traverse
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
-// MaxDepth is the hop cap applied to every traversal, mirroring the pg
-// driver's translateDefaultMaxTraversalDepth.
+// MaxDepth is the hop bound of a Query that leaves MaxDepth zero: dawgs
+// v0.x's translateDefaultMaxTraversalDepth. The engine never relies on it --
+// its callers set Query.MaxDepth from the dawgs dialect, which under dawgs
+// v1.0 is no cap at all -- so only benchmarks and this package's own tests
+// do.
 const MaxDepth = 15
 
-// MaxRepresentableDepth is the deepest traversal this package can answer at
-// all. scratch.dist holds one int8 per node, and bfsFrom writes d+1 into it,
-// so 127 is the largest hop count that survives the store; past it the value
+// MaxRepresentableDepth is the deepest traversal this package can search.
+// scratch.dist holds one int8 per node, and bfsFrom writes d+1 into it, so
+// 127 is the largest hop count that survives the store; past it the value
 // wraps negative and BFS distances stop meaning anything.
 //
-// Only a bound written into the query text can reach that far -- MaxDepth is
-// 15, and interpret's planner deliberately passes a larger explicit `*1..N`
-// through unclamped because the pg driver honors it as well -- so
-// AllShortestPaths declines such a query (ErrTooLarge) rather than answering
-// it from a buffer that cannot hold the answer.
+// A bound beyond it -- one written into the query text (interpret's planner
+// passes an explicit `*1..N` through unclamped, because the pg driver honors
+// it as well), or the uncapped bound of dawgs v1.0 -- is searched to this
+// depth, and AllShortestPaths declines the query (ErrTooLarge) only when
+// that search is cut short here: it ends with nodes still on the frontier
+// and no answer yet. A search that runs out of nodes first was never
+// bounded by the store, and its answer is exact.
 const MaxRepresentableDepth = 127
 
 // Path is one enumerated path. Nodes always has at least two entries (zero-
@@ -157,9 +165,12 @@ func (s *scratch) set(v snapshot.NodeID, d int8) {
 //     precisely because discarding paths does not free it.
 //
 // The limit covers their sum: both are resident at the same time.
+// scratchLimit, when positive, also caps reserved on its own (Query.
+// ScratchLimit).
 type memBudget struct {
 	mu                    sync.Mutex
 	limit, used, reserved uint64
+	scratchLimit          uint64
 }
 
 // add accounts n more bytes of output, returning ErrMemoryLimit without
@@ -176,9 +187,10 @@ func (b *memBudget) add(n uint64) error {
 
 // reserve accounts n bytes of scratch a strategy is about to allocate and
 // hold for its whole run, returning false without recording it if that
-// would exceed the budget's limit. The caller is expected to decline the
-// whole query rather than allocate the scratch anyway -- which is what this
-// exists to prevent, so the reservation is taken before that allocation.
+// would exceed the budget's limit, or the scratch alone would exceed
+// scratchLimit. The caller is expected to decline the whole query rather
+// than allocate the scratch anyway -- which is what this exists to prevent,
+// so the reservation is taken before that allocation.
 //
 // There is no matching release, and none is needed: a memBudget is built per
 // AllShortestPaths call and the scratch outlives every phase charged against
@@ -187,6 +199,9 @@ func (b *memBudget) reserve(n uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.limit > 0 && b.reserved+b.used+n > b.limit {
+		return false
+	}
+	if b.scratchLimit > 0 && b.reserved+n > b.scratchLimit {
 		return false
 	}
 	b.reserved += n
@@ -206,6 +221,85 @@ func (b *memBudget) reset() {
 // ErrMemoryLimit is returned by enumerate when accounting a completed path
 // would exceed the memBudget's limit.
 var ErrMemoryLimit = errors.New("bloodtrail: path engine memory limit exceeded")
+
+// ErrWorkLimit is returned by AllShortestPathsCounted when the search's work
+// passes Query.WorkLimit. It wraps ErrTooLarge: like every other refusal of
+// the search, it means "too large for the engine, ask PostgreSQL".
+var ErrWorkLimit = fmt.Errorf("%w: work limit exceeded", ErrTooLarge)
+
+// searchWork counts the work one AllShortestPathsCounted call does, against
+// Query.WorkLimit. The unit is interpret's work meter's (exec.go's
+// workMeter): one per node a search expands plus one per adjacency slot it
+// inspects there, one per node an enumeration pops, one per (root, terminal)
+// pair strategy A considers, and one per distance lookup a merge phase makes.
+// A whole-graph BFS therefore costs NodeCount()+EdgeCount() at most, the
+// per-run estimate interpret's strategyBudgetOverrides dispatches on.
+//
+// used is atomic because strategy B's BFS workers share one counter. They
+// charge it once per BFS level, and the sequential phases batch their
+// per-step charges (workTally), so nothing here sits on the per-edge path:
+// the visit loops count a node's whole adjacency slice in one addition. A
+// limit of zero or less is unbounded; a nil searchWork counts nothing.
+type searchWork struct {
+	limit int64
+	used  atomic.Int64
+}
+
+// charge adds n units, returning ErrWorkLimit once the total is past the
+// limit. Once past, every later charge and err fails too: used only grows.
+func (w *searchWork) charge(n int64) error {
+	if w == nil {
+		return nil
+	}
+	if used := w.used.Add(n); w.limit > 0 && used > w.limit {
+		return ErrWorkLimit
+	}
+	return nil
+}
+
+// err is ErrWorkLimit when the total is already past the limit. A search
+// whose step stopped early on the limit leaves partial results behind (a
+// BFS cut off mid-graph, say), so every caller of such a step checks this
+// before reading them.
+func (w *searchWork) err() error {
+	return w.charge(0)
+}
+
+// total is the work counted so far.
+func (w *searchWork) total() int64 {
+	if w == nil {
+		return 0
+	}
+	return w.used.Load()
+}
+
+// workTally batches a sequential loop's per-step charges into one charge
+// every cancelCheckInterval units, the cadence of interpret's own work
+// meter, so a step costs an addition and a comparison rather than an atomic
+// operation. A loop flushes it when it ends, however it ends: until then the
+// pending units are not in the shared total, so a search can run past the
+// limit by up to one batch before it stops -- and AllShortestPathsCounted's
+// final check still sees every unit.
+type workTally struct {
+	w       *searchWork
+	pending int64
+}
+
+// add counts n units, charging the batch once it is full.
+func (t *workTally) add(n int64) error {
+	t.pending += n
+	if t.pending < cancelCheckInterval {
+		return nil
+	}
+	return t.flush()
+}
+
+// flush charges whatever is pending.
+func (t *workTally) flush() error {
+	n := t.pending
+	t.pending = 0
+	return t.w.charge(n)
+}
 
 // cancelCheckInterval is how many cheap merge-phase iterations pass between
 // two consecutive request-context checks. It matches interpret's own work
@@ -500,13 +594,36 @@ func SelfEndpointConflict(s *snapshot.View, roots, terminals Endpoint) bool {
 	return conflict
 }
 
+// EndpointsIntersect reports whether roots and terminals share a dense id at
+// all -- SelfEndpointConflict without its outgoing-edge requirement. It
+// iterates whichever side Count(s.NodeCount()) reports as smaller and probes
+// it against the other via Has.
+func EndpointsIntersect(s *snapshot.View, roots, terminals Endpoint) bool {
+	total := s.NodeCount()
+
+	small, big := roots, terminals
+	if terminals.Count(total) < roots.Count(total) {
+		small, big = terminals, roots
+	}
+
+	found := false
+	small.Iterate(s, func(id snapshot.NodeID) bool {
+		if big.Has(id) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // Query describes an AllShortestPaths request.
 type Query struct {
 	Roots, Terminals Endpoint
 	Kinds            *snapshot.KindMask // nil => every kind allowed
 	Mode             Mode
 	ExcludeSelf      bool // s<>t: skip pairs with r==t (zero-length paths are never produced regardless)
-	MaxDepth         int  // 0 => MaxDepth constant
+	MaxDepth         int  // hop bound; 0 => the MaxDepth constant (the engine always sets it)
 	Limit            int  // 0 => unbounded
 	MemoryLimit      uint64
 
@@ -549,6 +666,37 @@ type Query struct {
 	// investigation that motivated this field.
 	PairBudget int
 	SideBudget int
+
+	// WorkLimit, when positive, bounds the work the search may do, counted
+	// in searchWork's unit (one per node expanded plus one per adjacency slot
+	// inspected, and so on). A search past it stops at its next check -- the
+	// end of a BFS level, the end of a pair, a batch of enumeration or merge
+	// steps -- and fails with ErrWorkLimit. Zero is unbounded, which is how
+	// servePathQuery and this package's own tests run.
+	//
+	// PairBudget and SideBudget only decide whether a strategy is tried;
+	// before this field, nothing bounded what the tried strategy then did.
+	// Strategy A searches up to PairBudget pairs, each a bidirectional search
+	// and two depth-capped BFS runs, and none of that reached the caller's
+	// work budget: 4096 pairs over a large graph walked hundreds of times the
+	// work budget interpret allows a whole query. AllShortestPathsCounted
+	// reports the work done, so the caller charges it too.
+	WorkLimit int64
+
+	// ScratchLimit, when positive, caps strategy B's scratch reservation on
+	// its own, on top of the MemoryLimit check the reservation always makes
+	// (memBudget.reserve). Zero leaves MemoryLimit as the only check.
+	//
+	// It exists because a caller may size MemoryLimit for its OUTPUT, by the
+	// longest path the query can return -- interpret's shortestPathBudget
+	// does -- and the scratch does not grow with path length: it is 5 bytes
+	// per node of the whole snapshot per small-side element, whatever the
+	// depth. Under dawgs v1.0 an unbounded pattern is reckoned at
+	// MaxRepresentableDepth, and an explicit bound can ask for as much,
+	// which gave the scratch up to 6.6 times the room the same budgets give
+	// a 15-hop path, enough that on a sparse graph the reservation refused
+	// nothing.
+	ScratchLimit uint64
 }
 
 // ErrTooLarge is returned by AllShortestPaths when a Query is too large for
@@ -576,8 +724,34 @@ var ErrTooLarge = errors.New("bloodtrail: query too large for the path engine")
 //
 // q.Ctx, when set, fails the call with the request context's own error --
 // before any work if it is already done, and at the next check of whichever
-// strategy ran otherwise. See Query.Ctx.
+// strategy ran otherwise. See Query.Ctx. q.WorkLimit, when set, bounds the
+// work the search does; AllShortestPathsCounted reports that work too.
 func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
+	paths, _, err := AllShortestPathsCounted(s, q)
+	return paths, err
+}
+
+// AllShortestPathsCounted is AllShortestPaths, also reporting the work the
+// search did (Query.WorkLimit's unit), whether it succeeded or not. A
+// search whose work passed q.WorkLimit fails with ErrWorkLimit whatever its
+// strategy returned: the check below is the backstop that keeps a result a
+// search stopped short of, or finished only by running past the limit, from
+// ever being returned as an answer.
+func AllShortestPathsCounted(s *snapshot.View, q Query) ([]Path, int64, error) {
+	work := &searchWork{limit: q.WorkLimit}
+	paths, err := allShortestPaths(s, q, work)
+	if err == nil {
+		err = work.err()
+	}
+	if errors.Is(err, ErrWorkLimit) {
+		paths = nil
+	}
+	return paths, work.total(), err
+}
+
+// allShortestPaths is AllShortestPaths' strategy dispatch, counting into
+// work.
+func allShortestPaths(s *snapshot.View, q Query, work *searchWork) ([]Path, error) {
 	if err := (&cancelCheck{ctx: q.Ctx}).err(); err != nil {
 		return nil, err
 	}
@@ -588,16 +762,16 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 	if maxDepth <= 0 {
 		maxDepth = MaxDepth
 	}
-	// Past what an int8 distance can hold, every answer this package could
-	// give is wrong rather than merely incomplete: the wrapped distances
-	// make strategy A prune at the first hop (a 128-hop chain yielded zero
-	// paths where one exists) and make strategy B read a wrapped 0 as the
-	// seed's own distance, emitting paths that start at some unrelated node
-	// instead of the query's root. Declining hands the query to PostgreSQL,
-	// which honors the explicit bound.
-	if maxDepth > MaxRepresentableDepth {
-		return nil, ErrTooLarge
-	}
+	// A bound past what an int8 distance can hold is searched only to
+	// MaxRepresentableDepth: every search below clamps itself there (bfsFrom,
+	// pairShortest), and the query declines (ErrTooLarge) when that clamp,
+	// rather than the graph, ended the search. Searching on would make every
+	// answer wrong rather than merely incomplete: the wrapped distances made
+	// strategy A prune at the first hop (a 128-hop chain yielded zero paths
+	// where one exists) and strategy B read a wrapped 0 as the seed's own
+	// distance, emitting paths that start at some unrelated node instead of
+	// the query's root. Declining hands the query to PostgreSQL, which
+	// honors the bound.
 
 	// q.Kinds nil means "every kind allowed" (the field's own doc); bfs.go's
 	// five kinds.Has(k) consumption sites treat a nil kinds exactly that way,
@@ -611,7 +785,7 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 	// trying to widen it.
 	kinds := q.Kinds
 
-	budget := &memBudget{limit: q.MemoryLimit}
+	budget := &memBudget{limit: q.MemoryLimit, scratchLimit: q.ScratchLimit}
 
 	pairBudget := int64(PairBudget)
 	if q.PairBudget > 0 {
@@ -629,11 +803,11 @@ func AllShortestPaths(s *snapshot.View, q Query) ([]Path, error) {
 
 	switch {
 	case !rootsUnconstrained && !termsUnconstrained && int64(rootCount)*int64(termCount) <= pairBudget:
-		return strategyPairs(s, q, kinds, maxDepth, budget)
+		return strategyPairs(s, q, kinds, maxDepth, budget, work)
 	case !rootsUnconstrained && rootCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, true)
+		return strategySmallSide(s, q, kinds, maxDepth, budget, true, work)
 	case !termsUnconstrained && termCount <= sideBudget:
-		return strategySmallSide(s, q, kinds, maxDepth, budget, false)
+		return strategySmallSide(s, q, kinds, maxDepth, budget, false, work)
 	default:
 		return nil, ErrTooLarge
 	}
@@ -676,7 +850,7 @@ func pathCap(limit, have int, oneMore bool) (cap int, done bool) {
 // scratch buffers and stopping once Limit is reached. In ModeAll a pair is
 // only enumerated at the query's overall shortest length (shortestLevel),
 // and a Limit reached at a longer length keeps the scan going.
-func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth int, budget *memBudget) ([]Path, error) {
+func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth int, budget *memBudget, work *searchWork) ([]Path, error) {
 	n := s.NodeCount()
 	scF, scT, scTmp := getScratch(n), getScratch(n), getScratch(n)
 	defer putScratch(scF)
@@ -694,8 +868,13 @@ func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth
 		q.Terminals.Iterate(s, func(t snapshot.NodeID) bool {
 			// One pair is this strategy's unit of work -- a whole
 			// bidirectional search plus its enumeration -- so the request's
-			// context is checked once per pair, unconditionally (Query.Ctx).
-			if err := cancel.err(); err != nil {
+			// context and the work limit are checked once per pair,
+			// unconditionally (Query.Ctx, Query.WorkLimit).
+			err := cancel.err()
+			if err == nil {
+				err = work.charge(1)
+			}
+			if err != nil {
 				callErr = err
 				stopOuter = true
 				return false
@@ -710,7 +889,17 @@ func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth
 				if level.best > 0 && level.best < depth {
 					depth = level.best
 				}
-				D := pairShortest(s, r, t, kinds, depth, scF, scT, scTmp)
+				D, cut := pairShortest(s, r, t, kinds, depth, scF, scT, scTmp, work)
+				if err := work.err(); err != nil {
+					callErr = err
+					stopOuter = true
+					return false
+				}
+				if cut {
+					callErr = ErrTooLarge
+					stopOuter = true
+					return false
+				}
 				if !level.admit(D, sink, budget) {
 					return true
 				}
@@ -719,7 +908,7 @@ func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth
 					stopOuter = level.final()
 					return !stopOuter
 				}
-				if err := pairEnumerate(s, r, t, D, kinds, cap, budget, scF, scT, sink); err != nil {
+				if err := pairEnumerate(s, r, t, D, kinds, cap, budget, scF, scT, sink, work); err != nil {
 					callErr = err
 					stopOuter = true
 					return false
@@ -731,7 +920,7 @@ func strategyPairs(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth
 				stopOuter = true
 				return false
 			}
-			if err := pairPaths(s, r, t, kinds, maxDepth, cap, budget, scF, scT, scTmp, sink); err != nil {
+			if err := pairPaths(s, r, t, kinds, maxDepth, cap, budget, scF, scT, scTmp, sink, work); err != nil {
 				callErr = err
 				stopOuter = true
 				return false
@@ -765,13 +954,21 @@ type smallSideDist struct {
 // ctx is the request's context (Query.Ctx), nil for none: each worker checks
 // it once per element, before starting that element's BFS, so a cancelled
 // request stops within one BFS run instead of finishing every element it was
-// assigned. One full BFS is this strategy's unit of work, which is why the
-// check sits here and not inside bfsFrom's own per-node walk (Query.Ctx).
+// assigned. A worker that fails stops its siblings at the same point (the
+// shared stop flag below). One full BFS is this strategy's unit of work,
+// which is why the check sits here and not inside bfsFrom's own per-node
+// walk (Query.Ctx).
+//
+// The workers share work, charged once per BFS level (bfsFrom): a BFS that
+// takes the total past Query.WorkLimit stops at the end of that level, its
+// worker fails with ErrWorkLimit, and the others stop at their own next
+// level, since every charge past the limit fails.
+//
 // The returned results slice is always complete in length and must be
 // recycled by the caller even when the error is non-nil -- an aborted worker
 // simply leaves zero-value (nil dists) entries behind, exactly as the
 // workers<1 path already did.
-func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int) ([]smallSideDist, error) {
+func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID, forward bool, kinds *snapshot.KindMask, maxDepth int, work *searchWork) ([]smallSideDist, error) {
 	n := s.NodeCount()
 	results := make([]smallSideDist, len(elems))
 
@@ -785,7 +982,17 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 
 	chunk := (len(elems) + workers - 1) / workers
 
-	var g errgroup.Group
+	// stop is set by the first worker that fails: once one BFS has been cut
+	// short (ErrTooLarge), or the request is done, the query declines
+	// whatever the others find, so they stop at their next element instead
+	// of finishing their chunks, and Wait returns that first error. A flag
+	// rather than errgroup.WithContext: a derived context would answer Err()
+	// for the request, and every check in this package reads the request's
+	// own Err().
+	var (
+		g    errgroup.Group
+		stop atomic.Bool
+	)
 	for w := 0; w < workers; w++ {
 		lo := w * chunk
 		hi := lo + chunk
@@ -800,19 +1007,36 @@ func bfsSmallSide(ctx context.Context, s *snapshot.View, elems []snapshot.NodeID
 			// and ctx.Err() is.
 			cancel := &cancelCheck{ctx: ctx}
 			for i := lo; i < hi; i++ {
+				if stop.Load() {
+					return nil
+				}
 				if err := cancel.err(); err != nil {
+					stop.Store(true)
 					return err
 				}
 				sc := getScratch(n)
-				bfsFrom(s, elems[i], forward, kinds, maxDepth, sc)
+				deepest := bfsFrom(s, elems[i], forward, kinds, maxDepth, sc, work)
 				results[i] = smallSideDist{elem: elems[i], dists: sc}
+				// A BFS the work limit stopped left its distances partial.
+				if err := work.err(); err != nil {
+					stop.Store(true)
+					return err
+				}
+				// Nodes still at MaxRepresentableDepth with the bound past
+				// it: the search stopped at what scratch.dist can hold, not
+				// at the bound, so the distances it left are incomplete.
+				if deepest == MaxRepresentableDepth && maxDepth > MaxRepresentableDepth {
+					stop.Store(true)
+					return ErrTooLarge
+				}
 			}
 			return nil
 		})
 	}
 
-	// bfsFrom itself cannot fail; the only error a worker returns is the
-	// request context's own.
+	// bfsFrom itself cannot fail; a worker returns the request context's own
+	// error, ErrWorkLimit, or ErrTooLarge for a search cut short at
+	// MaxRepresentableDepth.
 	return results, g.Wait()
 }
 
@@ -835,9 +1059,10 @@ func materialize(e Endpoint, s *snapshot.View) []snapshot.NodeID {
 //
 // The scratch set this holds -- one distance buffer per small-side element,
 // live from bfsSmallSide's fan-out until the merge below has returned -- is
-// charged to the query's own memory limit (budget.reserve) before any of
-// THAT set is allocated, and the whole query declines ErrTooLarge if it does
-// not fit, so the caller delegates to PostgreSQL instead. The small-side id
+// charged to the query's own memory limit (budget.reserve), and capped by
+// Query.ScratchLimit when the caller sets one, before any of THAT set is
+// allocated, and the whole query declines ErrTooLarge if it does not fit, so
+// the caller delegates to PostgreSQL instead. The small-side id
 // slice materialize builds just above is deliberately left out of the
 // reservation: the reservation needs its length, and the slice is 8 bytes
 // per element against the scratch's 5*NodeCount bytes per element, so it is
@@ -852,7 +1077,7 @@ func materialize(e Endpoint, s *snapshot.View) []snapshot.NodeID {
 //
 // strategyPairs' own three scratches are deliberately not reserved: three is
 // a constant, not something a caller's budget can scale.
-func strategySmallSide(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth int, budget *memBudget, smallIsRoots bool) ([]Path, error) {
+func strategySmallSide(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxDepth int, budget *memBudget, smallIsRoots bool, work *searchWork) ([]Path, error) {
 	small := q.Terminals
 	if smallIsRoots {
 		small = q.Roots
@@ -865,7 +1090,7 @@ func strategySmallSide(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxD
 
 	// small side = roots -> forward BFS (dist-from-root) per root.
 	// small side = terminals -> reverse BFS (dist-to-terminal) per terminal.
-	results, bfsErr := bfsSmallSide(q.Ctx, s, elems, smallIsRoots, kinds, maxDepth)
+	results, bfsErr := bfsSmallSide(q.Ctx, s, elems, smallIsRoots, kinds, maxDepth, work)
 	// The merge phases below are the scratches' last readers; recycle them
 	// once whichever merge ran has returned (scratchPool's own doc). A nil
 	// dists exists on the workers<1 path and wherever a worker stopped on a
@@ -884,9 +1109,9 @@ func strategySmallSide(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxD
 	}
 
 	if smallIsRoots {
-		return mergeSmallRoots(s, q, kinds, budget, results)
+		return mergeSmallRoots(s, q, kinds, budget, results, work)
 	}
-	return mergeSmallTerminals(s, q, kinds, budget, results)
+	return mergeSmallTerminals(s, q, kinds, budget, results, work)
 }
 
 // mergeSmallRoots merges strategy B's per-root BFS results (small side =
@@ -897,9 +1122,10 @@ func strategySmallSide(s *snapshot.View, q Query, kinds *snapshot.KindMask, maxD
 // is enumerated backward over the In-CSR mirror (enumerate's forward=false)
 // and reversed into a root-to-terminal Path. ModeAll admits pairs through
 // shortestLevel, exactly as strategyPairs does.
-func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget *memBudget, results []smallSideDist) ([]Path, error) {
+func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget *memBudget, results []smallSideDist, work *searchWork) ([]Path, error) {
 	oneMore := q.Mode == ModeOne
 	cancel := &cancelCheck{ctx: q.Ctx}
+	tally := &workTally{w: work}
 	sink := &pathSink{}
 	var callErr error
 	var level shortestLevel
@@ -910,9 +1136,14 @@ func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget
 		q.Terminals.Iterate(s, func(t snapshot.NodeID) bool {
 			// This walk covers the whole terminal side -- up to every node
 			// in the snapshot -- at one distance lookup per step, so the
-			// request's context is checked on the batched cadence rather
-			// than per terminal (Query.Ctx).
-			if err := cancel.step(); err != nil {
+			// request's context and the work limit are checked on the
+			// batched cadence rather than per terminal (Query.Ctx,
+			// workTally).
+			err := cancel.step()
+			if err == nil {
+				err = tally.add(1)
+			}
+			if err != nil {
 				callErr = err
 				stop = true
 				return false
@@ -933,7 +1164,7 @@ func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget
 					stop = level.final()
 					return !stop
 				}
-				if err := enumerate(s, t, sc, kinds, cap, budget, sink, false); err != nil {
+				if err := enumerate(s, t, sc, kinds, cap, budget, sink, false, work); err != nil {
 					callErr = err
 					stop = true
 					return false
@@ -945,7 +1176,7 @@ func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget
 				stop = true
 				return false
 			}
-			if err := enumerate(s, t, sc, kinds, cap, budget, sink, false); err != nil {
+			if err := enumerate(s, t, sc, kinds, cap, budget, sink, false, work); err != nil {
 				callErr = err
 				stop = true
 				return false
@@ -955,6 +1186,9 @@ func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget
 		if stop {
 			break
 		}
+	}
+	if err := tally.flush(); callErr == nil {
+		callErr = err
 	}
 
 	if callErr != nil {
@@ -973,9 +1207,10 @@ func mergeSmallRoots(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget
 // the Out-CSR (enumerate's forward=true), enumerate's own original
 // direction. ModeAll admits pairs through shortestLevel, exactly as
 // strategyPairs does.
-func mergeSmallTerminals(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget *memBudget, results []smallSideDist) ([]Path, error) {
+func mergeSmallTerminals(s *snapshot.View, q Query, kinds *snapshot.KindMask, budget *memBudget, results []smallSideDist, work *searchWork) ([]Path, error) {
 	oneMore := q.Mode == ModeOne
 	cancel := &cancelCheck{ctx: q.Ctx}
+	tally := &workTally{w: work}
 	sink := &pathSink{}
 	var callErr error
 	var level shortestLevel
@@ -984,12 +1219,17 @@ func mergeSmallTerminals(s *snapshot.View, q Query, kinds *snapshot.KindMask, bu
 		// This walk covers the whole root side -- up to every node in the
 		// snapshot -- at one distance lookup per small-side element, so the
 		// request's context is checked on the batched cadence rather than
-		// per root (Query.Ctx).
+		// per root (Query.Ctx), and the lookups are charged in batches
+		// (workTally).
 		if err := cancel.step(); err != nil {
 			callErr = err
 			return false
 		}
 		for _, res := range results {
+			if err := tally.add(1); err != nil {
+				callErr = err
+				return false
+			}
 			t, sc := res.elem, res.dists
 			if q.ExcludeSelf && r == t {
 				continue
@@ -1009,7 +1249,7 @@ func mergeSmallTerminals(s *snapshot.View, q Query, kinds *snapshot.KindMask, bu
 					}
 					continue
 				}
-				if err := enumerate(s, r, sc, kinds, cap, budget, sink, true); err != nil {
+				if err := enumerate(s, r, sc, kinds, cap, budget, sink, true, work); err != nil {
 					callErr = err
 					return false
 				}
@@ -1019,13 +1259,16 @@ func mergeSmallTerminals(s *snapshot.View, q Query, kinds *snapshot.KindMask, bu
 			if done {
 				return false
 			}
-			if err := enumerate(s, r, sc, kinds, cap, budget, sink, true); err != nil {
+			if err := enumerate(s, r, sc, kinds, cap, budget, sink, true, work); err != nil {
 				callErr = err
 				return false
 			}
 		}
 		return callErr == nil
 	})
+	if err := tally.flush(); callErr == nil {
+		callErr = err
+	}
 
 	if callErr != nil {
 		return sink.paths(), callErr

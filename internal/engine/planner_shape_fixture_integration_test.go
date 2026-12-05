@@ -65,7 +65,7 @@ func seedPlannerShapeGraph(t *testing.T, nodes []plannerShapeNode, edges []plann
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}

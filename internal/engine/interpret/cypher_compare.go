@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package interpret
+
+import (
+	"strings"
+
+	"github.com/specterops/dawgs/cypher/models/cypher"
+)
+
+// cypher_compare.go holds dialect.V1's ordered comparison: dawgs v1.0 lowers
+// `<`, `<=`, `>` and `>=` with a dynamic operand to its own plpgsql function,
+//
+//	cypher_compare(<left as jsonb>, <right as jsonb>)::int4 < 0
+//
+// (`<= 0`, `> 0`, `>= 0` for the others), where dawgs v0.x cast the
+// property's `->>` text to the other operand's type (castPropertyForOrder).
+// The function is identical in v1.0.0 and v1.0.2
+// (drivers/pg/query/sql/schema_up.sql):
+//
+//	create or replace function public.cypher_compare(left_value jsonb, right_value jsonb)
+//	  returns int4 as
+//	$$
+//	declare
+//	  value_type text := jsonb_typeof(left_value);
+//	  left_length int4;
+//	  right_length int4;
+//	  comparison int4;
+//	begin
+//	  if value_type <> jsonb_typeof(right_value) or value_type in ('null', 'object') then
+//	    return null;
+//	  end if;
+//	  if value_type = 'array' then
+//	    left_length := jsonb_array_length(left_value);
+//	    right_length := jsonb_array_length(right_value);
+//	    for idx in 0 .. least(left_length, right_length) - 1 loop
+//	      comparison := public.cypher_compare(left_value -> idx, right_value -> idx);
+//	      if comparison is null or comparison <> 0 then
+//	        return comparison;
+//	      end if;
+//	    end loop;
+//	    return case when left_length < right_length then -1 when left_length > right_length then 1 else 0 end;
+//	  end if;
+//	  if value_type = 'string' then
+//	    return case when (left_value #>> '{}') collate "C" < (right_value #>> '{}') collate "C" then -1
+//	      when (left_value #>> '{}') collate "C" > (right_value #>> '{}') collate "C" then 1 else 0 end;
+//	  end if;
+//	  return case when left_value < right_value then -1 when left_value > right_value then 1 else 0 end;
+//	end;
+//	$$ language plpgsql immutable parallel safe strict;
+//
+// The translator decides the route (translate/predicate_types.go,
+// rewriteTypedOrdering): an ordered comparison takes cypher_compare when
+// either operand, parentheses aside, is a property lookup or a jsonb value,
+// and neither is temporal. A property becomes `nullif(p -> 'k', 'null')`, so
+// a stored JSON null reaches the function as SQL NULL, like a missing
+// property; any other operand becomes to_jsonb(...) of its SQL value. The
+// planner serves the route only where every operand is one this package
+// reproduces exactly (relationalComparisonSafe): a node property, a
+// coalesce() over node properties and literals, a string, boolean or null
+// literal, or a statically numeric expression.
+//
+// The function is never an error, only NULL, and PostgreSQL runs it after
+// cheaper quals (plpgsql, cost 100), so a row it rejects may still meet a
+// qual that fails the query in PostgreSQL. predicatesAdmit therefore
+// evaluates every pushed predicate of a row under dialect.V1 (its doc).
+
+// jsonbType is a value's jsonb_typeof in this package's value model.
+type jsonbType int8
+
+const (
+	// jsonbOutside is a Go value the value model does not produce. No
+	// served value is one; cypherCompare declines it rather than guess.
+	jsonbOutside jsonbType = iota
+	jsonbNull
+	jsonbString
+	jsonbNumber
+	jsonbBoolean
+	jsonbArray
+	jsonbObject
+)
+
+// jsonbTypeOf returns v's jsonb_typeof: nil is a JSON null, and a number is
+// always a float64 here (value.go's package doc).
+func jsonbTypeOf(v any) jsonbType {
+	switch v.(type) {
+	case nil:
+		return jsonbNull
+	case string:
+		return jsonbString
+	case float64:
+		return jsonbNumber
+	case bool:
+		return jsonbBoolean
+	case []any:
+		return jsonbArray
+	case map[string]any:
+		return jsonbObject
+	}
+	return jsonbOutside
+}
+
+// cypherCompare is dawgs v1.0's cypher_compare(a, b): the sign of a's order
+// against b, with ok false where the function returns SQL NULL. aPresent and
+// bPresent are EvalValue's ok flags: the function is strict, so a missing
+// property, which is SQL NULL, is NULL.
+//
+//   - Values of different jsonb types are incomparable, and so are two JSON
+//     nulls and two objects: NULL.
+//   - Numbers compare by value, as jsonb's numeric does: 3 and 3.0 are equal.
+//     The float64 is exact for every number a served query compares: the
+//     planner declines a property holding a number its float64 does not
+//     reproduce (View.NumbersCanonical, checkPropertyLookup), an integer
+//     literal or integer result past 2^53 declines (evalLiteralValue,
+//     integerArithmetic), and dawgs prints a float literal as the shortest
+//     decimal that parses back to its float64 (cypher.FormatFloatLiteral),
+//     which orders exactly as the float64 does. The one approximation is
+//     datetime()'s epoch accessors: whole seconds here, PostgreSQL's now()
+//     with its microseconds there, as under dialect.Legacy.
+//   - Strings compare byte by byte, collate "C": Go's string order over
+//     UTF-8, whatever the database's own collation is.
+//   - Booleans: false before true.
+//   - Lists compare element by element; the first pair that is NULL or
+//     unequal decides, and a list that runs out first is the smaller.
+//
+// err is ErrUnsupported when the comparison meets a Go value outside the
+// value model (jsonbOutside), at the top or inside a list: no jsonb value
+// corresponds to it, so the query declines rather than read it as NULL. A
+// present operand is checked even when the other is missing. A list element
+// the comparison never reaches (an earlier pair decided) is not checked: the
+// answer is the same whatever jsonb value it stood for.
+func cypherCompare(a, b any, aPresent, bPresent bool) (cmp int, ok bool, err error) {
+	if (aPresent && jsonbTypeOf(a) == jsonbOutside) || (bPresent && jsonbTypeOf(b) == jsonbOutside) {
+		return 0, false, ErrUnsupported
+	}
+	if !aPresent || !bPresent {
+		return 0, false, nil
+	}
+	return cypherCompareJSON(a, b)
+}
+
+// cypherCompareJSON is cypherCompare over two present values, the function
+// body itself. The recursion for list elements calls it directly: an element
+// is never SQL NULL (`left_value -> idx` of an index in range is a jsonb
+// value, a JSON null element included).
+func cypherCompareJSON(a, b any) (int, bool, error) {
+	t, tb := jsonbTypeOf(a), jsonbTypeOf(b)
+	if t == jsonbOutside || tb == jsonbOutside {
+		return 0, false, ErrUnsupported
+	}
+	if t != tb {
+		return 0, false, nil
+	}
+	switch t {
+	case jsonbArray:
+		la, lb := a.([]any), b.([]any)
+		for i := 0; i < len(la) && i < len(lb); i++ {
+			if c, ok, err := cypherCompareJSON(la[i], lb[i]); err != nil || !ok || c != 0 {
+				return c, ok, err
+			}
+		}
+		return compareInt(len(la), len(lb)), true, nil
+	case jsonbString:
+		return strings.Compare(a.(string), b.(string)), true, nil
+	case jsonbNumber:
+		return compareFloat(a.(float64), b.(float64)), true, nil
+	case jsonbBoolean:
+		av, bv := a.(bool), b.(bool)
+		switch {
+		case av == bv:
+			return 0, true, nil
+		case bv:
+			return -1, true, nil
+		default:
+			return 1, true, nil
+		}
+	default:
+		// Two JSON nulls or two objects.
+		return 0, false, nil
+	}
+}
+
+// typedOrderingOperand reports whether expr makes dawgs v1.0 lower an ordered
+// comparison it is an operand of to cypher_compare, among the operands the
+// planner serves: a variable's property, parentheses aside -- `n.x` and
+// `(n.x)` alike, which dawgs v0.x told apart (parenthesisedPropertyLookup) --
+// or a coalesce() call, which dawgs v1.0 types jsonb:
+//
+//	cypher_compare(coalesce(nullif(nullif(p -> 'x', 'null'), 'null'),
+//	                        nullif(to_jsonb(0::int8), 'null')), to_jsonb(5::int8)) < 0
+//
+// whose value evalCoalesceV1 reproduces (an integral float literal it does
+// not, and declines). The planner has checked every operand first
+// (checkPropertyLookup, coalesceCastKind), which refuses any property but a
+// node's: a relationship's stays in PostgreSQL.
+func typedOrderingOperand(expr cypher.Expression) bool {
+	expr = unwrapParens(expr)
+	if isPlainPropertyLookup(expr) {
+		return true
+	}
+	fi, ok := expr.(*cypher.FunctionInvocation)
+	if !ok || fi == nil || !strings.EqualFold(fi.Name, cypher.CoalesceFunction) {
+		return false
+	}
+	_, ok = coalesceCastKind(fi)
+	return ok
+}
+
+// typedOrderingLiteral reports whether expr, parentheses aside, is a string,
+// boolean or null literal: an operand dawgs v1.0 hands cypher_compare as
+// to_jsonb of itself (`(null)::jsonb` for the null), which evalLiteralValue
+// reproduces. A number literal is a statically numeric operand instead.
+func typedOrderingLiteral(expr cypher.Expression) bool {
+	lit, ok := asLiteral(expr)
+	if !ok || lit == nil {
+		return false
+	}
+	if lit.Null {
+		return true
+	}
+	switch lit.Value.(type) {
+	case string, bool:
+		return true
+	}
+	return false
+}
+
+// evalTypedOrder answers `a op b` the way dawgs v1.0 does once it has routed
+// the comparison to cypher_compare (evalOrder): NULL wherever the function
+// is, otherwise its sign against zero.
+func evalTypedOrder(a any, aOk bool, op cypher.Operator, b any, bOk bool) (Tri, error) {
+	c, ok, err := cypherCompare(a, b, aOk, bOk)
+	if err != nil {
+		return TriNull, err
+	}
+	if !ok {
+		return TriNull, nil
+	}
+	return orderResult(op, c)
+}
+
+// typedOrderingServed is relationalComparisonSafe under dialect.V1, given
+// whether each operand is statically numeric (isStaticallyNumericScalar).
+// Two statically numeric operands compare natively, as under dialect.Legacy.
+// Otherwise a node property must be one operand, so that dawgs takes
+// cypher_compare, and each operand must be one whose jsonb value this
+// package reproduces: a node property, a statically numeric expression --
+// a bare numeric WITH alias included, which dawgs v1.0 hands over as
+// `to_jsonb(s0.i0::int8)` where v0.x left it untyped -- or a string, boolean
+// or null literal (typedOrderingLiteral).
+//
+// A coalesce() is a typed operand like a property (typedOrderingOperand).
+// Everything else declines: arithmetic over a property, a WITH-carried
+// property and a list literal are jsonb values too, but the evaluator does
+// not produce the jsonb value dawgs v1.0 compares for them
+// (cypher_arithmetic, a typed SQL array).
+func typedOrderingServed(left, right cypher.Expression, leftNumeric, rightNumeric bool) bool {
+	if leftNumeric && rightNumeric {
+		return true
+	}
+	leftTyped, rightTyped := typedOrderingOperand(left), typedOrderingOperand(right)
+	if !leftTyped && !rightTyped {
+		return false
+	}
+	return (leftTyped || leftNumeric || typedOrderingLiteral(left)) &&
+		(rightTyped || rightNumeric || typedOrderingLiteral(right))
+}

@@ -59,26 +59,29 @@ func composeConfigJSON(image, driver string) []byte {
 	return data
 }
 
-// fakeToolAPI answers the migrator endpoints, reporting "migrating" for the
-// first migratingPolls status calls and idle after that. Each such poll costs
-// a real migrationPoll wait, so only the test that has to prove the installer
-// waits asks for one. *manifestExistsAtFirstCall records whether the install
-// manifest already existed by the time the very first tool-API request
-// arrived, proving the manifest is saved before migration begins.
-func fakeToolAPI(t *testing.T, dir string, manifestExistsAtFirstCall *bool, migratingPolls int) *httptest.Server {
+// fakeToolAPI answers the migrator endpoints: idle until the migration is
+// started, then "migrating" for the first migratingPolls status calls and
+// idle after that. Each such poll costs a real migrationPoll wait, so only the
+// test that has to prove the installer waits asks for one.
+// *manifestExistsAtStart records whether the install manifest already
+// existed by the time the migration was started, proving the manifest is
+// saved before migration begins.
+func fakeToolAPI(t *testing.T, dir string, manifestExistsAtStart *bool, migratingPolls int) *httptest.Server {
 	polls := 0
-	first := true
+	started := false
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if first {
-			*manifestExistsAtFirstCall = manifest.Exists(dir)
-			first = false
-		}
 		switch r.Method + " " + r.URL.Path {
-		case "PUT /pg-migration/neo-to-pg", "PUT /graph-db/switch/pg":
+		case "PUT /pg-migration/neo-to-pg":
+			*manifestExistsAtStart = manifest.Exists(dir)
+			started = true
+			w.WriteHeader(200)
+		case "PUT /graph-db/switch/pg":
 			w.WriteHeader(200)
 		case "GET /pg-migration/status":
-			polls++
-			if polls <= migratingPolls {
+			if started {
+				polls++
+			}
+			if started && polls <= migratingPolls {
 				_, _ = w.Write([]byte(`{"state":"migrating"}`))
 			} else {
 				_, _ = w.Write([]byte(`{"state":"idle"}`))
@@ -109,6 +112,15 @@ const endLineageSQL = "do $$ begin " +
 	"if exists (select 1 from pg_attribute where attrelid = to_regclass('bloodtrail_watermark') and attname = 'lineage' and not attisdropped) then " +
 	"update bloodtrail_watermark set lineage = gen_random_uuid() where id = 1; " +
 	"end if; end $$"
+
+// markMigrationSQL is the exact statement dbswitch.Store.MarkMigrationStarted
+// sends before a migration, and setRowEndingMigrationSQL the one
+// dbswitch.Store.SetEndingMigration switches the row with after it.
+const (
+	migrationTableDDL        = "create table if not exists bloodtrail_migration (id smallint primary key default 1 check (id = 1), started_at timestamptz not null default now())"
+	markMigrationSQL         = migrationTableDDL + "; insert into bloodtrail_migration (id) values (1) on conflict (id) do update set started_at = now()"
+	setRowEndingMigrationSQL = setRowSQL + "; " + migrationTableDDL + "; delete from bloodtrail_migration"
+)
 
 // clearGraphSQL is the exact statement dbswitch.Store.ClearGraph sends.
 const clearGraphSQL = "truncate table edge, node; " + endLineageSQL
@@ -150,7 +162,8 @@ func TestInstallOnNeo4jDeployment(t *testing.T) {
 			// Read once for migrator failures, before the override exists.
 			base + "logs --no-color bloodhound":    []byte("boot\n"),
 			"docker image inspect " + image:        []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:        []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                []byte("INSERT 0 1\n"),
 			base + "-f " + overridePath + " up -d": nil,
 			base + neo4jNodeCount:                  []byte("count\n10\n"),
 			base + neo4jEdgeCount:                  []byte("count\n20\n"),
@@ -286,6 +299,8 @@ func migrationFake(dir, composeFile, image, neo4jNodes, neo4jEdges, pg, preLogs,
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 			base + neo4jNodeCount:                                           []byte("count\n" + neo4jNodes + "\n"),
 			base + neo4jEdgeCount:                                           []byte("count\n" + neo4jEdges + "\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
 		},
 		Sequences: map[string][][]byte{
 			psql + "select (select count(*) from node)": {[]byte("0|0\n")},
@@ -472,8 +487,9 @@ func TestInstallSucceedsWhenPostgresMatchesFreshNeo4jCountsButNotStaleInventory(
 			base + "logs --no-color bloodhound":                             []byte(""),
 			"docker image inspect " + image:                                 []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
-			base + "-f " + overridePath + " up -d": nil,
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			base + "-f " + overridePath + " up -d":                          nil,
 		},
 		Sequences: map[string][][]byte{
 			psql + "select (select count(*) from node)": {[]byte("0|0\n")},
@@ -590,10 +606,11 @@ func TestInstallIgnoresAPreExistingMigratorFailureLog(t *testing.T) {
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
-			psql + setRowSQL:                       []byte("INSERT 0 1\n"),
-			base + "-f " + overridePath + " up -d": nil,
-			base + neo4jNodeCount:                  []byte("count\n10\n"),
-			base + neo4jEdgeCount:                  []byte("count\n20\n"),
+			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
+			base + "-f " + overridePath + " up -d":                          nil,
+			base + neo4jNodeCount:                                           []byte("count\n10\n"),
+			base + neo4jEdgeCount:                                           []byte("count\n20\n"),
 		},
 		Sequences: map[string][][]byte{
 			// PostgreSQL holds no graph before the migration (so the
@@ -661,8 +678,7 @@ func TestInstallRefusesMigrationIntoPopulatedPostgres(t *testing.T) {
 	deps := Deps{
 		Runner: fake, Out: &bytes.Buffer{},
 		NewToolAPITransport: func(string) toolapi.Transport {
-			t.Fatal("the migration must not be started when PostgreSQL already holds a graph")
-			return nil
+			return idleToolAPI{t: t, refuse: "the migration must not be started when PostgreSQL already holds a graph"}
 		},
 	}
 	opts := Options{ComposeFile: composeFile, Image: image, Yes: true,
@@ -705,7 +721,8 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 			psql + clearGraphSQL:                        []byte("TRUNCATE TABLE\nDO\n"),
 			"docker image inspect " + image:             []byte(""),
 			"docker image inspect " + toolapi.CurlImage: []byte(""),
-			psql + setRowSQL:                            []byte("INSERT 0 1\n"),
+			psql + setRowEndingMigrationSQL:             []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                     []byte("INSERT 0 1\n"),
 			base + "-f " + overridePath + " up -d":      nil,
 			base + neo4jNodeCount:                       []byte("count\n10\n"),
 			base + neo4jEdgeCount:                       []byte("count\n20\n"),
@@ -719,14 +736,12 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 
 	// The migrator must only be started once the stale graph is gone.
 	clearedBeforeMigration := false
-	firstToolCall := true
 	tool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if firstToolCall {
-			clearedBeforeMigration = fake.Called(psql + "truncate table edge, node")
-			firstToolCall = false
-		}
 		switch r.Method + " " + r.URL.Path {
-		case "PUT /pg-migration/neo-to-pg", "PUT /graph-db/switch/pg":
+		case "PUT /pg-migration/neo-to-pg":
+			clearedBeforeMigration = fake.Called(psql + "truncate table edge, node")
+			w.WriteHeader(200)
+		case "PUT /graph-db/switch/pg":
 			w.WriteHeader(200)
 		case "GET /pg-migration/status":
 			_, _ = w.Write([]byte(`{"state":"idle"}`))
@@ -753,6 +768,11 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 	}
 	if !clearedBeforeMigration {
 		t.Fatalf("the stale graph must be cleared before the migration starts:\n%s", strings.Join(fake.Calls, "\n"))
+	}
+	// Clearing the graph changes it as much as a migration does: PostgreSQL
+	// records the unfinished migration first.
+	if mark, clear := callIndex(fake, psql+markMigrationSQL), callIndex(fake, psql+clearGraphSQL); mark == -1 || mark > clear {
+		t.Fatalf("the graph was cleared before PostgreSQL recorded the migration:\n%s", strings.Join(fake.Calls, "\n"))
 	}
 	// The truncate ends the lineage as it commits, and the migration that
 	// refills the graph writes without the counter too, so the lineage has to
@@ -988,6 +1008,7 @@ func TestRollbackRestoresEverything(t *testing.T) {
 		},
 	}
 	scriptLineageEnd(fake, restoredPSQL)
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -1032,6 +1053,7 @@ func TestRollbackDeletesRowWhenOriginalAbsent(t *testing.T) {
 		},
 	}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -1360,6 +1382,22 @@ func TestVerifyChecksTheDriverRow(t *testing.T) {
 	}
 }
 
+// idleToolAPI is a tool API whose migrator is idle and stays so: it answers
+// the status the install checks before it changes anything, and fails the
+// test, with refuse, on anything else.
+type idleToolAPI struct {
+	t      *testing.T
+	refuse string
+}
+
+func (s idleToolAPI) Do(_ context.Context, method, url string) (int, []byte, error) {
+	if method == http.MethodGet && strings.HasSuffix(url, "/pg-migration/status") {
+		return http.StatusOK, []byte(`{"state":"idle"}`), nil
+	}
+	s.t.Errorf("%s: %s %s", s.refuse, method, url)
+	return 0, nil, errors.New(s.refuse)
+}
+
 // rewriteTransport sends tool API calls meant for http://bloodhound:2112 to the test server.
 type rewriteTransport struct {
 	base   string
@@ -1464,6 +1502,7 @@ func TestRollbackRemovesAnEnvEntryItCreated(t *testing.T) {
 	}
 	scriptLineageEnd(fake, "docker compose --project-directory "+dir+" -f "+composeFile+" -f "+discovered+
 		" exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, "docker compose --project-directory "+dir+" -f "+composeFile+" -f "+discovered+" ")
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
 		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
 		t.Fatal(err)
@@ -1519,7 +1558,9 @@ func TestRollbackKeepsFilesAddedToTheEntryItCreated(t *testing.T) {
 				base + "-f " + tls + " up -d": nil,
 			}}
 			scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, base)
 			scriptLineageEnd(fake, base+"-f "+tls+" exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, base+"-f "+tls+" ")
 			if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, opts); err != nil {
 				t.Fatalf("rollback: %v", err)
 			}
@@ -1599,6 +1640,7 @@ func TestRollbackWorksOnWhatEarlierInstallsLeft(t *testing.T) {
 				project(c.restart) + "up -d": nil,
 			}}
 			scriptLineageEnd(fake, project(c.restart)+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, project(c.restart))
 			var out bytes.Buffer
 			if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &out},
 				Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
@@ -1639,6 +1681,7 @@ func TestRollbackOfAnInstallThatNeverWroteTheEntry(t *testing.T) {
 		base + "up -d": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	var out bytes.Buffer
 	if err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &out},
 		Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second}); err != nil {
@@ -2050,6 +2093,7 @@ func TestInstallStopsOnAnEmptyComposeFileEntry(t *testing.T) {
 				discoveredProject + "up -d": nil,
 			}}
 			scriptLineageEnd(fake, discoveredProject+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+			scriptRecreatedBloodhound(fake, discoveredProject)
 			err = Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}},
 				Options{ComposeFile: composeFile, Yes: true, APIURL: api.URL, VerifyTimeout: time.Second})
 			env, _ = os.ReadFile(envPath)
@@ -2103,6 +2147,7 @@ func rollbackFixture(t *testing.T) (dir, composeFile string, fake *dockerx.FakeR
 		installed + "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc delete from database_switch": nil,
 	}}
 	scriptLineageEnd(fake, base+"exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc ")
+	scriptRecreatedBloodhound(fake, base)
 	return dir, composeFile, fake, api
 }
 

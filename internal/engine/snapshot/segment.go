@@ -148,6 +148,16 @@ func (st NodeSegState) PropMap() map[string]any {
 	return m
 }
 
+// propMapExact is View.PropNodeMapExact for a delta node: PropMap, with
+// lists and objects decoded by decodeJSON from the segment arena's JSON text
+// and a non-canonical number refusing the bag (propMapExact, props.go).
+func (st NodeSegState) propMapExact(decodeJSON func([]byte) (any, error)) (map[string]any, bool) {
+	if st.seg == nil {
+		return map[string]any{}, true
+	}
+	return propMapExact(st.entries, st.seg.names, st.seg.arena, st.seg.decode, decodeJSON)
+}
+
 // EdgeSegState is one edge's post-write state as recorded in a Segment: its
 // endpoints and kind, or Tombstoned if the edge was removed. Edges carry no
 // property bag in BloodTrail's model, so unlike NodeSegState this is a

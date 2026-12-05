@@ -22,9 +22,11 @@ import (
 // (recognize.FromReturning's documented shape) -- serving any of these from
 // the in-memory engine.
 //
-// graph.RelationshipQuery is embedded, so every method this file does not
-// override (First, Fetch, FetchDirection) is promoted straight through to
-// the inner query unchanged.
+// The embedded graph.RelationshipQuery is the PostgreSQL transaction's own
+// query, built when the owning wrapper is bound to that transaction and
+// otherwise the first time a call needs PostgreSQL (inner), exactly as
+// recordingNodeQuery's is (see its doc). Every method is overridden for that
+// reason, First, Fetch and FetchDirection only to delegate.
 //
 // The zero value is not useful; construct one via wrappedTransaction's own
 // Relationships().
@@ -33,7 +35,13 @@ type recordingRelationshipQuery struct {
 
 	tx *wrappedTransaction
 
-	// criteria accumulates every Filter/Filterf argument, in call order.
+	// pending holds the builder calls made while the inner query did not
+	// exist yet, in call order (recordingNodeQuery.pending's doc).
+	pending []func(graph.RelationshipQuery) graph.RelationshipQuery
+
+	// criteria accumulates every Filter/Filterf argument, in call order, as
+	// it stood at the call: a copy taken then, which the inner query is
+	// handed too (recordingNodeQuery.criteria's doc).
 	// FetchAllShortestPaths, Count/FetchIDs/FetchTriples/FetchKinds, and
 	// Query all only attempt to recognize and serve the query when exactly
 	// one criteria was recorded -- recognize.FromCriteria's and
@@ -42,15 +50,17 @@ type recordingRelationshipQuery struct {
 	// composed together.
 	criteria []graph.Criteria
 
-	// tainted is set by Offset, Limit, Update, Delete, a Query whose final
-	// criteria carry an updating clause, or an OrderBy call
+	// tainted is set by Offset, Limit, Update, Delete, First, every Query
+	// once its own serve attempt is over (before it when its final criteria
+	// carry an updating clause), or an OrderBy call
 	// recognize.OrderIsEdgeIDAscending does not recognize (see
 	// orderByEdgeID's doc for the one OrderBy shape that does NOT taint):
 	// any of these changes what FetchAllShortestPaths or Count/FetchIDs/
 	// FetchTriples/FetchKinds would need to mean (an order/offset/limit the
-	// engine's own path search or structural scan does not implement, or a
-	// mutation that must go straight to PostgreSQL), so once set the engine
-	// must not be consulted for this query at all.
+	// engine's own path search or structural scan does not implement, final
+	// criteria -- First's Limit(1), a Query's -- the pg driver applies to the
+	// builder for good, or a mutation that must go straight to PostgreSQL),
+	// so once set the engine must not be consulted for this query at all.
 	tainted bool
 
 	// orderByEdgeID is set by OrderBy when its criteria recognizably
@@ -72,22 +82,53 @@ type recordingRelationshipQuery struct {
 	orderByEdgeID bool
 }
 
-// Filter records criteria and delegates to the inner query, returning this
-// same wrapper so the fluent chain keeps flowing through
-// recordingRelationshipQuery.
+// build applies one builder call to the inner query, or keeps it in pending
+// until there is one.
+func (r *recordingRelationshipQuery) build(call func(graph.RelationshipQuery) graph.RelationshipQuery) {
+	if r.RelationshipQuery == nil {
+		r.pending = append(r.pending, call)
+		return
+	}
+	r.RelationshipQuery = call(r.RelationshipQuery)
+}
+
+// inner returns the PostgreSQL transaction's own query, building it first if
+// it does not exist yet, exactly as recordingNodeQuery.inner does.
+func (r *recordingRelationshipQuery) inner() (graph.RelationshipQuery, error) {
+	if r.RelationshipQuery == nil {
+		tx, err := r.tx.pgTx()
+		if err != nil {
+			return nil, err
+		}
+		q := tx.Relationships()
+		for _, call := range r.pending {
+			q = call(q)
+		}
+		r.RelationshipQuery, r.pending = q, nil
+	}
+	return r.RelationshipQuery, nil
+}
+
+// Filter records a copy of criteria taken now and delegates it to the inner
+// query (criteria's doc), returning this same wrapper so the fluent chain
+// keeps flowing through recordingRelationshipQuery.
 func (r *recordingRelationshipQuery) Filter(criteria graph.Criteria) graph.RelationshipQuery {
+	criteria = snapshotCriteria(criteria)
 	r.criteria = append(r.criteria, criteria)
-	r.RelationshipQuery = r.RelationshipQuery.Filter(criteria)
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery { return q.Filter(criteria) })
 	return r
 }
 
-// Filterf calls criteriaDelegate once to record its result, then passes
-// criteriaDelegate itself through to the inner query's own Filterf --
-// rather than a closure fixed to the already-observed value -- so the inner
-// query's own semantics for calling the provider are unaffected.
+// Filterf calls criteriaDelegate once, now, records a copy of the result, and
+// hands the inner query's Filterf a provider of that copy, exactly as
+// recordingNodeQuery.Filterf does (see its doc, including why the provider
+// is now called once rather than twice).
 func (r *recordingRelationshipQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.RelationshipQuery {
-	r.criteria = append(r.criteria, criteriaDelegate())
-	r.RelationshipQuery = r.RelationshipQuery.Filterf(criteriaDelegate)
+	criteria := snapshotCriteria(criteriaDelegate())
+	r.criteria = append(r.criteria, criteria)
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery {
+		return q.Filterf(func() graph.Criteria { return criteria })
+	})
 	return r
 }
 
@@ -95,28 +136,30 @@ func (r *recordingRelationshipQuery) Filterf(criteriaDelegate graph.CriteriaProv
 // requests ascending order on the relationship's id
 // (recognize.OrderIsEdgeIDAscending); otherwise it taints the query (see
 // tainted's doc). Either way, OrderBy always delegates to the inner query
-// and returns this same wrapper, exactly like Offset/Limit below.
+// and returns this same wrapper, exactly like Offset/Limit below, handing it
+// a copy of criteria taken now (criteria's doc).
 func (r *recordingRelationshipQuery) OrderBy(criteria ...graph.Criteria) graph.RelationshipQuery {
+	criteria = snapshotCriteriaList(criteria)
 	if recognize.OrderIsEdgeIDAscending(criteria) {
 		r.orderByEdgeID = true
 	} else {
 		r.tainted = true
 	}
-	r.RelationshipQuery = r.RelationshipQuery.OrderBy(criteria...)
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery { return q.OrderBy(criteria...) })
 	return r
 }
 
 // Offset taints the query (see tainted's doc) and delegates.
 func (r *recordingRelationshipQuery) Offset(skip int) graph.RelationshipQuery {
 	r.tainted = true
-	r.RelationshipQuery = r.RelationshipQuery.Offset(skip)
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery { return q.Offset(skip) })
 	return r
 }
 
 // Limit taints the query (see tainted's doc) and delegates.
 func (r *recordingRelationshipQuery) Limit(limit int) graph.RelationshipQuery {
 	r.tainted = true
-	r.RelationshipQuery = r.RelationshipQuery.Limit(limit)
+	r.build(func(q graph.RelationshipQuery) graph.RelationshipQuery { return q.Limit(limit) })
 	return r
 }
 
@@ -124,16 +167,55 @@ func (r *recordingRelationshipQuery) Limit(limit int) graph.RelationshipQuery {
 // transaction (readWrites' doc, transaction.go), and delegates.
 func (r *recordingRelationshipQuery) Update(properties *graph.Properties) error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	r.tx.writes.note("ReadTransaction: RelationshipQuery.Update escapes changelog tracking")
-	return r.RelationshipQuery.Update(properties)
+	return q.Update(properties)
 }
 
 // Delete taints the query (see tainted's doc), notes the write on the owning
 // transaction (readWrites' doc, transaction.go), and delegates.
 func (r *recordingRelationshipQuery) Delete() error {
 	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
 	r.tx.writes.note("ReadTransaction: RelationshipQuery.Delete escapes changelog tracking")
-	return r.RelationshipQuery.Delete()
+	return q.Delete()
+}
+
+// First delegates to the inner query: it returns a whole relationship,
+// properties included, which the engine never serves. It taints the query,
+// as recordingNodeQuery.First does: dawgs keeps its Limit(1) on the builder.
+func (r *recordingRelationshipQuery) First() (*graph.Relationship, error) {
+	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return nil, err
+	}
+	return q.First()
+}
+
+// Fetch delegates to the inner query, for the same reason as First.
+func (r *recordingRelationshipQuery) Fetch(delegate func(cursor graph.Cursor[*graph.Relationship]) error) error {
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.Fetch(delegate)
+}
+
+// FetchDirection delegates to the inner query: its rows are whole nodes,
+// which the engine never serves.
+func (r *recordingRelationshipQuery) FetchDirection(direction graph.Direction, delegate func(cursor graph.Cursor[graph.DirectionalResult]) error) error {
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchDirection(direction, delegate)
 }
 
 // FetchAllShortestPaths attempts to serve the query from the engine when
@@ -167,7 +249,11 @@ func (r *recordingRelationshipQuery) FetchAllShortestPaths(delegate func(cursor 
 			}
 		}
 	}
-	return r.RelationshipQuery.FetchAllShortestPaths(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchAllShortestPaths(delegate)
 }
 
 // Count attempts to serve the query from the engine when nothing has
@@ -187,7 +273,11 @@ func (r *recordingRelationshipQuery) Count() (int64, error) {
 			}
 		}
 	}
-	return r.RelationshipQuery.Count()
+	q, err := r.inner()
+	if err != nil {
+		return 0, err
+	}
+	return q.Count()
 }
 
 // FetchIDs attempts to serve the query from the engine under the same
@@ -210,7 +300,11 @@ func (r *recordingRelationshipQuery) FetchIDs(delegate func(cursor graph.Cursor[
 			}
 		}
 	}
-	return r.RelationshipQuery.FetchIDs(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchIDs(delegate)
 }
 
 // FetchTriples attempts to serve the query from the engine under the same
@@ -225,7 +319,11 @@ func (r *recordingRelationshipQuery) FetchTriples(delegate func(cursor graph.Cur
 			}
 		}
 	}
-	return r.RelationshipQuery.FetchTriples(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchTriples(delegate)
 }
 
 // FetchKinds attempts to serve the query from the engine under the same
@@ -240,7 +338,11 @@ func (r *recordingRelationshipQuery) FetchKinds(delegate func(cursor graph.Curso
 			}
 		}
 	}
-	return r.RelationshipQuery.FetchKinds(delegate)
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	return q.FetchKinds(delegate)
 }
 
 // projectionDirectionConsistent reports whether proj's row direction is
@@ -306,20 +408,36 @@ func projectionDirectionConsistent(proj recognize.RowProjection, spec recognize.
 // write_observer.go) make this call a write, not a candidate for service:
 // it taints the query and is noted on the owning transaction before it
 // reaches PostgreSQL, exactly like Update/Delete above.
+//
+// Every Query taints the query once its own serve attempt is over, served or
+// not. The pg driver applies a Query's final criteria to the builder for
+// good, so a later call on the same builder carries them (a Skip, a Limit,
+// an order) and must go to PostgreSQL, which has them. A served Query
+// carries exactly one recognised Return and nothing else, so nothing a later
+// call depends on is lost by not handing it to PostgreSQL first.
 func (r *recordingRelationshipQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
-	if hasUpdatingClause(finalCriteria) {
+	mutates := hasUpdatingClause(finalCriteria)
+	if mutates {
 		r.tainted = true
-		r.tx.writes.note("ReadTransaction: RelationshipQuery.Query updating clause escapes changelog tracking")
 	}
 	if !r.tainted && r.tx.serveable() && len(r.criteria) == 1 && len(finalCriteria) == 1 {
 		if proj, ok := recognize.FromReturning(finalCriteria[0]); ok {
 			if spec, ok := recognize.FromRelCriteria(r.criteria[0]); ok && projectionDirectionConsistent(proj, spec) {
 				if result, served := r.tx.engine.TryRelQueryRows(r.tx.readContext(), spec, proj, r.orderByEdgeID); served {
+					r.tainted = true
 					defer result.Close()
 					return delegate(result)
 				}
 			}
 		}
 	}
-	return r.RelationshipQuery.Query(delegate, finalCriteria...)
+	r.tainted = true
+	q, err := r.inner()
+	if err != nil {
+		return err
+	}
+	if mutates {
+		r.tx.writes.note("ReadTransaction: RelationshipQuery.Query updating clause escapes changelog tracking")
+	}
+	return q.Query(delegate, finalCriteria...)
 }

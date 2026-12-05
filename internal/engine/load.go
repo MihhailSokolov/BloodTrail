@@ -24,11 +24,12 @@ import (
 //
 // It resolves the default graph via the driver's SchemaManager (returning an
 // error if none is set), then runs a single repeatable-read, read-only
-// transaction that scans the global kind id/name table, then streams every
-// node (including its property bag) ordered by id, then every edge, feeding
-// all three into a snapshot.Builder, and finally runs the multi-graph probe
-// (see probeMultiGraph). Build assigns dense NodeIDs in the node scan's
-// ascending order and stamps the snapshot's BuiltAt.
+// transaction that first runs the multi-graph probe (see probeMultiGraph;
+// loadSnapshot says why it goes first), then scans the global kind id/name
+// table, then streams every node (including its property bag) ordered by id,
+// then every edge, feeding all three into a snapshot.Builder. Build assigns
+// dense NodeIDs in the node scan's ascending order and stamps the snapshot's
+// BuiltAt.
 //
 // The result's WatermarkLineage is left zero: only the engine's own rebuild
 // asks for it (loadSnapshot), since only a snapshot that may end up in a
@@ -99,6 +100,19 @@ func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// The probe is the first statement because it reads graph, and this
+	// transaction must lock graph before node and edge. dawgs v1.0's schema
+	// DDL (AssertSchema, schema_up.sql) runs in one transaction that takes
+	// ACCESS EXCLUSIVE on graph and then on node and edge. A load that held
+	// node while it waited for graph deadlocked with it, and PostgreSQL
+	// aborted one of the two. Locking graph first makes the DDL wait for the
+	// load instead. Every statement reads the same repeatable-read snapshot,
+	// so the order changes no result.
+	multiGraph, err := probeMultiGraph(ctx, tx)
+	if err != nil {
+		return nil, loaded, err
+	}
+
 	builder := snapshot.NewBuilder(graphModel.ID)
 
 	if err := loadKinds(ctx, tx, builder); err != nil {
@@ -108,11 +122,6 @@ func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, 
 		return nil, loaded, err
 	}
 	if err := loadEdges(ctx, tx, graphModel.ID, builder); err != nil {
-		return nil, loaded, err
-	}
-
-	multiGraph, err := probeMultiGraph(ctx, tx)
-	if err != nil {
 		return nil, loaded, err
 	}
 
@@ -158,9 +167,26 @@ var loadSnapshotFn = loadSnapshot
 // the resulting Snapshot's Kinds table is populated regardless of which
 // kinds this particular graph's nodes and edges use.
 func loadKinds(ctx context.Context, tx pgx.Tx, builder *snapshot.Builder) error {
-	rows, err := tx.Query(ctx, "SELECT id, name FROM kind")
+	pairs, err := queryKindTable(ctx, tx)
 	if err != nil {
-		return fmt.Errorf("engine: LoadSnapshot: query kinds: %w", err)
+		return fmt.Errorf("engine: LoadSnapshot: %w", err)
+	}
+
+	builder.SetKinds(pairs)
+	return nil
+}
+
+// kindTableQuerier is what queryKindTable reads through: a rebuild's own
+// transaction (loadKinds) or the main pool (mergeFileKinds, boot.go).
+type kindTableQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// queryKindTable scans the entire `kind` table into id->name pairs.
+func queryKindTable(ctx context.Context, q kindTableQuerier) (map[snapshot.KindID]string, error) {
+	rows, err := q.Query(ctx, "SELECT id, name FROM kind")
+	if err != nil {
+		return nil, fmt.Errorf("query kinds: %w", err)
 	}
 	defer rows.Close()
 
@@ -171,16 +197,14 @@ func loadKinds(ctx context.Context, tx pgx.Tx, builder *snapshot.Builder) error 
 			name string
 		)
 		if err := rows.Scan(&id, &name); err != nil {
-			return fmt.Errorf("engine: LoadSnapshot: scan kind: %w", err)
+			return nil, fmt.Errorf("scan kind: %w", err)
 		}
 		pairs[id] = name
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("engine: LoadSnapshot: kind rows: %w", err)
+		return nil, fmt.Errorf("kind rows: %w", err)
 	}
-
-	builder.SetKinds(pairs)
-	return nil
+	return pairs, nil
 }
 
 // pendingNode is one row loadNodes has scanned off the wire but not yet
@@ -438,13 +462,30 @@ func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.
 	return nil
 }
 
+// multiGraphProbeSQL is probeMultiGraph's statement: for each graph, in a
+// LATERAL subquery, at most one of its nodes, and at most two such graphs.
+//
+// The LATERAL LIMIT 1 is what bounds it. Written as a semi-join (WHERE
+// EXISTS (SELECT 1 FROM node ...)), PostgreSQL planned a hash join that read
+// every node of every graph to build its hash table: the whole node table,
+// about 0.1 s per million nodes, on every load. The LATERAL form runs the
+// subquery once per graph row as a nested loop, and each run stops at the
+// first node of that graph. graph is still the first relation the statement
+// names, so it is still the first one it locks (probeMultiGraph).
+const multiGraphProbeSQL = "SELECT g.id FROM graph g CROSS JOIN LATERAL (SELECT 1 FROM node n WHERE n.graph_id = g.id LIMIT 1) AS has_node LIMIT 2"
+
 // probeMultiGraph reports whether the database holds two or more distinct
-// graphs that each have at least one node, for Snapshot.MultiGraph. The
-// LIMIT 2 keeps this O(1) regardless of how many graphs or nodes exist: the
-// query stops as soon as a second qualifying graph is found, so it never
-// scans the full `graph` or `node` tables on a large, single-graph database.
+// graphs that each have at least one node, for Snapshot.MultiGraph. It reads
+// at most one node row per graph, and stops at the second graph with one
+// (multiGraphProbeSQL), so its cost does not grow with the graph.
+//
+// It is also how the load locks `graph` before anything else, so it has to
+// keep reading `graph`, and name it first: PostgreSQL locks a statement's
+// relations as it analyses them, FROM list first and left to right, so the
+// subquery's node is locked after graph. loadSnapshot says why the order
+// matters.
 func probeMultiGraph(ctx context.Context, tx pgx.Tx) (bool, error) {
-	rows, err := tx.Query(ctx, "SELECT g.id FROM graph g WHERE EXISTS (SELECT 1 FROM node n WHERE n.graph_id = g.id) LIMIT 2")
+	rows, err := tx.Query(ctx, multiGraphProbeSQL)
 	if err != nil {
 		return false, fmt.Errorf("engine: LoadSnapshot: query multi-graph probe: %w", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -77,7 +78,7 @@ func seedPathParityGraph(t *testing.T, fixture pathParityFixture) *pathParityGra
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -630,4 +631,149 @@ func TestShortestPathKindLevelSelfEndpointMatchesOracle(t *testing.T) {
 		t.Run(query, func(t *testing.T) { g.assertAlwaysDeclines(t, query) })
 	}
 	g.assertServesOracle(t, `MATCH p = shortestPath((x:ZA)-[:ZE*]->(y:ZB)) WHERE x.name = 'a' AND x <> y RETURN p`)
+}
+
+// assertLimitWithinOracle holds the engine to its contract for an unordered
+// LIMIT query: whatever it serves must be min(limit, |full|) rows, each one a
+// row of PostgreSQL's answer to full, the same query without the LIMIT. Which
+// rows survive an unordered LIMIT is not determined, so the rows are compared
+// by membership, not equality.
+func (g *pathParityGraph) assertLimitWithinOracle(t *testing.T, limited, full string, limit int) {
+	t.Helper()
+	served, got := g.engineRows(t, limited)
+	if !served {
+		t.Errorf("engine declined a shape it must serve\nquery: %s", limited)
+		return
+	}
+	want, oracleErr := g.oracleRows(t, full)
+	if oracleErr != nil {
+		t.Fatalf("PostgreSQL raises %v\nquery: %s", oracleErr, full)
+	}
+	pool := map[string]int{}
+	for _, r := range want {
+		pool[r]++
+	}
+	for _, r := range got {
+		if pool[r] == 0 {
+			t.Errorf("engine served row %q, not in PostgreSQL's unlimited answer %v\nquery: %s", r, want, limited)
+		}
+		pool[r]--
+	}
+	if wantN := min(limit, len(want)); len(got) != wantN {
+		t.Errorf("engine served %d rows %v, want %d of PostgreSQL's unlimited answer %v\nquery: %s",
+			len(got), got, wantN, want, limited)
+	}
+}
+
+// TestVarLengthReverseLimitWithSiblingPatternMatchesOracle: under dawgs v1.0
+// the comma-separated patterns of one MATCH keep their relationships
+// distinct, so the sibling pattern's one edge (H->G) rules out every trail
+// through it -- the 20 trails of H's subtree and H's own. A reverse walk from
+// G that stopped at the query's LIMIT met that subtree first and served no
+// rows; PostgreSQL returns LIMIT of v1..v3. Under dawgs v0.x nothing is
+// ruled out and the same rows must serve.
+func TestVarLengthReverseLimitWithSiblingPatternMatchesOracle(t *testing.T) {
+	fx := pathParityFixture{}
+	fx.nodes = append(fx.nodes, pathParityNode{name: "G", kinds: []string{"Group"}})
+	for i := 1; i <= 3; i++ {
+		fx.nodes = append(fx.nodes, pathParityNode{name: fmt.Sprintf("v%d", i), kinds: []string{"User"}})
+		fx.edges = append(fx.edges, pathParityEdge{fmt.Sprintf("v%d", i), "G", "MemberOf"})
+	}
+	fx.nodes = append(fx.nodes, pathParityNode{name: "H", kinds: []string{"Group", "Special"}})
+	fx.edges = append(fx.edges, pathParityEdge{"H", "G", "MemberOf"})
+	for i := 1; i <= 20; i++ {
+		fx.nodes = append(fx.nodes, pathParityNode{name: fmt.Sprintf("u%d", i), kinds: []string{"User"}})
+		fx.edges = append(fx.edges, pathParityEdge{fmt.Sprintf("u%d", i), "H", "MemberOf"})
+	}
+	g := seedPathParityGraph(t, fx)
+
+	for _, base := range []string{
+		`MATCH (a:Special)-[:MemberOf]->(b), (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN u`,
+		`MATCH (a:Special)-[:MemberOf]->(b), p = (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN p`,
+	} {
+		t.Run(base, func(t *testing.T) { g.assertServesOracle(t, base) })
+		for _, limit := range []int{1, 2, 3} {
+			query := fmt.Sprintf("%s LIMIT %d", base, limit)
+			t.Run(query, func(t *testing.T) { g.assertLimitWithinOracle(t, query, base, limit) })
+		}
+	}
+}
+
+// TestShortestPathWithoutInequalityServesWhereTheV0GuardFails pins the answer
+// the engine serves for a shortestPath without `s <> t` whose end kind has an
+// outgoing edge of the pattern's kinds, where dawgs v0.x makes PostgreSQL
+// fail instead.
+//
+// v0.x's harness primer guards against a start that is also an end with a
+// test that reads only the seed edge (is its start an end node?), placed
+// beside the join to the starts. A plan that scans the pattern's edges
+// before that join -- the one PostgreSQL picks on these small tables, every
+// run -- evaluates the guard on g0 -> g1 and raises SQLSTATE 22023 naming
+// g0, which is no start at all.
+//
+// Under v0.x the engine answers with what v0.x's own search gives on a plan
+// that does not trip the guard: v0.x's semantics, so allShortestPaths keeps
+// the overall-shortest answer (two rows here) and nothing goes past 15 hops.
+// The hand-computed rows below pin that. dawgs v1.0 also requires the
+// edge's start to be a seed, so it answers; for a shortestPath within 15
+// hops its answer is the same, and it is the independent reference for that
+// case, as WHITEPAPER §19 records. So the engine must serve these rows under
+// every dialect; on a release whose PostgreSQL answers, the answers must
+// agree, and one that fails may fail only with 22023, and only under v0.x.
+func TestShortestPathWithoutInequalityServesWhereTheV0GuardFails(t *testing.T) {
+	g := seedPathParityGraph(t, pathParityFixture{
+		nodes: []pathParityNode{
+			{name: "u0", kinds: []string{"ZRU"}},
+			{name: "u1", kinds: []string{"ZRU"}},
+			{name: "u2", kinds: []string{"ZRU"}},
+			{name: "g0", kinds: []string{"ZRG"}},
+			{name: "g1", kinds: []string{"ZRG"}},
+			{name: "c0", kinds: []string{"ZRC"}},
+		},
+		edges: []pathParityEdge{
+			{"u0", "g0", "ZRM"}, {"u1", "g0", "ZRM"}, {"g0", "g1", "ZRM"},
+			{"u2", "c0", "ZRA"}, {"u0", "c0", "ZRA"},
+		},
+	})
+	v1 := graphtest.TestDialect() == dialect.V1
+
+	allShortest := []string{"node:u0 | node:g0", "node:u1 | node:g0"}
+	if v1 {
+		// Every allShortestPaths the engine serves under v1.0 is per pair.
+		allShortest = []string{"node:u0 | node:g0", "node:u0 | node:g1", "node:u1 | node:g0", "node:u1 | node:g1"}
+	}
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN p`,
+			[]string{"path:u0-ZRM->g0", "path:u0-ZRM->g0-ZRM->g1", "path:u1-ZRM->g0", "path:u1-ZRM->g0-ZRM->g1"}},
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN a, b`,
+			[]string{"node:u0 | node:g0", "node:u0 | node:g1", "node:u1 | node:g0", "node:u1 | node:g1"}},
+		{`MATCH p = shortestPath((a:ZRU {name: 'u0'})-[:ZRM*1..]->(b:ZRG)) RETURN p`,
+			[]string{"path:u0-ZRM->g0", "path:u0-ZRM->g0-ZRM->g1"}},
+		{`MATCH p = shortestPath((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN count(b)`, []string{"int64:4"}},
+		{`MATCH p = allShortestPaths((a:ZRU)-[:ZRM*1..]->(b:ZRG)) RETURN a, b`, allShortest},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			served, got := g.engineRows(t, tc.query)
+			if !served {
+				t.Fatalf("engine declined; it must serve\nquery: %s", tc.query)
+			}
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("engine served %v, want %v\nquery: %s", got, tc.want, tc.query)
+			}
+			pgRows, oracleErr := g.oracleRows(t, tc.query)
+			switch {
+			case oracleErr == nil:
+				if strings.Join(pgRows, "\n") != strings.Join(got, "\n") {
+					t.Errorf("engine served %v, PostgreSQL returns %v\nquery: %s", got, pgRows, tc.query)
+				}
+			case v1 || !strings.Contains(oracleErr.Error(), "22023"):
+				t.Errorf("PostgreSQL raises %v; only dawgs v0.x's self-endpoint guard may fail here\nquery: %s", oracleErr, tc.query)
+			default:
+				t.Logf("PostgreSQL raises the v0.x guard's error: %v", oracleErr)
+			}
+		})
+	}
 }

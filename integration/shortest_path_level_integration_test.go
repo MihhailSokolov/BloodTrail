@@ -17,6 +17,7 @@ import (
 	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 
 	bloodtrail "github.com/MihhailSokolov/BloodTrail"
@@ -143,12 +144,15 @@ func builderLevelPaths(t *testing.T, ctx context.Context, db graph.Database, nam
 
 // TestShortestPathLevelParity checks BloodTrail against PostgreSQL where
 // allShortestPaths has two answers: a query whose root/terminal pairs sit at
-// different distances. dawgs resolves pairs one by one when its translation
-// hands bidirectional_asp_harness a pair filter (property or id constraints
-// on both endpoints), and otherwise stops at the first depth where any root
-// reaches any terminal; shortestPath() always answers per pair. Every case
-// must match PostgreSQL. Cases marked served must also come from memory:
-// those are the shapes where the engine knows which answer PostgreSQL gives.
+// different distances. dawgs v0.x resolves pairs one by one when its
+// translation hands bidirectional_asp_harness a pair filter (property or id
+// constraints on both endpoints), and otherwise stops at the first depth
+// where any root reaches any terminal; the case names describe those
+// answers. dawgs v1.0 answers every one of these allShortestPaths shapes
+// per pair (want and wantV1 below; gate.go's table above harnessSemantics).
+// shortestPath() always answers per pair. Every case must match PostgreSQL.
+// Cases marked served must also come from memory: those are the shapes where
+// the engine knows which answer PostgreSQL gives.
 func TestShortestPathLevelParity(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	buf := installLogCapture(t)
@@ -186,60 +190,75 @@ func TestShortestPathLevelParity(t *testing.T) {
 	if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
+	// The fixture's kinds were defined through the oracle, after the
+	// BloodTrail driver loaded its kind cache. A query the engine declines
+	// is answered by that driver's PostgreSQL delegate, and dawgs v1.0 fails
+	// to map a kind id its cache misses instead of refreshing as v0.x does,
+	// so every path through an SPLevelNode would drop out of that answer.
+	// BloodHound refreshes after registering kinds; so does this test.
+	if err := d.RefreshKinds(ctx); err != nil {
+		t.Fatalf("refresh the bloodtrail driver's kinds: %v", err)
+	}
 	rebuilds := bloodtrail.TestingEngine(d).RebuildCount()
 
+	allPairs := []string{"r0->i1->i2->t9", "r4->i5->t9", "r6->t9", "r7->t9"}
 	for _, tc := range []struct {
 		name, cypher string
 		served       bool
-		want         []string
+		// want is PostgreSQL's answer under dawgs v0.x, wantV1 under v1.0
+		// (nil: the same as want).
+		want, wantV1 []string
 	}{
 		{
 			"asp, kind-constrained roots and terminal (overall shortest)",
 			`MATCH p = allShortestPaths((s:SPLevelRoot)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) RETURN p`,
-			true, []string{"r6->t9", "r7->t9"},
+			true, []string{"r6->t9", "r7->t9"}, allPairs,
 		},
 		{
 			"asp, property-constrained roots and terminal (per pair)",
 			`MATCH p = allShortestPaths((s:SPLevelNode)-[:SPLevelEdge*1..]->(e:SPLevelNode)) WHERE s.name IN ['r0', 'r4', 'r6', 'r7'] AND e.name = 't9' RETURN p`,
-			true, []string{"r0->i1->i2->t9", "r4->i5->t9", "r6->t9", "r7->t9"},
+			true, allPairs, nil,
 		},
 		{
 			"asp, property-constrained roots, kind-constrained terminal (overall shortest)",
 			`MATCH p = allShortestPaths((s:SPLevelNode)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) WHERE s.name IN ['r0', 'r4'] RETURN p`,
-			true, []string{"r4->i5->t9"},
+			true, []string{"r4->i5->t9"}, []string{"r0->i1->i2->t9", "r4->i5->t9"},
 		},
 		{
 			"asp, kind-constrained roots, property-constrained terminal (overall shortest)",
 			`MATCH p = allShortestPaths((s:SPLevelRoot)-[:SPLevelEdge*1..]->(e:SPLevelNode)) WHERE e.name = 't9' RETURN p`,
-			true, []string{"r6->t9", "r7->t9"},
+			true, []string{"r6->t9", "r7->t9"}, allPairs,
 		},
 		{
 			"asp, one root",
 			`MATCH p = allShortestPaths((s:SPLevelNode)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) WHERE s.name = 'r0' RETURN p`,
-			true, []string{"r0->i1->i2->t9"},
+			true, []string{"r0->i1->i2->t9"}, nil,
 		},
 		{
 			"asp, kind-constrained, LIMIT",
 			`MATCH p = allShortestPaths((s:SPLevelRoot)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) RETURN p LIMIT 5`,
-			true, []string{"r6->t9", "r7->t9"},
+			true, []string{"r6->t9", "r7->t9"}, allPairs,
 		},
 		{
 			"sp, kind-constrained roots and terminal (per pair)",
 			`MATCH p = shortestPath((s:SPLevelRoot)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) RETURN p`,
-			true, []string{"r0->i1->i2->t9", "r4->i5->t9", "r6->t9", "r7->t9"},
+			true, allPairs, nil,
 		},
 		{
 			"asp, unconstrained roots",
 			`MATCH p = allShortestPaths((s)-[:SPLevelEdge*1..]->(e:SPLevelTerminal)) RETURN p`,
-			false, nil,
+			false, nil, nil,
 		},
 		{
 			"asp, unconstrained terminals",
 			`MATCH p = allShortestPaths((s:SPLevelRoot)-[:SPLevelEdge*1..]->(e)) RETURN p`,
-			false, nil,
+			false, nil, nil,
 		},
 	} {
 		t.Run("cypher/"+tc.name, func(t *testing.T) {
+			if tc.wantV1 != nil && graphtest.TestDialect() != dialect.Legacy {
+				tc.want = tc.wantV1
+			}
 			want := cypherLevelPaths(t, ctx, oracle, names, tc.cypher)
 			if tc.want != nil && strings.Join(want, " ") != strings.Join(tc.want, " ") {
 				t.Fatalf("postgresql returned %v, want %v: the fixture no longer shows the case this test is about", want, tc.want)

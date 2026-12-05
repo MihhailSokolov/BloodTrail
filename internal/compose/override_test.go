@@ -31,3 +31,14 @@ func TestOverrideRender(t *testing.T) {
 		t.Errorf("override should start with a marker comment:\n%s", got)
 	}
 }
+
+func TestOverrideRendersAStopGracePeriod(t *testing.T) {
+	o := Override{Service: "bloodhound", Image: "x", StopGracePeriod: "120s"}
+	if got := o.Render(); !strings.Contains(got, "  bloodhound:\n    image: x\n    stop_grace_period: 120s\n") {
+		t.Errorf("rendered override has no stop_grace_period under the service:\n%s", got)
+	}
+	o.StopGracePeriod = ""
+	if got := o.Render(); strings.Contains(got, "stop_grace_period") {
+		t.Errorf("an override without a period renders one:\n%s", got)
+	}
+}

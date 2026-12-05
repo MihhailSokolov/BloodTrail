@@ -52,9 +52,9 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp, nil)
 		if got != 2 {
-			t.Fatalf("pairShortest(0,6,{1,2}) = %d, want 2", got)
+			t.Fatalf("pairShortest(0,6,{1,2}, nil) = %d, want 2", got)
 		}
 	})
 
@@ -63,9 +63,9 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2, 3)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 6, kinds, MaxDepth, scF, scT, scTmp, nil)
 		if got != 1 {
-			t.Fatalf("pairShortest(0,6,{1,2,3}) = %d, want 1", got)
+			t.Fatalf("pairShortest(0,6,{1,2,3}, nil) = %d, want 1", got)
 		}
 	})
 
@@ -75,9 +75,9 @@ func TestPairShortest(t *testing.T) {
 		kinds.SetAll()
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 0, 9, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 0, 9, kinds, MaxDepth, scF, scT, scTmp, nil)
 		if got != -1 {
-			t.Fatalf("pairShortest(0,9,any) = %d, want -1 (disconnected)", got)
+			t.Fatalf("pairShortest(0,9,any, nil) = %d, want -1 (disconnected)", got)
 		}
 	})
 
@@ -86,9 +86,9 @@ func TestPairShortest(t *testing.T) {
 		kinds := maskOf(3, 1, 2)
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 3, 0, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 3, 0, kinds, MaxDepth, scF, scT, scTmp, nil)
 		if got != -1 {
-			t.Fatalf("pairShortest(3,0,{1,2}) = %d, want -1 (edges run 0->3, not 3->0)", got)
+			t.Fatalf("pairShortest(3,0,{1,2}, nil) = %d, want -1 (edges run 0->3, not 3->0)", got)
 		}
 	})
 
@@ -98,9 +98,9 @@ func TestPairShortest(t *testing.T) {
 		kinds.SetAll()
 		scF, scT, scTmp := newScratch(s.NodeCount()), newScratch(s.NodeCount()), newScratch(s.NodeCount())
 
-		got := pairShortest(s, 7, 7, kinds, MaxDepth, scF, scT, scTmp)
+		got, _ := pairShortest(s, 7, 7, kinds, MaxDepth, scF, scT, scTmp, nil)
 		if got != -1 {
-			t.Fatalf("pairShortest(7,7,any) = %d, want -1 (even though 7 sits on a cycle)", got)
+			t.Fatalf("pairShortest(7,7,any, nil) = %d, want -1 (even though 7 sits on a cycle)", got)
 		}
 	})
 }
@@ -113,7 +113,7 @@ func TestPairPaths(t *testing.T) {
 		budget := &memBudget{}
 
 		sink := &pathSink{}
-		err := pairPaths(s, 0, 6, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink)
+		err := pairPaths(s, 0, 6, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("pairPaths: %v", err)
@@ -137,7 +137,7 @@ func TestPairPaths(t *testing.T) {
 		budget := &memBudget{}
 
 		sink := &pathSink{}
-		err := pairPaths(s, 0, 6, kinds, MaxDepth, 1, budget, scF, scT, scTmp, sink)
+		err := pairPaths(s, 0, 6, kinds, MaxDepth, 1, budget, scF, scT, scTmp, sink, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("pairPaths: %v", err)
@@ -173,7 +173,7 @@ func TestPairPaths(t *testing.T) {
 		budget := &memBudget{}
 
 		sink := &pathSink{}
-		err := pairPaths(s, 0, 9, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink)
+		err := pairPaths(s, 0, 9, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink, nil)
 		out := sink.paths()
 		if err != nil {
 			t.Fatalf("pairPaths: %v", err)
@@ -211,16 +211,16 @@ func TestPairPathsCrossCheck(t *testing.T) {
 		budget := &memBudget{}
 
 		sink := &pathSink{}
-		if err := pairPaths(s, r, tgt, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink); err != nil {
+		if err := pairPaths(s, r, tgt, kinds, MaxDepth, 0, budget, scF, scT, scTmp, sink, nil); err != nil {
 			t.Fatalf("seed %d: pairPaths: %v", seed, err)
 		}
 		got := sink.paths()
 
 		refSc := newScratch(s.NodeCount())
-		bfsFrom(s, tgt, false, kinds, MaxDepth, refSc)
+		bfsFrom(s, tgt, false, kinds, MaxDepth, refSc, nil)
 		refBudget := &memBudget{}
 		refSink := &pathSink{}
-		if err := enumerate(s, r, refSc, kinds, 0, refBudget, refSink, true); err != nil {
+		if err := enumerate(s, r, refSc, kinds, 0, refBudget, refSink, true, nil); err != nil {
 			t.Fatalf("seed %d: enumerate (reference): %v", seed, err)
 		}
 		want := refSink.paths()

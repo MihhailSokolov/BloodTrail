@@ -21,7 +21,7 @@ func TestParseFlagsRejectsLeftoverArguments(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var errOut bytes.Buffer
-			_, err := parseFlags(args, &errOut)
+			_, err := parseFlags("rollback", args, &errOut)
 			if !errors.Is(err, errUsage) {
 				t.Fatalf("parseFlags(%q) error = %v, want errUsage", args, err)
 			}
@@ -31,9 +31,31 @@ func TestParseFlagsRejectsLeftoverArguments(t *testing.T) {
 		})
 	}
 
-	opts, err := parseFlags([]string{"--yes", "--compose-file", "/x.yml"}, io.Discard)
+	opts, err := parseFlags("rollback", []string{"--yes", "--compose-file", "/x.yml"}, io.Discard)
 	if err != nil || !opts.Yes || opts.ComposeFile != "/x.yml" {
 		t.Fatalf("flags alone: opts = %+v, err = %v", opts, err)
+	}
+}
+
+// TestKeepPostgresIsARollbackFlag pins that --keep-postgres is taken by
+// rollback, and refused by the commands it means nothing to rather than
+// silently ignored: `install --keep-postgres` keeps nothing.
+func TestKeepPostgresIsARollbackFlag(t *testing.T) {
+	opts, err := parseFlags("rollback", []string{"--keep-postgres", "--yes"}, io.Discard)
+	if err != nil || !opts.KeepPostgres {
+		t.Fatalf("rollback --keep-postgres: opts = %+v, err = %v", opts, err)
+	}
+	if opts, err := parseFlags("rollback", []string{"--yes"}, io.Discard); err != nil || opts.KeepPostgres {
+		t.Fatalf("plain rollback: opts = %+v, err = %v", opts, err)
+	}
+	for _, command := range []string{"install", "status", "verify"} {
+		var errOut bytes.Buffer
+		if _, err := parseFlags(command, []string{"--keep-postgres"}, &errOut); !errors.Is(err, errUsage) {
+			t.Fatalf("%s --keep-postgres: error = %v, want errUsage", command, err)
+		}
+		if !strings.Contains(errOut.String(), "keep-postgres") {
+			t.Fatalf("%s --keep-postgres: the refusal should name the flag:\n%s", command, errOut.String())
+		}
 	}
 }
 

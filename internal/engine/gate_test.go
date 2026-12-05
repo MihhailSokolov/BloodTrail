@@ -4,15 +4,23 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/cypher/models/cypher"
+	"github.com/specterops/dawgs/cypher/models/pgsql"
+	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
+	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // corpusAggregationQueryText mirrors interpret/plan_test.go's unexported
@@ -71,6 +79,7 @@ func gateTestSnapshot(t *testing.T) *snapshot.Snapshot {
 
 func TestTranslateGateOK(t *testing.T) {
 	snap := gateTestSnapshot(t)
+	v1 := graphtest.TestDialect() == dialect.V1
 
 	tests := []struct {
 		name string
@@ -87,11 +96,16 @@ func TestTranslateGateOK(t *testing.T) {
 		// fails MapKinds before the query ever reaches pg's own type
 		// checker.
 		{"unknown kind", `MATCH (n:Missing) RETURN n`, false},
-		// COALESCE(n.a, false) types as boolean; comparing it to the string
-		// literal 'x' is a type mismatch pgsql's own type-checker rejects.
-		{"coalesce type mismatch", `MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`, false},
-		// RETURN * has no pgsql translation -- unsupported projection shape.
-		{"return star", `MATCH (n) RETURN *`, false},
+		// COALESCE(n.a, false) types as boolean under dawgs v0.x; comparing
+		// it to the string literal 'x' is a type mismatch pgsql's own
+		// type-checker rejects. dawgs v1.0 types coalesce() jsonb and
+		// translates it (`coalesce(...)::jsonb = to_jsonb('x'::text)`); the
+		// planner declines it (TestPlanDeclinesV1GateShapes).
+		{"coalesce type mismatch", `MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`, v1},
+		// RETURN * has no pgsql translation under dawgs v0.x -- unsupported
+		// projection shape. dawgs v1.0 projects every bound variable; the
+		// planner declines it.
+		{"return star", `MATCH (n) RETURN *`, v1},
 
 		{"simple predicate", `MATCH (n:User) WHERE n.name = 'x' RETURN n`, true},
 		{"shortest path", `MATCH p=shortestPath((s:User)-[:MemberOf*1..]->(t:Group)) WHERE s<>t RETURN p`, true},
@@ -104,56 +118,339 @@ func TestTranslateGateOK(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseCypher(%q): %v", tc.text, err)
 			}
-			if got := translateGateOK(context.Background(), rq, snapshot.NewView(snap)); got != tc.want {
+			if got := translateGateOK(context.Background(), rq, snapshot.NewView(snap), graphtest.TestDialect()); got != tc.want {
 				t.Fatalf("translateGateOK(%q) = %v, want %v", tc.text, got, tc.want)
 			}
 		})
 	}
 }
 
-// TestTranslateGateAllShortestSemantics pins which allShortestPaths shapes
-// dawgs' translator hands a pair filter (per-pair resolution) and which it
-// does not (the query's overall shortest length). Each classification here
-// matches what PostgreSQL returned for the same shape in
+// TestPlanDeclinesV1GateShapes pins the planner's answer for the two
+// TestTranslateGateOK shapes dawgs v1.0 translates and v0.x does not: a
+// boolean coalesce() against a string, and RETURN *. Neither is served under
+// either dialect, so PostgreSQL answers them.
+func TestPlanDeclinesV1GateShapes(t *testing.T) {
+	view := snapshot.NewView(gateTestSnapshot(t))
+	for _, text := range []string{
+		`MATCH (n) WHERE COALESCE(n.a, false) = 'x' RETURN n`,
+		`MATCH (n) RETURN *`,
+	} {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", text, err)
+		}
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			if _, ok := interpret.Plan(rq, view, d); ok {
+				t.Errorf("Plan(%q, %v) served, want a decline", text, d)
+			}
+		}
+	}
+}
+
+// TestTranslateGateAllShortestSemantics pins, per dialect, which answer
+// PostgreSQL gives each allShortestPaths shape, read off the translation the
+// way TryCypher reads it. A case runs only against the dawgs it describes:
+// the translation it classifies is the linked translator's own.
+//
+// Legacy (dawgs v0.x): dawgs hands bidirectional_asp_harness a pair filter
+// (per-pair resolution) only for property or id constraints on both
+// endpoints, and otherwise stops at the query's overall shortest length.
+// Each classification matches what PostgreSQL returned for the same shape in
 // integration/shortest_path_level_integration_test.go.
+//
+// V1 (dawgs v1.0): every all-shortest-paths function the translator emits
+// answers per pair (the table above harnessSemantics), except a
+// bidirectional_asp_harness that can return a path of more than one hop,
+// whose answer the engine does not reproduce. The function names are
+// matched as strings, since v1.0 alone defines most of them; where v1.0.0 and
+// v1.0.2 translate a shape differently, the case lists both.
 func TestTranslateGateAllShortestSemantics(t *testing.T) {
 	snap := gateTestSnapshot(t)
+	linked := graphtest.TestDialect()
+	version, _ := dialect.LinkedDawgsVersion()
 
-	tests := []struct {
-		name string
-		text string
+	type v1Want struct {
+		fns  []string
 		want allShortestSemantics
+	}
+	tests := []struct {
+		name    string
+		dialect dialect.Dialect
+		text    string
+		want    allShortestSemantics
+		// v1 holds a V1 case's expectations by dawgs version; "" applies to
+		// every v1.0 version without an entry of its own.
+		v1 map[string]v1Want
 	}{
-		{"no path", `MATCH (n:User) RETURN n`, allShortestNone},
-		{"shortestPath is not allShortestPaths", `MATCH p = shortestPath((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`, allShortestNone},
-		{"kind-only endpoints", `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`, allShortestOverall},
-		{"property roots, kind-only terminals", `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] RETURN p`, allShortestOverall},
-		{"kind-only roots, property terminal", `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`, allShortestOverall},
-		{"property constraints on both endpoints", `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] AND e.name = 'x' RETURN p`, allShortestPerPair},
-		{"unconstrained roots", `MATCH p = allShortestPaths((s)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`, allShortestOverall},
+		{name: "no path", dialect: dialect.Legacy, text: `MATCH (n:User) RETURN n`, want: allShortestNone},
+		{name: "shortestPath is not allShortestPaths", dialect: dialect.Legacy, text: `MATCH p = shortestPath((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`, want: allShortestNone},
+		{name: "kind-only endpoints", dialect: dialect.Legacy, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`, want: allShortestOverall},
+		{name: "property roots, kind-only terminals", dialect: dialect.Legacy, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] RETURN p`, want: allShortestOverall},
+		{name: "kind-only roots, property terminal", dialect: dialect.Legacy, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`, want: allShortestOverall},
+		{name: "property constraints on both endpoints", dialect: dialect.Legacy, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] AND e.name = 'x' RETURN p`, want: allShortestPerPair},
+		{name: "unconstrained roots", dialect: dialect.Legacy, text: `MATCH p = allShortestPaths((s)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`, want: allShortestOverall},
 		{
-			"both semantics in one query",
-			`MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name = 'a' AND e.name = 'x'
+			name:    "both semantics in one query",
+			dialect: dialect.Legacy,
+			text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name = 'a' AND e.name = 'x'
 			 MATCH q = allShortestPaths((u:User)-[:MemberOf*1..]->(g:Group))
 			 RETURN p, q`,
-			allShortestMixed,
+			want: allShortestMixed,
+		},
+
+		{name: "v1/no path", dialect: dialect.V1, text: `MATCH (n:User) RETURN n`,
+			v1: map[string]v1Want{"": {fns: nil, want: allShortestNone}}},
+		{name: "v1/shortestPath is not allShortestPaths", dialect: dialect.V1, text: `MATCH p = shortestPath((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_sp_harness_v2"}, want: allShortestNone}}},
+		{name: "v1/kind-only endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair}}},
+		{name: "v1/property roots, kind-only terminals", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair}}},
+		{name: "v1/kind-only roots, property terminal", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair}}},
+		{name: "v1/property constraints on both endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name IN ['a', 'b'] AND e.name = 'x' RETURN p`,
+			v1: map[string]v1Want{
+				"v1.0.0": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair},
+				"v1.0.2": {fns: []string{"all_shortest_paths_dag_v2"}, want: allShortestPerPair},
+			}},
+		{name: "v1/id-bound endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s)-[:MemberOf*1..]->(e)) WHERE id(s) IN [10, 11] AND id(e) = 20 RETURN p`,
+			v1: map[string]v1Want{
+				"v1.0.0": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair},
+				"v1.0.2": {fns: []string{"all_shortest_paths_dag_v2"}, want: allShortestPerPair},
+			}},
+		{name: "v1/unconstrained roots", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s)-[:MemberOf*1..]->(e:Group)) WHERE e.name = 'x' RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness_v2"}, want: allShortestPerPair}}},
+		{
+			// S5: the same SQL text as dawgs v0.9.3, whose function body
+			// answered overall; v1.0's body answers per pair.
+			name: "v1/bounded kind-only endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..4]->(e:Group)) RETURN p`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness"}, want: allShortestPerPair}},
+		},
+		{
+			// v1.0.0's bidirectional_asp_harness resolves pairs one by one,
+			// but when dawgs walks the pattern from its end, PostgreSQL drops
+			// every path of more than one hop from the answer.
+			name: "v1/bounded property constraints on both endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..4]->(e:Group)) WHERE s.name IN ['a', 'b'] AND e.name = 'x' RETURN p`,
+			v1: map[string]v1Want{
+				"v1.0.0": {fns: []string{"bidirectional_asp_harness"}, want: allShortestUnknown},
+				"v1.0.2": {fns: []string{"all_shortest_paths_dag_v2"}, want: allShortestPerPair},
+			},
+		},
+		{
+			// With one hop at most, every answer is the same.
+			name: "v1/one-hop property constraints on both endpoints", dialect: dialect.V1, text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..1]->(e:Group)) WHERE s.name IN ['a', 'b'] AND e.name = 'x' RETURN p`,
+			v1: map[string]v1Want{
+				"v1.0.0": {fns: []string{"bidirectional_asp_harness"}, want: allShortestPerPair},
+				"v1.0.2": {fns: []string{"all_shortest_paths_dag_v2"}, want: allShortestPerPair},
+			},
+		},
+		{
+			name:    "v1/two allShortestPaths patterns",
+			dialect: dialect.V1,
+			text: `MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(e:Group)) WHERE s.name = 'a' AND e.name = 'x'
+			 MATCH q = allShortestPaths((u:User)-[:MemberOf*1..]->(g:Group))
+			 RETURN p, q`,
+			v1: map[string]v1Want{"": {fns: []string{"unidirectional_asp_harness_v2", "unidirectional_asp_harness_v2"}, want: allShortestPerPair}},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.dialect != linked {
+				t.Skipf("classifies a %s translation; the linked dawgs (%s) translates as %s", tc.dialect, version, linked)
+			}
+			want := tc.want
+			var wantFns []string
+			checkFns := false
+			if tc.dialect == dialect.V1 {
+				expect, ok := tc.v1[version]
+				if !ok {
+					expect, ok = tc.v1[""]
+				}
+				if !ok {
+					t.Fatalf("no expectation for dawgs %s", version)
+				}
+				want, wantFns, checkFns = expect.want, expect.fns, true
+			}
+
 			rq, err := frontend.ParseCypher(frontend.NewContext(), tc.text)
 			if err != nil {
 				t.Fatalf("ParseCypher(%q): %v", tc.text, err)
 			}
-			translation, ok := translateGate(context.Background(), rq, snapshot.NewView(snap))
+			translation, ok := translateGate(context.Background(), rq, snapshot.NewView(snap), tc.dialect)
 			if !ok {
 				t.Fatalf("translateGate(%q) did not translate", tc.text)
 			}
-			if got := harnessSemantics(translation.Statement); got != tc.want {
-				t.Fatalf("harnessSemantics(%q) = %d, want %d", tc.text, got, tc.want)
+			if checkFns {
+				if got := shortestPathFunctionNames(translation.Statement); !reflect.DeepEqual(got, wantFns) {
+					t.Fatalf("shortest-path functions in the translation = %v, want %v", got, wantFns)
+				}
+			}
+			if got := harnessSemantics(translation.Statement, tc.dialect); got != want {
+				t.Fatalf("harnessSemantics(%q, %s) = %d, want %d", tc.text, tc.dialect, got, want)
 			}
 		})
+	}
+}
+
+// shortestPathFunctionNames lists, sorted, the name of every call in stmt to
+// a shortest-path function: a harness or an all_shortest_paths_* function.
+func shortestPathFunctionNames(stmt pgsql.Statement) []string {
+	var names []string
+	for _, call := range functionCalls(stmt) {
+		name := string(call.Function)
+		if strings.Contains(name, "harness") || strings.HasPrefix(name, "all_shortest_paths") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// harnessCall builds a call to the named function with params, inside a
+// statement, for TestHarnessSemanticsRules.
+func harnessCall(name string, params ...pgsql.Expression) pgsql.FunctionCall {
+	return pgsql.FunctionCall{Function: pgsql.Identifier(name), Parameters: params}
+}
+
+// harnessStatement wraps calls in a select, the way a translation nests its
+// harness call inside a CTE.
+func harnessStatement(calls ...pgsql.FunctionCall) pgsql.Statement {
+	projection := make(pgsql.Projection, 0, len(calls))
+	for _, call := range calls {
+		projection = append(projection, call)
+	}
+	return pgsql.Query{Body: pgsql.Select{Projection: projection}}
+}
+
+// TestHarnessSemanticsRules pins harnessSemantics' rule per dialect on
+// hand-built calls, so every build checks both dialects, whichever dawgs it
+// links. The same function name can mean different answers: S5, v1.0 changed
+// unidirectional_asp_harness's body and kept its name and arguments. Any
+// other dialect gets allShortestUnknown, whatever the calls.
+func TestHarnessSemanticsRules(t *testing.T) {
+	text := func(s string) pgsql.Expression { return pgsql.NewTypeCast(pgsql.NewLiteral(s, pgsql.Text), pgsql.Text) }
+	param := &pgsql.Parameter{Identifier: "pi0"}
+	depth := func(n int) pgsql.Expression { return pgsql.NewLiteral(n, pgsql.Int) }
+	bidirectional := func(maxDepth int, pairFilter string) pgsql.FunctionCall {
+		return harnessCall("bidirectional_asp_harness", param, param, param, param, depth(maxDepth), text(""), text(""), text(pairFilter))
+	}
+	unidirectional := harnessCall("unidirectional_asp_harness", param, param, depth(4), text(""), text("insert into traversal_terminal_filter ..."))
+	unidirectionalV2 := harnessCall("unidirectional_asp_harness_v2", param, param, depth(0), text(""), text("insert into traversal_terminal_filter ..."), pgsql.NewLiteral(false, pgsql.Boolean))
+	dagV2 := harnessCall("all_shortest_paths_dag_v2", depth(1), pgsql.CompoundIdentifier{"asp_resolved_endpoints", "root_id"}, pgsql.CompoundIdentifier{"asp_resolved_endpoints", "terminal_id"}, depth(1), depth(0), pgsql.NewLiteral(false, pgsql.Boolean))
+	spV2 := harnessCall("unidirectional_sp_harness_v2", param, param, depth(0), pgsql.NewLiteral(false, pgsql.Boolean))
+	guard := harnessCall("shortest_path_self_endpoint_error", param, param)
+
+	tests := []struct {
+		name          string
+		stmt          pgsql.Statement
+		legacy, rules allShortestSemantics
+	}{
+		{"no harness", harnessStatement(), allShortestNone, allShortestNone},
+		{"self-endpoint guard and shortestPath harness only", harnessStatement(guard, spV2), allShortestNone, allShortestNone},
+		{"unidirectional_asp_harness", harnessStatement(unidirectional), allShortestOverall, allShortestPerPair},
+		{"unidirectional_asp_harness_v2", harnessStatement(unidirectionalV2), allShortestNone, allShortestPerPair},
+		{"all_shortest_paths_dag_v2", harnessStatement(dagV2), allShortestNone, allShortestPerPair},
+		{"bidirectional_asp_harness, pair filter, several hops", harnessStatement(bidirectional(4, "insert into traversal_pair_filter ...")), allShortestPerPair, allShortestUnknown},
+		{"bidirectional_asp_harness, no pair filter, several hops", harnessStatement(bidirectional(4, "")), allShortestOverall, allShortestUnknown},
+		{"bidirectional_asp_harness, pair filter, one hop", harnessStatement(bidirectional(1, "insert into traversal_pair_filter ...")), allShortestPerPair, allShortestPerPair},
+		{"bidirectional_asp_harness, no pair filter, one hop", harnessStatement(bidirectional(1, "")), allShortestOverall, allShortestPerPair},
+		{"all_shortest_paths_dag (v1.0.0 bounded ids, v1.0.2 READ COMMITTED)", harnessStatement(harnessCall("all_shortest_paths_dag", depth(1))), allShortestNone, allShortestUnknown},
+		{"all_shortest_paths_no_path_probe beside a known harness", harnessStatement(unidirectionalV2, harnessCall("all_shortest_paths_no_path_probe", depth(1))), allShortestNone, allShortestUnknown},
+		{"two per-pair functions", harnessStatement(dagV2, unidirectionalV2), allShortestNone, allShortestPerPair},
+		{"unidirectional and bidirectional with a pair filter", harnessStatement(unidirectional, bidirectional(4, "insert into traversal_pair_filter ...")), allShortestMixed, allShortestUnknown},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := harnessSemantics(tc.stmt, dialect.Legacy); got != tc.legacy {
+				t.Fatalf("harnessSemantics(legacy) = %d, want %d", got, tc.legacy)
+			}
+			if got := harnessSemantics(tc.stmt, dialect.V1); got != tc.rules {
+				t.Fatalf("harnessSemantics(v1) = %d, want %d", got, tc.rules)
+			}
+			// A dialect without rules of its own inherits none.
+			if got := harnessSemantics(tc.stmt, dialect.Unknown); got != allShortestUnknown {
+				t.Fatalf("harnessSemantics(unknown) = %d, want %d", got, allShortestUnknown)
+			}
+		})
+	}
+}
+
+// disableOptimizedTranslation turns the pg driver's optimizer setting off
+// for one test and restores it afterwards; the setting is process-global.
+func disableOptimizedTranslation(t *testing.T) {
+	t.Helper()
+	previous := pg.SetOptimizedTranslation(false)
+	t.Cleanup(func() { pg.SetOptimizedTranslation(previous) })
+}
+
+// TestTranslateAsPGFollowsTextTranslation pins the options the gate
+// translates Cypher text with. With the pg driver's optimizer setting off,
+// dawgs v1.0's transaction.Query optimizes anyway, so under dialect.V1 the
+// gate must read the optimized translation, while dawgs v0.x's compiles as
+// the setting says, so under dialect.Legacy it reads the unoptimized one.
+// The translation is the linked dawgs's, but the choice is checked under
+// both dialects on every build, on a query whose optimized and unoptimized
+// translations differ in every vetted dawgs (the count-store fast path).
+func TestTranslateAsPGFollowsTextTranslation(t *testing.T) {
+	const text = `MATCH (n:User) RETURN count(n)`
+	view := snapshot.NewView(gateTestSnapshot(t))
+	mapper := snapshotKindMapper{kinds: view.Kinds()}
+	graphID := int32(view.Base().GraphID)
+	parse := func(t *testing.T) *cypher.RegularQuery {
+		t.Helper()
+		rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", text, err)
+		}
+		return rq
+	}
+	// sql prints a translation: its SQL text under dawgs v0.x, and its
+	// statement with the literal parameters under v1.0, whose Translated
+	// returns a struct.
+	sql := func(t *testing.T, translation translate.Result) string {
+		t.Helper()
+		formatted, err := translate.Translated(translation)
+		if err != nil {
+			t.Fatalf("Translated: %v", err)
+		}
+		return fmt.Sprint(formatted)
+	}
+	direct := func(t *testing.T, mode translate.OptimizerMode) string {
+		t.Helper()
+		translation, err := translate.TranslateWithOptions(context.Background(), parse(t), mapper, nil, graphID, translate.Options{OptimizerMode: mode})
+		if err != nil {
+			t.Fatalf("TranslateWithOptions(%s): %v", mode, err)
+		}
+		return sql(t, translation)
+	}
+	gate := func(t *testing.T, d dialect.Dialect) string {
+		t.Helper()
+		translation, err := translateAsPG(context.Background(), parse(t), mapper, graphID, d)
+		if err != nil {
+			t.Fatalf("translateAsPG(%s): %v", d, err)
+		}
+		return sql(t, translation)
+	}
+
+	disableOptimizedTranslation(t)
+	optimized, unoptimized := direct(t, translate.OptimizerEnabled), direct(t, translate.OptimizerDisabled)
+	if optimized == unoptimized {
+		t.Fatalf("%q translates the same with the optimizer on and off, so this test cannot tell them apart:\n%s", text, optimized)
+	}
+	if got := gate(t, dialect.V1); got != optimized {
+		t.Errorf("translateAsPG(v1), setting off:\n%s\nwant the optimized translation:\n%s", got, optimized)
+	}
+	if got := gate(t, dialect.Legacy); got != unoptimized {
+		t.Errorf("translateAsPG(legacy), setting off:\n%s\nwant the unoptimized translation:\n%s", got, unoptimized)
+	}
+
+	pg.SetOptimizedTranslation(true)
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		if got := gate(t, d); got != optimized {
+			t.Errorf("translateAsPG(%s), setting on:\n%s\nwant the optimized translation:\n%s", d, got, optimized)
+		}
 	}
 }
 
@@ -266,7 +563,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 
-	q, ok := interpret.Plan(rq, view)
+	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
@@ -275,7 +572,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 
 	// Exactly TryCypher's own step 7: a copy goes to the gate, never rq
 	// itself.
-	if !translateGateOK(context.Background(), cypher.Copy[*cypher.RegularQuery](rq), view) {
+	if !translateGateOK(context.Background(), cypher.Copy[*cypher.RegularQuery](rq), view, graphtest.TestDialect()) {
 		t.Fatalf("translateGateOK(%q) = false, want true", text)
 	}
 
@@ -283,7 +580,7 @@ func TestTranslateGateOKCopyLeavesOriginalASTUntouched(t *testing.T) {
 		t.Fatalf("rq was mutated by translateGateOK despite being handed only a copy:\nbefore: %#v\nafter:  %#v", pristine, rq)
 	}
 
-	rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, generousBudgetForGateTest)
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, generousBudgetForGateTest)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}
@@ -344,7 +641,7 @@ func TestQueryIRIndependentOfASTCopyMutation(t *testing.T) {
 		t.Fatalf("ParseCypher(%q): %v", text, err)
 	}
 
-	q, ok := interpret.Plan(rq, view)
+	q, ok := interpret.Plan(rq, view, graphtest.TestDialect())
 	if !ok {
 		t.Fatalf("Plan(%q): not served", text)
 	}
@@ -356,7 +653,7 @@ func TestQueryIRIndependentOfASTCopyMutation(t *testing.T) {
 		t.Fatalf("rq.ReadingClauses is nil after mutating an unrelated copy, want the original list untouched")
 	}
 
-	rs, err := interpret.Execute(&interpret.Env{Snap: view}, q, generousBudgetForGateTest)
+	rs, err := interpret.Execute(&interpret.Env{Snap: view, Dialect: graphtest.TestDialect()}, q, generousBudgetForGateTest)
 	if err != nil {
 		t.Fatalf("Execute(%q): %v", text, err)
 	}

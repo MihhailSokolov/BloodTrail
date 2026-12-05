@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -163,7 +164,7 @@ func TestVShapeFanOutDeclinesWithoutExpanding(t *testing.T) {
 	snap := buildVShapeFixture(t, 400, 0)
 
 	meter := &workMeter{budget: Budgets{MaxRows: 1000, MaxWork: 100_000_000, MaxLiveRows: 1_000_000}}
-	_, err := runQuery(&Env{Snap: snap},
+	_, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap},
 		planQuery(t, snap, `MATCH p = (a:User)-[:MemberOf]->(g:Group)<-[:MemberOf]-(b:User) `+
 			`WHERE g.objectid ENDS WITH '-513' RETURN p LIMIT 1000`), meter)
 	if err == nil {

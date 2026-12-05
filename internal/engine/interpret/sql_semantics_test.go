@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -196,7 +197,7 @@ func TestAllShortestPathsOverallShortestFiltersEndpointsFirst(t *testing.T) {
 		{`MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) WHERE NOT s.name = 'a' RETURN p`, true, []string{"N:2,3,4,|E:11,12,"}},
 		{`MATCH p = allShortestPaths((s:Root)-[:E*1..]->(t:Target)) RETURN p`, false, []string{"N:1,4,|E:10,"}},
 	} {
-		rs, err := Execute(&Env{Snap: snap, AllShortestPerPair: tc.perPair}, planQuery(t, snap, tc.query), generousBudget)
+		rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, AllShortestPerPair: tc.perPair}, planQuery(t, snap, tc.query), generousBudget)
 		if err != nil {
 			t.Fatalf("%s (per pair %v): %v", tc.query, tc.perPair, err)
 		}
@@ -227,7 +228,7 @@ func TestSelfEndpointSeenThroughUnsortedAnchor(t *testing.T) {
 		`MATCH p = allShortestPaths((s:User)-[:MemberOf*1..]->(t:User)) WHERE s.name IN ['c', 'b'] AND t.name = 'b' RETURN p`,
 	} {
 		for _, perPair := range []bool{false, true} {
-			_, err := Execute(&Env{Snap: snap, AllShortestPerPair: perPair}, planQuery(t, snap, query), generousBudget)
+			_, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap, AllShortestPerPair: perPair}, planQuery(t, snap, query), generousBudget)
 			if !errors.Is(err, ErrSelfEndpoint) {
 				t.Fatalf("%s (per pair %v): got %v, want ErrSelfEndpoint", query, perPair, err)
 			}

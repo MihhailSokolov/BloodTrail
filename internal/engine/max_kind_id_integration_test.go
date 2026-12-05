@@ -153,7 +153,7 @@ func TestRebuildServesTheLargestSmallserialKindID(t *testing.T) {
 			requireKindID(t, pool, tc.maxKind, largestSmallserialKindID)
 			requireOracleRowTotal(t, pgDriver, tc.query, 1)
 
-			eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+			eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 			t.Cleanup(eng.Stop)
 			if err := eng.RebuildNow(ctx, "manual"); err != nil {
 				t.Fatalf("RebuildNow: %v", err)
@@ -186,7 +186,7 @@ func TestCompactionFoldsTheLargestSmallserialKindID(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	t.Cleanup(eng.Stop)
 	if err := eng.RebuildNow(ctx, "manual"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)

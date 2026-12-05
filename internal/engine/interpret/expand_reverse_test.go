@@ -8,6 +8,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -87,7 +88,7 @@ func varLengthRowSigs(t *testing.T, snap *snapshot.View, step *Step, rows []*Row
 // agree, and the only one any caller ever observes.
 func runVarLengthBothWays(t *testing.T, snap *snapshot.View, query string) (forward, reverse []string, forwardWork, reverseWork int64) {
 	t.Helper()
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 
 	fwdMeter := &workMeter{budget: generousBudget}
@@ -145,7 +146,7 @@ func assertVarLengthRowsAgree(t *testing.T, snap *snapshot.View, query string) {
 // reverse route for this shape.
 func assertVarLengthDirectionsAgree(t *testing.T, snap *snapshot.View, query string) {
 	t.Helper()
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 	if !varLengthReverseEligible(env, part, step) {
 		t.Fatalf("query %q: varLengthReverseEligible = false; this harness only compares shapes the dispatcher actually reverses", query)
@@ -281,7 +282,7 @@ func TestVarLengthReverseEqualsForwardAcrossShapes(t *testing.T) {
 	// constraint correctly on every node it reaches wherever it is invoked.
 	t.Run("kind-constrained near endpoint (not dispatcher-eligible; primitive correctness only)", func(t *testing.T) {
 		const query = `MATCH (s:Src)-[:E*0..3]->(t:Target) WHERE t.objectid = 'T-516' RETURN s, t`
-		env := &Env{Snap: snap}
+		env := &Env{Dialect: dialect.Legacy, Snap: snap}
 		part, step := varLengthPartAndStep(t, snap, query)
 		if varLengthReverseEligible(env, part, step) {
 			t.Fatalf("query %q: want reverse-ineligible (kind-constrained near side)", query)
@@ -307,7 +308,7 @@ func TestVarLengthReverseMultiplicity(t *testing.T) {
 	requireReversed := func(t *testing.T, query string) {
 		t.Helper()
 		part, step := varLengthPartAndStep(t, snap, query)
-		if !varLengthReverseEligible(&Env{Snap: snap}, part, step) {
+		if !varLengthReverseEligible(&Env{Dialect: dialect.Legacy, Snap: snap}, part, step) {
 			t.Fatalf("query %q: want reverse-eligible", query)
 		}
 	}
@@ -436,7 +437,7 @@ func TestVarLengthReverseZeroLengthBindsSameNode(t *testing.T) {
 		// expandVarLengthComponentReverse's own zero-length arm still checks
 		// the near endpoint's constraint correctly wherever it is invoked.
 		const query = `MATCH (s:Src)-[:E*0..1]->(t:Target) WHERE t.objectid = 'T-516' RETURN s, t`
-		env := &Env{Snap: snap}
+		env := &Env{Dialect: dialect.Legacy, Snap: snap}
 		part, step := varLengthPartAndStep(t, snap, query)
 		if varLengthReverseEligible(env, part, step) {
 			t.Fatalf("query %q: want reverse-ineligible (kind-constrained near side)", query)
@@ -540,7 +541,7 @@ func TestVarLengthReverseMultiSeedDisjointComponents(t *testing.T) {
 // cheaper to enumerate than the near side's.
 func TestVarLengthReverseEligible(t *testing.T) {
 	snap := buildReverseEqualityFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -678,7 +679,7 @@ func buildReverseHighInDegreeHubFixture(t *testing.T, fanIn int) *snapshot.View 
 func TestVarLengthReverseRejectsHighInDegreeHub(t *testing.T) {
 	const fanIn = 500
 	snap := buildReverseHighInDegreeHubFixture(t, fanIn)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	const query = `MATCH (s:Src)-[:E*1..3]->(x) WHERE id(x) = 2 RETURN s, x`
 
 	part, step := varLengthPartAndStep(t, snap, query)
@@ -811,7 +812,7 @@ func TestVarLengthReverseDeclinesOnBudget(t *testing.T) {
 	snap := buildExecSnapshot(t, revKindTable, nodes, edges)
 
 	const query = `MATCH p = (s)-[:E*1..4]->(t:Target) WHERE t.objectid = 'C-516' RETURN p`
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 	part, step := varLengthPartAndStep(t, snap, query)
 	if !varLengthReverseEligible(env, part, step) {
 		t.Fatalf("query %q: want reverse-eligible", query)
@@ -852,7 +853,7 @@ func TestVarLengthReverseDeclinesOnBudget(t *testing.T) {
 func TestVarLengthReverseUsedEvenWithALimit(t *testing.T) {
 	const wide = 2*limitChunk + 1
 	snap := buildReverseAsymmetricFixture(t, wide)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	const base = `MATCH (s)-[:E*1..3]->(t:Target) WHERE t.objectid = 'W-516' RETURN s, t`
 	part, step := varLengthPartAndStep(t, snap, base)
@@ -960,7 +961,7 @@ func buildDomainAdminsFixture(t *testing.T, users int) *snapshot.View {
 // is written in the pattern or in WHERE.
 func TestVarLengthReverseEligibleIgnoresKindOnlyPredicates(t *testing.T) {
 	snap := buildDomainAdminsFixture(t, 200)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1030,7 +1031,7 @@ func TestLimitedQueryStillReverseSeeds(t *testing.T) {
 		t.Helper()
 		plan := planQuery(t, snap, query)
 		meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 1 << 34}}
-		rs, err := runQuery(&Env{Snap: snap}, plan, meter)
+		rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, plan, meter)
 		if err != nil {
 			t.Fatalf("runQuery(%q): %v", query, err)
 		}
@@ -1140,7 +1141,7 @@ func buildBaseLabelledFixture(t *testing.T, users, computers, entraUsers int) *s
 // nothing and forward is cheap there regardless.
 func TestVarLengthReverseEligibleWithGraphCoveringKindNearSide(t *testing.T) {
 	snap := buildBaseLabelledFixture(t, 60, 60, 0)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1208,7 +1209,7 @@ func TestVarLengthReverseEligibleWithGraphCoveringKindNearSide(t *testing.T) {
 	// graph against ~20ms of far-side seeding.
 	t.Run("a large-majority kind on a hybrid graph is scan-equivalent", func(t *testing.T) {
 		hybrid := buildBaseLabelledFixture(t, 60, 60, 20) // Base = 125/145 ~ 86%
-		env := &Env{Snap: hybrid}
+		env := &Env{Dialect: dialect.Legacy, Snap: hybrid}
 		part, step := varLengthPartAndStep(t, hybrid,
 			`MATCH p = (:Base)-[:MemberOf*1..]->(g:Group) WHERE g.objectid ENDS WITH '-512' RETURN p`)
 		if !varLengthReverseEligible(env, part, step) {
@@ -1239,7 +1240,7 @@ func TestBaseLabelledPrebuiltDoesNotScan(t *testing.T) {
 		t.Helper()
 		plan := planQuery(t, snap, query)
 		meter := &workMeter{budget: Budgets{MaxRows: 100000, MaxWork: 1 << 34}}
-		rs, err := runQuery(&Env{Snap: snap}, plan, meter)
+		rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, plan, meter)
 		if err != nil {
 			t.Fatalf("runQuery(%q): %v", query, err)
 		}
@@ -1277,7 +1278,7 @@ func TestBaseLabelledPrebuiltDoesNotScan(t *testing.T) {
 // measured 3.9x slower than the database this engine replaces.
 func TestVarLengthReverseIgnoresNegatedNearPredicates(t *testing.T) {
 	snap := buildReverseEqualityFixture(t)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	for _, tc := range []struct {
 		name  string
@@ -1352,7 +1353,7 @@ func TestVarLengthReverseHonoursTheLimit(t *testing.T) {
 		prev = s
 	}
 	snap := buildExecSnapshot(t, revKindTable, nodes, edges)
-	env := &Env{Snap: snap}
+	env := &Env{Dialect: dialect.Legacy, Snap: snap}
 
 	const query = `MATCH (s)-[:E*1..15]->(t:Target) WHERE t.objectid = 'L-516' RETURN s, t LIMIT 5`
 	part, step := varLengthPartAndStep(t, snap, query)
@@ -1439,5 +1440,91 @@ func TestTrailWalkSkipsDeadEndNeighbours(t *testing.T) {
 	if len(rs.Rows) != groups-1 {
 		t.Fatalf("got %d rows, want %d (each nested group reaching the tagged one)",
 			len(rs.Rows), groups-1)
+	}
+}
+
+// TestVarLengthReverseCapWaitsForSiblingComponents pins that the reverse
+// walk's LIMIT cap is taken only when the walk's component is the Part's only
+// one.
+//
+// Under dialect.V1 every comma-separated pattern of one MATCH shares an
+// EdgeScope, so the join that merges a sibling component drops each pair
+// whose rows use one edge. A walk that stopped at LIMIT rows does not know
+// which of its rows that join will keep. Here the sibling's one row uses
+// H->G, and the walk from G meets H's subtree first: every one of those
+// trails uses H->G. A walk capped at LIMIT handed the join nothing it could
+// keep and served no rows, where PostgreSQL returns LIMIT of v1..v3.
+func TestVarLengthReverseCapWaitsForSiblingComponents(t *testing.T) {
+	const (
+		kiGroup   snapshot.KindID = 1
+		kiUser    snapshot.KindID = 2
+		kiSpecial snapshot.KindID = 3
+		keMem     snapshot.KindID = 10
+	)
+	kinds := map[snapshot.KindID]string{kiGroup: "Group", kiUser: "User", kiSpecial: "Special", keMem: "MemberOf"}
+
+	var nodes []execNodeSpec
+	var edges []execEdgeSpec
+	var id, eid uint64
+	node := func(name string, ks ...snapshot.KindID) uint64 {
+		id++
+		nodes = append(nodes, execNodeSpec{id, ks, map[string]any{"name": name}})
+		return id
+	}
+	edge := func(from, to uint64) {
+		eid++
+		edges = append(edges, execEdgeSpec{eid, from, to, keMem})
+	}
+	g := node("G", kiGroup)
+	for i := 1; i <= 3; i++ {
+		edge(node(fmt.Sprintf("v%d", i), kiUser), g)
+	}
+	h := node("H", kiGroup, kiSpecial)
+	edge(h, g)
+	for i := 1; i <= 20; i++ {
+		edge(node(fmt.Sprintf("u%d", i), kiUser), h)
+	}
+	snap := buildExecSnapshot(t, kinds, nodes, edges)
+
+	const base = `MATCH (a:Special)-[:MemberOf]->(b), (t:Group {name: 'G'})<-[:MemberOf*1..]-(u) RETURN u`
+	for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+		env := &Env{Dialect: d, Snap: snap}
+		q := planUnder(t, snap, d, base)
+		var step *Step
+		for i := range q.Parts[0].Chains {
+			if q.Parts[0].Chains[i].Range != nil {
+				step = &q.Parts[0].Chains[i]
+			}
+		}
+		if step == nil || !varLengthReverseEligible(env, &q.Parts[0], step) {
+			t.Fatalf("%s: fixture must exercise the reverse route", d)
+		}
+
+		full, err := Execute(env, q, generousBudget)
+		if err != nil {
+			t.Fatalf("%s: unlimited: %v", d, err)
+		}
+		for _, limit := range []int{1, 2, 3} {
+			query := fmt.Sprintf("%s LIMIT %d", base, limit)
+			rs, err := Execute(env, planUnder(t, snap, d, query), generousBudget)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", d, query, err)
+			}
+			want := min(limit, len(full.Rows))
+			if len(rs.Rows) != want {
+				t.Errorf("%s: %s: got %d rows, want %d of the unlimited answer's %d",
+					d, query, len(rs.Rows), want, len(full.Rows))
+			}
+			pool := map[string]int{}
+			for _, k := range rowKeys(full.Rows) {
+				pool[k]++
+			}
+			for _, k := range rowKeys(rs.Rows) {
+				if pool[k] == 0 {
+					t.Errorf("%s: %s: row %s is not in the unlimited answer", d, query, k)
+				}
+				pool[k]--
+			}
+		}
 	}
 }

@@ -59,7 +59,7 @@ func TestReadBack(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
 
-	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	pgDriver, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
 	rbNodeKind := graph.StringKind("RBNode")
@@ -136,7 +136,10 @@ func TestReadBack(t *testing.T) {
 		t.Fatalf("seed graph: %v", err)
 	}
 
-	e := New(pgDriver, pool, Config{})
+	// The engine's pool reports every statement the engine sends, on it and
+	// on the write path's own pool derived from it.
+	tracked, sent := tracedPool(t, dsn)
+	e := New(pgDriver, tracked, Config{Dialect: graphtest.TestDialect()})
 	if err := e.RebuildNow(ctx, "test"); err != nil {
 		t.Fatalf("RebuildNow: %v", err)
 	}
@@ -193,10 +196,20 @@ func TestReadBack(t *testing.T) {
 	cs.RecordEdgeTripleByObjectID("n1-oid", "dup-oid", rbEdgeKind)
 	cs.RecordEdgeTripleByObjectID("n1-oid", "dup-oid", rbEdgeKind) // recorded twice: dedup must hold
 
+	assertEngineEdgeKeyLayout(t, e, false)
 	got, err := e.readBack(ctx, e.snap.Load(), cs)
 	if err != nil {
 		t.Fatalf("readBack: %v", err)
 	}
+	// The triples were looked up through the edge table's unique key, in
+	// the layout read from the catalog, on the default graph's own partition
+	// (edgeTripleSQL).
+	assertEngineEdgeKeyLayout(t, e, true)
+	graphModel, ok := pgDriver.DefaultGraph()
+	if !ok {
+		t.Fatal("no default graph")
+	}
+	assertTripleStatementsReadPartition(t, sent, graphModel.Partitions.Edge.Name)
 
 	// --- nodes ---
 	wantNodeIDs := map[uint64]struct{}{

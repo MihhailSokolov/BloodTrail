@@ -19,6 +19,8 @@
 package recognize
 
 import (
+	"math"
+
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 )
@@ -148,17 +150,33 @@ func literalToID(expr cypher.Expression) (graph.ID, bool) {
 // []any id list (query.InIDs itself never produces one -- it always wraps a
 // single []graph.ID -- but a hand-built or differently-encoded id list
 // might) without duplicating the type switch.
+//
+// A graph.ID or uint64 above math.MaxInt64 fails too (idFitsInt8):
+// PostgreSQL's query cannot be sent with it, so there is no answer to
+// reproduce. An int64 is sent as it is, so a negative one is accepted: it
+// matches no row in PostgreSQL, as its graph.ID matches no node here.
 func valueToID(value any) (graph.ID, bool) {
 	switch v := value.(type) {
 	case graph.ID:
-		return v, true
+		return v, idFitsInt8(uint64(v))
 	case int64:
 		return graph.ID(v), true
 	case uint64:
-		return graph.ID(v), true
+		return graph.ID(v), idFitsInt8(v)
 	default:
 		return 0, false
 	}
+}
+
+// idFitsInt8 reports whether an unsigned id fits PostgreSQL's int8. pgx
+// refuses to encode a larger graph.ID or uint64 as an int8 parameter, or as
+// an element of an int8[] one, so a builder or path query carrying one fails
+// before it reaches PostgreSQL ("greater than maximum value for int64"),
+// where the engine would have treated the id as one no node has and served
+// an empty or partial answer. Declining hands the query to PostgreSQL, whose
+// error the caller then gets.
+func idFitsInt8(id uint64) bool {
+	return id <= math.MaxInt64
 }
 
 // matchRelationshipKinds reports whether km is query.KindIn(query.Relationship(), ...)

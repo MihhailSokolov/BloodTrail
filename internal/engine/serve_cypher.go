@@ -13,12 +13,13 @@
 // safeExecuteCypher/buildCypherRowsResult, into a served graph.Result.
 // Everything here is otherwise pure, snapshot-only
 // materialization: no I/O, no PostgreSQL round trip, nothing that can fail
-// on its own -- exactly the same posture pathResult/rowResult already take
-// (their Error() always returns nil), so cypherRowsResult's does too.
+// on its own once built -- the one error a cypherRowsResult reports, as
+// rowResult's does, is the request's cancellation while its rows are read.
 
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/interpret"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
@@ -35,17 +37,12 @@ import (
 // Budget/batch constants for the Cypher interpreter pipeline, whose
 // designated home is this file.
 //
-// maxExpansionDepth's own mirror lives in interpret.MaxExpansionDepth
-// (interpret/plan.go): that constant caps the *hop count* of an unbounded
-// variable-length relationship pattern at plan time, before a snapshot row
-// is ever produced, whereas the three constants below cap what happens to
-// rows and edge lookups *after* planning -- a different axis of the same
-// "don't let one query eat unbounded resources" concern. It cannot simply
-// be redefined here and referenced from interpret: interpret sits below
-// this package in the import graph (this package imports interpret, never
-// the reverse), so interpret.MaxExpansionDepth necessarily stays its own,
-// self-contained copy -- see that constant's own doc comment, which
-// anticipates exactly this file's existence.
+// The constants below cap what happens to rows and edge lookups after
+// planning. The hop count of an unbounded variable-length relationship
+// pattern is not one of them: it is the dawgs dialect's
+// (dialect.Dialect.ExpansionDepthCap, resolved at plan time by
+// interpret.Plan) -- 15 under dawgs v0.x, and none under v1.0, where these
+// budgets are what bound a walk.
 const (
 	// maxCypherRows caps the number of rows a served Cypher query may
 	// produce, mirroring interpret.Budgets.MaxRows -- the executor already
@@ -73,11 +70,13 @@ const (
 	// (`(u)-[:MemberOf|AdminTo*1..]->(c:Computer)` under an aggregate)
 	// peaked at 6.7 GiB and OOM-killed the container rather than declining.
 	//
-	// 2,000,000 rows is roughly 600 MB at this executor's per-row cost, and
-	// about four times the largest legitimate intermediate the shipped
-	// corpus produces (a ~500k-member group listing). Past it, PostgreSQL
-	// serves the query -- more slowly, but it spills to disk instead of
-	// dying.
+	// 2,000,000 rows is roughly 600 MB at this executor's per-row cost for
+	// short rows, and about four times the largest legitimate intermediate
+	// the shipped corpus produces (a ~500k-member group listing). A row holds
+	// its trail's edges, so deep trails cost more: at dawgs v0.x's 15-hop
+	// cap, 2M rows of 15-hop trails over a 2,000-node clique held over 1 GiB
+	// before this cap refused them. Past it, PostgreSQL serves the query --
+	// more slowly, but it spills to disk instead of dying.
 	maxCypherLiveRows = 2_000_000
 
 	// edgePropsBatchSize caps how many database edge ids one edge-property
@@ -136,6 +135,38 @@ func collectEdgeIDs(snap *snapshot.View, rs *interpret.ResultSet) []uint64 {
 	return ids
 }
 
+// projectsEdgeOrPath reports whether q returns an edge or a path: a RETURN
+// item that is a bare variable named as a relationship or a path in one of
+// q's patterns, OPTIONAL MATCH ones included. Those are the only items
+// interpret projects as interpret.OutEdge or OutPath (its projectItem), so
+// they are the only ones whose rows hydration completes from PostgreSQL
+// (collectEdgeIDs). It is TryCypher's pre-check under write load, so a false
+// answer only costs an execution the guard then declines, and a true one
+// where the item turns out to hold no edge (a name a later WITH rebinds, an
+// OPTIONAL MATCH that matched nothing, no row at all) only declines an
+// answer PostgreSQL then gives.
+func projectsEdgeOrPath(q *interpret.Query) bool {
+	names := map[string]bool{}
+	for i := range q.Parts {
+		for p := &q.Parts[i]; p != nil; p = p.Optional {
+			for _, step := range p.Chains {
+				if step.EdgeSym != "" {
+					names[step.EdgeSym] = true
+				}
+				if step.PathSym != "" {
+					names[step.PathSym] = true
+				}
+			}
+		}
+	}
+	for _, item := range q.Returning.Items {
+		if v, ok := unwrapParens(item.Expr).(*cypher.Variable); ok && v != nil && names[v.Symbol] {
+			return true
+		}
+	}
+	return false
+}
+
 // cypherExecReason maps one interpret.Execute error to the TryCypher decline
 // reason it logs, per this pinned sentinel-to-reason table:
 // interpret.ErrBudget (a MaxRows/MaxWork budget was exceeded) ->
@@ -148,7 +179,11 @@ func collectEdgeIDs(snap *snapshot.View, rs *interpret.ResultSet) []uint64 {
 // itself does not recognize, respectively -- see each sentinel's own doc in
 // interpret/eval.go and interpret/value.go) -> reasonUnsupported, the same
 // "delegate, no further diagnosis needed" bucket Plan's own decline already
-// uses.
+// uses; interpret.ErrUnknownDialect -> reasonDialect, the reason TryCypher
+// itself declines with before executing under dialect.Unknown. It also maps
+// buildCypherRowsResult's two errors, which come after execution:
+// errCypherPanic -> reasonPanic, as for Execute, and errNumberSpelling ->
+// reasonNumberSpelling.
 //
 // Every other error -- including interpret's own unexported
 // errUnsupportedStep sentinel, which exec.go's doc comment deliberately
@@ -167,6 +202,10 @@ func cypherExecReason(err error) string {
 	switch {
 	case errors.Is(err, errCypherPanic):
 		return reasonPanic
+	case errors.Is(err, errNumberSpelling):
+		return reasonNumberSpelling
+	case errors.Is(err, interpret.ErrUnknownDialect):
+		return reasonDialect
 	case errors.Is(err, interpret.ErrBudget):
 		return reasonBudget
 	case errors.Is(err, interpret.ErrCollation):
@@ -186,6 +225,17 @@ func cypherExecReason(err error) string {
 // decline reason (reasonPanic) rather than folding it into the generic
 // reasonError bucket.
 var errCypherPanic = errors.New("interpret: recovered panic during Execute")
+
+// errNumberSpelling is newCypherRowsResult's refusal under dialect.V1 to
+// materialise a node that holds a number whose stored spelling is not the
+// canonical rendering of its float64 (snapshot's propKindNumberNonCanonical,
+// e.g. 9007199254740993 or 1.0). dawgs v1.0 returns such a number as its
+// exact int64, or types it float64 by its spelling, and the replica keeps
+// neither, only the float64 and the mark. It also labels a list or object
+// the node holds that the v1.0 decoder fails on (PropNodeMapExact refuses
+// the bag either way), which declines with the same reason.
+// cypherExecReason maps it to reasonNumberSpelling.
+var errNumberSpelling = errors.New("engine: a node to return holds a number whose spelling the replica does not keep")
 
 // executeCypher is interpret.Execute, called through this package-level
 // variable rather than directly so a test can substitute a function that
@@ -237,7 +287,17 @@ func safeExecuteCypher(env *interpret.Env, q *interpret.Query, b interpret.Budge
 // database's entire global `kind` table (see LoadSnapshot), independent of
 // which kinds any one node happens to carry, so every KindID a node's
 // kind_ids slice can contain was already registered there.
+//
+// This is the node as dialect.Legacy returns it: every number a float64, as
+// encoding/json decodes it. materializeNodeAs chooses between it and the V1
+// rules.
 func materializeNode(snap *snapshot.View, n snapshot.NodeID) *graph.Node {
+	return graph.NewNode(graph.ID(snap.GraphID(n)), graph.AsProperties(snap.PropNodeMap(n)), nodeKinds(snap, n)...)
+}
+
+// nodeKinds resolves node n's kind ids to kinds, in array order, skipping an
+// id the kind table cannot name -- see materializeNode's doc.
+func nodeKinds(snap *snapshot.View, n snapshot.NodeID) graph.Kinds {
 	kindIDs := snap.KindIDsOf(n)
 	kinds := make(graph.Kinds, 0, len(kindIDs))
 	for _, id := range kindIDs {
@@ -245,7 +305,28 @@ func materializeNode(snap *snapshot.View, n snapshot.NodeID) *graph.Node {
 			kinds = append(kinds, graph.StringKind(name))
 		}
 	}
-	return graph.NewNode(graph.ID(snap.GraphID(n)), graph.AsProperties(snap.PropNodeMap(n)), kinds...)
+	return kinds
+}
+
+// materializeNodeAs is materializeNode under dialect d's value rules.
+// dialect.Legacy is materializeNode itself. dialect.V1 types each property
+// value the way dawgs v1.0's JSON codec decodes the node's jsonb
+// (nodePropertiesV1), and fails with errNumberSpelling when the node holds
+// a number whose spelling the replica does not keep. dialect.Unknown has no
+// rule set and fails with interpret.ErrUnknownDialect.
+func materializeNodeAs(snap *snapshot.View, n snapshot.NodeID, d dialect.Dialect) (*graph.Node, error) {
+	switch d {
+	case dialect.Legacy:
+		return materializeNode(snap, n), nil
+	case dialect.V1:
+		props, ok := nodePropertiesV1(snap, n)
+		if !ok {
+			return nil, errNumberSpelling
+		}
+		return graph.NewNode(graph.ID(snap.GraphID(n)), graph.AsProperties(props), nodeKinds(snap, n)...), nil
+	default:
+		return nil, interpret.ErrUnknownDialect
+	}
 }
 
 // materializeEdge builds a full graph.Relationship for one forward-CSR
@@ -342,14 +423,31 @@ func edgeSource(snap *snapshot.View, fwd uint64) snapshot.NodeID {
 // defensive, since nothing in that execution model is expected
 // to call this with a nil *PathVal (OutVal.Path is always non-nil whenever
 // OutVal.Kind is OutPath).
+//
+// This is the path as dialect.Legacy returns it; materializePathAs takes the
+// dialect.
 func materializePath(snap *snapshot.View, p *interpret.PathVal, edgeProps map[uint64]*graph.Properties) graph.Path {
+	path, _ := materializePathAs(snap, p, edgeProps, dialect.Legacy) // Legacy never fails
+	return path
+}
+
+// materializePathAs is materializePath with each node materialised under
+// dialect d's value rules (materializeNodeAs), failing as that does. Edge
+// properties need no rule of their own: they were read from PostgreSQL
+// through BloodHound's pool, whose JSON codec already decoded them the way
+// the stock driver does.
+func materializePathAs(snap *snapshot.View, p *interpret.PathVal, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (graph.Path, error) {
 	if p == nil {
-		return graph.Path{}
+		return graph.Path{}, nil
 	}
 
 	nodes := make([]*graph.Node, len(p.Nodes))
 	for i, n := range p.Nodes {
-		nodes[i] = materializeNode(snap, n)
+		node, err := materializeNodeAs(snap, n, d)
+		if err != nil {
+			return graph.Path{}, err
+		}
+		nodes[i] = node
 	}
 
 	edges := make([]*graph.Relationship, len(p.Edges))
@@ -357,7 +455,7 @@ func materializePath(snap *snapshot.View, p *interpret.PathVal, edgeProps map[ui
 		edges[i] = materializeEdge(snap, e, edgePropsFor(snap, edgeProps, e))
 	}
 
-	return graph.Path{Nodes: nodes, Edges: edges}
+	return graph.Path{Nodes: nodes, Edges: edges}, nil
 }
 
 // edgePropsFor looks up e's hydrated properties in edgeProps by database
@@ -377,7 +475,8 @@ func edgePropsFor(snap *snapshot.View, edgeProps map[uint64]*graph.Properties, e
 // --- Scalar double-decode ------------------------------------------------
 
 // decodeScalarString mirrors dawgs' pg driver's decodeJSONValue string
-// branch (drivers/pg/result.go:81-99, dawgs@v0.8.0) byte for byte: a scalar
+// branch (drivers/pg/result.go:81-99, dawgs@v0.8.0, through v0.9.3; dawgs
+// v1.0 dropped it, so only dialect.Legacy applies it) byte for byte: a scalar
 // string whose strings.TrimSpace begins with '{', '[', or '"' is assumed to
 // be one more layer of JSON-encoded text -- pg's own jsonb text rendering
 // of an object/array/string scalar column -- and is re-parsed via
@@ -412,10 +511,12 @@ func decodeScalarString(s string) any {
 // needs beyond the interpreter's own value model, in which every number is
 // a float64 (interpret/value.go's package doc; evalIDFunction's and
 // evalSizeFunction's docs for why the evaluator keeps even integer-valued
-// calls float64). valueDefault applies none: the interpreter's post-JSON
-// value (nil | string | float64 | bool | []any | map[string]any) passes
-// through materializeScalar unchanged, aside from decodeScalarString's
-// double-decode rule, which applies to every kind except valueText.
+// calls float64). Under dialect.Legacy valueDefault applies none: the
+// interpreter's post-JSON value (nil | string | float64 | bool | []any |
+// map[string]any) passes through materializeScalar unchanged, aside from
+// decodeScalarString's double-decode rule, which applies to every kind
+// except valueText. Under dialect.V1 a valueDefault column is a jsonb one,
+// whose numbers dawgs v1.0's codec types (materializeScalarV1).
 //
 // Only the integer column types have a kind here. A column PostgreSQL types
 // numeric -- datetime().epochseconds/.epochmillis, arithmetic over numeric
@@ -435,13 +536,22 @@ const (
 	// WITH-carried string constant (projectionValueKinds). It carries no
 	// numeric conversion; what it changes is that the scalar double-decode
 	// is NOT applied, matching dawgs' own decode-by-column-type rule.
+	// (dawgs v1.0 keeps coalesce() jsonb: projectionValueKindsAs.)
 	valueText
 	// valueInt64 applies to id(), to a coalesce() dawgs types int8
 	// (interpret.CoalesceIsInt8), and to any bare reference (renamed or not)
-	// to a COUNT alias, a WITH's or a RETURN aggregate's -- all int8 in pg.
+	// to a COUNT alias, a WITH's or a RETURN aggregate's -- all int8 in pg --
+	// and, under dialect.V1, to size() (projectionValueKindsAs).
 	valueInt64
-	// valueInt32 applies to size() -- pg-parity int32.
+	// valueInt32 applies to size() under dialect.Legacy -- pg-parity int32.
 	valueInt32
+	// valueFloat8 applies to arithmetic, which Plan serves only where
+	// PostgreSQL computes it in double precision (interpret's
+	// projectionTypingOK): a float8 column. Under dialect.Legacy it is
+	// valueDefault, since a jsonb number decodes to a float64 there too;
+	// under dialect.V1 it keeps an integral result a float64 where a jsonb
+	// column's would be an int64.
+	valueFloat8
 )
 
 // projectionValueKinds resolves each of q.Returning.Items' pg-parity output
@@ -474,6 +584,9 @@ const (
 // RETURN item that is a bare reference to one, however parenthesized or
 // renamed, is valueText and must not be decoded even when its text looks
 // like JSON.
+//
+// A RETURN item that is arithmetic is valueFloat8 (projectsFloat8), which
+// only dialect.V1's rules tell apart from valueDefault.
 func projectionValueKinds(q *interpret.Query) []valueKind {
 	countAliases := map[string]bool{}
 	textConstAliases := map[string]bool{}
@@ -527,9 +640,56 @@ func projectionValueKinds(q *interpret.Query) []valueKind {
 		}
 		if projectsTextColumn(item.Expr) {
 			kinds[i] = valueText
+			continue
+		}
+		if projectsFloat8(item.Expr) {
+			kinds[i] = valueFloat8
 		}
 	}
 	return kinds
+}
+
+// projectionValueKindsAs is projectionValueKinds under dialect d. Under
+// dialect.Legacy it is projectionValueKinds. dawgs v1.0 changes two column
+// types (spec 3.2, S13 and S15):
+//
+//   - size() is `cypher_size(...)::int8`, an int8 column, where v0.x's
+//     `jsonb_array_length(...)::int` is int4. Plan serves size() of a
+//     property lookup only, which is the argument v1.0 hands cypher_size;
+//     an array-typed argument (`size(split(...))`) would still be
+//     `cardinality(...)::int` there.
+//   - coalesce() is jsonb (`coalesce(nullif(p -> 'x', 'null'), ...)::jsonb`),
+//     where v0.x casts it to text or to the literal's type. Its value is the
+//     stored one (interpret's evalCoalesceV1), so the column takes the jsonb
+//     rules, valueDefault.
+func projectionValueKindsAs(q *interpret.Query, d dialect.Dialect) []valueKind {
+	kinds := projectionValueKinds(q)
+	if d != dialect.V1 {
+		return kinds
+	}
+	for i, item := range q.Returning.Items {
+		if item.BareCallKind == "size" {
+			kinds[i] = valueInt64
+			continue
+		}
+		if fi, ok := unwrapParens(item.Expr).(*cypher.FunctionInvocation); ok && fi != nil && strings.EqualFold(fi.Name, cypher.CoalesceFunction) {
+			kinds[i] = valueDefault
+		}
+	}
+	return kinds
+}
+
+// projectsFloat8 reports whether a RETURN item is arithmetic. Plan serves an
+// item holding arithmetic only when the whole item is built from property
+// reads and float literals (interpret's isFloat8Arithmetic), so it is
+// arithmetic at the top, under any parentheses, and PostgreSQL's column is
+// float8.
+func projectsFloat8(expr cypher.Expression) bool {
+	switch unwrapParens(expr).(type) {
+	case *cypher.ArithmeticExpression, *cypher.UnaryAddOrSubtractExpression:
+		return true
+	}
+	return false
 }
 
 // projectsTextColumn reports whether dawgs renders this RETURN item as a
@@ -600,6 +760,9 @@ func unwrapParens(expr cypher.Expression) cypher.Expression {
 // result, e.g. id(n) can never be absent but a hypothetical future bare
 // call might) leaves the value unconverted rather than panicking or
 // coercing a NULL into a numeric zero.
+//
+// These are dialect.Legacy's rules (valueFloat8 among them is valueDefault);
+// materializeScalarV1 holds dialect.V1's.
 func materializeScalar(v any, vk valueKind) any {
 	// Only a jsonb column gets the double-decode: dawgs decodes by column
 	// type, so a text-typed projection's value must pass through exactly as
@@ -653,15 +816,35 @@ type cypherRowsResult struct {
 	kinds     []valueKind // index-aligned with the original rows/keys, from projectionValueKinds
 	edgeProps map[uint64]*graph.Properties
 
+	// dialect picks the value rules every column is materialised under and
+	// the mapper Mapper hands out: dialect.Legacy or dialect.V1, never
+	// dialect.Unknown (newCypherRowsResult refuses that).
+	dialect dialect.Dialect
+
 	// materialized holds every row's already-converted []any values,
 	// index-aligned with keys -- computed once, eagerly, by
 	// newCypherRowsResult (see this type's own doc for why).
 	materialized [][]any
 
 	// idx is the current row, starting one before the first (-1) --
-	// mirroring pathResult/rowResult's identical "Next() advances before
-	// checking bounds" convention (result.go, rowresult.go).
+	// mirroring rowResult's identical "Next() advances before checking
+	// bounds" convention (rowresult.go).
 	idx int
+
+	// ctx is the request's context, nil for none (newCypherRowsResult leaves
+	// it nil; buildCypherRowsResult sets TryCypher's). Next consults it every
+	// cancelCheckInterval rows, as rowResult.Next does, and stops there,
+	// recording the cancellation in err.
+	ctx       context.Context
+	unchecked int
+
+	// done records that Next has returned false -- the rows ran out, the
+	// request was cancelled, or Close was called -- after which it returns
+	// false for good, as PostgreSQL's result does.
+	done bool
+
+	// err is the request's cancellation, once Next has stopped on one.
+	err error
 }
 
 // newCypherRowsResult wraps rs as a graph.Result, eagerly materializing
@@ -674,6 +857,12 @@ type cypherRowsResult struct {
 // non-nil *graph.Properties) covers both cases, so a test may pass nil to
 // exercise column shapes without hydrating anything.
 //
+// d picks the value rules (materializeNodeAs, materializeScalar or
+// materializeScalarV1) and the mapper. Materialising can fail, which makes
+// the whole result a decline: under dialect.V1 a node to return that holds
+// a number the replica cannot spell back gives errNumberSpelling, and
+// dialect.Unknown, which has no rule set, gives interpret.ErrUnknownDialect.
+//
 // Callers reached from TryCypher's own pipeline must go through
 // buildCypherRowsResult instead of calling this directly, so that a panic
 // during the eager materialization this performs is recovered rather than
@@ -682,54 +871,110 @@ type cypherRowsResult struct {
 // test code that calls it directly (as several serve_cypher_test.go cases
 // do, deliberately exercising known-good fixtures) gets an ordinary panic
 // on a genuine bug, same as before this fix.
-func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties) graph.Result {
+func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (graph.Result, error) {
+	if d != dialect.Legacy && d != dialect.V1 {
+		return nil, interpret.ErrUnknownDialect
+	}
 	r := &cypherRowsResult{
 		snap:      snap,
 		keys:      rs.Keys,
 		kinds:     kinds,
 		edgeProps: edgeProps,
+		dialect:   d,
 		idx:       -1,
 	}
 
 	r.materialized = make([][]any, len(rs.Rows))
 	for i, row := range rs.Rows {
-		r.materialized[i] = r.materializeRow(row)
+		values, err := r.materializeRow(row)
+		if err != nil {
+			return nil, err
+		}
+		r.materialized[i] = values
 	}
 
-	return r
+	return r, nil
 }
 
 // buildCypherRowsResult wraps newCypherRowsResult's own eager row
-// materialization under a recover, converting any panic there into
-// ok == false rather than letting it escape TryCypher -- see
-// cypherRowsResult's own doc. This is the constructor
-// TryCypher's pipeline actually calls; newCypherRowsResult itself stays
-// available, unwrapped, for test code exercising known-good fixtures.
-func buildCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties) (result graph.Result, ok bool) {
+// materialization under a recover, converting any panic there into an
+// error wrapping errCypherPanic rather than letting it escape TryCypher --
+// see cypherRowsResult's own doc. newCypherRowsResult's own errors pass
+// through. This is the constructor TryCypher's pipeline actually calls;
+// newCypherRowsResult itself stays available, unwrapped, for test code
+// exercising known-good fixtures.
+//
+// ctx is the request's context: the result's Next honours it while the
+// caller reads the rows (cypherRowsResult.ctx).
+func buildCypherRowsResult(ctx context.Context, snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (result graph.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			result, ok = nil, false
+			result, err = nil, fmt.Errorf("%w: materializing the result: %v", errCypherPanic, r)
 		}
 	}()
-	return newCypherRowsResult(snap, rs, kinds, edgeProps), true
+	built, err := newCypherRowsResult(snap, rs, kinds, edgeProps, d)
+	if err != nil {
+		return nil, err
+	}
+	rows := built.(*cypherRowsResult)
+	rows.ctx = ctx
+	return rows, nil
 }
 
 // Next advances to the next row and reports whether one exists. Every
 // row's values were already materialized eagerly by newCypherRowsResult
 // (see that constructor's own doc for why); this just walks r.materialized.
+// Once it has returned false it keeps returning false.
+//
+// Every cancelCheckInterval rows it first consults the request's context
+// and stops there if it is done, recording the cancellation for Error(), as
+// rowResult.Next does: the rows are already computed, so nothing else would
+// notice that the request behind them is gone, where PostgreSQL's cursor
+// reports the cancellation once it reaches the connection.
 func (r *cypherRowsResult) Next() bool {
+	if r.done {
+		return false
+	}
+	if r.ctx != nil {
+		if r.unchecked++; r.unchecked >= cancelCheckInterval {
+			r.unchecked = 0
+			if err := r.ctx.Err(); err != nil {
+				r.err = err
+				r.stop()
+				return false
+			}
+		}
+	}
 	r.idx++
-	return r.idx >= 0 && r.idx < len(r.materialized)
+	if r.idx >= 0 && r.idx < len(r.materialized) {
+		return true
+	}
+	r.done = true
+	return false
+}
+
+// stop ends the result: no current row from here on, and Next returns false.
+// Keys stay as they were, set once a row has been read.
+func (r *cypherRowsResult) stop() {
+	r.done = true
+	if r.idx >= 0 {
+		r.idx = len(r.materialized)
+	}
 }
 
 // materializeRow converts one already-planned row of interpret.OutVal into
-// its final []any projection, one column at a time via materializeValue.
-func (r *cypherRowsResult) materializeRow(row []interpret.OutVal) []any {
+// its final []any projection, one column at a time via materializeValue,
+// failing as that does.
+func (r *cypherRowsResult) materializeRow(row []interpret.OutVal) ([]any, error) {
 	out := make([]any, len(row))
 	for i, v := range row {
-		out[i] = r.materializeValue(v, r.kindAt(i))
+		value, err := r.materializeValue(v, r.kindAt(i))
+		if err != nil {
+			return nil, err
+		}
+		out[i] = value
 	}
-	return out
+	return out, nil
 }
 
 // kindAt returns r.kinds[i], or valueDefault if kinds is shorter than the
@@ -742,27 +987,33 @@ func (r *cypherRowsResult) kindAt(i int) valueKind {
 	return valueDefault
 }
 
-// materializeValue dispatches one OutVal to the matching materializer:
-// OutNode/OutEdge/OutPath ignore vk entirely (it is only ever meaningful for
-// OutScalar -- a node/edge/path projection is never one of the controller's
-// four bare-call amendment shapes), OutScalar routes through
-// materializeScalar.
-func (r *cypherRowsResult) materializeValue(v interpret.OutVal, vk valueKind) any {
+// materializeValue dispatches one OutVal to the matching materializer
+// under r.dialect: OutNode/OutEdge/OutPath ignore vk entirely (it is only
+// ever meaningful for OutScalar -- a node/edge/path projection is never one
+// of the controller's four bare-call amendment shapes), OutScalar routes
+// through materializeScalar (Legacy) or materializeScalarV1. Only a node,
+// alone or on a path, can fail (materializeNodeAs).
+func (r *cypherRowsResult) materializeValue(v interpret.OutVal, vk valueKind) (any, error) {
 	switch v.Kind {
 	case interpret.OutNode:
-		return materializeNode(r.snap, v.Node)
+		return materializeNodeAs(r.snap, v.Node, r.dialect)
 	case interpret.OutEdge:
-		return materializeEdge(r.snap, v.Edge, edgePropsFor(r.snap, r.edgeProps, v.Edge))
+		return materializeEdge(r.snap, v.Edge, edgePropsFor(r.snap, r.edgeProps, v.Edge)), nil
 	case interpret.OutPath:
-		return materializePath(r.snap, v.Path, r.edgeProps)
+		return materializePathAs(r.snap, v.Path, r.edgeProps, r.dialect)
 	default: // interpret.OutScalar
-		return materializeScalar(v.Scalar, vk)
+		if r.dialect == dialect.V1 {
+			return materializeScalarV1(v.Scalar, vk), nil
+		}
+		return materializeScalar(v.Scalar, vk), nil
 	}
 }
 
 // Keys names each projection column, in RETURN order -- interpret.
 // ResultSet.Keys carries the names (pg's own column naming, see
-// ProjectionOutput.OutputName), and this mirrors the pg driver's LIFECYCLE
+// ProjectionOutput.OutputName and OutputNameV1; under dialect.V1 TryCypher
+// replaces them with the names read off the translation,
+// translatedColumnNames), and this mirrors the pg driver's LIFECYCLE
 // too (pinned live by TestTryCypherKeysMatchOracle): the pg queryResult only
 // populates its keys inside Next(), so Keys() is nil before the first
 // Next() call and stays nil forever on a zero-row result; once a row has
@@ -803,7 +1054,14 @@ func (r *cypherRowsResult) Values() []any {
 // ops.FetchByQuery's final `else` branch, which wraps it as a graph.Literal
 // -- exactly the behavior this mapper's "decline everything else" design is
 // aimed at.
+//
+// Under dialect.V1 the JSON-object rule follows dawgs v1.0's mapper instead
+// (mapJSONNodeCompositeV1, mapJSONPathCompositeV1): a decoded integer is an
+// int64 there, which a node composite's id accepts.
 func (r *cypherRowsResult) Mapper() graph.ValueMapper {
+	if r.dialect == dialect.V1 {
+		return graph.NewValueMapper(mapPathValue, mapCypherNodeValue, mapCypherRelationshipValue, mapJSONNodeCompositeV1, mapJSONPathCompositeV1)
+	}
 	return graph.NewValueMapper(mapPathValue, mapCypherNodeValue, mapCypherRelationshipValue, mapCypherJSONObjectValue)
 }
 
@@ -813,26 +1071,27 @@ func (r *cypherRowsResult) Scan(targets ...any) error {
 	return graph.ScanNextResult(r, targets...)
 }
 
-// Error always returns nil: a cypherRowsResult is built from an already-
-// computed interpret.ResultSet (interpret.Execute's own "fully materialized
-// before any row is emitted" contract), so nothing that could fail is left
-// to happen during iteration -- matching pathResult/rowResult's identical
-// posture.
+// Error returns the request's cancellation if Next stopped on one, and
+// otherwise nil: a cypherRowsResult is built from an already-computed
+// interpret.ResultSet (interpret.Execute's own "fully materialized before any
+// row is emitted" contract), so nothing else that could fail is left to
+// happen during iteration -- matching rowResult's identical posture.
 func (r *cypherRowsResult) Error() error {
-	return nil
+	return r.err
 }
 
-// Close is a no-op: a cypherRowsResult holds no external resource (cursor,
-// connection, file, goroutine) to release.
-func (r *cypherRowsResult) Close() {}
+// Close ends the result: Next returns false from here on, as PostgreSQL's
+// result does once its rows are closed. A cypherRowsResult holds no external
+// resource (cursor, connection, file, goroutine) to release.
+func (r *cypherRowsResult) Close() {
+	r.stop()
+}
 
 // mapCypherNodeValue is cypherRowsResult's MapFunc for a *graph.Node target.
 // A cypherRowsResult row's raw node value is always an already-typed
 // *graph.Node (materializeNode's own return type), never a raw driver
-// scalar -- so, exactly like rowResult's mapRowIDValue/mapRowKindsValue/
-// mapRowKindValue (rowresult.go's own doc comments explain the same root
-// cause in more depth), dawgs' own defaultMapValue cannot be relied on
-// alone: graph/mapper.go's defaultMapValue has no case at all for a *graph.
+// scalar -- so dawgs' own defaultMapValue cannot be relied on alone:
+// graph/mapper.go's defaultMapValue has no case at all for a *graph.
 // Node target, so without this MapFunc every node-valued row would fall
 // through every mapper and reach ops.FetchByQuery's final literal branch,
 // silently misclassifying a node as a Literal instead of adding it to
@@ -879,8 +1138,10 @@ func mapCypherRelationshipValue(rawValue, target any) bool {
 // consumer behind BloodHound's cypher endpoint -- files an ordinary object
 // column under Paths, not Literals. The node and edge composites are
 // declined for such a map as they are in pg: nodeComposite.FromMap and
-// edgeComposite.FromMap both start by reading an integer-typed "id", and a
-// decoded JSON number is always a float64.
+// edgeComposite.FromMap both start by reading an integer-typed "id", and
+// under dialect.Legacy a decoded JSON number is always a float64. This is
+// the Legacy mapper's rule; dialect.V1, where a decoded integer is an int64,
+// has its own (mapJSONNodeCompositeV1, mapJSONPathCompositeV1).
 //
 // TestCypherRowsResultMapperMapsJSONObjectsLikeDawgs runs a corpus of object
 // shapes through dawgs' own mapper and this one and compares them, so a

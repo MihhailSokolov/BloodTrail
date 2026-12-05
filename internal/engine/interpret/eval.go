@@ -29,6 +29,7 @@ import (
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -140,17 +141,17 @@ type Row struct {
 	// named it (SetEdge above is keyed by symbol, purely for RETURN/WHERE
 	// value lookup, and is never populated for an anonymous relationship
 	// pattern at all) -- markEdgeUsed/edgeUsed below serve a different,
-	// narrower purpose: exec.go's verifyClosingStep consults this to
-	// enforce Cypher's relationship-uniqueness rule (no two Steps of the
-	// same pattern may resolve to the identical relationship) for exactly
-	// the one shape that rule can silently violate here -- a "closing" Step
-	// completing a cycle back to an already-bound node (see
-	// verifyClosingStep's own doc). A plain slice, not a map: a matched
-	// row's own hop count is always small (this executor's variable-length
-	// depth cap, MaxExpansionDepth, is 15), so a linear scan in edgeUsed
-	// costs less than a map's hashing overhead would, and a plain append in
-	// markEdgeUsed needs no lazy-allocate-on-first-use dance the way the
-	// map-valued fields above do.
+	// narrower purpose: exec.go's expandStep and verifyClosingStep consult
+	// this to enforce dawgs' relationship-uniqueness rule (no two Steps of
+	// one Step.EdgeScope may resolve to the identical relationship), which a
+	// later Step reaching an edge an earlier one already took would
+	// otherwise silently violate (see verifyClosingStep's own doc for the
+	// closing-Step case). A plain slice, not a map: only fixed
+	// Steps record here, one edge each, so the slice is as short as the
+	// pattern, and a linear scan in edgeUsed costs less than a map's hashing
+	// overhead would, and a plain append in markEdgeUsed needs no
+	// lazy-allocate-on-first-use dance the way the map-valued fields above
+	// do.
 	usedEdges []patternEdge
 
 	// trailEdges records the same overlay-aware edge identities as usedEdges
@@ -167,16 +168,19 @@ type Row struct {
 	// orders) -- but two variable-length steps' trails MAY share an edge (the
 	// constraint builders skip a preceding expansion entirely). So fixed-step
 	// expansion checks BOTH sets, while the trail DFS checks only usedEdges
-	// and records into trailEdges.
+	// and records into trailEdges. That is dialect.Legacy. dawgs v1.0 also
+	// keeps two trails apart (`not s3.path && s0.ep0`), so under dialect.V1
+	// the trail DFS checks trailEdges too (expandVarLengthTrailsForSeed);
+	// the sets stay separate for Legacy's sake.
 	trailEdges []patternEdge
 }
 
-// patternEdge is one edge a row's Step consumed, tagged with the pattern
-// (Step.Pattern) that Step belongs to: relationship uniqueness holds only
-// among the Steps of one pattern, so an edge counts as used only for that
-// pattern's later Steps.
+// patternEdge is one edge a row's Step consumed, tagged with that Step's
+// Step.EdgeScope: relationship uniqueness holds only among the Steps of one
+// scope (one pattern part under dialect.Legacy, one MATCH clause under
+// dialect.V1), so an edge counts as used only for that scope's later Steps.
 type patternEdge struct {
-	pattern  int
+	scope    int
 	identity uint64
 }
 
@@ -302,20 +306,21 @@ func getAnyBinding(bs []anyBinding, sym string) (any, bool) {
 // while constructing this row -- see usedEdges' own doc for why this exists
 // separately from SetEdge. Marking the same fwd more than once is harmless
 // (edgeUsed only ever needs a yes/no answer, never a count).
-func (r *Row) markEdgeUsed(pattern int, fwd uint64) {
-	r.usedEdges = append(r.usedEdges, patternEdge{pattern, fwd})
+func (r *Row) markEdgeUsed(scope int, fwd uint64) {
+	r.usedEdges = append(r.usedEdges, patternEdge{scope, fwd})
 }
 
 // edgeUsed reports whether fwd was already recorded via markEdgeUsed, by a
-// Step of the same pattern, on this row or on whichever row it was
+// Step of the same Step.EdgeScope, on this row or on whichever row it was
 // cloned/merged from (cloneRow/mergeRowInto carry usedEdges forward like
-// every other Row field). An edge another pattern consumed does not count:
-// dawgs emits `e1.id != e0.id` only between the Steps of one pattern, so
-// `MATCH (a)-[:E]->(g), (b)-[:E]->(g)` -- two patterns -- pairs every edge
-// with itself too.
-func (r *Row) edgeUsed(pattern int, fwd uint64) bool {
+// every other Row field). An edge another scope consumed does not count:
+// under dialect.Legacy dawgs emits `e1.id != e0.id` only between the Steps
+// of one pattern, so `MATCH (a)-[:E]->(g), (b)-[:E]->(g)` -- two patterns,
+// two scopes -- pairs every edge with itself too; under dialect.V1 the two
+// patterns share their MATCH clause's scope and it does not.
+func (r *Row) edgeUsed(scope int, fwd uint64) bool {
 	for _, used := range r.usedEdges {
-		if used.pattern == pattern && used.identity == fwd {
+		if used.scope == scope && used.identity == fwd {
 			return true
 		}
 	}
@@ -326,17 +331,21 @@ func (r *Row) edgeUsed(pattern int, fwd uint64) bool {
 // candidateIdentity produces) as consumed by a variable-length step's trail
 // on this row -- see trailEdges' own doc for why this is a separate set from
 // usedEdges. Like markEdgeUsed, re-marking the same identity is harmless.
-func (r *Row) markTrailEdge(pattern int, identity uint64) {
-	r.trailEdges = append(r.trailEdges, patternEdge{pattern, identity})
+func (r *Row) markTrailEdge(scope int, identity uint64) {
+	r.trailEdges = append(r.trailEdges, patternEdge{scope, identity})
 }
 
 // trailEdgeUsed reports whether identity was recorded via markTrailEdge on
-// this row or on whichever row it was cloned/merged from. Same linear-scan
-// reasoning as edgeUsed: a row's trail hop count is bounded by the
-// variable-length depth cap, so the slice stays small.
-func (r *Row) trailEdgeUsed(pattern int, identity uint64) bool {
+// this row or on whichever row it was cloned/merged from. A linear scan, as
+// in edgeUsed. Under dawgs v0.x a trail is at most 15 hops unless the query
+// writes a longer bound; under v1.0 it can be longer, and the walk that built
+// it charged for its length (expand.go's trailWalk), which bounds how many
+// such rows there are. Under dialect.V1 each caller also pays for its scans:
+// a trail walk in its candidate charge, a fixed step through
+// chargeFixedStepTrailScan.
+func (r *Row) trailEdgeUsed(scope int, identity uint64) bool {
 	for _, used := range r.trailEdges {
-		if used.pattern == pattern && used.identity == identity {
+		if used.scope == scope && used.identity == identity {
 			return true
 		}
 	}
@@ -365,9 +374,19 @@ func (r *Row) trailEdgeUsed(pattern int, identity uint64) bool {
 // only when its translation resolves pairs through a pair filter, so a
 // caller serving on PostgreSQL's behalf must set it from that translation
 // (engine.translateGate).
+//
+// Dialect is the dawgs dialect whose answers the query must reproduce, the
+// one it was planned under. Execute refuses to run under dialect.Unknown
+// (ErrUnknownDialect).
 type Env struct {
-	Snap *snapshot.View
-	Now  time.Time
+	Snap    *snapshot.View
+	Now     time.Time
+	Dialect dialect.Dialect
+
+	// CaseMapping is the database ctype's verdict on toLower()/toUpper()
+	// and `(?i)` (see CaseMapping). The zero value computes nothing
+	// case-mapped.
+	CaseMapping CaseMapping
 
 	AllShortestPerPair bool
 
@@ -376,6 +395,12 @@ type Env struct {
 	// its next work-budget check after it is cancelled, returning its error
 	// (context.Canceled, context.DeadlineExceeded). nil means no context.
 	Ctx context.Context
+
+	// meter is the running Execute's work meter, for evaluator work that
+	// walks adjacency: a pattern predicate's edge scan under dialect.V1
+	// (hasKindedNeighbor, hasAdjacentEdge). nil outside Execute, which
+	// charges nothing.
+	meter *workMeter
 
 	regexMu    sync.Mutex
 	regexCache map[string]*RegexMatcher
@@ -609,36 +634,52 @@ func evalExclusiveDisjunction(env *Env, row *Row, exprs []cypher.Expression) (Tr
 	return result, nil
 }
 
-// evalNegation implements NOT. Its one special case is a direct STARTS
-// WITH/ENDS WITH/CONTAINS/=~ comparison (optionally wrapped in
-// Parentheticals): per value.go's StringPredicate doc, `NOT x STARTS WITH y`
-// is not `Tri.Not(x STARTS WITH y)` -- negating a NULL result would still be
-// NULL, but Cypher wants a missing/NULL value to satisfy the negation. So
-// that shape is evaluated with StringPredicate/evalRegexPredicate's own
-// negated=true branch directly, rather than negating the positive Tri.
-// Every other predicate shape negates the ordinary way: evaluate positively,
-// then Tri.Not().
+// evalNegation implements NOT. Its one special case is
+// evalLegacyNegatedStringPredicate's; every other predicate shape negates the
+// ordinary way: evaluate positively, then Tri.Not().
 func evalNegation(env *Env, row *Row, expr cypher.Expression) (Tri, error) {
-	// dawgs rewrites a negated STARTS WITH/ENDS WITH/CONTAINS through
-	// coalesce(..., '') only for a PLAIN property operand
-	// (rewriteNegatedStringPredicateExpression coalesces bare property
-	// lookups and nothing else), and never a regex: `NOT n.v =~ 'a'`,
-	// `NOT toLower(n.v) STARTS WITH 'a'` and `NOT (n.v) STARTS WITH 'a'` stay
-	// plain NOT, NULL over a missing or null value.
-	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil && len(cmp.Partials) == 1 {
-		if partial := cmp.Partials[0]; partial != nil && isPlainPropertyLookup(cmp.Left) {
-			switch partial.Operator {
-			case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
-				return evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
-			}
-		}
+	if t, handled, err := evalLegacyNegatedStringPredicate(env, row, expr); handled {
+		return t, err
 	}
-
 	t, err := EvalPredicate(env, row, expr)
 	if err != nil {
 		return TriNull, err
 	}
 	return t.Not(), nil
+}
+
+// evalLegacyNegatedStringPredicate is NOT's special case, shared by
+// evalNegation and pipeline.go's evalNegationWithMembership so the two cannot
+// drift apart. Under dialect.Legacy, dawgs v0.x rewrites a negated STARTS
+// WITH/ENDS WITH/CONTAINS by coalescing the operand with the empty string, and
+// only for a PLAIN property operand (rewriteNegatedStringPredicateExpression
+// coalesces bare property lookups and nothing else), and never a regex: `NOT
+// n.v =~ 'a'`, `NOT toLower(n.v) STARTS WITH 'a'` and `NOT (n.v) STARTS WITH
+// 'a'` stay plain NOT, NULL over a missing or null value. For the rewritten
+// shape `NOT x STARTS WITH y` is not `Tri.Not(x STARTS WITH y)` -- negating a
+// NULL result would still be NULL, but the coalesce makes a missing/NULL value
+// satisfy the negation (value.go's StringPredicate doc) -- so it is evaluated
+// with StringPredicate's own negated=true branch. dawgs v1.0 rewrites none of
+// them (stringPredicateV1). handled is false for every other expression, which
+// the caller negates the ordinary way.
+func evalLegacyNegatedStringPredicate(env *Env, row *Row, expr cypher.Expression) (t Tri, handled bool, err error) {
+	if env.Dialect == dialect.V1 {
+		return TriNull, false, nil
+	}
+	cmp, isCmp := unwrapParens(expr).(*cypher.Comparison)
+	if !isCmp || cmp == nil || len(cmp.Partials) != 1 {
+		return TriNull, false, nil
+	}
+	partial := cmp.Partials[0]
+	if partial == nil || !isPlainPropertyLookup(cmp.Left) {
+		return TriNull, false, nil
+	}
+	switch partial.Operator {
+	case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
+		t, err := evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
+		return t, true, err
+	}
+	return TriNull, false, nil
 }
 
 // unwrapParens peels away every layer of *cypher.Parenthetical wrapping
@@ -694,7 +735,7 @@ func evalPartialComparison(env *Env, row *Row, leftExpr cypher.Expression, op cy
 		return evalStringPredicate(env, row, leftExpr, op, rightExpr, false)
 
 	case cypher.OperatorRegexMatch:
-		return evalRegexComparison(env, row, leftExpr, rightExpr, false)
+		return evalRegexComparison(env, row, leftExpr, rightExpr)
 
 	case cypher.OperatorIn:
 		return evalIn(env, row, leftExpr, rightExpr)
@@ -801,6 +842,13 @@ func evalEquality(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Oper
 	}
 	if _, isList := unwrapParens(rightExpr).(*cypher.ListLiteral); isList && aOk && aVal == nil {
 		return TriNull, nil
+	}
+	if env.Dialect == dialect.V1 {
+		// Two plain properties -- the only property operands that get
+		// this far (equalityShapeServed) -- are `nullif(p -> 'k', 'null')`
+		// each under dawgs v1.0, so a JSON null is NULL, not a value.
+		aVal, aOk = nullifPropertyV1(leftExpr, aVal, aOk)
+		bVal, bOk = nullifPropertyV1(rightExpr, bVal, bOk)
 	}
 	t := PropEq(aVal, aOk, bVal, bOk)
 	if op == cypher.OperatorNotEquals {
@@ -1089,6 +1137,11 @@ func evalLiteralComparison(env *Env, row *Row, otherExpr cypher.Expression, op c
 // (castPropertyForOrder), or it compares two jsonb values by type rank.
 // Neither reaches here for a served shape (relationalComparisonSafe), so
 // answering NULL for one would be a guess.
+//
+// That is dialect.Legacy, and dialect.V1 for two statically numeric
+// operands, which dawgs v1.0 still compares natively (`n0.id < 5`). Under
+// dialect.V1 a comparison with a property operand is cypher_compare instead
+// (cypher_compare.go): no cast, the stored JSON value compared as it is.
 func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operator, rightExpr cypher.Expression) (Tri, error) {
 	aVal, aOk, err := EvalValue(env, row, leftExpr)
 	if err != nil {
@@ -1097,6 +1150,9 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 	bVal, bOk, err := EvalValue(env, row, rightExpr)
 	if err != nil {
 		return TriNull, err
+	}
+	if env.Dialect == dialect.V1 && (typedOrderingOperand(leftExpr) || typedOrderingOperand(rightExpr)) {
+		return evalTypedOrder(aVal, aOk, op, bVal, bOk)
 	}
 	if !aOk || !bOk {
 		return TriNull, nil
@@ -1127,7 +1183,12 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 	if err != nil {
 		return TriNull, err
 	}
+	return orderResult(op, c)
+}
 
+// orderResult is `a op b` for a and b whose order is c (negative, zero or
+// positive).
+func orderResult(op cypher.Operator, c int) (Tri, error) {
 	switch op {
 	case cypher.OperatorLessThan:
 		return boolToTri(c < 0), nil
@@ -1232,7 +1293,14 @@ func evalStringPredicate(env *Env, row *Row, leftExpr cypher.Expression, op cyph
 	if !known {
 		return TriNull, ErrUnsupported
 	}
-	if likeNeedle(leftExpr, rightExpr) {
+	if env.Dialect == dialect.V1 {
+		t := stringPredicateV1(val, ok, func(s string) bool { return matchString(sop, s, needle) })
+		if negated {
+			t = t.Not()
+		}
+		return t, nil
+	}
+	if likeNeedle(env.Dialect, leftExpr, rightExpr) {
 		re, err := env.compiledLike(likePatternFor(sop, needle))
 		if err != nil {
 			return TriNull, err
@@ -1264,7 +1332,15 @@ func stringOpFor(op cypher.Operator) (StringOp, bool) {
 // cypher_starts_with() or, from dawgs v0.9.2 when it reads no row, a LIKE
 // pattern cypher_like_escape() escapes; both compare text. See plan.go's
 // likeNeedleServed.
-func likeNeedle(subject, needle cypher.Expression) bool {
+//
+// That is dialect.Legacy. dawgs v1.0 escapes every literal needle, whatever
+// the subject (stringPredicateV1), so under dialect.V1 no needle is a LIKE
+// pattern: the evaluator, the planner's pattern check and the string-index
+// anchors all take it literally.
+func likeNeedle(d dialect.Dialect, subject, needle cypher.Expression) bool {
+	if d == dialect.V1 {
+		return false
+	}
 	lit, bare := needle.(*cypher.Literal)
 	if !bare || lit == nil || lit.Null {
 		return false
@@ -1278,7 +1354,7 @@ func likeNeedle(subject, needle cypher.Expression) bool {
 // evalRegexComparison implements `=~`. See evalRegexPredicate for why this
 // does not route through value.go's StringPredicate the way the other three
 // string predicates do.
-func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expression, negated bool) (Tri, error) {
+func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expression) (Tri, error) {
 	val, ok, err := EvalValue(env, row, leftExpr)
 	if err != nil {
 		return TriNull, err
@@ -1287,7 +1363,17 @@ func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expressi
 	if err != nil {
 		return TriNull, err
 	}
-	return evalRegexPredicate(env, val, ok, pattern, negated)
+	if env.Dialect == dialect.V1 {
+		// The string type check of stringPredicateV1 guards `~` too; the
+		// pattern itself reaches PostgreSQL as written under both dialects
+		// for every pattern PgRegexCompatible admits.
+		m, compileErr := env.compiledRegex(pattern)
+		if compileErr != nil {
+			m = nil
+		}
+		return stringPredicateV1(val, ok, m.MatchString), nil
+	}
+	return evalRegexPredicate(env, val, ok, pattern)
 }
 
 // evalRegexPredicate is StringPredicate's regex case, called against a
@@ -1323,12 +1409,12 @@ func evalRegexComparison(env *Env, row *Row, leftExpr, rightExpr cypher.Expressi
 // value.go's matchString does for an uncompilable OpRegex needle -- Cypher
 // regex literals are expected to be validated before a query reaches
 // interpretation.
-func evalRegexPredicate(env *Env, val any, ok bool, pattern string, negated bool) (Tri, error) {
+func evalRegexPredicate(env *Env, val any, ok bool, pattern string) (Tri, error) {
 	re, compileErr := env.compiledRegex(pattern)
 	if compileErr != nil {
 		re = nil
 	}
-	return RegexMatcherPredicate(re, val, ok, negated)
+	return RegexMatcherPredicate(re, val, ok, false)
 }
 
 // literalStringValue evaluates expr and requires the result to be a present
@@ -1599,15 +1685,25 @@ func inTextElements(lit *cypher.Literal, list []any) (Tri, error) {
 }
 
 // evalKindMatcher implements `n:Kind` (and edge kind matchers, `r:TYPE`,
-// which the frontend parses the same way): the referenced variable's kind
-// list is compared against km.Kinds per km.IsExclusive -- true (the shape
-// the frontend always produces for a source-level `:A:B` matcher, see
-// dawgs@v0.8.0 cypher/frontend/expression.go's KindMatcher construction)
-// means "has ALL of these kinds" (Cypher's (n:A:B) semantics), false means
-// "has ANY of these kinds" (the KindMatcher type's general PG @>-vs-&&
-// contract, for a matcher this package might synthesize itself later). A
-// kind name absent from Snap.Kinds is documented as unreachable post-plan
-// (the future gate rejects an unknown label at plan time); reached anyway,
+// which the frontend parses the same way).
+//
+// On a node, the node's kind list is compared against km.Kinds per
+// km.IsExclusive -- true (the shape the frontend always produces for a
+// source-level `:A:B` matcher, see dawgs@v0.8.0
+// cypher/frontend/expression.go's KindMatcher construction) means "has ALL
+// of these kinds" (Cypher's (n:A:B) semantics, dawgs' `kind_ids @>
+// array[A, B]`), false means "has ANY of these kinds" (the KindMatcher
+// type's general PG @>-vs-&& contract, for a matcher this package might
+// synthesize itself later).
+//
+// On an edge it is always "ANY of these kinds", whatever IsExclusive says:
+// an edge has exactly one kind, and every dawgs release lowers `r:A:B` to
+// `e.kind_id = any(array[A, B])`, true for an edge of either kind. Read as
+// "all of", the matcher could only ever hold for a single distinct kind, so
+// `r:A:B` matched nothing and `NOT r:A:B` everything.
+//
+// A kind name absent from Snap.Kinds is documented as unreachable post-plan
+// (checkKindMatcher rejects an unknown name at plan time); reached anyway,
 // it is simply treated as "this node/edge does not have that kind" rather
 // than erroring, since KindMatcher's job is total over any well-formed node.
 func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
@@ -1620,7 +1716,7 @@ func evalKindMatcher(env *Env, row *Row, km *cypher.KindMatcher) (Tri, error) {
 		return matchKinds(env, env.Snap.KindIDsOf(nodeID), km.Kinds, km.IsExclusive), nil
 	}
 	if edgeRef, ok := row.Edge(v.Symbol); ok {
-		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, km.IsExclusive), nil
+		return matchKinds(env, []snapshot.KindID{edgeRef.Kind(env.Snap)}, km.Kinds, false), nil
 	}
 	return TriNull, ErrUnsupported
 }
@@ -1718,16 +1814,37 @@ func evalPatternPredicate(env *Env, row *Row, pp *cypher.PatternPredicate) (Tri,
 		return TriNull, ErrUnsupported
 	}
 
+	var (
+		found bool
+		err   error
+	)
 	switch {
 	case fromOK && toOK:
-		return boolToTri(adjacentInDirection(env, rel.Direction, fromBound, toBound, kinds)), nil
+		found, err = adjacentInDirection(env, rel.Direction, fromBound, toBound, kinds)
 	case fromOK:
-		return boolToTri(hasKindedNeighbor(env, fromBound, rel.Direction, nodeKindIDs(env, toNode), kinds)), nil
+		found, err = hasKindedNeighbor(env, fromBound, rel.Direction, nodeKindIDs(env, toNode), kinds)
 	case toOK:
-		return boolToTri(hasKindedNeighbor(env, toBound, reverseDirection(rel.Direction), nodeKindIDs(env, fromNode), kinds)), nil
+		found, err = hasKindedNeighbor(env, toBound, reverseDirection(rel.Direction), nodeKindIDs(env, fromNode), kinds)
 	default:
 		return TriNull, ErrUnsupported
 	}
+	if err != nil {
+		return TriNull, err
+	}
+	return boolToTri(found), nil
+}
+
+// chargePatternEdge charges one edge a pattern predicate's scan examines,
+// the way adjacency charges every candidate edge of an expansion.
+// predicatesAdmit evaluates every pushed predicate of every candidate, a
+// pattern predicate included, under both dialects, so its edge scans are
+// never cut short by an earlier predicate and are paid for. An evaluation
+// outside Execute (no meter) charges nothing.
+func chargePatternEdge(env *Env) error {
+	if env.meter == nil {
+		return nil
+	}
+	return env.meter.spend(1)
 }
 
 // patternEndpointNode resolves a pattern-predicate endpoint to the node the
@@ -1785,16 +1902,20 @@ func reverseDirection(d graph.Direction) graph.Direction {
 
 // adjacentInDirection is the both-endpoints-bound probe, unchanged: does an
 // admissible edge connect these two specific nodes the declared way round?
-func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID, kinds []snapshot.KindID) bool {
+func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID, kinds []snapshot.KindID) (bool, error) {
 	switch dir {
 	case graph.DirectionOutbound:
 		return hasAdjacentEdge(env, from, to, kinds)
 	case graph.DirectionInbound:
 		return hasAdjacentEdge(env, to, from, kinds)
 	case graph.DirectionBoth:
-		return hasAdjacentEdge(env, from, to, kinds) || hasAdjacentEdge(env, to, from, kinds)
+		found, err := hasAdjacentEdge(env, from, to, kinds)
+		if err != nil || found {
+			return found, err
+		}
+		return hasAdjacentEdge(env, to, from, kinds)
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -1803,13 +1924,19 @@ func adjacentInDirection(env *Env, dir graph.Direction, from, to snapshot.NodeID
 // nodeKinds admitting any node). It stops at the first hit, so the common
 // answer on a dense graph costs one edge.
 //
-// Undirected with labels, `(a)-[:R]-(:Z)`, the neighbour must be another
-// node: dawgs joins the labelled end to either endpoint of the edge and
-// requires `(s0.n0).id <> n1.id`, so src's own self-loop is no witness. An
+// Undirected with labels, `(a)-[:R]-(:Z)`, under dialect.Legacy the neighbour
+// must be another node: dawgs v0.x joins the labelled end to either endpoint
+// of the edge and requires `(s0.n0).id <> n1.id`, so src's own self-loop is
+// no witness. dawgs v1.0 requires the edge to join src and the labelled end
+// in either direction (`(s0.n0).id = e0.start_id and n1.id = e0.end_id` or
+// the reverse), which src's self-loop does, so under dialect.V1 it counts. An
 // unlabelled end is a plain EXISTS over the edges there, and a directed one
-// joins the far endpoint only; both count the self-loop.
-func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) bool {
-	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0
+// joins the far endpoint only; both count the self-loop under both.
+//
+// Each edge examined is charged (chargePatternEdge); an exhausted budget
+// stops the scan with its error.
+func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeKinds, edgeKinds []snapshot.KindID) (bool, error) {
+	otherNodeOnly := dir == graph.DirectionBoth && len(nodeKinds) > 0 && env.Dialect != dialect.V1
 	match := func(n snapshot.NodeID, k snapshot.KindID) bool {
 		if otherNodeOnly && n == src {
 			return false
@@ -1817,7 +1944,11 @@ func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeK
 		return edgeKindOK(edgeKinds, k) && nodeHasAllKinds(env, n, nodeKinds)
 	}
 	found := false
+	var err error
 	visit := func(n snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+		if err = chargePatternEdge(env); err != nil {
+			return false
+		}
 		if match(n, k) {
 			found = true
 			return false
@@ -1827,10 +1958,13 @@ func hasKindedNeighbor(env *Env, src snapshot.NodeID, dir graph.Direction, nodeK
 	if dir == graph.DirectionOutbound || dir == graph.DirectionBoth {
 		env.Snap.OutEdges(src, visit)
 	}
-	if !found && (dir == graph.DirectionInbound || dir == graph.DirectionBoth) {
+	if err == nil && !found && (dir == graph.DirectionInbound || dir == graph.DirectionBoth) {
 		env.Snap.InEdges(src, visit)
 	}
-	return found
+	if err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 // nodeHasAllKinds reports whether n carries every kind in kinds -- Cypher's
@@ -1863,29 +1997,39 @@ func nodeHasAllKinds(env *Env, n snapshot.NodeID, kinds []snapshot.KindID) bool 
 // as a targeted probe against one already-known (src, dst) pair rather than
 // a full candidate enumeration -- a pattern predicate never produces a new,
 // unbound row the way a MATCH step's own adjacency walk does, so
-// adjacency()'s row-growing machinery (and the *workMeter it requires) does
-// not apply; see evalPatternPredicate's own doc for why this file's other
-// evaluator functions are consistently unmetered.
-func hasAdjacentEdge(env *Env, src, dst snapshot.NodeID, kinds []snapshot.KindID) bool {
+// adjacency()'s row-growing machinery does not apply. Each edge examined is
+// charged all the same (chargePatternEdge): predicatesAdmit evaluates the
+// probe for every candidate.
+func hasAdjacentEdge(env *Env, src, dst snapshot.NodeID, kinds []snapshot.KindID) (bool, error) {
 	if !env.Snap.Overlay() {
 		targets, edgeKinds, _ := env.Snap.Out(src)
 		for i, t := range targets {
+			if err := chargePatternEdge(env); err != nil {
+				return false, err
+			}
 			if t == dst && edgeKindOK(kinds, edgeKinds[i]) {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 
 	found := false
+	var err error
 	env.Snap.OutEdges(src, func(t snapshot.NodeID, k snapshot.KindID, _ uint64) bool {
+		if err = chargePatternEdge(env); err != nil {
+			return false
+		}
 		if t == dst && edgeKindOK(kinds, k) {
 			found = true
 			return false
 		}
 		return true
 	})
-	return found
+	if err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 // --- EvalValue: scalar/projection context -----------------------------------
@@ -2306,6 +2450,14 @@ func evalTypeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, b
 // declines to do for the same reason value.go's StringPredicate declines to
 // (see its doc comment) -- so the caller bails to delegation instead of
 // risking a silently-wrong answer.
+//
+// A string is mapped by Go's tables, which are PostgreSQL's only so far as
+// env.CaseMapping vouches for them (caseMappingServed); a mapping it does
+// not cover -- any, under CaseMappingNone; a non-ASCII one under
+// CaseMappingASCII; one with a character Unicode 14.0 had not assigned under
+// CaseMappingUnicode -- is ErrCaseMapping, and the query declines. Only the
+// values the evaluator actually maps are checked, which is enough: a value
+// it never computes cannot be in its answer.
 func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper bool) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported
@@ -2321,22 +2473,27 @@ func evalCaseFunction(env *Env, row *Row, fi *cypher.FunctionInvocation, upper b
 	if !isString {
 		return nil, false, ErrRuntimeCast
 	}
+	mapped := strings.ToLower(s)
 	if upper {
-		return strings.ToUpper(s), true, nil
+		mapped = strings.ToUpper(s)
 	}
-	return strings.ToLower(s), true, nil
+	if !caseMappingServed(env.CaseMapping, s, mapped) {
+		return nil, false, ErrCaseMapping
+	}
+	return mapped, true, nil
 }
 
 // evalCoalesce implements coalesce() as dawgs translates it, which is NOT a
 // plain "first non-null jsonb value": every property argument is extracted as
 // `->>` TEXT and cast to the type of the call's literal arguments --
 // `coalesce(n.x, 0)` is `coalesce((properties ->> 'x')::int8, 0)::int8`,
-// `coalesce(n.x, '')` is `coalesce(properties ->> 'x', '')::text`, and with
-// no literal at all the result is the text. So the number 5 under a string
-// default is '5', the string '5' under a numeric default is 5, and a value
-// the cast rejects is a PostgreSQL error. Returning the raw jsonb value, as
-// this once did, made `coalesce(n.x, '') = '5'` miss a numeric 5 and
-// `coalesce(n.x, 0) = 5` miss a string '5'.
+// `coalesce(n.x, 'none')` is `coalesce(properties ->> 'x', 'none')::text`,
+// and with no literal at all the result is the text. So the number 5 under a
+// string default is '5', the string '5' under a numeric default is 5, and a
+// value the cast rejects is a PostgreSQL error. Returning the raw jsonb
+// value, as this once did, made `coalesce(n.x, 'none') = '5'` miss a numeric
+// 5 and `coalesce(n.x, 0) = 5` miss a string '5'. That is dawgs v0.x; v1.0
+// does return the raw jsonb value (evalCoalesceV1).
 //
 // coalesceCastKind (checked at plan time too) admits only property lookups
 // and literals of one kind; anything else, and any value this cannot cast
@@ -2354,7 +2511,12 @@ func evalCoalesce(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool,
 // which dawgs types by its context (untypedCoalesce) -- the kind of the
 // literal it is compared against. The caller has already checked fi's shape
 // with coalesceCastKind.
+//
+// Under dialect.V1 there is no cast to apply: see evalCoalesceV1.
 func evalCoalesceAs(env *Env, row *Row, fi *cypher.FunctionInvocation, kind coalesceKind) (any, bool, error) {
+	if env.Dialect == dialect.V1 {
+		return evalCoalesceV1(env, row, fi)
+	}
 	for _, arg := range fi.Arguments {
 		if lit, isLit := asLiteral(arg); isLit {
 			val, _, err := evalLiteralValue(lit)
@@ -2382,6 +2544,48 @@ func evalCoalesceAs(env *Env, row *Row, fi *cypher.FunctionInvocation, kind coal
 			return nil, false, err
 		}
 		return cast, true, nil
+	}
+	return nil, false, nil
+}
+
+// evalCoalesceV1 implements coalesce() as dawgs v1.0 translates it, over
+// jsonb, in every position (RETURN, WITH, a comparison):
+//
+//	coalesce(nullif(nullif(properties -> 'x', 'null'::jsonb), 'null'::jsonb),
+//	         nullif(to_jsonb('none'::text), 'null'::jsonb))::jsonb
+//
+// Absent and JSON null both drop out, and the first argument left is the
+// answer as stored -- the number 0 under a string default is the number 0,
+// a list is the list -- with no cast to the literal's type; a literal is
+// to_jsonb of itself. The column is jsonb, so the engine types its numbers
+// as dawgs v1.0's codec does.
+//
+// One answer has no faithful value here: an integral float literal. dawgs
+// writes 2.0 as `to_jsonb(2.0::numeric + 0.0)`, the jsonb 2.0, which the
+// codec decodes as a float64 by its spelling; the value model holds the
+// float64 2, which a jsonb column gives back as the integer 2. So choosing
+// one declines. (A property holding 2.0 is refused at plan time:
+// View.NumbersCanonical.)
+func evalCoalesceV1(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool, error) {
+	for _, arg := range fi.Arguments {
+		if lit, isLit := asLiteral(arg); isLit {
+			val, _, err := evalLiteralValue(lit)
+			if err != nil {
+				return nil, false, err
+			}
+			if f, isFloat := lit.Value.(float64); isFloat && f == math.Trunc(f) {
+				return nil, false, ErrUnsupported
+			}
+			return val, true, nil
+		}
+		val, ok, err := EvalValue(env, row, arg)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok || val == nil {
+			continue
+		}
+		return val, true, nil
 	}
 	return nil, false, nil
 }
@@ -2572,12 +2776,12 @@ func castTextAs(text string, kind coalesceKind) (any, error) {
 // result here would silently break `WHERE size(n.spns) = 3`,
 // `size(n.spns) > 2`, and `size(n.spns) IN [3, 4]` -- each would compare an
 // int32 against a float64 literal and always come out false/no-match rather
-// than erroring loudly. A later projection layer (a future task, once
-// RETURN values are serialized back to callers) is expected to convert a
-// bare, top-level size() result to a pg-parity int32 at that boundary --
-// this function's job is only to make size() compose correctly with every
-// other primitive inside WHERE/comparison/arithmetic evaluation, which
-// requires float64 here.
+// than erroring loudly. The serve layer converts a bare, top-level size()
+// result at the output boundary (engine's projectionValueKindsAs): to the
+// int32 of dawgs v0.x's `jsonb_array_length(...)::int`, or to the int64 of
+// dawgs v1.0's `cypher_size(...)::int8` -- this function's job is only to
+// make size() compose correctly with every other primitive inside
+// WHERE/comparison/arithmetic evaluation, which requires float64 here.
 //
 // size() of a string is a different pg rendering (character length, not
 // array length) that this evaluator does not attempt to
@@ -2585,6 +2789,11 @@ func castTextAs(text string, kind coalesceKind) (any, error) {
 // size(<string-typed operand>) to delegation at plan time rather than ever
 // construct a call this function would see, so a non-list, non-absent
 // argument here is ErrUnsupported rather than a silent wrong answer.
+//
+// That is dialect.Legacy. Under dialect.V1 dawgs lowers size() to
+// cypher_size(), which answers a JSON null (NULL) and a string (its character
+// count) too: cypherSizeV1. The planner admits only a property argument
+// (checkFunction), whose SQL that is.
 func evalSizeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, bool, error) {
 	if len(fi.Arguments) != 1 {
 		return nil, false, ErrUnsupported
@@ -2592,6 +2801,9 @@ func evalSizeFunction(env *Env, row *Row, fi *cypher.FunctionInvocation) (any, b
 	val, ok, err := EvalValue(env, row, fi.Arguments[0])
 	if err != nil {
 		return nil, false, err
+	}
+	if env.Dialect == dialect.V1 {
+		return cypherSizeV1(val, ok)
 	}
 	if !ok {
 		// Absent: pg's `->` yields SQL NULL and jsonb_array_length(NULL)

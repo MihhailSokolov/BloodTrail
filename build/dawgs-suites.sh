@@ -5,7 +5,15 @@
 # upstream releases resolve to, other than the one this repository is built
 # against (which ci.yml's test job already covers).
 #
-#   build/dawgs-suites.sh '["v9.6.0","v9.7.0","v9.7.1"]'     (build/upstream-tags.sh's output)
+#   build/dawgs-suites.sh --list '["v9.6.0","v9.7.0","v9.7.1"]'   (build/upstream-tags.sh's output)
+#       prints the distinct resolved versions other than go.mod's as a compact JSON
+#       array, like ["v0.9.3","v0.8.1"], or [] when there are none; progress goes
+#       to stderr. CI's dawgs-versions job runs this.
+#   build/dawgs-suites.sh --dawgs v0.9.3
+#       runs both suites against exactly that version. CI runs one matrix leg per
+#       version from the list.
+#   build/dawgs-suites.sh '["v9.6.0","v9.7.0","v9.7.1"]'
+#       for local use: --list, then --dawgs for each version it prints.
 #
 # An image ships whatever dawgs build/build-image.sh resolves for its upstream
 # release: upstream's own pin, or the driver's when that is higher. v9.7.1 pins
@@ -24,38 +32,77 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 DAWGS="github.com/specterops/dawgs"
-TAGS="${1:?usage: build/dawgs-suites.sh '<JSON array of upstream tags>'}"
+USAGE="usage: build/dawgs-suites.sh [--list] '<JSON array of upstream tags>' | --dawgs <version>"
 
-# Anything but a non-empty JSON array of tag strings would loop zero times below
-# and pass without having checked a single release.
-if ! tag_list="$(printf '%s' "$TAGS" | jq -er 'if type == "array" and length > 0 and all(.[]; type == "string" and length > 0) then .[] else error("not a non-empty array of tag strings") end' 2>&1)"; then
-  echo "error: the argument must be a non-empty JSON array of upstream tags, like build/upstream-tags.sh prints, got: $TAGS" >&2
-  echo "$tag_list" >&2
-  exit 2
-fi
+# resolve_list TAGS PROGRESS_FD prints the distinct resolved versions other than
+# go.mod's as a compact JSON array on stdout; the progress lines go to PROGRESS_FD.
+resolve_list() {
+  local tags="$1" fd="$2" tag_list
+  # Anything but a non-empty JSON array of tag strings would loop zero times below
+  # and pass without having checked a single release.
+  if ! tag_list="$(printf '%s' "$tags" | jq -er 'if type == "array" and length > 0 and all(.[]; type == "string" and length > 0) then .[] else error("not a non-empty array of tag strings") end' 2>&1)"; then
+    echo "error: the argument must be a non-empty JSON array of upstream tags, like build/upstream-tags.sh prints, got: $tags" >&2
+    echo "$tag_list" >&2
+    exit 2
+  fi
 
-OWN="$(go list -m -f '{{.Version}}' "$DAWGS")"
-echo "==> this repository is built against dawgs $OWN"
+  local own
+  # Explicit `|| exit`: errexit does not reach inside a command substitution, and
+  # this function runs inside one (and bash 3.2 has no inherit_errexit).
+  own="$(go list -m -f '{{.Version}}' "$DAWGS")" || exit 1
+  echo "==> this repository is built against dawgs $own" >&"$fd"
 
-# What each supported release resolves to, and the distinct versions other than OWN.
-extra=""
-for tag in $tag_list; do
-  resolved="$(./build/build-image.sh "$tag" --dawgs-only)"
-  echo "==> $tag resolves dawgs $resolved"
-  if [[ "$resolved" != "$OWN" && " $extra " != *" $resolved "* ]]; then extra="$extra $resolved"; fi
-done
+  # What each supported release resolves to, and the distinct versions other than own.
+  local extra=() tag resolved v seen
+  for tag in $tag_list; do
+    resolved="$(./build/build-image.sh "$tag" --dawgs-only)" || exit 1
+    echo "==> $tag resolves dawgs $resolved" >&"$fd"
+    if [[ "$resolved" != "$own" ]]; then
+      seen=""
+      for v in ${extra[@]+"${extra[@]}"}; do [[ "$v" == "$resolved" ]] && seen=1; done
+      [[ -n "$seen" ]] || extra+=("$resolved")
+    fi
+  done
+  if [[ ${#extra[@]} -eq 0 ]]; then
+    echo "==> every supported release resolves dawgs $own; the test job's suites already cover it" >&"$fd"
+    echo '[]'
+  else
+    printf '%s\n' "${extra[@]}" | jq -R . | jq -sc . || exit 1
+  fi
+}
 
-if [[ -z "$extra" ]]; then
-  echo "==> every supported release resolves dawgs $OWN; the test job's suites already cover it"
-  exit 0
-fi
-
-trap 'git checkout -- go.mod go.sum' EXIT
-for version in $extra; do
+# run_suites VERSION runs both suites against dawgs VERSION and restores go.mod
+# and go.sum on the way out.
+run_suites() {
+  local version="$1"
+  trap 'git checkout -- go.mod go.sum' EXIT
   echo "==> the unit and integration suites against dawgs $version"
   go get "$DAWGS@$version"
   go test -race ./...
   go test -race -tags integration -count=1 -p 1 ./...
   git checkout -- go.mod go.sum
-done
-echo "==> the suites pass against dawgs$extra"
+}
+
+case "${1:-}" in
+  --list)
+    resolve_list "${2:?$USAGE}" 2
+    ;;
+  --dawgs)
+    run_suites "${2:?$USAGE}"
+    ;;
+  -*)
+    echo "$USAGE" >&2
+    exit 2
+    ;;
+  *)
+    exec 3>&1   # progress to the real stdout while the array is captured
+    list="$(resolve_list "${1:?$USAGE}" 3)"
+    versions="$(printf '%s' "$list" | jq -r '.[]')"
+    if [[ -z "$versions" ]]; then exit 0; fi
+    trap 'git checkout -- go.mod go.sum' EXIT
+    for version in $versions; do
+      run_suites "$version"
+    done
+    echo "==> the suites pass against dawgs $versions"
+    ;;
+esac

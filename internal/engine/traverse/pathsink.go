@@ -48,7 +48,7 @@ type pathSink struct {
 	kindChunks [][]snapshot.KindID
 	// lens is each path's node count, in emission order. uint16 is ample:
 	// a path's length is bounded by the int8 distances BFS writes, so no
-	// path can exceed 256 nodes however deep a caller's explicit bound goes
+	// path can exceed 256 nodes however deep the caller's bound goes
 	// (MaxRepresentableDepth).
 	lens []uint16
 	// n is how many paths the sink holds -- the cumulative length the

@@ -364,7 +364,7 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 		return nil, err
 	}
 
-	return &ResultSet{Keys: projectionKeys(q.Returning), Rows: outRows}, nil
+	return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect), Rows: outRows}, nil
 }
 
 // absentableAliases returns every computed alias of q's RETURN aggregate
@@ -486,14 +486,14 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 // would double-count against that single canonical charge.
 //
 // The match's own SIZE is observed before the clone loop runs, though. The
-// clone set is the same size as the match, so one seed holds both at once,
-// and matchPart does not itself observe every shape it can return (a single
-// node pattern with no steps comes straight out of scanAnchorHinted, which
-// collects without observing). crossJoinCarried's own observeRows call, on
-// the slice this function returns, therefore ran only after a match already
-// past the cap had been doubled in memory -- the exact allocation
-// MaxLiveRows exists to refuse while it is still small enough to refuse
-// (see workMeter.observeRows).
+// clone set is the same size as the match, so one seed holds both at once.
+// crossJoinCarried's own observeRows call, on the slice this function
+// returns, runs only after the match has been doubled in memory, and a match
+// already past the cap must be refused before that allocation -- what
+// MaxLiveRows exists to do while a set is still small enough to refuse (see
+// workMeter.observeRows). matchPart observes the sets it builds itself, the
+// anchor scan's included (scanAnchorHinted); this check keeps the guarantee
+// here rather than relying on that.
 func runCarriedPart(env *Env, part *Part, meter *workMeter, seed *Row) ([]*Row, error) {
 	if len(part.Nodes) == 0 {
 		return []*Row{cloneRow(seed)}, nil
@@ -800,6 +800,9 @@ func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*R
 			if err := meter.spend(1); err != nil {
 				return nil, err
 			}
+			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+				return nil, err
+			}
 			out = append(out, nr)
 			if err := meter.observeRows(len(out)); err != nil {
 				return nil, err
@@ -1071,7 +1074,7 @@ func runComponentLimited(env *Env, meter *workMeter, part *Part, comp component,
 	// enumerates the same candidates and charges the same work as the
 	// unchunked one it stands in for.
 	hint := hintForAnchor(env, part, comp.stepIdxs, anchor)
-	scanErr := scanAnchorVisitHinted(env, meter, anchor, part.Nodes[anchor], hint, func(r *Row) error {
+	scanErr := scanAnchorVisit(env, meter, anchor, part.Nodes[anchor], hint, func(r *Row) error {
 		chunk = append(chunk, r)
 		if len(chunk) < limitChunk {
 			return nil
@@ -1301,6 +1304,17 @@ func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
 // dedupes by node/edge database id ("pg counts distinct composites, which
 // equals distinct ids" -- CountAgg's own doc comment) or by the same
 // ScalarEq-consistent encoding grouping uses, skipping NULLs the same way.
+//
+// "A scalar bound to nil is NULL" holds only for the scalars Plan lets a
+// COUNT argument name today: a carried COUNT alias (a number) or a text or
+// number WITH constant (classifyAggregate, planWith). It would be wrong for
+// a property value carried through a WITH, which dawgs carries as jsonb: a
+// stored JSON null is 'null'::jsonb there, not SQL NULL, and pg's count()
+// counts it, while the Row holds nil for it just as for an absent property.
+// Before Plan admits such a shape (`WITH n.x AS v RETURN count(v)`), the
+// stored-null/absent distinction must reach this function -- as
+// OutVal.ScalarAbsent keeps it for grouping -- and be counted the way pg
+// does.
 func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
 	if agg.Star {
 		// COUNT(*) counts ROWS, with no value to test for null and no
@@ -1862,27 +1876,21 @@ func evalWhereWithMembership(env *Env, row *Row, expr cypher.Expression, members
 // collect-membership shape is checked first (a simple Tri.Not() over the
 // positive membership answer is correct here, since membership is total --
 // never TriNull -- for the one operand shape Plan allows, a bound node
-// variable), then eval.go's own STARTS WITH/ENDS WITH/CONTAINS/regex
-// negation special case (evaluated directly via eval.go's leaf-level
-// helpers, which cannot themselves contain a nested collect-membership
-// comparison), and only then the generic "evaluate positively (through this
-// same recursive function, so a deeper nested membership comparison is still
-// intercepted), then negate" fallback.
+// variable), then evalNegation's own special case,
+// evalLegacyNegatedStringPredicate (the same function, so the two cannot
+// drift apart; it evaluates through eval.go's leaf-level helpers, which
+// cannot themselves contain a nested collect-membership comparison), and
+// only then the generic "evaluate positively (through this same recursive
+// function, so a deeper nested membership comparison is still intercepted),
+// then negate" fallback.
 func evalNegationWithMembership(env *Env, row *Row, expr cypher.Expression, membership membershipTable) (Tri, error) {
 	if cmp, isCmp := unwrapParens(expr).(*cypher.Comparison); isCmp && cmp != nil {
 		if t, matched := tryMembershipComparison(env, row, cmp, membership); matched {
 			return t.Not(), nil
 		}
-		if len(cmp.Partials) == 1 {
-			if partial := cmp.Partials[0]; partial != nil {
-				switch partial.Operator {
-				case cypher.OperatorStartsWith, cypher.OperatorEndsWith, cypher.OperatorContains:
-					return evalStringPredicate(env, row, cmp.Left, partial.Operator, partial.Right, true)
-				case cypher.OperatorRegexMatch:
-					return evalRegexComparison(env, row, cmp.Left, partial.Right, true)
-				}
-			}
-		}
+	}
+	if t, handled, err := evalLegacyNegatedStringPredicate(env, row, expr); handled {
+		return t, err
 	}
 
 	t, err := evalWhereWithMembership(env, row, expr, membership)
@@ -1974,7 +1982,7 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 		return nil, false, nil
 	}
 	if partCannotMatch(env, part) {
-		return &ResultSet{Keys: projectionKeys(q.Returning)}, true, nil
+		return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect)}, true, nil
 	}
 	comp, anchor, ok := limitEligibleComponent(env, meter, part)
 	if !ok {
@@ -2115,7 +2123,7 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 		return nil, true, err
 	}
 	return &ResultSet{
-		Keys: projectionKeys(q.Returning),
+		Keys: projectionKeys(q.Returning, env.Dialect),
 		Rows: applySkipLimit(outRows, q.Skip, q.Limit),
 	}, true, nil
 }
@@ -2168,7 +2176,7 @@ func runKindCount(env *Env, q *Query) (*ResultSet, bool) {
 
 	n := float64(env.Snap.NodesOfKind(nc.Kinds[0]).Count())
 	rows := applySkipLimit([][]OutVal{{{Kind: OutScalar, Scalar: n}}}, q.Skip, q.Limit)
-	return &ResultSet{Keys: projectionKeys(q.Returning), Rows: rows}, true
+	return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect), Rows: rows}, true
 }
 
 // seedOptionalPart returns opt with each shared symbol restricted to the

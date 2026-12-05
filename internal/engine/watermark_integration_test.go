@@ -102,7 +102,7 @@ func TestWatermarkTwoWritesConverge(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, eng)
 
 	var lastCounter uint64
@@ -150,7 +150,7 @@ func TestWatermarkRolledBackWriteTransactionStillConverges(t *testing.T) {
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, eng)
 
 	countBefore, err := nodeCount(ctx, pgDriver)
@@ -229,7 +229,7 @@ func TestWatermarkConcurrentBumpsConverge(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	resetWatermarkTable(t, ctx, eng)
 
 	const (
@@ -297,7 +297,7 @@ func TestWatermarkTrustReturnsOnlyAfterFailureSettlesAndSnapshotAdopts(t *testin
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	resetWatermarkTable(t, ctx, eng)
 	parkRebuildLoop(eng)
@@ -341,7 +341,7 @@ func TestWatermarkTrustWithheldWhileInFallback(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	resetWatermarkTable(t, ctx, eng)
 	parkRebuildLoop(eng)
@@ -374,7 +374,7 @@ func TestWatermarkRepeatedBumpFailuresOnOneScopeCountAsOne(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	resetWatermarkTable(t, ctx, eng)
 	parkRebuildLoop(eng)
@@ -431,7 +431,7 @@ func TestWatermarkTrustNotRestoredByAConcurrentWriteResolving(t *testing.T) {
 	ctx := context.Background()
 
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	resetWatermarkTable(t, ctx, eng)
 	parkRebuildLoop(eng)
@@ -527,7 +527,7 @@ func TestWatermarkGenuineBumpFailureOpensAGenerationAndFallsBack(t *testing.T) {
 	pgDriver, _ := graphtest.OpenPG(t, dsn)
 	graphtest.WipeGraph(t, pgDriver)
 
-	eng := New(pgDriver, unreachableEnginePool(t), Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, unreachableEnginePool(t), Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 
@@ -619,7 +619,7 @@ func TestWatermarkGenuineBumpFailureOpensAGenerationAndFallsBack(t *testing.T) {
 // graphtest.PGAvailable's own live-DB skip guard.
 func TestEnsureWatermarkTableSelfSettlesOnLiveFailure(t *testing.T) {
 	ctx := context.Background()
-	eng := New(nil, unreachableEnginePool(t), Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(nil, unreachableEnginePool(t), Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 
 	eng.ensureWatermarkTable(ctx)

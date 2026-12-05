@@ -7,6 +7,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -130,7 +131,7 @@ func TestPlanDeclinesOrderByNameDAWGSResolvesElsewhere(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseCypher(%q): %v", query, err)
 		}
-		_, ok := Plan(rq, snap)
+		_, ok := Plan(rq, snap, dialect.Legacy)
 		return ok
 	}
 	for _, query := range declined {
@@ -141,6 +142,93 @@ func TestPlanDeclinesOrderByNameDAWGSResolvesElsewhere(t *testing.T) {
 	for _, query := range served {
 		if !plans(query) {
 			t.Errorf("declined, want it planned: %s", query)
+		}
+	}
+}
+
+// TestPlanDeclinesShadowedBindingUnderV1: after an item aliased with the name
+// of a binding it does not project, dawgs v1.0 resolves a later reference to
+// that binding -- in a later item, an aggregate's argument or the ORDER BY
+// -- to the alias's identifier, which no FROM clause names (42P01, or 42703
+// in a column position), whatever the data. Each such query declines under
+// dialect.V1 and plans under dialect.Legacy, where dawgs v0.x keeps the
+// binding. A reference before the shadowing item, an alias of a variable as
+// itself, a path alias, or no later reference at all plans under both.
+func TestPlanDeclinesShadowedBindingUnderV1(t *testing.T) {
+	snap := orderByNameFixture(t)
+	const chain = `MATCH (u:User)-[:MemberOf]->(g:Group) `
+
+	plans := func(query string, d dialect.Dialect) bool {
+		t.Helper()
+		rq, err := frontend.ParseCypher(frontend.NewContext(), query)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", query, err)
+		}
+		_, ok := Plan(rq, snap, d)
+		return ok
+	}
+	// legacy marks the shapes dialect.Legacy plans; it declines the others
+	// for reasons of its own.
+	for _, tc := range []struct {
+		query  string
+		legacy bool
+	}{
+		{`MATCH (g:Group) RETURN g.v AS g ORDER BY g.v`, true},
+		{`MATCH (g:Group) RETURN g.v AS g ORDER BY g.v DESC LIMIT 1`, true},
+		{`MATCH (g:Group) RETURN g.v AS g, g.name AS n`, true},
+		{chain + `RETURN g.name AS u, count(u) AS c ORDER BY c`, true},
+		{chain + `RETURN g.name AS u, count(u) AS c`, true},
+		{`MATCH (u:User)-[r:MemberOf]->(g:Group) RETURN u.name AS r, type(r) AS t`, true},
+		{chain + `WITH g, count(u) AS c RETURN g.name AS c, c + 1 AS d`, false},
+		{`MATCH (g:Group) WITH g.v AS g, g.name AS n RETURN g, n`, false},
+	} {
+		if plans(tc.query, dialect.V1) {
+			t.Errorf("v1 planned, want a decline: %s", tc.query)
+		}
+		if tc.legacy && !plans(tc.query, dialect.Legacy) {
+			t.Errorf("legacy declined, want a plan: %s", tc.query)
+		}
+	}
+	for _, query := range []string{
+		`MATCH (g:Group) RETURN g.name AS n, g.v AS g`,
+		`MATCH (g:Group) RETURN g AS g ORDER BY g.v`,
+		`MATCH (g:Group) RETURN g.v AS gv ORDER BY g.v`,
+		`MATCH (g:Group) RETURN g.v AS g`,
+		chain + `RETURN u.name AS g, count(u) AS c ORDER BY c`,
+		`MATCH p = (u:User)-[:MemberOf]->(g:Group) RETURN p AS p`,
+	} {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			if !plans(query, d) {
+				t.Errorf("%v declined, want a plan: %s", d, query)
+			}
+		}
+	}
+}
+
+// TestShadowedBindingReferencedV1ReadsWithProjections calls the rule on WITH
+// projections directly: planWith serves no WITH item but a variable, a
+// constant or an aggregate today, so no shadowing WITH reaches it through
+// Plan, and the rule keeps a wider planWith from serving one.
+func TestShadowedBindingReferencedV1ReadsWithProjections(t *testing.T) {
+	known := map[string]symKind{"g": symNode, "u": symNode, "r": symEdge, "p": symPath}
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{`MATCH (g) WITH g.v AS g, g.name AS n RETURN g, n`, true},
+		{`MATCH (u)-[r]->(g) WITH g.name AS u, count(u) AS c RETURN u, c`, true},
+		{`MATCH (u)-[r]->(g) WITH u.name AS r, type(r) AS t RETURN r, t`, true},
+		{`MATCH (g) WITH g.name AS n, g.v AS g RETURN g, n`, false},
+		{`MATCH (g) WITH g AS g, g.name AS n RETURN g, n`, false},
+		{`MATCH p = (g)-[r]->(u) WITH length(p) AS p, nodes(p) AS n RETURN p, n`, false},
+	} {
+		rq, err := frontend.ParseCypher(frontend.NewContext(), tc.query)
+		if err != nil {
+			t.Fatalf("ParseCypher(%q): %v", tc.query, err)
+		}
+		with := rq.SingleQuery.MultiPartQuery.Parts[0].With
+		if got := shadowedBindingReferencedV1(known, with.Projection); got != tc.want {
+			t.Errorf("%s: shadowedBindingReferencedV1 = %v, want %v", tc.query, got, tc.want)
 		}
 	}
 }

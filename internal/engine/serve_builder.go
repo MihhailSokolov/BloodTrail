@@ -11,6 +11,7 @@ import (
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
@@ -111,10 +112,11 @@ func (e *Engine) servedOp(ctx context.Context, op string, start time.Time, extra
 
 // serveGate is the gate shared by every builder-serving entry point:
 // TryNodeCount/TryNodeFetchIDs/TryNodeFetchKinds here, and the rel-query
-// siblings below. It reports cfg.Enabled (reasonDisabled), a non-nil current
-// View (reasonNoSnapshot), and the engine being in stateServing rather than
-// fallback (reasonFallback) -- exactly the same three reasons, in the same
-// order, as servePathQuery's own step 1, via the same serveState helper --
+// siblings below. It reports cfg.Enabled (reasonDisabled), a known and
+// confirmed cfg.Dialect (reasonDialect), a non-nil current View (reasonNoSnapshot), and
+// the engine being in stateServing rather than fallback (reasonFallback) --
+// exactly the same four reasons, in the same order, as servePathQuery's own
+// step 1, via the same serveState helper --
 // and then a View loaded from a database holding nodes in more than one graph
 // (reasonMultiGraph): dawgs' PostgreSQL reads are not scoped by graph, so
 // every count or listing there spans all of them while the replica holds only
@@ -138,6 +140,10 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 		e.declineOp(ctx, op, reasonDisabled, nil)
 		return nil, false
 	}
+	if e.cfg.Dialect == dialect.Unknown || e.dialectOff() {
+		e.declineOp(ctx, op, reasonDialect, nil)
+		return nil, false
+	}
 
 	snap, serving := e.serveState()
 	if snap == nil {
@@ -159,16 +165,16 @@ func (e *Engine) serveGate(ctx context.Context, op string) (*snapshot.View, bool
 // resolveNodeSpec runs the shared gate (serveGate) and matching-set
 // computation behind TryNodeCount, TryNodeFetchIDs, and TryNodeFetchKinds:
 //
-//  1. serveGate: cfg.Enabled, a non-nil snapshot, stateServing, and a
-//     single-graph snapshot (reasonDisabled, reasonNoSnapshot,
-//     reasonFallback, reasonMultiGraph otherwise).
+//  1. serveGate: cfg.Enabled, a known cfg.Dialect, a non-nil snapshot,
+//     stateServing, and a single-graph snapshot (reasonDisabled,
+//     reasonDialect, reasonNoSnapshot, reasonFallback, reasonMultiGraph
+//     otherwise).
 //  2. spec.Constraints non-empty (reasonNoKindConstraint otherwise).
 //  3. Every constraint's kinds mapped to a KindID via e.mapKind
 //     (reasonError on the first failure -- consistent with the path engine's
-//     MapKind stance in resolveKindsEndpoint/buildKindMask: a mapping
-//     failure is ambiguous between "kind genuinely doesn't exist" and "the
-//     lookup itself failed", so it is never silently treated as "matches
-//     nothing").
+//     stance in resolveKindsEndpoint/buildKindMask: a mapping failure is
+//     either a kind the kind table does not hold or a lookup that could not
+//     run, and is never silently treated as "matches nothing").
 //  4. The matching dense-NodeID bitset itself: each KindConstraint's
 //     any-of union or all-of intersection of NodesOfKind bitmaps
 //     (matchConstraint), every constraint's result intersected with the
@@ -587,8 +593,9 @@ type relPlan struct {
 // resolveRelSpec runs the shared gate and per-query setup behind every
 // TryRel* entry point:
 //
-//  1. serveGate: cfg.Enabled, a non-nil snapshot, stateServing, and a
-//     single-graph snapshot (same as resolveNodeSpec's step 1).
+//  1. serveGate: cfg.Enabled, a known cfg.Dialect, a non-nil snapshot,
+//     stateServing, and a single-graph snapshot (same as resolveNodeSpec's
+//     step 1).
 //  2. spec.EdgeKinds mapped to a snapshot.KindMask via buildKindMaskSeam;
 //     spec.StartConstraints and spec.EndConstraints each mapped to a bitmap
 //     via resolveConstraintBitmaps (shared with resolveNodeSpec). Any
@@ -642,32 +649,12 @@ func (e *Engine) resolveRelSpec(ctx context.Context, op string, spec recognize.R
 	}, true
 }
 
-// buildKindMaskSeam is buildKindMask (engine.go) adapted to the mapKind seam
-// (a plain function value) instead of a live pg.KindMapper, for the same
-// reason resolveNodeSpec/matchConstraint go through e.mapKind rather than
-// e.pgDriver.KindMapper() directly: it lets this file's unit tests fake kind
-// resolution without a live PostgreSQL connection. Semantics are unchanged
-// from buildKindMask: an empty edgeKinds means "every kind allowed"
-// (SetAll); otherwise every kind must map successfully via mapKind, or the
-// whole call fails -- servePathQuery's own buildKindMask call site is left
-// untouched, exactly like every other seam this file introduces.
+// buildKindMaskSeam is the builder path's name for buildKindMask (engine.go),
+// which servePathQuery calls with the same e.mapKind seam: an empty
+// edgeKinds means "every kind allowed" (SetAll); otherwise every kind must
+// map successfully via mapKind, or the whole call fails.
 func buildKindMaskSeam(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
-	mask := snapshot.NewKindMask(maxKindID)
-
-	if len(edgeKinds) == 0 {
-		mask.SetAll()
-		return mask, nil
-	}
-
-	for _, kind := range edgeKinds {
-		kindID, err := mapKind(ctx, kind)
-		if err != nil {
-			return nil, fmt.Errorf("engine: buildKindMaskSeam: map kind %s: %w", kind, err)
-		}
-		mask.Set(kindID)
-	}
-
-	return mask, nil
+	return buildKindMask(ctx, mapKind, maxKindID, edgeKinds)
 }
 
 // relScanIter is the one live-scan relIterator every TryRel* entry point's
@@ -1329,7 +1316,7 @@ func (e *Engine) TryRelQueryRows(ctx context.Context, spec recognize.RelSpec, pr
 		it = &sliceRelIter{edges: edges}
 	}
 
-	result := newRowResult(ctx, plan.snap, it, proj, kindNames)
+	result := newRowResult(ctx, plan.snap, it, proj, kindNames, e.cfg.Dialect)
 
 	e.servedOp(ctx, opRelRows, start)
 	return result, true

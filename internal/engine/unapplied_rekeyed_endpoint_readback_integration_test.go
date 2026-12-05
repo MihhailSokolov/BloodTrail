@@ -85,7 +85,7 @@ func TestUnappliedRekeyedEndpointIsFoundByItsOtherEndpoint(t *testing.T) {
 		rekeyedToID = "S-1-5-21-9-1200"
 	)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 
@@ -199,7 +199,7 @@ func TestCleanCommitWithNoNameableEndpointStillFallsBack(t *testing.T) {
 		rekeyedEndID   = "S-1-5-21-14-1201"
 	)
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 
@@ -300,7 +300,7 @@ func TestIncompleteWriteWithAnUnresolvableEndpointDoesNotFallBack(t *testing.T) 
 		t.Fatalf("seed: %v", err)
 	}
 
-	eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+	eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 	defer stopEngineAndCloseWritePool(eng)
 	parkRebuildLoop(eng)
 	adoptOneRebuild(t, ctx, eng)

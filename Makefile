@@ -11,10 +11,12 @@ test-bench-scripts:
 	python3 -m unittest discover -s bench/shgen -p '*_test.py'
 
 # build/build-image.sh's dawgs check and build/dawgs-suites.sh, run against
-# stand-ins for git, go and docker (nothing is cloned, compiled or built). CI
+# stand-ins for git, go and docker (nothing is cloned, compiled or built), and
+# the workflows' key shell steps and action pins (build/test-workflows.sh). CI
 # runs this target.
 test-build-scripts:
 	./build/test-build-image.sh
+	./build/test-workflows.sh
 
 # Pinned to the version .github/workflows/ci.yml runs; bump both together. A
 # different local version can report different issues, so it is refused

@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // -----------------------------------------------------------------------
@@ -33,7 +35,7 @@ import (
 // without spawning runBootLoad, leaving the flag exactly as the winning
 // caller left it.
 func TestStartDoesNotDoubleARebuildLoopAgainstAPreBootFallback(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.fallbackRebuilding.Store(true) // stand-in for a fallback trip that won the race first
 
 	e.Start(context.Background())
@@ -56,7 +58,7 @@ func TestStartDoesNotDoubleARebuildLoopAgainstAPreBootFallback(t *testing.T) {
 // startFallbackRebuild call must lose the CAS to the already-running boot
 // loop rather than start a second one.
 func TestEnterFallbackDoesNotDoubleARebuildLoopDuringBoot(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.fallbackRebuilding.Store(true) // stand-in for Start's boot-load goroutine already claiming the gate
 
 	e.enterFallback(context.Background(), "write during boot")
@@ -77,7 +79,7 @@ func TestEnterFallbackDoesNotDoubleARebuildLoopDuringBoot(t *testing.T) {
 // it would ever reach rebuildOnce/LoadSnapshot, so this runs synchronously
 // with no database and no goroutine.
 func TestRunBootLoadNeverFlipsToFallbackOnContextCancel(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.bgCancel()
 	e.fallbackRebuilding.Store(true) // stand-in for Start's own claimRebuildLoop call having already run
 
@@ -99,7 +101,7 @@ func TestRunBootLoadNeverFlipsToFallbackOnContextCancel(t *testing.T) {
 // before its driver) into a nil-pointer panic inside a background
 // goroutine, where nothing would ever recover it.
 func TestDefaultGraphResolvedIsNilSafe(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	if e.defaultGraphResolved() {
 		t.Fatalf("defaultGraphResolved() = true with a nil pgDriver, want false")
@@ -123,7 +125,7 @@ func TestDefaultGraphResolvedIsNilSafe(t *testing.T) {
 // on purpose: reordering the checks would turn this test into a nil-pointer
 // panic instead of a clean assertion.
 func TestSnapshotFilePathDisabledWhenDirEmpty(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 
 	if path, ok := e.snapshotFilePath(); ok || path != "" {
 		t.Fatalf("snapshotFilePath() = (%q, %v) with SnapshotDir empty, want (\"\", false)", path, ok)
@@ -165,7 +167,7 @@ func TestSweepStaleSnapshotTempFilesRemovesOnlyTheTempPattern(t *testing.T) {
 		t.Fatalf("write unrelated .tmp file: %v", err)
 	}
 
-	e := New(nil, nil, Config{Enabled: true, SnapshotDir: dir})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), SnapshotDir: dir})
 	e.sweepStaleSnapshotTempFiles()
 
 	if _, err := os.Stat(stale); !errors.Is(err, fs.ErrNotExist) {
@@ -187,6 +189,6 @@ func TestSweepStaleSnapshotTempFilesRemovesOnlyTheTempPattern(t *testing.T) {
 // filepath.Glob against an empty/relative pattern could otherwise turn into
 // a surprising directory scan.
 func TestSweepStaleSnapshotTempFilesNoopWhenDirEmpty(t *testing.T) {
-	e := New(nil, nil, Config{Enabled: true})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
 	e.sweepStaleSnapshotTempFiles() // must return immediately without panicking
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/specterops/dawgs/drivers/pg"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
+	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
 // panicRetryLogCounter is a slog.Handler that counts the records carrying
@@ -56,9 +57,10 @@ func TestADeterministicRebuildPanicLeavesTheFastRetrySchedule(t *testing.T) {
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
 
 	counter := &panicRetryLogCounter{message: "bloodtrail: snapshot rebuild panicked"}
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(counter)})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(counter)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
+	markDialectConfirmed(e)
 
 	// The first panic enters fallback and starts the recovery loop, whose
 	// own attempts panic the same way.
@@ -100,9 +102,10 @@ func TestARecoveredLoadPanicAlsoLeavesTheFastRetrySchedule(t *testing.T) {
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
 
 	counter := &panicRetryLogCounter{message: "bloodtrail: fallback rebuild failed"}
-	e := New(nil, nil, Config{Enabled: true, Log: slog.New(counter)})
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: slog.New(counter)})
 	t.Cleanup(e.Stop)
 	e.snap.Store(buildApplyView(t))
+	markDialectConfirmed(e)
 
 	e.startFallbackRebuild()
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/graph"
+	"github.com/specterops/dawgs/util/size"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
@@ -32,22 +33,45 @@ type servingEngine interface {
 
 var _ servingEngine = (*engine.Engine)(nil)
 
-// wrappedTransaction wraps a live graph.Transaction so that queries running
-// under it get a chance to be served from the in-memory path engine instead
-// of PostgreSQL, wherever engine.TryCypher/TryAllShortestPaths recognizes
-// and can serve the shape.
+// wrappedTransaction wraps a read's PostgreSQL transaction so that queries
+// running under it get a chance to be served from the in-memory path engine
+// instead of PostgreSQL, wherever engine.TryCypher/TryAllShortestPaths
+// recognizes and can serve the shape.
 //
-// graph.Transaction is embedded, so the two methods this file does not
-// override (Commit, GraphQueryMemoryLimit) are promoted straight through to
-// the inner transaction unchanged. The four write methods and Raw are
-// overridden only to note the write (readWrites' doc) before delegating.
+// The PostgreSQL transaction is opened only when something first needs it
+// (pgRead's doc): until then the embedded graph.Transaction is nil, and every
+// method that needs one gets it through pgTx, which opens it and binds it
+// here. So every graph.Transaction method is overridden, none promoted: the
+// four write methods and Raw note the write (readWrites' doc) and delegate,
+// Commit and WithGraph delegate, and GraphQueryMemoryLimit answers without
+// opening anything. TestWrappersOverrideEveryMethod pins that, so a dawgs
+// that adds a method fails the test instead of a promoted call panicking on
+// the nil interface.
+//
+// Like dawgs' own transactions, a wrapper is meant for one goroutine at a
+// time. Reads served from memory never wrote it, though, so callers that
+// shared one across goroutines for reads met no race in the wrapper itself
+// (two declines then share the one PostgreSQL transaction, which is dawgs'
+// own concern); binding that transaction on a decline must keep it so. The
+// binding is therefore read and written only under pg.mu (pgTx, bound),
+// never through the field directly. The rest of the wrapper's state
+// (declined, writes) changes only on WithGraph or a write, which were never
+// safe to share.
 //
 // The zero value is not useful; a wrappedTransaction is only ever
 // constructed by Driver.ReadTransaction (driver.go), once per delegate
 // invocation, so declined never leaks across a dawgs-driven retry of the
-// same TransactionDelegate.
+// same TransactionDelegate, and by WithGraph.
 type wrappedTransaction struct {
+	// Transaction is the PostgreSQL transaction this wrapper is bound to:
+	// nil until pgTx opens it through pg. Read it through bound or pgTx,
+	// which hold pg.mu (the wrapper's doc). A wrapper a unit test builds
+	// directly is bound from the start, has no pg, and is never rebound.
 	graph.Transaction
+
+	// pg is the PostgreSQL side of the Driver.ReadTransaction call this
+	// wrapper belongs to, shared by every wrapper the call hands out.
+	pg *pgRead
 
 	engine servingEngine
 
@@ -75,6 +99,58 @@ type wrappedTransaction struct {
 	// out, WithGraph's included -- see readWrites' doc. nil only for a
 	// wrapper a unit test builds directly.
 	writes *readWrites
+
+	// stableOrAutocommit is readIsolationStable's verdict on the options
+	// Driver.ReadTransaction was called with: true when the read runs
+	// autocommit (no isolation option) or in a READ WRITE REPEATABLE READ or
+	// SERIALIZABLE transaction. Under dawgs v1.0 the engine serves a
+	// shortest-path query only when it is true (StableOrAutocommit). The
+	// zero value, false, is the conservative one.
+	stableOrAutocommit bool
+}
+
+// StableOrAutocommit reports stableOrAutocommit to the engine, which reads
+// it through its own interface (engine.shortestPathTxStable): dawgs v1.0's
+// PostgreSQL refuses shortest-path queries in an explicit transaction below
+// REPEATABLE READ.
+func (t *wrappedTransaction) StableOrAutocommit() bool { return t.stableOrAutocommit }
+
+// pgTx returns the PostgreSQL transaction this wrapper is bound to, opening
+// it first (pgRead.open) if nothing has yet, and binding it. Its error is
+// pgRead.open's: the caller's done context, or why the backend could not
+// open one. Every caller turns that error into its own return value without
+// running anything, and notes no write.
+//
+// The check, the open and the binding all run under pg.mu
+// (pgRead.openLocked), so a concurrent bound sees nil or the bound
+// transaction, never a torn write.
+func (t *wrappedTransaction) pgTx() (graph.Transaction, error) {
+	if t.pg == nil {
+		return t.Transaction, nil
+	}
+	t.pg.mu.Lock()
+	defer t.pg.mu.Unlock()
+	if t.Transaction == nil {
+		tx, err := t.pg.openLocked()
+		if err != nil {
+			return nil, err
+		}
+		t.Transaction = tx
+	}
+	return t.Transaction, nil
+}
+
+// bound returns the PostgreSQL transaction this wrapper is bound to, or nil
+// when nothing has opened it yet, without opening it. It reads under pg.mu,
+// which pgTx binds under; a wrapper with no pg was bound when it was built
+// and is never rebound.
+func (t *wrappedTransaction) bound() graph.Transaction {
+	if t.pg == nil {
+		return t.Transaction
+	}
+	t.pg.mu.Lock()
+	defer t.pg.mu.Unlock()
+	return t.Transaction
 }
 
 // readWrites records the writes made through one Driver.ReadTransaction
@@ -146,10 +222,11 @@ func (t *wrappedTransaction) readContext() context.Context {
 	return applyContext(t.ctx)
 }
 
-// WithGraph delegates to the inner transaction (so graph-scoping behavior is
-// unchanged) and returns a fresh wrapper around the result with declined set
-// -- once a transaction has been retargeted, the engine must not attempt to
-// serve any query run under it.
+// WithGraph delegates to the PostgreSQL transaction (so graph-scoping
+// behavior is unchanged), opening it if nothing has yet, and returns a fresh
+// wrapper around the result with declined set -- once a transaction has been
+// retargeted, the engine must not attempt to serve any query run under it,
+// so everything after this needs PostgreSQL anyway.
 //
 // The receiver is declined too, not just the returned wrapper. dawgs' pg
 // transaction retargets itself and returns the same object (it assigns its
@@ -159,40 +236,64 @@ func (t *wrappedTransaction) readContext() context.Context {
 // transaction. Leaving the receiver undeclined let a caller that retargets
 // and keeps using its original handle get default-graph answers out of the
 // snapshot for a transaction PostgreSQL had moved to another graph.
+//
+// If the transaction cannot be opened (pgTx), the returned wrapper is bound
+// to nothing and shares the receiver's pgRead, so every call on it that
+// needs PostgreSQL fails with the same error.
 func (t *wrappedTransaction) WithGraph(g graph.Graph) graph.Transaction {
-	inner := t.Transaction.WithGraph(g)
 	t.declined = true
-	return &wrappedTransaction{
-		Transaction: inner,
-		engine:      t.engine,
-		ctx:         t.ctx,
-		declined:    true,
-		writes:      t.writes,
+	retargeted := &wrappedTransaction{
+		pg:                 t.pg,
+		engine:             t.engine,
+		ctx:                t.ctx,
+		declined:           true,
+		writes:             t.writes,
+		stableOrAutocommit: t.stableOrAutocommit,
 	}
+	if tx, err := t.pgTx(); err == nil {
+		retargeted.Transaction = tx.WithGraph(g)
+	}
+	return retargeted
 }
 
 // CreateNode notes the write (readWrites' doc) and delegates.
 func (t *wrappedTransaction) CreateNode(properties *graph.Properties, kinds ...graph.Kind) (*graph.Node, error) {
+	tx, err := t.pgTx()
+	if err != nil {
+		return nil, err
+	}
 	t.writes.note("ReadTransaction: CreateNode escapes changelog tracking")
-	return t.Transaction.CreateNode(properties, kinds...)
+	return tx.CreateNode(properties, kinds...)
 }
 
 // UpdateNode notes the write (readWrites' doc) and delegates.
 func (t *wrappedTransaction) UpdateNode(node *graph.Node) error {
+	tx, err := t.pgTx()
+	if err != nil {
+		return err
+	}
 	t.writes.note("ReadTransaction: UpdateNode escapes changelog tracking")
-	return t.Transaction.UpdateNode(node)
+	return tx.UpdateNode(node)
 }
 
 // CreateRelationshipByIDs notes the write (readWrites' doc) and delegates.
 func (t *wrappedTransaction) CreateRelationshipByIDs(startNodeID, endNodeID graph.ID, kind graph.Kind, properties *graph.Properties) (*graph.Relationship, error) {
+	tx, err := t.pgTx()
+	if err != nil {
+		return nil, err
+	}
 	t.writes.note("ReadTransaction: CreateRelationshipByIDs escapes changelog tracking")
-	return t.Transaction.CreateRelationshipByIDs(startNodeID, endNodeID, kind, properties)
+	return tx.CreateRelationshipByIDs(startNodeID, endNodeID, kind, properties)
 }
 
 // UpdateRelationship notes the write (readWrites' doc) and delegates.
 func (t *wrappedTransaction) UpdateRelationship(relationship *graph.Relationship) error {
+	tx, err := t.pgTx()
+	if err != nil {
+		return err
+	}
 	t.writes.note("ReadTransaction: UpdateRelationship escapes changelog tracking")
-	return t.Transaction.UpdateRelationship(relationship)
+	return tx.UpdateRelationship(relationship)
 }
 
 // Raw notes a write unconditionally and delegates: its query is
@@ -202,35 +303,68 @@ func (t *wrappedTransaction) UpdateRelationship(relationship *graph.Relationship
 // reads target Neo4j, in the migration tooling), so this costs no rebuilds
 // in practice.
 func (t *wrappedTransaction) Raw(query string, parameters map[string]any) graph.Result {
+	tx, err := t.pgTx()
+	if err != nil {
+		return graph.NewErrorResult(err)
+	}
 	t.writes.note("ReadTransaction: Raw escapes changelog tracking")
-	return t.Transaction.Raw(query, parameters)
+	return tx.Raw(query, parameters)
 }
 
-// Relationships returns a recordingRelationshipQuery wrapping the inner
-// transaction's own RelationshipQuery, so a subsequent FetchAllShortestPaths
-// call has a chance to be served from the engine.
+// Commit delegates to the PostgreSQL transaction, opening it if nothing has
+// yet, as committing it would have before it was opened lazily.
+func (t *wrappedTransaction) Commit() error {
+	tx, err := t.pgTx()
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GraphQueryMemoryLimit is the PostgreSQL transaction's, once there is one,
+// and until then the limit the driver gave the backend, which is what its
+// transaction reports (pgRead.memoryLimit): the shortest-path engine reads it
+// for every query it serves (engine.servePathQuery), which must not open the
+// backend.
+func (t *wrappedTransaction) GraphQueryMemoryLimit() size.Size {
+	if tx := t.bound(); tx != nil {
+		return tx.GraphQueryMemoryLimit()
+	}
+	return t.pg.memoryLimit
+}
+
+// Relationships returns a recordingRelationshipQuery, so a subsequent
+// FetchAllShortestPaths call has a chance to be served from the engine. It
+// wraps the PostgreSQL transaction's own RelationshipQuery when this wrapper
+// is bound to one, and otherwise builds it the first time the query needs
+// PostgreSQL (recordingRelationshipQuery.inner).
 func (t *wrappedTransaction) Relationships() graph.RelationshipQuery {
-	return &recordingRelationshipQuery{
-		RelationshipQuery: t.Transaction.Relationships(),
-		tx:                t,
+	q := &recordingRelationshipQuery{tx: t}
+	if tx := t.bound(); tx != nil {
+		q.RelationshipQuery = tx.Relationships()
 	}
+	return q
 }
 
-// Nodes returns a recordingNodeQuery wrapping the inner transaction's own
-// NodeQuery, so a subsequent Count, FetchIDs, or FetchKinds call has a chance
-// to be served from the engine.
+// Nodes returns a recordingNodeQuery, so a subsequent Count, FetchIDs, or
+// FetchKinds call has a chance to be served from the engine. Like
+// Relationships, it wraps the PostgreSQL transaction's own NodeQuery when
+// this wrapper is bound to one, and otherwise builds it the first time the
+// query needs PostgreSQL (recordingNodeQuery.inner).
 func (t *wrappedTransaction) Nodes() graph.NodeQuery {
-	return &recordingNodeQuery{
-		NodeQuery: t.Transaction.Nodes(),
-		tx:        t,
+	q := &recordingNodeQuery{tx: t}
+	if tx := t.bound(); tx != nil {
+		q.NodeQuery = tx.Nodes()
 	}
+	return q
 }
 
 // Query attempts to serve query/parameters from the engine via TryCypher,
-// falling back to the inner transaction's own Query whenever the engine
-// declines -- disabled, no snapshot, unrecognized text, bound parameters,
-// or any other reason (see engine.TryCypher's decline reasons) -- or when
-// this transaction is no longer serveable (a prior WithGraph, or a write).
+// falling back to the PostgreSQL transaction's own Query, opening it if
+// nothing has yet, whenever the engine declines -- disabled, no snapshot,
+// unrecognized text, bound parameters, or any other reason (see
+// engine.TryCypher's decline reasons) -- or when this transaction is no
+// longer serveable (a prior WithGraph, or a write).
 //
 // Text the engine did not serve is sniffed for an updating clause
 // (readQueryMutates) before it goes to PostgreSQL, and noted as a write when
@@ -243,10 +377,14 @@ func (t *wrappedTransaction) Query(query string, parameters map[string]any) grap
 			return result
 		}
 	}
+	tx, err := t.pgTx()
+	if err != nil {
+		return graph.NewErrorResult(err)
+	}
 	if readQueryMutates(query) {
 		t.writes.note("ReadTransaction: mutating Cypher escapes changelog tracking")
 	}
-	return t.Transaction.Query(query, parameters)
+	return tx.Query(query, parameters)
 }
 
 // readQueryMutates reports whether Cypher text run through a ReadTransaction

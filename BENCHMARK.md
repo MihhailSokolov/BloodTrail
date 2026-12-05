@@ -344,6 +344,12 @@ python3 bench/shgen/sweep.py --port 8080 --password "$PASS" \
   path queries win by margins too large for shape to reverse; the millisecond
   prebuilts could go either way.
 - **p50, not tail latency.** The harness reports the median of three runs.
+- **The query texts of the time.** The sweep reads the pre-built queries from
+  `testdata/prebuilt`, which then held BloodHound v9.6.0's. It now holds
+  v9.10.1's: three more queries per Tier Zero variant, and ten rewritten ones,
+  whose pathfinding-edge alternation grows from 64 kinds to 67. These numbers
+  were measured before that refresh, on the dawgs v0.8.0 BloodHound v9.7.0 pins,
+  and have not been measured again since.
 - **Read-only.** BloodTrail writes through to PostgreSQL and maintains its
   in-memory replica on top, so ingest is slower than stock. That trade is
   deliberate: BloodHound is written to rarely and read from constantly.

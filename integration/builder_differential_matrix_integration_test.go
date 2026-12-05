@@ -836,6 +836,17 @@ func firstNodeKindOf(t *testing.T, ctx context.Context, oracle graph.Database, i
 func runBuilderQueryDifferentialMatrix(t *testing.T, ctx context.Context, bt, oracle graph.Database, buf *lockedBuffer, tally map[string]int, nodeKinds, edgeKinds graph.Kinds) {
 	t.Helper()
 
+	// The oracle maps kind ids to names through its own kind cache, which
+	// misses a kind another driver defined since it last refreshed: the
+	// fixture and random loads write through pgDriver, the write-through
+	// preamble through bt. dawgs v0.x refreshes the cache on a miss; dawgs
+	// v1.0 fails the read instead ("unable to marshal next value
+	// pg.nodeComposite into target *graph.Node") and refreshes only on the
+	// next one.
+	if err := oracle.RefreshKinds(ctx); err != nil {
+		t.Fatalf("refresh the oracle's kinds: %v", err)
+	}
+
 	assertSentinelIDAbsent(t, ctx, oracle)
 
 	graphServed := 0
@@ -1010,6 +1021,8 @@ func TestBuilderQueryDifferentialMatrix(t *testing.T) {
 	pgDriver, pool := graphtest.OpenPG(t, dsn)
 	cfg := dawgs.Config{ConnectionString: dsn, GraphQueryMemoryLimit: size.Gibibyte, Pool: pool}
 
+	oracle := openAssertedOracle(t, ctx, cfg, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}})
+
 	bt, err := dawgs.Open(ctx, bloodtrail.DriverName, cfg)
 	if err != nil {
 		t.Fatalf("open bloodtrail: %v", err)
@@ -1029,15 +1042,6 @@ func TestBuilderQueryDifferentialMatrix(t *testing.T) {
 	}
 
 	waitForBootLoad(t, d)
-
-	oracle, err := dawgs.Open(ctx, pg.DriverName, cfg)
-	if err != nil {
-		t.Fatalf("open pg oracle: %v", err)
-	}
-	defer func() { _ = oracle.Close(ctx) }()
-	if err := oracle.AssertSchema(ctx, graph.Schema{DefaultGraph: graph.Graph{Name: graphtest.GraphName}}); err != nil {
-		t.Fatalf("assert schema (oracle): %v", err)
-	}
 
 	tally := make(map[string]int, len(allOpFamilies))
 
@@ -1077,6 +1081,13 @@ func TestBuilderQueryDifferentialMatrix(t *testing.T) {
 			assertNoNewFallback(t, buf, fallbacks, t.Name())
 		})
 	}
+
+	// --- A graph for InIDs(EndID, ...): BloodHound v9.10.1's pathfinding
+	// queries a relationship by its end ids. ---
+	t.Run("inids_endid", func(t *testing.T) {
+		graphtest.WipeGraph(t, pgDriver)
+		runBuilderInIDsEndIDCase(t, ctx, d, pgDriver, bt, oracle, buf, tally)
+	})
 
 	// --- Graphs 2..21: 20 seeded random graphs. ---
 	for seed := int64(1); seed <= builderMatrixRandomSeeds; seed++ {
@@ -1219,4 +1230,122 @@ func runBuilderMatrixWriteThroughPreamble(t *testing.T, ctx context.Context, bt,
 	}); err != nil {
 		t.Fatalf("write-through preamble: DeleteRelationship: %v", err)
 	}
+}
+
+// runBuilderInIDsEndIDCase compares one relationship criteria,
+//
+//	And(Kind(Start, AZServicePrincipal), Kind(End, AZServicePrincipal),
+//	    InIDs(EndID, three ids), Kind(Rel, AZMGAppRoleAssignment_ReadWrite_All))
+//
+// between bt and the oracle, over every relationship read the matrix covers,
+// and requires the engine to serve each one. query.InIDs over the edge's end
+// id is the one id predicate the matrix' anchor variants (Equals on StartID
+// or EndID) never build, and BloodHound v9.10.1's AZMGAppRoleAssignment
+// pathfinding emits it.
+//
+// The graph is built here, not loaded from the fixtures: four service
+// principals and an app, with edges chosen so that each conjunct excludes at
+// least one edge the others admit (an end outside the id list, a start and an
+// end of another node kind, and a different edge kind), and the id list names
+// one node (the app) the end-kind conjunct rejects.
+func runBuilderInIDsEndIDCase(t *testing.T, ctx context.Context, d *bloodtrail.Driver, pgDriver *pg.Driver, bt, oracle graph.Database, buf *lockedBuffer, tally map[string]int) {
+	t.Helper()
+
+	var (
+		spKind   = graph.StringKind("AZServicePrincipal")
+		appKind  = graph.StringKind("AZApp")
+		rwKind   = graph.StringKind("AZMGAppRoleAssignment_ReadWrite_All")
+		roleKind = graph.StringKind("AZMGGrantRole")
+	)
+
+	schema := graph.Schema{Graphs: []graph.Graph{{
+		Name:  graphtest.GraphName,
+		Nodes: graph.Kinds{spKind, appKind},
+		Edges: graph.Kinds{rwKind, roleKind},
+	}}}
+	if err := pgDriver.AssertSchema(ctx, schema); err != nil {
+		t.Fatalf("InIDs(EndID): assert schema: %v", err)
+	}
+
+	var sp [4]graph.ID
+	var app graph.ID
+	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
+		for i := range sp {
+			node, err := tx.CreateNode(graph.NewProperties(), spKind)
+			if err != nil {
+				return err
+			}
+			sp[i] = node.ID
+		}
+		node, err := tx.CreateNode(graph.NewProperties(), appKind)
+		if err != nil {
+			return err
+		}
+		app = node.ID
+		return nil
+	}); err != nil {
+		t.Fatalf("InIDs(EndID): create nodes: %v", err)
+	}
+
+	if err := pgDriver.BatchOperation(ctx, func(batch graph.Batch) error {
+		for _, e := range []struct {
+			start, end graph.ID
+			kind       graph.Kind
+		}{
+			{sp[0], sp[1], rwKind},   // match
+			{sp[0], sp[2], rwKind},   // match
+			{sp[1], sp[2], rwKind},   // match
+			{sp[3], sp[1], rwKind},   // match
+			{sp[0], sp[3], rwKind},   // end not in the id list
+			{sp[0], app, rwKind},     // in the id list, end is not a service principal
+			{app, sp[1], rwKind},     // start is not a service principal
+			{sp[0], sp[1], roleKind}, // another edge kind
+		} {
+			if err := batch.CreateRelationship(graph.NewRelationship(0, e.start, e.end, graph.NewProperties(), e.kind)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("InIDs(EndID): create edges: %v", err)
+	}
+
+	if err := bloodtrail.TestingEngine(d).RebuildNow(ctx, "matrix_test"); err != nil {
+		t.Fatalf("InIDs(EndID): RebuildNow: %v", err)
+	}
+	if err := oracle.RefreshKinds(ctx); err != nil {
+		t.Fatalf("InIDs(EndID): refresh the oracle's kinds: %v", err)
+	}
+
+	crit := query.And(
+		query.Kind(query.Start(), spKind),
+		query.Kind(query.End(), spKind),
+		query.InIDs(query.EndID(), sp[1], sp[2], app),
+		query.Kind(query.Relationship(), rwKind),
+	)
+
+	if want := relIDsByCriteria(t, ctx, oracle, crit); len(want) != 4 {
+		t.Fatalf("InIDs(EndID): the oracle matched %d edges, want 4: the graph no longer exercises the criteria", len(want))
+	}
+
+	const label = "InIDs(EndID)"
+	graphServed := 0
+	served := func(op string, check func()) {
+		t.Helper()
+		before := graphServed
+		check()
+		if delta := graphServed - before; delta != 1 {
+			t.Errorf("%s %s: served delta = %d, want 1", label, op, delta)
+		}
+	}
+
+	served("Count", func() { checkRelCount(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
+	served("FetchIDs", func() { checkRelFetchIDs(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
+	served("FetchTriples", func() { checkRelFetchTriples(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
+	served("FetchKinds", func() { checkRelFetchKinds(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
+	served("pair rows", func() { checkPairRows(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit) })
+	// Only the inbound projection: a step projection needs its anchored side, and the end ids are the
+	// anchor here (an outbound read has no start id, so the engine declines it as a projection
+	// mismatch, by design).
+	served("inbound step rows", func() { checkStepRows(t, ctx, bt, oracle, buf, tally, &graphServed, label, crit, false) })
 }

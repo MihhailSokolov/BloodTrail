@@ -11,6 +11,7 @@ import (
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/cypher/models/cypher"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -129,7 +130,7 @@ func runPlanGolden(t *testing.T, snap *snapshot.View, cases []planTestCase) {
 				}
 				return
 			}
-			_, ok := Plan(rq, snap)
+			_, ok := Plan(rq, snap, dialect.Legacy)
 			if ok != tc.want {
 				t.Fatalf("Plan() ok = %v, want %v\nquery: %s", ok, tc.want, tc.cypher)
 			}
@@ -744,7 +745,7 @@ func TestPlanInlineMapDesugarsIntoWhere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	q, ok := Plan(rq, snap)
+	q, ok := Plan(rq, snap, dialect.Legacy)
 	if !ok {
 		t.Fatalf("Plan() ok = false, want true")
 	}
@@ -776,7 +777,7 @@ func TestPlanInlineMapDesugarsIntoWhere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	env := &Env{Snap: snapshot.NewView(evalSnap)}
+	env := &Env{Dialect: dialect.Legacy, Snap: snapshot.NewView(evalSnap)}
 
 	matchID, ok := evalSnap.Dense(1)
 	if !ok {
@@ -814,13 +815,13 @@ func TestPlanInlineMapDesugarsIntoWhere(t *testing.T) {
 func TestPlanNeverPanics(t *testing.T) {
 	snap := testSnapshot(t, nil)
 
-	if _, ok := Plan(nil, snap); ok {
-		t.Fatal("Plan(nil, snap) ok = true, want false")
+	if _, ok := Plan(nil, snap, dialect.Legacy); ok {
+		t.Fatal("Plan(nil, snap, dialect.Legacy) ok = true, want false")
 	}
-	if _, ok := Plan(&cypher.RegularQuery{}, snap); ok {
+	if _, ok := Plan(&cypher.RegularQuery{}, snap, dialect.Legacy); ok {
 		t.Fatal("Plan(&RegularQuery{}, snap) ok = true, want false")
 	}
-	if _, ok := Plan(&cypher.RegularQuery{SingleQuery: &cypher.SingleQuery{}}, snap); ok {
+	if _, ok := Plan(&cypher.RegularQuery{SingleQuery: &cypher.SingleQuery{}}, snap, dialect.Legacy); ok {
 		t.Fatal("Plan with empty SingleQuery ok = true, want false")
 	}
 
@@ -828,10 +829,10 @@ func TestPlanNeverPanics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if _, ok := Plan(rq, nil); ok {
-		t.Fatal("Plan(rq, nil) ok = true, want false")
+	if _, ok := Plan(rq, nil, dialect.Legacy); ok {
+		t.Fatal("Plan(rq, nil, dialect.Legacy) ok = true, want false")
 	}
-	if _, ok := Plan(rq, snapshot.NewView(&snapshot.Snapshot{})); ok {
+	if _, ok := Plan(rq, snapshot.NewView(&snapshot.Snapshot{}), dialect.Legacy); ok {
 		t.Fatal("Plan(rq, NewView(&Snapshot{})) ok = true, want false (nil Kinds)")
 	}
 }

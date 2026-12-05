@@ -201,6 +201,13 @@ expect "and prints no version" test ! -s "$ROOT/out"
 # FAKE_OWN. It leaves ROOT and CODE, and $ROOT/out, $ROOT/err and $ROOT/log.
 run_suites() {
   local tags="$1"; shift
+  run_suites_argv "$tags" -- "$@"
+}
+# run_suites_argv ARG... -- [NAME=value...]: the same, with the script's own arguments given.
+run_suites_argv() {
+  local args=()
+  while [ "$1" != -- ]; do args+=("$1"); shift; done
+  shift
   ROOT="$(mktemp -d "$tmp/repo.XXXXXX")"
   mkdir -p "$ROOT/build" "$ROOT/shims"
   cp "$DAWGS_SUITES" "$ROOT/build/dawgs-suites.sh"
@@ -227,7 +234,7 @@ exit 0
 SHIM
   chmod +x "$ROOT/build/build-image.sh" "$ROOT/shims/go" "$ROOT/shims/git"
   ( cd "$ROOT" && env "$@" PATH="$ROOT/shims:$PATH" FAKE_LOG="$ROOT/log" FAKE_OWN=v0.8.0 \
-      bash build/dawgs-suites.sh "$tags" > "$ROOT/out" 2> "$ROOT/err" )
+      bash build/dawgs-suites.sh "${args[@]}" > "$ROOT/out" 2> "$ROOT/err" )
   CODE=$?
   touch "$ROOT/log"
 }
@@ -311,10 +318,72 @@ done
 run_suites "$ALL_TAGS" FAKE_RESOLVED_v9_6_0=v0.8.0 FAKE_RESOLVED_v9_7_0=v0.8.0 FAKE_RESOLVED_v9_7_1=v0.8.0
 expect "a proper array still works" test "$CODE" -eq 0
 
+echo "dawgs-suites.sh --list, v9.9.0 resolves v0.9.3 and v9.7.1 resolves v0.8.1 (the repository's own is v0.8.0)"
+run_suites_argv --list '["v9.9.0","v9.7.1"]' -- FAKE_RESOLVED_v9_9_0=v0.9.3 FAKE_RESOLVED_v9_7_1=v0.8.1
+expect "it succeeds" test "$CODE" -eq 0
+expect "stdout is the compact JSON array, in resolved order" test "$(cat "$ROOT/out")" = '["v0.9.3","v0.8.1"]'
+expect "it ran no suite and moved no dawgs" test "$(count '^go get\|^go test ')" -eq 0
+
+echo "dawgs-suites.sh --list, every release resolves the repository's own dawgs"
+run_suites_argv --list "$ALL_TAGS" -- FAKE_RESOLVED_v9_6_0=v0.8.0 FAKE_RESOLVED_v9_7_0=v0.8.0 FAKE_RESOLVED_v9_7_1=v0.8.0
+expect "it succeeds" test "$CODE" -eq 0
+expect "stdout is []" test "$(cat "$ROOT/out")" = '[]'
+
+echo "dawgs-suites.sh --list, a release resolves a dawgs build-image.sh refuses"
+run_suites_argv --list "$ALL_TAGS" -- FAKE_RESOLVED_v9_6_0=v0.8.0 FAKE_RESOLVED_v9_7_1=v0.8.1
+expect "it fails" test "$CODE" -ne 0
+expect "build-image.sh's message reaches the log" printed "$ROOT/err" "nobody listed"
+expect "stdout stays empty" test ! -s "$ROOT/out"
+
+echo "dawgs-suites.sh --list, the tag list is not a non-empty JSON array"
+run_suites_argv --list '[]' -- 
+expect "it fails" test "$CODE" -ne 0
+
+echo "dawgs-suites.sh --dawgs v0.9.3"
+run_suites_argv --dawgs v0.9.3 --
+expect "it succeeds" test "$CODE" -eq 0
+expect "it asks build-image.sh nothing" test "$(count '^build-image.sh')" -eq 0
+expect "it moves dawgs to v0.9.3, once" test "$(count '^go get github.com/specterops/dawgs@v0.9.3$')" -eq 1
+expect "it runs both suites" test "$(count '^go test ')" -eq 2
+expect "unit suite first" test "$(grep -n '^go get\|^go test ' "$ROOT/log" | sed -n 2p | cut -d: -f2-)" = 'go test -race ./...'
+expect "then the integration suite" test "$(grep -n '^go get\|^go test ' "$ROOT/log" | sed -n 3p | cut -d: -f2-)" = 'go test -race -tags integration -count=1 -p 1 ./...'
+expect "it restores go.mod and go.sum" logged "^git checkout -- go.mod go.sum$"
+expect "the restore comes last" test "$(tail -n 1 "$ROOT/log")" = 'git checkout -- go.mod go.sum'
+
+echo "dawgs-suites.sh --dawgs, a suite fails"
+run_suites_argv --dawgs v0.9.3 -- FAKE_TEST_FAILS=1
+expect "it fails" test "$CODE" -ne 0
+expect "go.mod and go.sum are restored all the same" logged "^git checkout -- go.mod go.sum$"
+
+echo "dawgs-suites.sh --dawgs, no version"
+run_suites_argv --dawgs --
+expect "it fails" test "$CODE" -ne 0
+expect "it ran nothing" test "$(count '^go get\|^go test ')" -eq 0
+
 echo "dawgs-suites.sh, a suite fails"
 run_suites "$ALL_TAGS" FAKE_RESOLVED_v9_6_0=v0.8.0 FAKE_RESOLVED_v9_7_0=v0.8.0 FAKE_RESOLVED_v9_7_1=v0.8.1 FAKE_TEST_FAILS=1
 expect "it fails" test "$CODE" -ne 0
 expect "go.mod and go.sum are restored all the same" logged "^git checkout -- go.mod go.sum$"
+
+echo "e2e-dialect.sh, the dawgs dialect the end-to-end expectations follow"
+# shellcheck source=build/e2e-dialect.sh
+. "$HERE/e2e-dialect.sh"
+# The dawgs version each supported release resolves (build-image.sh --dawgs-only).
+for pair in v9.6.0:v0.8.0 v9.7.1:v0.8.1 v9.8.0:v0.9.0 v9.9.0:v0.9.3; do
+  expect "${pair%%:*} (dawgs ${pair##*:}) expects the v0.x answers" test "$(dawgs_dialect "${pair##*:}")" = "legacy"
+done
+for pair in v9.10.0:v1.0.0 v9.10.1:v1.0.2; do
+  expect "${pair%%:*} (dawgs ${pair##*:}) expects the v1.0 answers" test "$(dawgs_dialect "${pair##*:}")" = "v1"
+done
+for v in v0.99.0 v1.0.1 "(devel)" ""; do
+  expect "dawgs '$v' is refused and names nothing" test -z "$(dawgs_dialect "$v" 2> /dev/null)"
+  expect "dawgs '$v' fails" bash -c '. "$1"; ! dawgs_dialect "$2" 2> /dev/null' _ "$HERE/e2e-dialect.sh" "$v"
+done
+# The table must say what internal/engine/dialect/dialect.go says.
+go_table="$(awk -F'[":, \t]+' '/^[ \t]*"v[0-9.]+": *(Legacy|V1),$/ { print $2, ($3 == "V1" ? "v1" : "legacy") }' "$HERE/../internal/engine/dialect/dialect.go" | sort)"
+sh_table="$(for v in $(echo "$go_table" | cut -d' ' -f1); do echo "$v $(dawgs_dialect "$v")"; done | sort)"
+expect "the Go table was read" test -n "$go_table"
+expect "e2e-dialect.sh agrees with dialect.go on every listed version" test "$go_table" = "$sh_table"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed"

@@ -37,14 +37,18 @@ sufficient:
   (`git apply --check`) to every supported upstream tag (`build/upstream-tags.sh`: each
   stable BloodHound CE release from v9.6.0 on, read from upstream's release list -- so a
   new upstream release can turn this job red on a change that did not touch the patch;
-  that is the signal to update the patch, not noise); and a `dawgs` job
-  (`build/dawgs-suites.sh`) that resolves the dawgs version each supported release's
-  image would ship and runs the unit and integration suites against every one other
-  than `go.mod`'s, failing for a version that is neither `go.mod`'s nor listed as tested
-  in `build/build-image.sh`.
+  that is the signal to update the patch, not noise); and the `dawgs-versions` and
+  `dawgs` jobs (`build/dawgs-suites.sh`): the first resolves the dawgs version each
+  supported release's image would ship, failing for a version that is neither `go.mod`'s
+  nor listed as tested in `build/build-image.sh`, and the second runs the unit and
+  integration suites against every one other than `go.mod`'s, one matrix leg per version
+  (v1.0.0 and v1.0.2 need Go 1.27.3, which `go get` switches to). Listing a new dawgs
+  version as tested also takes a row in the engine's dialect table
+  (`internal/engine/dialect`), in the same change; `TestTableMatchesTestedVersions` fails
+  until the two agree.
 - `e2e.yml` builds the patched image and runs `build/e2e.sh`, the full
   install/verify/rollback cycle against a live compose stack, for the oldest and the
-  newest supported upstream release (v9.6.0 and, today, v9.9.0; needs Docker; see
+  newest supported upstream release (v9.6.0 and, today, v9.10.1; needs Docker; see
   [build/README.md](build/README.md#end-to-end-test)).
 - The two workflows that run on pull requests, `ci.yml` and `e2e.yml`, each end in an
   aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job before it succeeded;

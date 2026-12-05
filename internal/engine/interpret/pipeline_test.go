@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -299,7 +300,7 @@ func TestPipelineDistinctKeepsAbsentAndExplicitNullApart(t *testing.T) {
 // Plan/Execute, purely to pin the encoding contract for whenever a future
 // change does make it reachable.
 func TestGroupKeyDistinguishesAbsentFromPresentNullScalar(t *testing.T) {
-	env := &Env{}
+	env := &Env{Dialect: dialect.Legacy}
 
 	unbound := NewRow()
 	presentNull := NewRow()
@@ -538,7 +539,7 @@ func TestPipelineWorkAccountingSinglePartNoDoubleCharge(t *testing.T) {
 
 	q := planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n`)
 	meter := &workMeter{budget: Budgets{MaxRows: 1000, MaxWork: 1_000_000}}
-	rs, err := runQuery(&Env{Snap: snap}, q, meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -593,7 +594,7 @@ func TestPipelineWorkAccountingCarriedPartNoDoubleCharge(t *testing.T) {
 
 	q := planQuery(t, snap, `MATCH (n:User) WHERE n.objectid = 'anchor' WITH n MATCH (m:User) WHERE m.flag = true RETURN n, m`)
 	meter := &workMeter{budget: Budgets{MaxRows: 1000, MaxWork: 1_000_000}}
-	rs, err := runQuery(&Env{Snap: snap}, q, meter)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -663,7 +664,7 @@ func TestLimitEarlyTermination(t *testing.T) {
 	snap := buildManyEnabledUsers(t, n)
 
 	baseline := &workMeter{budget: generousBudget}
-	baseRS, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n`), baseline)
+	baseRS, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n`), baseline)
 	if err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
@@ -672,7 +673,7 @@ func TestLimitEarlyTermination(t *testing.T) {
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n LIMIT 3`), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n LIMIT 3`), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -704,12 +705,12 @@ func TestLimitEarlyTerminationSkipCountsTowardTarget(t *testing.T) {
 	snap := buildManyEnabledUsers(t, n)
 
 	baseline := &workMeter{budget: generousBudget}
-	if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n`), baseline); err != nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n`), baseline); err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n SKIP 2 LIMIT 3`), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) WHERE n.enabled = true RETURN n SKIP 2 LIMIT 3`), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -749,7 +750,7 @@ func TestLimitEarlyTerminationSparseMatchesDoesNotUnderReturn(t *testing.T) {
 	}
 	snap := buildExecSnapshot(t, map[snapshot.KindID]string{}, nodes, nil)
 
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n) WHERE n.flag = true RETURN n LIMIT 3`), &workMeter{budget: generousBudget})
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n) WHERE n.flag = true RETURN n LIMIT 3`), &workMeter{budget: generousBudget})
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -774,12 +775,12 @@ func TestLimitWithOrderByTakesFullPath(t *testing.T) {
 	snap := buildExecSnapshot(t, map[snapshot.KindID]string{kindUser: "User"}, nodes, nil)
 
 	baseline := &workMeter{budget: generousBudget}
-	if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n, id(n) AS rid`), baseline); err != nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n, id(n) AS rid`), baseline); err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n, id(n) AS rid ORDER BY rid LIMIT 3`), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (n:User) RETURN n, id(n) AS rid ORDER BY rid LIMIT 3`), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -819,12 +820,12 @@ func TestLimitWithDistinctTakesFullPath(t *testing.T) {
 	)
 
 	baseline := &workMeter{budget: generousBudget}
-	if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (a:User)-[:E]->(b:Group) RETURN b`), baseline); err != nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (a:User)-[:E]->(b:Group) RETURN b`), baseline); err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, `MATCH (a:User)-[:E]->(b:Group) RETURN DISTINCT b LIMIT 1`), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, `MATCH (a:User)-[:E]->(b:Group) RETURN DISTINCT b LIMIT 1`), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -900,12 +901,12 @@ MATCH (m:User)
 RETURN g, m, c`
 
 	baseline := &workMeter{budget: generousBudget}
-	if _, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), baseline); err != nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), baseline); err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query+"\nLIMIT 2"), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query+"\nLIMIT 2"), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -945,7 +946,7 @@ func TestLimitEarlyTerminationVarLength(t *testing.T) {
 	query := `MATCH (a:User)-[:MemberOf*1..2]->(b:Group) RETURN a`
 
 	baseline := &workMeter{budget: generousBudget}
-	baseRS, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query), baseline)
+	baseRS, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query), baseline)
 	if err != nil {
 		t.Fatalf("baseline runQuery: %v", err)
 	}
@@ -954,7 +955,7 @@ func TestLimitEarlyTerminationVarLength(t *testing.T) {
 	}
 
 	limited := &workMeter{budget: generousBudget}
-	rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, query+" LIMIT 3"), limited)
+	rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, query+" LIMIT 3"), limited)
 	if err != nil {
 		t.Fatalf("runQuery: %v", err)
 	}
@@ -1002,7 +1003,7 @@ func TestLimitedNamedPathChainDirections(t *testing.T) {
 	run := func(t *testing.T, snap *snapshot.View, q string) (*ResultSet, int64) {
 		t.Helper()
 		meter := &workMeter{budget: generousBudget}
-		rs, err := runQuery(&Env{Snap: snap}, planQuery(t, snap, q), meter)
+		rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, planQuery(t, snap, q), meter)
 		if err != nil {
 			t.Fatalf("runQuery(%q): %v", q, err)
 		}
@@ -1297,7 +1298,7 @@ func TestDeclinesOnRowBudgetBeforeScanning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q := planQuery(t, snap, tc.query)
 			meter := &workMeter{budget: Budgets{MaxRows: tc.maxRows, MaxWork: 1_000_000, MaxLiveRows: 1_000_000}}
-			rs, err := runQuery(&Env{Snap: snap}, q, meter)
+			rs, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter)
 			if tc.decline {
 				if err == nil {
 					t.Fatal("want a decline")
@@ -1330,7 +1331,7 @@ func TestEarlyDeclineSpendsNothing(t *testing.T) {
 	// therefore say so before spending anything -- is the sorted one.
 	q := planQuery(t, snap, `MATCH (u:User) RETURN u.enabled ORDER BY u.enabled`)
 	meter := &workMeter{budget: Budgets{MaxRows: 10, MaxWork: 1_000_000, MaxLiveRows: 1_000_000}}
-	if _, err := runQuery(&Env{Snap: snap}, q, meter); err == nil {
+	if _, err := runQuery(&Env{Dialect: dialect.Legacy, Snap: snap}, q, meter); err == nil {
 		t.Fatal("want a decline")
 	}
 	if meter.work != 0 {

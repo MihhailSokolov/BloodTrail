@@ -153,7 +153,7 @@ func TestEdgeFanoutCapFallsBackRatherThanStagingAPartialSet(t *testing.T) {
 				kindIDByName(t, pool, nodeKind.String()), kindIDByName(t, pool, edgeKind.String()),
 				uint64(hub), spokePrefix, tc.spokes)
 
-			eng := New(pgDriver, pool, Config{Enabled: true, Log: testEngineLogger()})
+			eng := New(pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
 			defer stopEngineAndCloseWritePool(eng)
 			parkRebuildLoop(eng)
 

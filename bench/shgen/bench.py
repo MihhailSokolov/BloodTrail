@@ -153,15 +153,18 @@ def percentile(sorted_samples, p):
 
 
 def timed(api, fn, repeats):
-    """Runs fn repeats+1 times, discarding the first (warm-up), and returns
-    milliseconds p50/p95/min/max plus the result size the last call saw. Each
-    sample is the duration of the request (api.attempt_s), which leaves out
-    decoding the answer; p95 is the nearest-rank percentile."""
-    samples, size = [], None
+    """Runs fn repeats+1 times, discarding the first (warm-up) as a timing, and
+    returns milliseconds p50/p95/min/max plus the result size. Each sample is
+    the duration of the request (api.attempt_s), which leaves out decoding the
+    answer; p95 is the nearest-rank percentile. Every run's result size is kept,
+    the warm-up's included: runs that disagree with each other are reported
+    with repeats_disagree and each run's size in repeat_sizes, never as
+    whichever size came last (compare.py refuses such a query)."""
+    samples, sizes = [], []
     for i in range(repeats + 1):
         api.left()
         try:
-            size = fn()
+            sizes.append(fn())
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}", "body": e.read()[:200].decode("utf-8", "replace")}
         except Exception as e:  # noqa: BLE001 - reported, not swallowed
@@ -169,13 +172,16 @@ def timed(api, fn, repeats):
         if i:
             samples.append(api.attempt_s * 1000)
     samples.sort()
-    return {
+    result = {
         "p50_ms": round(statistics.median(samples), 1),
         "p95_ms": round(percentile(samples, 95), 1),
         "min_ms": round(samples[0], 1),
         "max_ms": round(samples[-1], 1),
-        "n": len(samples), "result_size": size,
+        "n": len(samples), "result_size": sizes[0],
     }
+    if any(size != sizes[0] for size in sizes):
+        result.update(repeats_disagree=True, repeat_sizes=sizes)
+    return result
 
 
 def queries(api, repeats):

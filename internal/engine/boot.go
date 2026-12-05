@@ -32,11 +32,14 @@ import (
 // its own literal by the same "manual" convention.
 const triggerStartup = "startup"
 
-// Start launches the engine's boot-load goroutine, which loads the first
+// Start launches the engine's boot-load goroutine, which confirms the dawgs
+// dialect (confirmDialect, the startup self-check) and then loads the first
 // snapshot from PostgreSQL so the engine can begin serving without waiting
-// on any external signal. A no-op when !cfg.Enabled: a disabled engine never
-// serves, so there is nothing worth loading, and Stop is then also
-// effectively a no-op (nothing was started for it to quiesce).
+// on any external signal. A rejected dialect ends the goroutine before
+// anything is loaded and turns the engine off for good. A no-op when
+// !cfg.Enabled: a disabled engine never serves, so there is nothing worth
+// loading, and Stop is then also effectively a no-op (nothing was started
+// for it to quiesce).
 //
 // This replaces the retired poller, whose job was to keep rebuilding a
 // snapshot that could fall behind PostgreSQL as writes landed. Write-through
@@ -201,9 +204,13 @@ func (e *Engine) CloseWritePool() {
 
 // runBootLoad is the boot-load goroutine body launched by Start, once
 // Start's own claimRebuildLoop call has won the single rebuild-loop gate
-// (fallbackRebuilding): it makes one attempt to load a local snapshot file
-// (tryLoadSnapshotFile) and otherwise keeps calling rebuildOnce, labeled
-// triggerStartup, until one is actually adopted, then hands off to
+// (fallbackRebuilding): once the default graph has resolved it runs the
+// startup self-check (confirmDialect), ending the loop -- claim released,
+// nothing loaded -- on a rejected dialect or a Stop during the check, and
+// running it again after a backoff while a probe cannot run; then
+// it makes one attempt to load a local snapshot file (tryLoadSnapshotFile)
+// and otherwise keeps calling rebuildOnce, labeled triggerStartup, until one
+// is actually adopted, then hands off to
 // finishFallbackRebuild exactly as runFallbackRebuild's own adopted exit
 // does -- both loops share that flag now, so the same race
 // finishFallbackRebuild closes for fallback recovery (a fresh write tripping
@@ -290,6 +297,7 @@ func (e *Engine) CloseWritePool() {
 // before any load attempt, so a Stop during startup still exits promptly.
 func (e *Engine) runBootLoad(ctx context.Context) {
 	backoff := fallbackRetryInterval
+	dialectBackoff := fallbackRetryInterval
 	fileTried := false
 
 	for {
@@ -319,6 +327,32 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 				e.fallbackRebuilding.Store(false)
 				return
 			case <-time.After(graphResolveRetryInterval):
+			}
+			continue
+		}
+
+		// The startup self-check, now that the default graph has resolved
+		// and before either load (confirmDialect; both loads would run it
+		// too). false is a rejected dialect, which never loads and ends this
+		// loop; a Stop during the check, which leaves it pending for whatever
+		// loads next and ends this loop too; or a probe that could not run,
+		// which is no verdict, so the check runs again after a backoff of its
+		// own -- confirmDialect bounds how many times (dialectCheckAttempts).
+		if !e.confirmDialect(e.bgCtx) {
+			if e.dialectOff() {
+				e.fallbackRebuilding.Store(false)
+				return
+			}
+			var wait time.Duration
+			wait, dialectBackoff = fallbackRetryDelay(false, dialectBackoff)
+			select {
+			case <-ctx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-e.bgCtx.Done():
+				e.fallbackRebuilding.Store(false)
+				return
+			case <-time.After(wait):
 			}
 			continue
 		}
@@ -562,6 +596,10 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	// No snapshot is published unless the dialect is confirmed (dialectState).
+	if !e.confirmDialect(ctx) {
+		return false
+	}
 
 	settledGen := e.settledDirtyGen.Load()
 
@@ -630,9 +668,11 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 var readSnapshotFile = snapshot.ReadSnapshotFile
 
 // warmSnapshotFile is adoptSnapshotFileAttempt's warm-up of the file-loaded
-// base (snapshot.Snapshot.Warm), a variable only so that a test can make the
-// file-boot attempt panic in the other window than readSnapshotFile's: with
-// applyMu held, after the replay and before the view is published.
+// base (snapshot.Snapshot.Warm), which finds the work done: the caller,
+// adoptSnapshotFileView, warmed the base before taking applyMu
+// (warmNewBase). A variable only so that a test can make the file-boot
+// attempt panic in the other window than readSnapshotFile's: with applyMu
+// held, after the replay and before the view is published.
 var warmSnapshotFile = (*snapshot.Snapshot).Warm
 
 // bootGapSettleTimeout and bootGapSettleRetryInterval pace the settle-wait
@@ -783,7 +823,17 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 		return 0, false
 	}
 
+	if reason, attrs := e.mergeFileKinds(ctx, snap); reason != "" {
+		reject(reason, attrs...)
+		return 0, false
+	}
+
 	fileWatermark := stamp.Watermark
+
+	// Outside applyMu, which every write arriving during the boot takes, and
+	// before the settle-wait's clock starts: see warmNewBase. The attempt's
+	// own warm (warmSnapshotFile) then finds the work done.
+	warmNewBase(snap)
 
 	start := time.Now()
 	deadline := start.Add(bootGapSettleTimeout)
@@ -814,6 +864,81 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 		}
 	}
 }
+
+// mergeFileKinds brings the file-loaded snapshot's kind table up to
+// PostgreSQL's before any View is built on it, and reports why the file must
+// be refused instead ("" when it need not be).
+//
+// A file's kind table is the one its View had when it was saved, and
+// PostgreSQL's kind table can gain rows with no graph write at all:
+// BloodHound v9.10's startup SQL inserts ADCSESC16 and
+// CoerceAndRelayNTLMToADCSRPC directly. The watermark does not move, so the
+// file still adopts, and without this its View could not name those kinds.
+// A label or relationship type naming one would decline, since the planner
+// and the translate gate resolve names through View.Kinds. Naming such an id
+// would miss the View and go to the driver's kind cache (kindNamesByID),
+// which costs that call a round trip to PostgreSQL: dawgs v0.x refetches the
+// table on a miss, and under v1.0 kindNamesByID reloads the cache
+// (RefreshKinds) and asks again. A rebuild reads the whole table
+// (loadKinds); this gives an adopted file the same table.
+//
+// The read is one autocommit statement on the main pool, the same pool and
+// shape as the watermark read just before it (readWatermarkAndLineage), and
+// it runs before applyMu is taken. While it waits it holds no other lock, so
+// it cannot join a lock-order cycle with dawgs' schema DDL (see
+// loadSnapshot's note on probeMultiGraph); it holds its one connection for
+// that statement only. It follows the frozen watermark target, so the table
+// it sees is at least as new as that target. A kind that a replayed write
+// introduces later is read back with that write (readBack), as on any View,
+// and one inserted after this read with no write is as unknown to the View
+// as it would be after a rebuild that read the table at the same moment.
+//
+// The merge is append-only (KindTable.MergeNames). Anything else refuses the
+// file, and the rebuild that follows loads PostgreSQL's table instead:
+//
+//   - An id the file names differently, or a name under a different id. The
+//     file's rows then carry kind ids that no longer mean what they meant.
+//     Nothing in dawgs changes a kind row, but dawgs v1.0's own kind-cache
+//     tests rename one and reassign one's id behind a running driver, so
+//     both can happen out of band.
+//   - A kind the file names that PostgreSQL no longer holds. Its label would
+//     resolve here and not in PostgreSQL. The rejection names the first few
+//     (missingKindsLogged) and counts them all.
+//
+// So the table that survives is exactly PostgreSQL's as read: the file's
+// kinds, which are all there, plus the ones added since. That is also what
+// the next save writes, in the format every file already uses.
+//
+// snap is the file's own and in no View yet, so its Kinds field is replaced
+// in place; the table itself is new (MergeNames never changes its receiver).
+func (e *Engine) mergeFileKinds(ctx context.Context, snap *snapshot.Snapshot) (reason string, attrs []any) {
+	pgKinds, err := queryKindTable(ctx, e.pool)
+	if err != nil {
+		return "read pg kind table failed", []any{slog.Any("error", err)}
+	}
+	merged, err := snap.Kinds.MergeNames(pgKinds)
+	if err != nil {
+		return "kind table disagrees with PostgreSQL's", []any{slog.Any("error", err)}
+	}
+	if missing := snap.Kinds.NamesMissingFrom(pgKinds); len(missing) > 0 {
+		named := missing
+		if len(named) > missingKindsLogged {
+			named = named[:missingKindsLogged]
+		}
+		return "the file names kinds PostgreSQL's kind table no longer holds", []any{
+			slog.Any("missing_kinds", named),
+			slog.Int("missing_count", len(missing)),
+			slog.Int("file_kinds", snap.Kinds.Len()),
+			slog.Int("pg_kinds", len(pgKinds)),
+		}
+	}
+	snap.Kinds = merged
+	return "", nil
+}
+
+// missingKindsLogged caps how many missing kinds mergeFileKinds' rejection
+// names; missing_count still counts them all.
+const missingKindsLogged = 5
 
 // adoptSnapshotFileAttempt is one locked attempt of the settle-wait loop
 // above: prechecks, coverage against the frozen target, and -- only when
@@ -882,8 +1007,8 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 			reject("boot write replay failed", slog.Any("error", err))
 			return 0, adoptAttemptRejected, 0
 		}
-		// A fallback read-back recorded on the way (readBack's "The one
-		// fallback this records") rejects the file, as every other doubt
+		// A fallback read-back recorded on the way (readBack's "The
+		// fallbacks this records") rejects the file, as every other doubt
 		// does: the buffer's own observe already poisoned anything that
 		// arrived carrying a fallback, so a fallback here is one this replay
 		// just learned about, and a view published without it would be
@@ -911,9 +1036,16 @@ func (e *Engine) adoptSnapshotFileAttempt(ctx context.Context, snap *snapshot.Sn
 		}
 	}
 
-	// Build the derived read indexes now, on the write path, rather than
-	// leaving them for whichever query arrives first -- see Snapshot.Warm.
+	// The derived read indexes are built before the view is published,
+	// rather than left for whichever query arrives first -- see
+	// Snapshot.Warm. adoptSnapshotFileView built them before taking this
+	// lock (warmNewBase), so this finds them done. A replay that staged
+	// segments makes the View an overlay, whose own projections depend on
+	// those segments and are built here, as Apply builds them for every View
+	// it publishes (View.Warm); the memory limit's estimate above builds
+	// them as a side effect, but only when a limit is set.
 	warmSnapshotFile(view.Base())
+	view.Warm()
 	// The view accounts for every value up to the frozen target: the file
 	// through its stamp, the replay above it. The ledger learns that before
 	// the view is published -- nothing between here and the Store can refuse

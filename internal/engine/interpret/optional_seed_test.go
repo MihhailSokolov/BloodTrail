@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -129,7 +130,7 @@ func TestSeedOptionalPartLeavesThePlanUntouched(t *testing.T) {
 
 	loose := Budgets{MaxRows: 1_000_000, MaxWork: 100_000_000, MaxLiveRows: 1_000_000}
 	for i := 0; i < 3; i++ {
-		if _, err := Execute(&Env{Snap: snap}, q, loose); err != nil {
+		if _, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, loose); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 	}

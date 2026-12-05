@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/specterops/dawgs/cypher/frontend"
 )
@@ -54,7 +55,7 @@ func BenchmarkVarLengthWideSeedSide(b *testing.B) {
 	if err != nil {
 		b.Fatalf("parse: %v", err)
 	}
-	rq, ok := Plan(parsed, view)
+	rq, ok := Plan(parsed, view, dialect.Legacy)
 	if !ok || rq == nil {
 		b.Fatal("planner declined the benchmark query")
 	}
@@ -62,7 +63,7 @@ func BenchmarkVarLengthWideSeedSide(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rs, err := Execute(&Env{Snap: view}, rq, Budgets{MaxRows: 100000, MaxWork: 1 << 28, MaxLiveRows: 2000000})
+		rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: view}, rq, Budgets{MaxRows: 100000, MaxWork: 1 << 28, MaxLiveRows: 2000000})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -113,14 +114,14 @@ func benchRunQuery(b *testing.B, view *snapshot.View, query string) {
 	if err != nil {
 		b.Fatalf("parse: %v", err)
 	}
-	q, ok := Plan(parsed, view)
+	q, ok := Plan(parsed, view, dialect.Legacy)
 	if !ok || q == nil {
 		b.Fatal("planner declined the benchmark query")
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := Execute(&Env{Snap: view}, q, Budgets{MaxRows: 100000, MaxWork: 1 << 28, MaxLiveRows: 2000000}); err != nil {
+		if _, err := Execute(&Env{Dialect: dialect.Legacy, Snap: view}, q, Budgets{MaxRows: 100000, MaxWork: 1 << 28, MaxLiveRows: 2000000}); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -7,6 +7,8 @@ on:
   merge_group:
 permissions:
   contents: read
+# Third-party actions are pinned to a full commit SHA, with the release it
+# belongs to noted beside it; build/test-workflows.sh checks every one.
 jobs:
   # The oldest and the newest supported upstream release, from the same derived
   # list ci.yml and the image workflows use (build/upstream-tags.sh, sorted
@@ -24,14 +26,19 @@ jobs:
     outputs:
       tags: ${{ steps.pick.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
-      # Assigned before it is echoed, as in ci.yml: a failing upstream-tags.sh
-      # must fail this step, not hand the matrix an empty list.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Assigned before it is used, as in ci.yml: a failing upstream-tags.sh
+      # must fail this step, not hand the matrix an empty list. The list is
+      # taken in an assignment of its own: piped straight into jq, the
+      # assignment had jq's status, and jq on empty input prints nothing and
+      # succeeds (GitHub runs a step with no shell: as `bash -e`, without
+      # pipefail).
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tags=$(./build/upstream-tags.sh | jq -c '[first, last] | unique')
+          all=$(./build/upstream-tags.sh)
+          tags=$(printf '%s\n' "$all" | jq -c '[first, last] | unique')
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
   install-and-rollback:
     needs: upstreams
@@ -44,18 +51,18 @@ jobs:
       matrix:
         upstream: ${{ fromJson(needs.upstreams.outputs.tags) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 }
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with: { go-version-file: go.mod }
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - run: ./build/e2e.sh "$UPSTREAM"
         env:
           UPSTREAM: ${{ matrix.upstream }}
       - name: Collect logs on failure
         if: failure()
         run: docker compose --project-directory .build/e2e -f .build/e2e/docker-compose.yml logs --no-color > e2e-logs.txt || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with: { name: "e2e-logs-${{ matrix.upstream }}", path: e2e-logs.txt }
   # The check the branch ruleset should require for this workflow: see ci-ok in
