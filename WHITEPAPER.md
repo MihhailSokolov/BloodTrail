@@ -7,7 +7,7 @@ then walk through the design and the implementation one component at a time, wit
 source files and functions involved, so that a reader can move from the explanation straight into
 the code.
 
-The paper describes BloodTrail as of its latest revision (after release v0.2.2), built against
+The paper describes BloodTrail as of release v0.3.0, built against
 BloodHound CE v9.6.0 and later, and so against every DAWGS version from v0.8.0 to v1.0.2 that those
 releases' images resolve ([§2.4](#24-dawgs-the-layer-between-bloodhound-and-its-database)).
 Operator-facing instructions (installation, configuration, troubleshooting) live in the
