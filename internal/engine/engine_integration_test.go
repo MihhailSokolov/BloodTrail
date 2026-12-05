@@ -495,6 +495,11 @@ func TestStartBootLoadLogsNoFallbackEntered(t *testing.T) {
 	defer stopEngineAndCloseWritePool(eng)
 
 	waitForFresh(t, eng)
+	// Fresh() flips when the View is adopted, before the "snapshot rebuilt"
+	// line is logged; the rebuild is counted only after it is
+	// (waitForRebuildCounted's doc). Without this the log was read empty on a
+	// CI runner.
+	waitForRebuildCounted(t, eng, "after a plain startup")
 
 	logged := buf.String()
 	if strings.Contains(logged, "bloodtrail: fallback entered") {
