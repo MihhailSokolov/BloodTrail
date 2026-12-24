@@ -64,6 +64,10 @@ func (b *panickingPGBackend) DeleteRelationshipsByKinds(context.Context, graph.K
 	panic(driverPanicValue)
 }
 
+func (b *panickingPGBackend) RefreshKinds(context.Context) error {
+	panic(driverPanicValue)
+}
+
 // rawPanicTransaction panics in Raw, which is how a panic reaches Run's or
 // WipeGraph's own delegate -- before it has run the statement to completion,
 // so the embedded driver's deferred Close rolls the transaction back.

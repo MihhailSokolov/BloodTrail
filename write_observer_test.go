@@ -765,13 +765,17 @@ func TestObservingTransactionCreateNodeRecordsReturnedNodeID(t *testing.T) {
 	if got, want := scope.Changes().NodeIDs(), []uint64{42}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Changes().NodeIDs() = %v, want %v", got, want)
 	}
+	if ok, reasons := scope.Changes().HasFallback(); ok {
+		t.Fatalf("a successful CreateNode recorded a fallback: %v", reasons)
+	}
 }
 
-// TestObservingTransactionCreateNodeErrorDoesNotRecordID covers the
-// "AFTER a nil error check" half of CreateNode's doc: an error return must
-// not record anything, even if the inner transaction also returned a
-// non-nil node alongside it.
-func TestObservingTransactionCreateNodeErrorDoesNotRecordID(t *testing.T) {
+// TestObservingTransactionCreateNodeErrorRecordsFallback covers CreateNode's
+// failure half: dawgs returns an error after its INSERT ran when it cannot
+// read the returned row, so the call may have left a row that commits with
+// the transaction. The scope must carry a fallback, and no id: the node
+// returned beside the error is not one to trust.
+func TestObservingTransactionCreateNodeErrorRecordsFallback(t *testing.T) {
 	wantErr := errors.New("boom")
 	inner := &fakeTransaction{createNodeReturn: &graph.Node{ID: 7}, createNodeErr: wantErr}
 	tx, scope := newObservingTransaction(inner)
@@ -780,19 +784,24 @@ func TestObservingTransactionCreateNodeErrorDoesNotRecordID(t *testing.T) {
 		t.Fatalf("CreateNode: error = %v, want %v", err, wantErr)
 	}
 	if got := scope.Changes().NodeIDs(); got != nil {
-		t.Fatalf("Changes().NodeIDs() = %v, want nil (error return must not record)", got)
+		t.Fatalf("Changes().NodeIDs() = %v, want nil (error return must not record an id)", got)
+	}
+	if ok, _ := scope.Changes().HasFallback(); !ok {
+		t.Fatal("HasFallback() = false after a failed CreateNode, want true")
 	}
 }
 
-func TestObservingTransactionCreateNodeNoKindsLeavesScopeEmpty(t *testing.T) {
+// TestObservingTransactionCreateNodeWithoutANodeRecordsFallback: a create that
+// reports success and hands back no node names no row to read back.
+func TestObservingTransactionCreateNodeWithoutANodeRecordsFallback(t *testing.T) {
 	inner := &fakeTransaction{}
 	tx, scope := newObservingTransaction(inner)
 
 	if _, err := tx.CreateNode(graph.NewProperties()); err != nil {
 		t.Fatalf("CreateNode: unexpected error: %v", err)
 	}
-	if !scope.Empty() {
-		t.Fatalf("CreateNode with no kinds touched scope, want untouched")
+	if ok, _ := scope.Changes().HasFallback(); !ok {
+		t.Fatal("HasFallback() = false after a CreateNode that returned no node, want true")
 	}
 }
 
@@ -848,12 +857,15 @@ func TestObservingTransactionCreateRelationshipByIDsRecordsReturnedEdgeID(t *tes
 	if got, want := scope.Changes().EdgeIDs(), []uint64{99}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Changes().EdgeIDs() = %v, want %v", got, want)
 	}
+	if ok, reasons := scope.Changes().HasFallback(); ok {
+		t.Fatalf("a successful CreateRelationshipByIDs recorded a fallback: %v", reasons)
+	}
 }
 
-// TestObservingTransactionCreateRelationshipByIDsErrorDoesNotRecordID is
+// TestObservingTransactionCreateRelationshipByIDsErrorRecordsFallback is
 // CreateNode's identical-purpose error-case test's relationship
 // equivalent.
-func TestObservingTransactionCreateRelationshipByIDsErrorDoesNotRecordID(t *testing.T) {
+func TestObservingTransactionCreateRelationshipByIDsErrorRecordsFallback(t *testing.T) {
 	wantErr := errors.New("boom")
 	inner := &fakeTransaction{createRelByIDsReturn: &graph.Relationship{ID: 5}, createRelByIDsErr: wantErr}
 	tx, scope := newObservingTransaction(inner)
@@ -862,7 +874,10 @@ func TestObservingTransactionCreateRelationshipByIDsErrorDoesNotRecordID(t *test
 		t.Fatalf("CreateRelationshipByIDs: error = %v, want %v", err, wantErr)
 	}
 	if got := scope.Changes().EdgeIDs(); got != nil {
-		t.Fatalf("Changes().EdgeIDs() = %v, want nil (error return must not record)", got)
+		t.Fatalf("Changes().EdgeIDs() = %v, want nil (error return must not record an id)", got)
+	}
+	if ok, _ := scope.Changes().HasFallback(); !ok {
+		t.Fatal("HasFallback() = false after a failed CreateRelationshipByIDs, want true")
 	}
 }
 
@@ -1355,13 +1370,31 @@ func TestObservingNodeQueryFilterfDelegatesAndRewraps(t *testing.T) {
 	inner := &fakeNodeQuery{}
 	nq := &observingNodeQuery{NodeQuery: inner, scope: engine.NewWriteScope()}
 
-	provider := func() graph.Criteria { return graph.Criteria("crit") }
+	criteria := graph.Criteria("crit")
+	providerCalls := 0
+	provider := func() graph.Criteria {
+		providerCalls++
+		return criteria
+	}
+
 	got := nq.Filterf(provider)
-	if _, ok := got.(*observingNodeQuery); !ok {
+	onq, ok := got.(*observingNodeQuery)
+	if !ok {
 		t.Fatalf("Filterf returned %T, want *observingNodeQuery", got)
+	}
+	if len(onq.criteria) != 1 || onq.criteria[0] != criteria {
+		t.Fatalf("recorded criteria = %v, want [%v]", onq.criteria, criteria)
 	}
 	if inner.filterfCalls != 1 {
 		t.Fatalf("Filterf did not delegate to the inner query")
+	}
+	// Once, as dawgs' own Filterf calls it: the inner query's Filterf gets a
+	// provider of the recorded value.
+	if providerCalls != 1 {
+		t.Fatalf("provider called %d times, want exactly 1", providerCalls)
+	}
+	if len(inner.filterCalls) != 1 || inner.filterCalls[0] != criteria {
+		t.Fatalf("the inner query's Filterf got %v, want the recorded [%v]", inner.filterCalls, criteria)
 	}
 }
 
@@ -1594,7 +1627,7 @@ func TestObservingRelationshipQueryFilterRecordsDelegatesAndRewraps(t *testing.T
 	}
 }
 
-func TestObservingRelationshipQueryFilterfRecordsAndPassesProviderThrough(t *testing.T) {
+func TestObservingRelationshipQueryFilterfRecordsAndPassesTheRecordedValue(t *testing.T) {
 	inner := &mockRelationshipQuery{}
 	rq := &observingRelationshipQuery{RelationshipQuery: inner, scope: engine.NewWriteScope()}
 
@@ -1616,12 +1649,14 @@ func TestObservingRelationshipQueryFilterfRecordsAndPassesProviderThrough(t *tes
 	if inner.filterfCalls != 1 {
 		t.Fatalf("Filterf did not delegate to the inner query")
 	}
-	// Called once by observingRelationshipQuery.Filterf itself (to record
-	// the result) and once more inside the inner mock's own Filterf --
-	// proving the *same* provider was passed through, mirroring
-	// recordingRelationshipQuery's identical contract.
-	if providerCalls != 2 {
-		t.Fatalf("provider called %d times, want exactly 2 (record + inner delegate)", providerCalls)
+	// Once, as dawgs' own Filterf calls it: the inner query's Filterf gets a
+	// provider of the recorded value, mirroring recordingRelationshipQuery's
+	// identical contract.
+	if providerCalls != 1 {
+		t.Fatalf("provider called %d times, want exactly 1", providerCalls)
+	}
+	if len(inner.filterCalls) != 1 || inner.filterCalls[0] != criteria {
+		t.Fatalf("the inner query's Filterf got %v, want the recorded [%v]", inner.filterCalls, criteria)
 	}
 }
 

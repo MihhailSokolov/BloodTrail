@@ -116,10 +116,14 @@ func (s *Snapshot) ensureEdgeKindIndex() *edgeKindIndex {
 	}
 	// `out` is already ascending and deduplicated by construction (the outer
 	// loop walks nodes in order); `in` is populated in target order, so it
-	// needs a sort and a dedupe pass of its own.
+	// needs a sort and a dedupe pass of its own. It has held one id per edge
+	// up to here, so what is left is copied out at its own size: kept in
+	// place, it would hold four bytes per edge for as long as the base lives.
 	for k, ids := range idx.in {
 		sort.Slice(ids, func(a, b int) bool { return ids[a] < ids[b] })
-		idx.in[k] = dedupeSorted(ids)
+		distinct := dedupeSorted(ids)
+		idx.in[k] = make([]NodeID, len(distinct))
+		copy(idx.in[k], distinct)
 	}
 
 	s.edgeKindIdx = idx

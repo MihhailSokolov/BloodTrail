@@ -231,6 +231,31 @@ func TestViewCandidatesAbsentObjectIDNamesEveryLiveNodeUnderIt(t *testing.T) {
 	requireViewCandidates(t, view, nil, &ChangeSet{}, []string{"oid-1", "oid-unknown"}, []uint64{1}, nil)
 }
 
+// TestUnansweredObjectIDs: a node the View knows under an objectid is asked
+// about unless that node itself was read, whether the objectid was found on
+// no row or on another node's.
+func TestUnansweredObjectIDs(t *testing.T) {
+	view := buildApplyView(t) // node 1 is under oid-1
+	objectIDs := []string{"oid-1", "oid-unknown"}
+	for _, tc := range []struct {
+		name string
+		read []uint64
+		want []string
+	}{
+		{"nothing read", nil, []string{"oid-1"}},
+		{"only another node read", []uint64{99}, []string{"oid-1"}},
+		{"the node itself read", []uint64{1, 99}, nil},
+	} {
+		read := make(map[uint64]nodeState)
+		for _, id := range tc.read {
+			read[id] = nodeState{}
+		}
+		if got := unansweredObjectIDs(view, objectIDs, read); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestViewCandidatesNodeKindCriteria pins the node criteria's candidates to
 // dawgs' own DeleteNodesByKinds rule: a node matches when its kinds overlap
 // Include and do not overlap Exclude.

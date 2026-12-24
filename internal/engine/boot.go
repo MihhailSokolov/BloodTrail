@@ -148,11 +148,14 @@ func (e *Engine) Start(ctx context.Context) {
 //     This is the likelier of the two for a data-dependent panic, since
 //     parsing and staging are where the data is touched.
 //
-// Every other outcome, panic-free, is fallbackRetryDelay's own decision,
-// unchanged.
+// A load that failed because the graph is past what a snapshot can hold
+// (snapshot.ErrLimit) waits as long, by the same judgment: only a change to
+// the graph lets the next attempt end otherwise.
+//
+// Every other outcome is fallbackRetryDelay's own decision, unchanged.
 func (e *Engine) loadRetryDelayAfter(err error, backoff time.Duration) (wait time.Duration, nextBackoff time.Duration) {
 	var loadPanic *loadPanicError
-	if e.rebuildPanicked.Load() || errors.As(err, &loadPanic) {
+	if e.rebuildPanicked.Load() || errors.As(err, &loadPanic) || errors.Is(err, snapshot.ErrLimit) {
 		return fallbackBudgetRetryInterval, backoff
 	}
 	return fallbackRetryDelay(err == nil && e.overBudget.Load(), backoff)
@@ -618,6 +621,7 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 	}
 
 	settledGen := e.settledDirtyGen.Load()
+	kindRefreshes := e.kindRefreshes.Load() // before mergeFileKinds reads the kind table (recheckKinds)
 
 	header, err := snapshot.ReadSnapshotFileHeader(path)
 	if err != nil {
@@ -675,6 +679,7 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 		slog.Int("edges", snap.EdgeCount()),
 		slog.Int("replayed_writes", replayed),
 	)
+	e.recheckKinds(ctx, kindRefreshes)
 	return true
 }
 
@@ -914,12 +919,12 @@ func (e *Engine) adoptSnapshotFileView(ctx context.Context, path string, snap *s
 //
 //   - An id the file names differently, or a name under a different id. The
 //     file's rows then carry kind ids that no longer mean what they meant.
-//     Nothing in dawgs changes a kind row, but dawgs v1.0's own kind-cache
-//     tests rename one and reassign one's id behind a running driver, so
-//     both can happen out of band.
-//   - A kind the file names that PostgreSQL no longer holds. Its label would
-//     resolve here and not in PostgreSQL. The rejection names the first few
-//     (missingKindsLogged) and counts them all.
+//     Nothing in dawgs changes a kind row, but BloodHound does: renaming an
+//     asset group tag renames its kind.
+//   - A kind the file names that PostgreSQL no longer holds (BloodHound
+//     v9.11's startup SQL deletes four). Its label would resolve here and not
+//     in PostgreSQL. The rejection names the first few (missingKindsLogged)
+//     and counts them all.
 //
 // So the table that survives is exactly PostgreSQL's as read: the file's
 // kinds, which are all there, plus the ones added since. That is also what
@@ -953,7 +958,7 @@ func (e *Engine) mergeFileKinds(ctx context.Context, snap *snapshot.Snapshot) (r
 }
 
 // missingKindsLogged caps how many missing kinds mergeFileKinds' rejection
-// names; missing_count still counts them all.
+// and CheckKinds' fallback reason name; both still count them all.
 const missingKindsLogged = 5
 
 // adoptSnapshotFileAttempt is one locked attempt of the settle-wait loop

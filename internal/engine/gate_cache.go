@@ -35,8 +35,8 @@ import (
 //   - the kind mapper's answers: the translator reaches the snapshot only
 //     through snapshotKindMapper.MapKinds, name by name.
 //
-// The translators of every dawgs release in the dialect table (v0.8.0 to
-// v1.0.2) read nothing else: their translate, optimize, pgsql and format
+// The translators of every dawgs release in the dialect table read nothing
+// else: their translate, optimize, pgsql and format
 // packages hold no mutable package state (no sync or atomic state, no
 // setters, package variables only constant tables), and use the context only
 // to hand it to the kind mapper, never ctx.Value or ctx.Err. So the cache
@@ -45,8 +45,9 @@ import (
 // answer; on a hit each name is resolved again against the View the query
 // runs on, and any different answer -- a kind added, renamed or given another
 // id -- translates afresh. What TryCypher asks of the translation (the
-// all-shortest-paths semantics, the column count, the ORDER BY checks) is
-// fixed by the text too, but is stored and compared all the same.
+// all-shortest-paths semantics, the ranges unrolled, the column count, the
+// ORDER BY checks) is fixed by the text too, but is stored and compared all
+// the same.
 
 // maxGateCacheEntries bounds the number of cached verdicts, and
 // maxGateCacheTextBytes the text a cached one may have, so the cache holds at
@@ -59,13 +60,17 @@ const (
 
 // gateQuestion is what TryCypher needs from a query's translation: the
 // all-shortest-paths semantics when the plan has an allShortestPaths step,
-// and under dialect.V1 the column names for a RETURN of columns items and
-// whether the ORDER BY, of sortItems items, sorts as orderChecks require.
+// whether PostgreSQL answers it as the query is written, under dialect.Legacy
+// with the unrolledRanges ranges the plan counted written as fixed steps
+// (interpret.Query.UnrolledRanges), and under dialect.V1 the column names for
+// a RETURN of columns items and whether the ORDER BY, of sortItems items,
+// sorts as orderChecks require.
 type gateQuestion struct {
-	allShortest bool
-	columns     int
-	sortItems   int
-	orderChecks []interpret.OrderAliasCheck
+	allShortest    bool
+	unrolledRanges int
+	columns        int
+	sortItems      int
+	orderChecks    []interpret.OrderAliasCheck
 }
 
 // gateVerdict is the translation's answer to a gateQuestion. translated is
@@ -73,6 +78,7 @@ type gateQuestion struct {
 // unset.
 type gateVerdict struct {
 	translated  bool
+	asWritten   bool // translatesAsWritten, and the ranges unrolled
 	semantics   allShortestSemantics
 	columnNames []string
 	namesOK     bool
@@ -233,6 +239,8 @@ func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *sna
 		return gateVerdict{}, nil
 	}
 	verdict.translated = true
+	verdict.asWritten = translatesAsWritten(translation.Statement, int32(snap.Base().GraphID), d) &&
+		(d != dialect.Legacy || unrolledRanges(translation) == question.unrolledRanges)
 	if question.allShortest {
 		verdict.semantics = harnessSemantics(translation.Statement, d)
 	}
@@ -241,4 +249,14 @@ func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *sna
 		verdict.orderOK = len(question.orderChecks) == 0 || translatedOrderFollowsAliases(translation.Statement, question.sortItems, question.orderChecks)
 	}
 	return verdict, nil
+}
+
+// unrolledRanges counts the variable-length steps dawgs' optimizer turned
+// into fixed steps in translation (the ExactRangeExpansion lowering); none
+// with the optimizer off.
+func unrolledRanges(translation translate.Result) int {
+	if plan := translation.Optimization.LoweringPlan; plan != nil {
+		return len(plan.ExactRangeExpansion)
+	}
+	return 0
 }

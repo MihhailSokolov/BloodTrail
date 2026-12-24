@@ -43,6 +43,9 @@ sufficient:
   version is not listed in `internal/engine/dialect/versions.txt`, and the second runs the
   unit and integration suites against every one other than `go.mod`'s, one matrix leg per
   version (`go get` switches to a newer Go where a version needs it).
+  `TestTranslatesAsWritten` pins which shapes each dialect's dawgs releases translate
+  wrongly; one that repairs such a shape fails it, which is the signal to compare that
+  shape with PostgreSQL and move its row.
 - `vet-dawgs.yml` runs daily. When a BloodHound release ships a dawgs version that is not
   listed, it runs the suites and the end-to-end test against it and files an issue with the
   outcome, and with a branch that lists the version if they passed. What to check before

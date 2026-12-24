@@ -3,6 +3,7 @@
 package interpret
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -34,29 +35,47 @@ import (
 //     consumes the same way, so either counts as a fixed step after the
 //     expansion. dawgs v1.0 keeps the conjunct.
 //   - A bound suffix (both dialects; boundSuffixFails).
+//   - A shortest path's condition over both its ends before an OPTIONAL
+//     MATCH (both dialects; shortestConditionReachesOptional).
 //   - DAWGS-030, the aggregate-count lowering (dialect.Legacy only;
 //     legacyAggregateCountDiverges).
 //
 // It reads the query as dawgs does -- MATCH clause by clause, each with its
-// own WHERE -- rather than the engine's plan. A walk it cannot finish fails
-// closed (declines).
+// own WHERE, and a pattern dawgs may walk from its last node in that order too
+// (gapClause.mayReverse) -- rather than the engine's plan. A walk it cannot
+// finish fails closed (declines).
 func expansionSuffixDiverges(stages []queryStage, d dialect.Dialect) bool {
+	whole := wholeWheres(stages, d)
 	known := map[string]bool{}
 	for _, st := range stages {
+		if shortestConditionReachesOptional(st, whole) {
+			return true
+		}
 		refs := stageReferences(st)
 		for _, rc := range st.reading {
 			if rc == nil || rc.Match == nil {
 				continue
 			}
 			clause := rc.Match
-			bound := clauseBindings(clause)
-			var conjuncts []map[string]bool
-			if d == dialect.Legacy {
-				conjuncts = dawgsTopLevelConjuncts(clause.Where)
+			read, ok := readGapClause(clause, whole[clause])
+			if !ok {
+				return true
 			}
-			for _, part := range clause.Pattern {
-				if patternSuffixDiverges(part, clause.Optional, known, bound, conjuncts, refs, d) {
+			var conjuncts []gapConjunct
+			if d == dialect.Legacy {
+				conjuncts = read.conjuncts
+			}
+			for i, part := range clause.Pattern {
+				if patternSuffixDiverges(part, clause.Optional, known, read.bound, conjuncts, refs, d) {
 					return true
+				}
+				if read.mayReverse(read.parts[i], known) {
+					turned := *part
+					turned.PatternElements = slices.Clone(part.PatternElements)
+					slices.Reverse(turned.PatternElements)
+					if patternSuffixDiverges(&turned, clause.Optional, known, read.bound, conjuncts, refs, d) {
+						return true
+					}
 				}
 				declarePatternBindings(part, known)
 			}
@@ -68,15 +87,53 @@ func expansionSuffixDiverges(stages []queryStage, d dialect.Dialect) bool {
 	return d == dialect.Legacy && legacyAggregateCountDiverges(stages)
 }
 
+// shortestConditionReachesOptional reports a shortestPath() or
+// allShortestPaths() whose WHERE has a condition over more than one binding,
+// or over the path, with an OPTIONAL MATCH after it in the same query part.
+// dawgs applies such a condition once the search is done, in the next SELECT
+// that has a place for it, and that is the OPTIONAL MATCH's own: a row that
+// fails the condition is kept with nulls instead of dropped. In the SQL it
+// looks like a condition of the OPTIONAL MATCH, so the translation cannot
+// tell the two apart and the query is read instead. A condition over one end
+// goes into the search.
+func shortestConditionReachesOptional(st queryStage, whole map[*cypher.Match]bool) bool {
+	deferred := false
+	for _, rc := range st.reading {
+		if rc == nil || rc.Match == nil {
+			continue
+		}
+		if deferred && rc.Match.Optional {
+			return true
+		}
+		for _, part := range rc.Match.Pattern {
+			if part == nil || !part.ShortestPathPattern && !part.AllShortestPathsPattern {
+				continue
+			}
+			clause, ok := readGapClause(rc.Match, whole[rc.Match])
+			deferred = deferred || !ok
+			path := patternSymbol(part.Variable)
+			for _, conj := range clause.conjuncts {
+				named := 0
+				for sym := range conj.names {
+					if clause.bound[sym] {
+						named++
+					}
+				}
+				deferred = deferred || named > 1 || path != "" && conj.names[path]
+			}
+		}
+	}
+	return false
+}
+
 // patternSuffixDiverges applies the dropped-conjunct and bound-suffix rules
 // (expansionSuffixDiverges) to one pattern part of a MATCH clause. known
 // holds the bindings made before the part; clauseBound every binding the
 // part's clause makes, so a binding of the clause that is not yet made at a
 // step is one made after it; conjuncts the clause's WHERE as dawgs splits
-// it, nil entries marking a conjunct whose bindings could not be read (none
-// under dialect.V1); refs the variables the query part references
+// it (none under dialect.V1); refs the variables the query part references
 // (stageReferences).
-func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, clauseBound map[string]bool, conjuncts []map[string]bool, refs map[string]bool, d dialect.Dialect) bool {
+func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, clauseBound map[string]bool, conjuncts []gapConjunct, refs map[string]bool, d dialect.Dialect) bool {
 	if part == nil || part.ShortestPathPattern || part.AllShortestPathsPattern {
 		return false
 	}
@@ -114,8 +171,8 @@ func patternSuffixDiverges(part *cypher.PatternPart, optional bool, known, claus
 						through[sym] = true
 					}
 				}
-				for _, deps := range conjuncts {
-					if deps == nil || droppedAfterExpansion(deps, through, clauseBound, leftSym, relSym, rightSym) {
+				for _, conj := range conjuncts {
+					if droppedAfterExpansion(conj.names, through, clauseBound, leftSym, relSym, rightSym) {
 						return true
 					}
 				}
@@ -257,41 +314,24 @@ func exactRange(r *cypher.PatternRange) bool {
 	return r != nil && r.StartIndex != nil && r.EndIndex != nil && *r.StartIndex == *r.EndIndex
 }
 
-// dawgsTopLevelConjuncts splits a WHERE the way dawgs' expression tree does:
-// into the operands of its top-level AND (a nested bare AND included), never
-// through parentheses or any other operator, and returns each operand's
-// variable references. An operand whose references cannot be read is a nil
-// entry.
-func dawgsTopLevelConjuncts(where *cypher.Where) []map[string]bool {
-	if where == nil {
-		return nil
-	}
-	var out []map[string]bool
-	var split func(cypher.Expression)
-	split = func(expr cypher.Expression) {
-		if conj, ok := expr.(*cypher.Conjunction); ok && conj != nil {
-			for _, sub := range conj.GetAll() {
-				split(sub)
-			}
-			return
-		}
-		deps, ok := variableReferences(expr)
-		if !ok {
-			out = append(out, nil)
-			return
-		}
-		out = append(out, deps)
-	}
-	for _, top := range where.GetAll() {
-		split(top)
-	}
-	return out
+// unrolledByLegacy reports whether dawgs v0.x's exact-range lowering turns a
+// relationship pattern outside shortestPath and OPTIONAL MATCH into fixed
+// steps: a range of exactly one or two hops on a directed relationship
+// without a variable (exactRangeExpansionCandidate,
+// optimize/lowering_plan.go, the same in every v0.x release from v0.8.0 to
+// v0.9.3). Every other step of the pattern then avoids those edges, as it
+// does any fixed step's, where v0.x lets two ranges share one
+// (Row.trailEdges).
+func unrolledByLegacy(rel *cypher.RelationshipPattern) bool {
+	return rel != nil && rel.Variable == nil && rel.Direction != graph.DirectionBoth &&
+		exactRange(rel.Range) && (*rel.Range.StartIndex == 1 || *rel.Range.StartIndex == 2)
 }
 
-// variableReferences returns every variable symbol expr names, at any depth
-// -- a pattern predicate's endpoints and a list comprehension's own variable
-// included; a symbol bound nowhere in the query only ever widens the set,
-// which the callers treat as "named nothing they track".
+// variableReferences returns the variable symbols expr names, at any depth, a
+// list comprehension's own variable included. The endpoints of a pattern
+// predicate are not: the walk does not descend into one. A symbol bound
+// nowhere in the query only ever widens the set, which the callers treat as
+// "named nothing they track".
 func variableReferences(expr cypher.Expression) (map[string]bool, bool) {
 	deps := map[string]bool{}
 	if expr == nil {
@@ -303,6 +343,12 @@ func variableReferences(expr cypher.Expression) (map[string]bool, bool) {
 		}
 	}))
 	return deps, err == nil
+}
+
+// holdsPatternPredicate reports whether expr holds a pattern predicate at any
+// depth, or cannot be read.
+func holdsPatternPredicate(expr cypher.Expression) bool {
+	return expr != nil && holds[*cypher.PatternPredicate](expr)
 }
 
 // patternSymbol is a pattern variable's symbol, "" for an anonymous one.

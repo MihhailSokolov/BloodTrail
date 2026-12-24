@@ -495,13 +495,11 @@ func TestPlanRejectMatrix(t *testing.T) {
 		// TestEvalStringConcatenation for the behavior this actually
 		// changes).
 		{name: "arithmetic + type() with a property lookup accepted (addStaticText)", cypher: `MATCH ()-[r]->(),(n:User) WHERE type(r) + n.name = 'x' RETURN n`, want: true},
-		// split()/labels() are array-typed in pg but this package implements
-		// no list-concatenation semantics for `+` -- classifyAddOperand
-		// leaves both addOther (audit table, eval.go); accepted at plan
-		// time exactly as before, always safely bailing at eval time
-		// instead (see eval_test.go).
-		{name: "arithmetic + split() accepted (addOther, safe by runtime type mismatch)", cypher: `MATCH (n:User) WHERE split(n.name, ',') + 1 = 1 RETURN n`, want: true},
-		{name: "arithmetic + labels() accepted (addOther, safe by runtime type mismatch)", cypher: `MATCH (n:User) WHERE labels(n) + 1 = 1 RETURN n`, want: true},
+		// split()/labels() are array-typed in pg, which has no `+` between an
+		// array and an integer: the statement fails whether or not a row
+		// reaches the step.
+		{name: "arithmetic + split() rejected (an array has no numeric operator)", cypher: `MATCH (n:User) WHERE split(n.name, ',') + 1 = 1 RETURN n`, want: false},
+		{name: "arithmetic + labels() rejected (an array has no numeric operator)", cypher: `MATCH (n:User) WHERE labels(n) + 1 = 1 RETURN n`, want: false},
 
 		// Negative-numeric-literal divergence fix: dawgs'
 		// pgsql translator lowers a direct `n.prop = <literal>`/`<>` via

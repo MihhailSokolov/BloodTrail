@@ -434,8 +434,8 @@ func materializePath(snap *snapshot.View, p *interpret.PathVal, edgeProps map[ui
 // materializePathAs is materializePath with each node materialised under
 // dialect d's value rules (materializeNodeAs), failing as that does. Edge
 // properties need no rule of their own: they were read from PostgreSQL
-// through BloodHound's pool, whose JSON codec already decoded them the way
-// the stock driver does.
+// through the serving pool (servePool), which keeps BloodHound's pool's JSON
+// codec and so has already decoded them the way the stock driver does.
 func materializePathAs(snap *snapshot.View, p *interpret.PathVal, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (graph.Path, error) {
 	if p == nil {
 		return graph.Path{}, nil

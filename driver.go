@@ -79,6 +79,8 @@ var Version = "dev"
 // (SetDefaultGraph), or a raw pooled connection (the two Delete* methods),
 // never to this package's own WriteTransaction override, so without an
 // explicit override here none of the five would ever reach engine.Apply().
+// RefreshKinds is overridden because it is how BloodHound says it changed
+// rows of the kind table itself, whose names the replica holds too.
 // OptimizeStorage and AssertSchema/kind assertion are deliberately left
 // promoted unmodified: neither one changes graph data the engine's replica
 // would have to reflect. AssertSchema does set the default graph, but only
@@ -123,6 +125,7 @@ type pgBackend interface {
 	DefaultGraph() (model.Graph, bool)
 	DeleteNodesByKinds(ctx context.Context, includeAny graph.Kinds, excludeAny graph.Kinds) error
 	DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kinds) error
+	RefreshKinds(ctx context.Context) error
 }
 
 // backend is the embedded PostgreSQL driver, or pgOverride when a test set
@@ -470,8 +473,8 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 // d.Driver.WriteTransaction (the embedded pg driver) ever retried txDelegate
 // internally -- e.g. on a serialization failure -- rather than invoking it
 // at most once per call, as every supported dawgs version does
-// (SchemaManager.WriteTransaction, v0.8.0 through v1.0.2: acquire, begin,
-// run the delegate once, commit). A retried attempt #2 would construct its
+// (SchemaManager.WriteTransaction: acquire, begin, run the delegate once,
+// commit). A retried attempt #2 would construct its
 // own fresh WriteScope (line below), ensureBumped its own eager bump, and
 // overwrite the `observer` variable this method reads -- so attempt #1's own
 // bump, if it landed before the retry, would never be resolved by the
@@ -1039,6 +1042,29 @@ func (d *Driver) SetDefaultGraph(ctx context.Context, graphSchema graph.Graph) e
 // retarget reports false, and SetDefaultGraph falls back.
 func defaultGraphKept(before model.Graph, hadBefore bool, after model.Graph, hasAfter bool) bool {
 	return hasAfter && (!hadBefore || before.ID == after.ID)
+}
+
+// RefreshKinds reloads the embedded PostgreSQL driver's kind cache and then
+// has the engine check the kind names its replica holds
+// (engine.Engine.CheckKinds): BloodHound calls it after it added, renamed or
+// deleted rows of the kind table on a connection of its own, which nothing
+// else here sees. A renamed or deleted kind the replica names enters fallback
+// before this returns, so the next query already answers with PostgreSQL's
+// names; kinds only added cost one query.
+//
+// The check runs, and the driver's own error comes back unchanged, whether or
+// not the reload succeeded: the change has committed either way, and dawgs
+// drops cached names before it reloads them, so a reload that failed is made
+// up for by a later lookup.
+//
+// This is no write, so there is nothing to bump the watermark for
+// (ensureBumped): no row of the graph changed. A snapshot file saved from a
+// view with the old names, before this call or after it, is refused by the
+// next boot, which compares the two kind tables too (mergeFileKinds).
+func (d *Driver) RefreshKinds(ctx context.Context) error {
+	err := d.backend().RefreshKinds(ctx)
+	d.engine.CheckKinds(ctx)
+	return err
 }
 
 // DeleteNodesByKinds deletes nodes through the embedded PostgreSQL driver

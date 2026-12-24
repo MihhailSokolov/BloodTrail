@@ -154,8 +154,8 @@ const (
 //  4. Read back every key the ChangeSet named from PostgreSQL (readBack,
 //     readback.go): present rows are the write's post-state, absent keys are
 //     deletions. The rows a kind-scoped delete criteria could have removed,
-//     and the nodes the View knows under an objectid found on no row, are
-//     keys too -- the current View's candidates, re-read the same way
+//     and the nodes the View knows under an objectid whose rows are others,
+//     or none, are keys too -- the current View's candidates, re-read the same way
 //     (viewCandidates) -- so a write never removes a row PostgreSQL kept,
 //     whichever order concurrent writes' Applies run in. A read-back error
 //     is not survivable either -- the write's effect is unknown -- so it
@@ -398,8 +398,8 @@ func (e *Engine) fallBackOnApplyPanic(ctx context.Context) {
 // Everything it stages is PostgreSQL's own answer for one key. readBack has
 // already resolved every row the write could have touched -- the ids,
 // objectids and triples its ChangeSet names, plus the View rows a
-// kind-scoped delete criteria or an objectid found on no row make
-// candidates (viewCandidates) -- to present rows and absent keys, so nothing
+// kind-scoped delete criteria or an objectid that led to other rows, or
+// none, make candidates (viewCandidates) -- to present rows and absent keys, so nothing
 // here is derived from the write's payload or replayed as an instruction
 // over whatever the View holds by the time this runs. That is what makes
 // the result independent of the order concurrent writes' Applies run in,
@@ -562,7 +562,7 @@ func tombstoneAbsentTriple(b *snapshot.SegmentBuilder, view *snapshot.View, trip
 // by key: the nodes a kind-scoped node delete matches in the View
 // (addNodeKindCriteria), the edges a kind-scoped relationship delete matches
 // (addEdgeKindCriteria), and the nodes the View still knows under an
-// objectid read-back found on no row (addObjectID).
+// objectid whose rows are others, or none (unansweredObjectIDs, addObjectID).
 //
 // The View only chooses WHICH rows to ask about; the answer is always
 // PostgreSQL's. A candidate the write did remove comes back absent and is
@@ -574,10 +574,12 @@ func tombstoneAbsentTriple(b *snapshot.SegmentBuilder, view *snapshot.View, trip
 // re-read). A row the write removed that the View does not hold yet -- or
 // holds with kinds the criteria do not match, because the write that gave
 // it those kinds has not been applied yet -- belongs to another write whose
-// Apply is still to come, and that Apply's own read-back finds it absent.
+// Apply is still to come, and that Apply's own read-back finds it absent:
+// by the id it named, or by the View's nodes under the objectid it named,
+// which are asked about even when that objectid is on a newer row by then.
 //
 // Enumeration touches only the View, in memory, once per Apply that carries
-// a criteria or an absent objectid -- never a query's read path.
+// a criteria or such an objectid -- never a query's read path.
 //
 // Unlike every other key read-back stages, the candidates are not bounded by
 // the write: one DeleteNodesByKinds call names the whole graph if its kinds
@@ -647,17 +649,17 @@ func candidateStagingBound(view *snapshot.View) int {
 }
 
 // collectViewCandidates enumerates view's candidates for one write: the
-// nodes view knows under each of absentObjectIDs (objectids read-back found
-// on no row) and the rows cs's kind-scoped delete criteria match, resolving
+// nodes view knows under each of objectIDs (readBack's unansweredObjectIDs)
+// and the rows cs's kind-scoped delete criteria match, resolving
 // the criteria's kind names through view's kind table and criteriaKinds
 // (resolveCriteriaKinds' id->name result). Its one error is
 // addNodeKindCriteria's unresolvable exclusion.
 //
 // Enumeration stops once the candidates can stage more than limit segment
 // entries (0 is no limit), and the result then reports over.
-func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, absentObjectIDs []string, limit int) (*viewCandidates, error) {
+func collectViewCandidates(view *snapshot.View, criteriaKinds map[snapshot.KindID]string, cs *ChangeSet, objectIDs []string, limit int) (*viewCandidates, error) {
 	c := &viewCandidates{view: view, limit: limit}
-	for _, objectID := range absentObjectIDs {
+	for _, objectID := range objectIDs {
 		c.addObjectID(objectID)
 	}
 
@@ -719,9 +721,9 @@ func (c *viewCandidates) nodeIDs() []uint64 {
 	return ids
 }
 
-// addObjectID marks every live node the View knows under objectID -- an
-// objectid read-back found on no row. That the objectid matches nothing
-// any more does not mean those nodes are gone: a node whose objectid was
+// addObjectID marks every live node the View knows under objectID, an
+// objectid that led read-back to other rows, or none. That does not mean
+// those nodes are gone: a node whose objectid was
 // rewritten keeps its id, its row and its edges, so each one is re-read by
 // id, and only one that is actually absent is tombstoned (with its edge
 // cascade).

@@ -147,11 +147,12 @@ type Row struct {
 	// later Step reaching an edge an earlier one already took would
 	// otherwise silently violate (see verifyClosingStep's own doc for the
 	// closing-Step case). A plain slice, not a map: only fixed
-	// Steps record here, one edge each, so the slice is as short as the
-	// pattern, and a linear scan in edgeUsed costs less than a map's hashing
-	// overhead would, and a plain append in markEdgeUsed needs no
-	// lazy-allocate-on-first-use dance the way the map-valued fields above
-	// do.
+	// Steps record here, one edge each, and the ranges dawgs v0.x unrolls
+	// into fixed steps, at most two each (markStepTrailEdge), so the slice is
+	// about as short as the pattern, and a linear scan in edgeUsed costs less
+	// than a map's hashing overhead would, and a plain append in markEdgeUsed
+	// needs no lazy-allocate-on-first-use dance the way the map-valued fields
+	// above do.
 	usedEdges []patternEdge
 
 	// trailEdges records the same overlay-aware edge identities as usedEdges
@@ -171,7 +172,9 @@ type Row struct {
 	// and records into trailEdges. That is dialect.Legacy. dawgs v1.0 also
 	// keeps two trails apart (`not s3.path && s0.ep0`), so under dialect.V1
 	// the trail DFS checks trailEdges too (expandVarLengthTrailsForSeed);
-	// the sets stay separate for Legacy's sake.
+	// the sets stay separate for Legacy's sake. A range dawgs v0.x unrolls
+	// into fixed steps (Step.UnrolledRange) follows the fixed step's side of
+	// the rule: its walk checks both sets and records into usedEdges.
 	trailEdges []patternEdge
 }
 
@@ -333,6 +336,17 @@ func (r *Row) edgeUsed(scope int, fwd uint64) bool {
 // usedEdges. Like markEdgeUsed, re-marking the same identity is harmless.
 func (r *Row) markTrailEdge(scope int, identity uint64) {
 	r.trailEdges = append(r.trailEdges, patternEdge{scope, identity})
+}
+
+// markStepTrailEdge records an edge of step's own trail in the set step's
+// edges belong to: usedEdges for a range dawgs unrolls into fixed steps
+// (Step.UnrolledRange), at most two edges, and trailEdges for any other.
+func (r *Row) markStepTrailEdge(step *Step, identity uint64) {
+	if step.UnrolledRange {
+		r.markEdgeUsed(step.EdgeScope, identity)
+		return
+	}
+	r.markTrailEdge(step.EdgeScope, identity)
 }
 
 // trailEdgeUsed reports whether identity was recorded via markTrailEdge on
@@ -1154,15 +1168,14 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 	if env.Dialect == dialect.V1 && (typedOrderingOperand(leftExpr) || typedOrderingOperand(rightExpr)) {
 		return evalTypedOrder(aVal, aOk, op, bVal, bOk)
 	}
-	if !aOk || !bOk {
-		return TriNull, nil
-	}
 	// A bare property against a numeric operand (the only property shape
 	// relationalComparisonSafe admits) is `(properties ->> 'x')::int8 < ...`
 	// in pg -- a CAST of the property's text, not a jsonb comparison, to the
 	// type dawgs infers for the other side: `::int` next to size(),
 	// `::float8` next to a float literal, `::numeric` next to datetime().
-	// See castPropertyAs.
+	// See castPropertyAs. pg casts before it compares, so a value the cast
+	// rejects fails the statement beside a NULL operand too -- the size() of
+	// a node without the list.
 	leftProp, rightProp := isBarePropertyLookup(leftExpr), isBarePropertyLookup(rightExpr)
 	if leftProp && !rightProp {
 		_, h := operandTyping(rightExpr)
@@ -1175,7 +1188,7 @@ func evalOrder(env *Env, row *Row, leftExpr cypher.Expression, op cypher.Operato
 			return TriNull, err
 		}
 	}
-	if aVal == nil || bVal == nil {
+	if !aOk || !bOk || aVal == nil || bVal == nil {
 		return TriNull, nil // a stored JSON null extracts to SQL NULL
 	}
 
@@ -1258,6 +1271,9 @@ func castPropertyForOrder(v any, floatCast bool) (any, error) {
 			n, err := strconv.ParseInt(val, 10, 64)
 			if err != nil || n > maxExactInt || n < -maxExactInt {
 				return nil, ErrRuntimeCast
+			}
+			if floatCast && n == 0 {
+				return parseFloat8Text(val) // '-0' is a negative zero
 			}
 			return float64(n), nil
 		}
@@ -3472,6 +3488,9 @@ func evalUnaryTyped(env *Env, row *Row, u *cypher.UnaryAddOrSubtractExpression) 
 		return nil, false, sqlNumNone, ErrRuntimeCast
 	}
 	if u.Operator == cypher.OperatorSubtract {
+		if f == 0 && t != sqlNumFloat8 {
+			return 0.0, true, t, nil // only float8 has a negative zero
+		}
 		if folded, isLiteral := negatedLiteralSQLNum(u); isLiteral {
 			return -f, true, folded, nil
 		}

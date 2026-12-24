@@ -184,12 +184,19 @@ func TestTryCypherEndpointSuffixFollowsTheDialect(t *testing.T) {
 	// More of the same two defects: a parenthesised conjunction is one
 	// conjunct to dawgs, a root bound by an earlier MATCH is still the
 	// expansion's root, and a conjunct over the root and the variable-length
-	// relationship is left over the same way. Declined under Legacy, never
-	// wrong under V1.
+	// relationship is left over the same way. `d.v IN []` is a constant to
+	// dawgs, which leaves a conjunct over s and g; the pattern after it is
+	// walked from d, so the step to b follows the expansion over c and d; and
+	// after the top-level OR dawgs takes `s.v = 99 AND g.v = 99` as one
+	// conjunct (the same without the OR, or with it in parentheses, is below).
+	// Declined under Legacy, never wrong under V1.
 	for _, query := range []string{
 		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE (s.v = 99 AND g.v = 99) RETURN count(*) AS c`,
 		`MATCH (s {objectid: 'source'}) MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = g.v RETURN count(*) AS c`,
 		`MATCH (s)-[r:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = 99 OR size(r) = 2 RETURN count(*) AS c`,
+		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE id(s) > id(g) OR d.v IN [] RETURN count(*) AS c`,
+		`MATCH (a)-[:EndpointR*1..]->(b)-[:EndpointR]->(c)-[:EndpointR*1..2]->(d) WHERE d.v = 99 AND id(c) > id(d) RETURN count(*) AS c`,
+		`MATCH (x:User) WHERE x.name = 'u1' OR x.name = 'none' MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = 99 AND g.v = 99 RETURN count(*) AS c`,
 		`MATCH (s:User) MATCH (s)-[:MemberOf*1..2]->(s) WITH s, count(s) AS c RETURN s AS source, c AS total ORDER BY total DESC LIMIT 10`,
 	} {
 		t.Run(query, func(t *testing.T) {
@@ -217,6 +224,8 @@ func TestTryCypherEndpointSuffixFollowsTheDialect(t *testing.T) {
 		`MATCH (a:User)-[:EndpointR]->(b)-[:EndpointR*1..2]->(b)-[:EndpointT]->(h) RETURN h`,
 		`MATCH (a:User)-[:EndpointR]->(b)-[:EndpointR*1..2]->(b)-[:EndpointT]->(h) RETURN count(h) AS c`,
 		`MATCH (p)-[:EndpointR]->(s)-[:EndpointR*1..2]->(s)-[:EndpointT]->(d) WHERE s.v = 123 RETURN d`,
+		// Walked from d, for its inline map: c's end is bound, b's step follows.
+		`MATCH (c {v: 2}) MATCH (d) MATCH (a)-[:EndpointR*1..]->(b)-[:EndpointR]->(c)-[:EndpointR*1..2]->(d {v: 99}) RETURN a`,
 	} {
 		t.Run(query, func(t *testing.T) {
 			g.assertAlwaysDeclines(t, query)
@@ -238,6 +247,7 @@ func TestTryCypherEndpointSuffixFollowsTheDialect(t *testing.T) {
 		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = 99 RETURN count(*) AS c`,
 		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE g.v = 99 RETURN count(*) AS c`,
 		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = 99 AND g.v = 99 RETURN count(*) AS c`,
+		`MATCH (x:User) WHERE (x.name = 'u1' OR x.name = 'none') MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = 99 AND g.v = 99 RETURN count(*) AS c`,
 		`MATCH (s)-[:EndpointR*1..2]->(g)-[:EndpointT]->(d) WHERE s.v = d.v RETURN count(*) AS c`,
 		`MATCH (s)-[:EndpointR*1..2]->(g) WHERE s.v = 99 OR g.v = 99 RETURN count(*) AS c`,
 		`MATCH (s)-[:EndpointR]->(g)-[:EndpointT]->(d) WHERE s.v = 99 OR g.v = 99 RETURN count(*) AS c`,

@@ -87,7 +87,8 @@
 //     via Row's two separate edge sets -- see Row.trailEdges' doc. dawgs
 //     v1.0 keeps two trails apart too (`not s3.path && s0.ep0`), across the
 //     whole MATCH clause (Step.EdgeScope), so under dialect.V1 a trail also
-//     avoids the edges of earlier trails.
+//     avoids the edges of earlier trails. A range v0.x unrolls into fixed
+//     steps (Step.UnrolledRange) counts as fixed on both sides of the rule.
 //   - Undirected var-length cannot occur: plan.go's buildStep already
 //     rejects it at plan time, so Step.Direction is always
 //     graph.DirectionOutbound whenever Step.Range != nil, and FromSym is
@@ -489,8 +490,9 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 	// not overlap (`not s3.path && s0.ep0`), which drops exactly the trails
 	// that pass through a used edge -- the ones this walk never extends. Each
 	// candidate is then also checked against the seed's trail edges, so the
-	// walk charges for scanning them as it does for its own trail.
-	trailsApart := env.Dialect == dialect.V1
+	// walk charges for scanning them as it does for its own trail. A range
+	// dawgs v0.x unrolls into fixed steps avoids them as any fixed step does.
+	trailsApart := env.Dialect == dialect.V1 || step.UnrolledRange
 	seedTrailScan := 0
 	if trailsApart {
 		seedTrailScan = len(seed.trailEdges)
@@ -543,7 +545,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			// dialect.V1 -- see Row.trailEdges' doc for the full pinned
 			// contract.
 			for _, e := range walk.edges {
-				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
+				nr.markStepTrailEdge(step, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
@@ -594,8 +596,8 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			// off-limits to this trail (dawgs emits `e_fixed != all (path)`
 			// regardless of which side of the expansion the fixed step sits
 			// on); seed carries exactly those edges in usedEdges. Edges used
-			// by ANOTHER var-length step's trail are excluded only under
-			// dialect.V1 (trailsApart) -- see Row.trailEdges' doc.
+			// by ANOTHER var-length step's trail are excluded only where
+			// trailsApart holds -- see Row.trailEdges' doc.
 			if seed.edgeUsed(step.EdgeScope, candidateIdentity(env.Snap, c)) {
 				continue
 			}
@@ -1108,7 +1110,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 	// The forward walker's trail-vs-trail rule and its charge (see
 	// expandVarLengthTrailsForSeed): a no-op while a reverse seed is always a
 	// fresh row with no trail edges.
-	trailsApart := env.Dialect == dialect.V1
+	trailsApart := env.Dialect == dialect.V1 || step.UnrolledRange
 	seedTrailScan := 0
 	if trailsApart {
 		seedTrailScan = len(seed.trailEdges)
@@ -1214,7 +1216,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			// standalone single-step components take this route), recorded
 			// anyway so both walkers keep identical bookkeeping.
 			for _, e := range walk.edges {
-				nr.markTrailEdge(step.EdgeScope, edgeRefIdentity(env.Snap, e))
+				nr.markStepTrailEdge(step, edgeRefIdentity(env.Snap, e))
 			}
 			if pathArcKey != "" {
 				pv := &PathVal{
@@ -1261,8 +1263,8 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			if containsFwd(env, walk.edges, c) {
 				continue
 			}
-			// Mirror of the forward walker's fixed-edge exclusion, and under
-			// dialect.V1 its trail-edge one -- see Row.trailEdges' doc. A
+			// Mirror of the forward walker's fixed-edge exclusion, and where
+			// trailsApart holds its trail-edge one -- see Row.trailEdges' doc. A
 			// reverse seed is always a fresh row today (standalone components
 			// only), so both are no-ops until a caller ever hands this walker
 			// a row carrying earlier steps' edges.
@@ -1500,13 +1502,19 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		return nil, ErrBudget
 	}
 
+	var hopEdges map[pathHop]hopEdge
+	if step.PathSym != "" {
+		if hopEdges, err = resolvePathHops(env, meter, dense); err != nil {
+			return nil, err
+		}
+	}
 	out := make([]*Row, 0, len(dense))
 	for _, p := range dense {
 		nr := NewRow()
 		nr.SetNode(step.FromSym, p.Nodes[0])
 		nr.SetNode(step.ToSym, p.Nodes[len(p.Nodes)-1])
 		if step.PathSym != "" {
-			pv, err := convertPath(env, p)
+			pv, err := convertPath(hopEdges, p)
 			if err != nil {
 				return nil, err
 			}
@@ -2320,26 +2328,99 @@ func kindMaskFor(env *Env, kinds []snapshot.KindID) *snapshot.KindMask {
 // package doesn't control).
 var errConvertPathEdgeNotFound = errors.New("interpret: convertPath: no forward-CSR edge found for path hop")
 
-// convertPath converts one traverse.Path (a node sequence plus one edge kind
-// per hop) into a *PathVal (a node sequence plus one EdgeRef per hop),
-// resolving each hop's forward-CSR slot by scanning the source node's own
-// Out() segment for a target/kind match. The database's edge table enforces
-// uniqueness on (start_id, end_id, kind_id) (see hydrate.go's doc comment
-// on edgeKey), so in a real snapshot at most one forward-CSR slot
-// can ever match a given hop -- the first match found is therefore *the*
-// edge, not merely *an* edge, for every snapshot this package actually
-// serves queries against. Only a hand-built test snapshot could stage two
-// edges of the same kind between the same ordered pair (Builder.AddEdge
-// performs no such uniqueness check), and traverse.Path itself carries no
-// edge id to disambiguate between them in that degenerate case; converting
-// via the first match is the best available deterministic choice there.
+// pathHop names the edge behind one hop of a traverse.Path by everything the
+// Path says about it.
+type pathHop struct {
+	from, to snapshot.NodeID
+	kind     snapshot.KindID
+}
+
+// hopEdge is what resolvePathHops found for a pathHop; found is false when
+// from's adjacency holds no such edge.
+type hopEdge struct {
+	ref   EdgeRef
+	found bool
+}
+
+// resolvePathHops finds the edge behind every hop of paths, for convertPath.
+// Paths out of one hub share its adjacency, so the distinct hops are gathered
+// first and each node they leave has its outgoing edges read once, up to the
+// last hop looked for: a lookup per path would read a hub's edges once for
+// every path through it, the square of its fan-out. Every slot read is
+// charged to meter.
 //
-// A hop with NO matching slot at all should likewise never happen against a
+// A hop resolves to the first slot matching its target and kind. The
+// database's edge table enforces uniqueness on (start_id, end_id, kind_id)
+// (see hydrate.go's doc comment on edgeKey), so in a real snapshot at most
+// one slot can match a given hop -- the first match found is therefore *the*
+// edge, not merely *an* edge, for every snapshot this package actually serves
+// queries against. Only a hand-built test snapshot could stage two edges of
+// the same kind between the same ordered pair (Builder.AddEdge performs no
+// such uniqueness check), and traverse.Path itself carries no edge id to
+// disambiguate between them in that degenerate case; the first match is the
+// best available deterministic choice there.
+func resolvePathHops(env *Env, meter *workMeter, paths []traverse.Path) (map[pathHop]hopEdge, error) {
+	edges := map[pathHop]hopEdge{}
+	unresolved := map[snapshot.NodeID]int{}
+	var sources []snapshot.NodeID
+	for _, p := range paths {
+		for i, k := range p.Kinds {
+			hop := pathHop{p.Nodes[i], p.Nodes[i+1], k}
+			if _, seen := edges[hop]; seen {
+				continue
+			}
+			edges[hop] = hopEdge{}
+			if unresolved[hop.from] == 0 {
+				sources = append(sources, hop.from)
+			}
+			unresolved[hop.from]++
+		}
+	}
+
+	overlay := env.Snap.Overlay()
+	for _, u := range sources {
+		var slots int64
+		left := unresolved[u]
+		// visit reports whether u still has hops to resolve.
+		visit := func(target snapshot.NodeID, kind snapshot.KindID, ref EdgeRef) bool {
+			slots++
+			hop := pathHop{u, target, kind}
+			if e, wanted := edges[hop]; wanted && !e.found {
+				edges[hop] = hopEdge{ref: ref, found: true}
+				left--
+			}
+			return left > 0
+		}
+		if overlay {
+			env.Snap.OutEdges(u, func(target snapshot.NodeID, kind snapshot.KindID, edgeID uint64) bool {
+				return visit(target, kind, EdgeRef{EdgeID: edgeID})
+			})
+		} else {
+			targets, kinds, _ := env.Snap.Out(u)
+			lo := env.Snap.Base().OutOffsets[u]
+			for j, target := range targets {
+				if !visit(target, kinds[j], EdgeRef{Fwd: lo + uint64(j)}) {
+					break
+				}
+			}
+		}
+		if err := meter.spend(slots); err != nil {
+			return nil, err
+		}
+	}
+	return edges, nil
+}
+
+// convertPath converts one traverse.Path (a node sequence plus one edge kind
+// per hop) into a *PathVal (a node sequence plus one EdgeRef per hop), taking
+// each hop's edge from edges (resolvePathHops).
+//
+// A hop with NO matching slot at all should never happen against a
 // real snapshot: every traverse.Path this package ever converts was produced
 // by traverse.AllShortestPaths walking that exact snapshot's own forward CSR
 // one hop at a time (see bfs.go's enumerate/pairEnumerate, which only ever
 // push a candidate hop after reading it straight off s.Out(u)), so the same
-// (source, target, kind) triple convertPath re-scans for here is, by
+// (source, target, kind) triple resolvePathHops looks for is, by
 // construction, a triple traverse itself just walked across in that CSR.
 // Only a Path fabricated by hand (as this file's own unit test does, to
 // exercise this branch at all) or a future caller handing convertPath a Path
@@ -2350,39 +2431,19 @@ var errConvertPathEdgeNotFound = errors.New("interpret: convertPath: no forward-
 // aborts the whole query -- exactly the same "decline and delegate" posture
 // this package uses for every other evaluator error, and strictly safer than
 // serving a corrupted PathVal.
-func convertPath(env *Env, p traverse.Path) (*PathVal, error) {
-	edges := make([]EdgeRef, len(p.Kinds))
-	overlay := env.Snap.Overlay()
+func convertPath(edges map[pathHop]hopEdge, p traverse.Path) (*PathVal, error) {
+	refs := make([]EdgeRef, len(p.Kinds))
 	for i, k := range p.Kinds {
 		u, w := p.Nodes[i], p.Nodes[i+1]
-		found := false
-		if !overlay {
-			targets, kinds, _ := env.Snap.Out(u)
-			lo := env.Snap.Base().OutOffsets[u]
-			for j, t := range targets {
-				if t == w && kinds[j] == k {
-					edges[i] = EdgeRef{Fwd: lo + uint64(j)}
-					found = true
-					break
-				}
-			}
-		} else {
-			env.Snap.OutEdges(u, func(target snapshot.NodeID, kind snapshot.KindID, edgeID uint64) bool {
-				if target == w && kind == k {
-					edges[i] = EdgeRef{EdgeID: edgeID}
-					found = true
-					return false
-				}
-				return true
-			})
-		}
-		if !found {
+		e := edges[pathHop{u, w, k}]
+		if !e.found {
 			return nil, fmt.Errorf("interpret: convertPath: hop %d (node %d -> node %d, kind %d): %w", i, u, w, k, errConvertPathEdgeNotFound)
 		}
+		refs[i] = e.ref
 	}
 	return &PathVal{
 		Nodes: append([]snapshot.NodeID(nil), p.Nodes...),
-		Edges: edges,
+		Edges: refs,
 	}, nil
 }
 

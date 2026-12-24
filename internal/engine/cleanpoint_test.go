@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,5 +129,42 @@ func TestSnapshotGone(t *testing.T) {
 		if got := snapshotGone(tc.err); got != tc.gone {
 			t.Errorf("snapshotGone(%v) = %v, want %v", tc.err, got, tc.gone)
 		}
+	}
+}
+
+// TestWritesQuietIsNeverTrueWithAWriteOpen pins the order writesQuiet and
+// sampleWriteQuiet read the failure counters in. One write is open for the
+// whole test (its bump failed, and nothing settles it) while others fail
+// their bumps and are abandoned, which ResolveAbandonedWrite does outside
+// applyMu. Reading dirtyGen first let such a pair, falling between the two
+// reads, make up for the open write: a clean point could then be made for a
+// View that lacks a committed write.
+func TestWritesQuietIsNeverTrueWithAWriteOpen(t *testing.T) {
+	e := &Engine{}
+	e.dirtyGen.Store(1)
+	var stop atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			e.dirtyGen.Add(1)
+			e.settledDirtyGen.Add(1)
+			for i := 0; i < 200 && !stop.Load(); i++ { // leave a gap to fall into
+			}
+		}
+	}()
+	defer func() { stop.Store(true); <-done }()
+
+	quiet, sampled, calls := 0, 0, 0
+	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); calls++ {
+		if e.writesQuiet() {
+			quiet++
+		}
+		if e.sampleWriteQuiet().quiet {
+			sampled++
+		}
+	}
+	if quiet > 0 || sampled > 0 {
+		t.Fatalf("with a write open the whole time, writesQuiet was true %d times and sampleWriteQuiet %d times in %d calls", quiet, sampled, calls)
 	}
 }

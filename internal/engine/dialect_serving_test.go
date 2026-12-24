@@ -83,6 +83,35 @@ func TestTryCypherDeclinesWithUnknownDialect(t *testing.T) {
 	}
 }
 
+// TestTryCypherDeclinesANULInTheText: PostgreSQL accepts no statement and no parameter holding a
+// NUL byte, so a query with one in a string or a name fails there, whatever it asks.
+func TestTryCypherDeclinesANULInTheText(t *testing.T) {
+	e, logs := newDialectServingEngine(t, graphtest.TestDialect())
+	for _, text := range []string{
+		"MATCH (n:User) WHERE n.name <> 'a%sb' RETURN count(n)",
+		"MATCH (n:User) WHERE n.`a%sb` IS NULL RETURN count(n)",
+		"MATCH (`a%sb`:User) RETURN count(`a%sb`)",
+	} {
+		without := strings.ReplaceAll(text, "%s", "")
+		result, ok := e.TryCypher(context.Background(), nil, without, nil)
+		if !ok {
+			t.Fatalf("%s: declined, so the decline below would show nothing", without)
+		}
+		result.Close()
+
+		mark := logs.Len()
+		if result, ok := e.TryCypher(context.Background(), nil, strings.ReplaceAll(text, "%s", "\x00"), nil); ok {
+			result.Close()
+			t.Errorf("%q: served with a NUL in place of %%s", text)
+			continue
+		}
+		matches := declineReasonAttr.FindAllStringSubmatch(logs.String()[mark:], -1)
+		if len(matches) != 1 || matches[0][1] != reasonUnsupported {
+			t.Errorf("%q: decline reasons = %v, want exactly one %q", text, matches, reasonUnsupported)
+		}
+	}
+}
+
 // TestBuilderAndPathServingDeclineWithUnknownDialect is TestTryCypherDeclinesWithUnknownDialect
 // for every builder-serving entry point and the shortest-path pipeline.
 func TestBuilderAndPathServingDeclineWithUnknownDialect(t *testing.T) {

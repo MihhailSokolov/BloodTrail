@@ -197,3 +197,50 @@ func TestEdgeKindEndpointsOverlay(t *testing.T) {
 			"source that is SHORT makes the executor serve a wrong answer", out, want)
 	}
 }
+
+// TestEdgeKindIndexHoldsNoMoreThanItsEndpoints: the incoming lists are
+// collected with one entry per edge and then deduplicated, and a hub's many
+// edges must not stay behind as spare capacity -- the index is built for
+// every base and lives as long as the base does, at a cost documented as one
+// id per node per kind.
+func TestEdgeKindIndexHoldsNoMoreThanItsEndpoints(t *testing.T) {
+	const (
+		sources = 500
+		targets = 3
+	)
+	b := NewBuilder(1)
+	for i := 1; i <= sources+targets; i++ {
+		if err := b.AddNode(uint64(i), []KindID{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Every source points at every target, highest target first, under two
+	// kinds.
+	var edgeID uint64
+	for s := 1; s <= sources; s++ {
+		for h := targets; h >= 1; h-- {
+			for _, kind := range []KindID{10, 11} {
+				edgeID++
+				b.AddEdge(edgeID, uint64(s), uint64(sources+h), kind)
+			}
+		}
+	}
+	snap, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for kind, ids := range snap.ensureEdgeKindIndex().in {
+		if len(ids) != targets {
+			t.Fatalf("kind %d: %d incoming endpoints, want %d", kind, len(ids), targets)
+		}
+		for i, id := range ids {
+			if want := NodeID(sources + i); id != want {
+				t.Fatalf("kind %d: incoming endpoint %d is node %d, want %d (ascending)", kind, i, id, want)
+			}
+		}
+		if cap(ids) != len(ids) {
+			t.Errorf("kind %d: the list of %d incoming endpoints keeps room for %d", kind, len(ids), cap(ids))
+		}
+	}
+}
