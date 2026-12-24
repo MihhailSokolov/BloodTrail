@@ -288,18 +288,16 @@ echo "==> Querying the Cypher interpreter directly"
 #   - a shortestPath: agt.json's "Shortest paths to Domain Admins" query,
 #     BloodHound's own richest pre-built shortestPath search -- an
 #     unconstrained root alternated over the Active Directory pathfinding
-#     edge kinds. It is the 64-kind text the corpus held before it was
-#     refreshed at v9.10.1: agt.json now has 67 kinds, adding ADCSESC16,
-#     CoerceAndRelayNTLMToADCSRPC and ServerIs, which v9.6.0's schema does
-#     not register, and the query has to run on v9.6.0, the oldest release
-#     this test covers. Every kind a query names must already be registered
-#     in the `kind` table before it can run at all (bench/cypherbench's
-#     shape4Text, which holds the 67-kind text, explains why): upstream
-#     BloodHound's own migration
-#     (database/migration/extensions/ad_graph_schema.sql) bulk-inserts the
-#     AD kind vocabulary of its release at schema-creation time, unlike
-#     bench/adgen's synthetic graph, which only defines the handful of kinds
-#     it actually writes edges for.
+#     edge kinds. It starts from the 64-kind text the corpus held before it
+#     was refreshed at v9.10.1 (agt.json has 67 there), and
+#     build/e2e-known-kinds.sh leaves out the kinds the release under test
+#     does not register. Every kind a query names must be in the `kind`
+#     table for the engine to answer it (bench/cypherbench's shape4Text,
+#     which holds the 67-kind text, explains why), and releases do retire
+#     kinds: v9.11.0 dropped SQLAdmin, ContainsIdentity, PropagatesACEsTo,
+#     GPOAppliesTo and CanApplyGPO. BloodHound's own startup SQL fills the
+#     table with the AD kinds of its release, unlike bench/adgen's synthetic
+#     graph, which only defines the handful of kinds it writes edges for.
 #
 # The fixture's built-in Administrator (RID 500) is a direct MemberOf member
 # of Domain Admins (RID 512, see the path phase's own comment above), so the
@@ -317,8 +315,11 @@ WHERE n.objectid ENDS WITH '-512'
 RETURN n;
 CYPHER_EOF
 )"
-CYPHER_SHORTEST_PATH="$(cat <<'CYPHER_EOF'
-MATCH p=shortestPath((t:Group)<-[:Owns|GenericAll|GenericWrite|WriteOwner|WriteDacl|MemberOf|ForceChangePassword|AllExtendedRights|AddMember|HasSession|GPLink|AllowedToDelegate|CoerceToTGT|AllowedToAct|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|HasSIDHistory|AddSelf|DCSync|ReadLAPSPassword|ReadGMSAPassword|DumpSMSAPassword|SQLAdmin|AddAllowedToAct|WriteSPN|AddKeyCredentialLink|SyncLAPSPassword|WriteAccountRestrictions|WriteGPLink|GoldenCert|ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13|SyncedToADUser|CoerceAndRelayNTLMToSMB|CoerceAndRelayNTLMToADCS|WriteOwnerLimitedRights|OwnsLimitedRights|ClaimSpecialIdentity|CoerceAndRelayNTLMToLDAP|CoerceAndRelayNTLMToLDAPS|ContainsIdentity|PropagatesACEsTo|GPOAppliesTo|CanApplyGPO|HasTrustKeys|WriteAltSecurityIdentities|WritePublicInformation|ManageCA|ManageCertificates|Contains|DCFor|SameForestTrust|SpoofSIDHistory|AbuseTGTDelegation*1..]-(s:Base))
+CYPHER_KINDS='Owns|GenericAll|GenericWrite|WriteOwner|WriteDacl|MemberOf|ForceChangePassword|AllExtendedRights|AddMember|HasSession|GPLink|AllowedToDelegate|CoerceToTGT|AllowedToAct|AdminTo|CanPSRemote|CanRDP|ExecuteDCOM|HasSIDHistory|AddSelf|DCSync|ReadLAPSPassword|ReadGMSAPassword|DumpSMSAPassword|SQLAdmin|AddAllowedToAct|WriteSPN|AddKeyCredentialLink|SyncLAPSPassword|WriteAccountRestrictions|WriteGPLink|GoldenCert|ADCSESC1|ADCSESC3|ADCSESC4|ADCSESC6a|ADCSESC6b|ADCSESC9a|ADCSESC9b|ADCSESC10a|ADCSESC10b|ADCSESC13|SyncedToADUser|CoerceAndRelayNTLMToSMB|CoerceAndRelayNTLMToADCS|WriteOwnerLimitedRights|OwnsLimitedRights|ClaimSpecialIdentity|CoerceAndRelayNTLMToLDAP|CoerceAndRelayNTLMToLDAPS|ContainsIdentity|PropagatesACEsTo|GPOAppliesTo|CanApplyGPO|HasTrustKeys|WriteAltSecurityIdentities|WritePublicInformation|ManageCA|ManageCertificates|Contains|DCFor|SameForestTrust|SpoofSIDHistory|AbuseTGTDelegation'
+docker compose --project-directory "$WORK" -f "$WORK/docker-compose.yml" exec -T app-db psql -U bloodhound -d bloodhound -tAc 'select name from kind' > "$WORK/registered-kinds.txt"
+CYPHER_KINDS="$("$ROOT/build/e2e-known-kinds.sh" "$CYPHER_KINDS" < "$WORK/registered-kinds.txt")"
+CYPHER_SHORTEST_PATH="$(cat <<CYPHER_EOF
+MATCH p=shortestPath((t:Group)<-[:$CYPHER_KINDS*1..]-(s:Base))
 WHERE t.objectid ENDS WITH '-512' AND s<>t
 RETURN p
 LIMIT 1000

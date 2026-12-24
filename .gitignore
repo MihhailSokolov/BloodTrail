@@ -21,6 +21,7 @@ bench/cypherbench/cypherbench
 bench/oggen/oggen
 bench/pathbench/pathbench
 bench/shgen/shgen
+build/dawgsdiff/dawgsdiff
 
 # Benchmark and render scratch
 .bench/

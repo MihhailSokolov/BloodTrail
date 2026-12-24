@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The dawgs versions BloodTrail has been vetted against, and the rule set
+# ("dialect") the engine answers in under each. This file is the only list:
+#
+#   - the engine embeds it (dialect.go) and turns itself off on a version it
+#     does not name;
+#   - build/build-image.sh refuses to build an image that would ship a version
+#     it does not name (unless go.mod itself names it);
+#   - build/e2e-dialect.sh picks the end-to-end test's expected answers by it;
+#   - ci.yml's dawgs job runs the unit and integration suites against every
+#     version here that a supported BloodHound release resolves to.
+#
+# One "<version> <dialect>" per line, dialect being legacy or v1; # starts a
+# comment line. Add a version with build/list-dawgs.sh, which gives it the
+# dialect of the nearest listed version below it. A row claims that the version
+# behaves as its dialect says, and the suites are what back the claim:
+# .github/workflows/vet-dawgs.yml runs them for each new version a BloodHound
+# release pins and proposes the row (build/README.md, "A new dawgs version").
+
+# What go.mod names; ci.yml's test job runs the suites against it.
+v0.8.0 legacy
+
+# BloodHound v9.7.1. Only changes the PostgreSQL edge schema.
+v0.8.1 legacy
+
+# BloodHound v9.8.0. Binds every string literal of the SQL it generates as a
+# parameter instead of inlining it, and translate.Translated returns
+# format.Formatted; the engine calls only TranslateWithOptions.
+v0.9.0 legacy
+
+# BloodHound v9.9.0 to v9.9.2. Joins OPTIONAL MATCH on IS NOT DISTINCT FROM and
+# left-joins the whole optional pattern, and lowers a string predicate whose
+# needle is not a literal to an escaped LIKE pattern and one on toLower(property)
+# to an added ILIKE. No served answer moves: the engine declines every multi-hop
+# OPTIONAL MATCH, the one-step ones it serves join only on nodes a mandatory
+# MATCH bound (never NULL), and the rewritten predicates match the same rows in
+# PostgreSQL 18. Needs Go 1.27.2, which `go get` switches to.
+v0.9.3 legacy
+
+# BloodHound v9.10.0. Changes semantics the engine reproduces: integer and float
+# values, column names, typed comparisons, text and null rules, edge uniqueness,
+# an uncapped expansion depth and a new allShortestPaths harness, plus a
+# traversal budget the engine does not apply (PostgreSQL refuses where it
+# answers). The engine confirms the dialect against PostgreSQL at startup and
+# turns itself off on any disagreement. Needs Go 1.27.3.
+v1.0.0 v1
+
+# BloodHound v9.10.1. Adds budgeted translations for allShortestPaths and for
+# endpoint inequality on top of v1.0.0; no served answer moves. v1.0.1 was never
+# vetted and is not listed. Needs Go 1.27.3.
+v1.0.2 v1
+
+# BloodHound v9.11.0 and v9.11.2. Makes shortestPath and allShortestPaths work
+# with one end bound by an earlier MATCH, which PostgreSQL refused under every
+# version above (42P01). The engine leaves the queries whose SQL changed to
+# PostgreSQL, so no served answer moves. Needs Go 1.27.5.
+v1.0.3 v1

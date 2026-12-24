@@ -50,8 +50,8 @@ step_field() {
 # run_step FILE MATCH [NAME=value...] runs the step's script the way GitHub
 # does on Linux -- `bash -e {0}` with no shell given, `bash --noprofile
 # --norc -eo pipefail {0}` for `shell: bash` -- from $WORK with the
-# environment given, GITHUB_OUTPUT set to $WORK/output. It leaves CODE and
-# $WORK/out, $WORK/err.
+# environment given, GITHUB_OUTPUT set to $WORK/output and GITHUB_STEP_SUMMARY
+# to $WORK/summary. It leaves CODE and $WORK/out, $WORK/err.
 run_step() {
   local file="$1" match="$2"; shift 2
   local script shell
@@ -61,20 +61,21 @@ run_step() {
     CODE=127; echo "no run: found for the step matching '$match' in $file" > "$WORK/err"; return
   fi
   printf '%s\n' "$script" > "$WORK/step.sh"
-  : > "$WORK/output"
+  : > "$WORK/output"; : > "$WORK/summary"
   local -a sh=(bash -e)
   case "$shell" in
     "") ;;
     bash) sh=(bash --noprofile --norc -eo pipefail) ;;
     *) CODE=127; echo "unexpected shell: $shell" > "$WORK/err"; return ;;
   esac
-  ( cd "$WORK" && env PATH="$WORK/bin:$PATH" GITHUB_OUTPUT="$WORK/output" "$@" "${sh[@]}" "$WORK/step.sh" > "$WORK/out" 2> "$WORK/err" )
+  ( cd "$WORK" && env PATH="$WORK/bin:$PATH" GITHUB_OUTPUT="$WORK/output" GITHUB_STEP_SUMMARY="$WORK/summary" "$@" "${sh[@]}" "$WORK/step.sh" > "$WORK/out" 2> "$WORK/err" )
   CODE=$?
 }
 
 # new_work [upstream-tags.sh body] makes a fresh $WORK holding a stand-in
 # build/upstream-tags.sh, which fails like an unauthenticated gh by default,
-# and a docker on the step's PATH that finds no image and reaches nothing.
+# the real build/upstream-status.sh over a stand-in build/build-image.sh, and a
+# docker on the step's PATH that finds no image and reaches nothing.
 new_work() {
   WORK="$(mktemp -d "$tmp/work.XXXXXX")"
   mkdir -p "$WORK/build" "$WORK/bin"
@@ -84,7 +85,16 @@ exit 1
 ' > "$WORK/bin/docker"
   chmod +x "$WORK/bin/docker"
   printf '#!/bin/sh\n%s\n' "${1:-echo 'no stable upstream release at or above v9.6.0 (is gh authenticated?)' >&2; exit 1}" > "$WORK/build/upstream-tags.sh"
-  chmod +x "$WORK/build/upstream-tags.sh"
+  cp "$HERE/upstream-status.sh" "$WORK/build/upstream-status.sh"
+  # Every release is on a vetted dawgs but v9.99.x and v9.100.x, and the patch no
+  # longer applies to v9.98.x.
+  printf '%s\n' '#!/bin/sh' 'case "$1" in' \
+    '  v9.98.*) echo "error: patch failed: util.go:22" >&2; exit 1 ;;' \
+    '  v9.99.*) echo "unvetted v0.99.0" ;;' \
+    '  v9.100.*) echo "unvetted v0.100.0" ;;' \
+    '  *) echo "vetted v1.0.2" ;;' \
+    'esac' > "$WORK/build/build-image.sh"
+  chmod +x "$WORK/build/upstream-tags.sh" "$WORK/build/upstream-status.sh" "$WORK/build/build-image.sh"
 }
 
 # The steps that hand build/upstream-tags.sh's list to a job matrix. Each must
@@ -107,6 +117,169 @@ new_work "echo '[\"v9.6.0\",\"v9.7.0\",\"v9.10.1\"]'"
 run_step "$WORKFLOWS/e2e.yml" "- id: pick"
 # (jq's unique sorts them, as text.)
 expect "the oldest and the newest" printed "$WORK/output" '^tags=\["v9.10.1","v9.6.0"\]$'
+
+new_work "echo '[\"v9.6.0\",\"v9.10.1\",\"v9.99.0\"]'"
+run_step "$WORKFLOWS/e2e.yml" "- id: pick"
+expect "the newest one whose dawgs is vetted, when a newer one's is not" printed "$WORK/output" '^tags=\["v9.10.1","v9.6.0"\]$'
+new_work "echo '[\"v9.99.0\"]'"
+run_step "$WORKFLOWS/e2e.yml" "- id: pick"
+expect "no release to test is a failure" test "$CODE" -ne 0
+# One that cannot be resolved gets a leg, which fails on it, and takes no other
+# release's away.
+new_work "echo '[\"v9.6.0\",\"v9.98.0\",\"v9.10.1\",\"v9.99.0\"]'"
+run_step "$WORKFLOWS/e2e.yml" "- id: pick"
+expect "and one that cannot be resolved" test "$CODE:$(cat "$WORK/output")" = '0:tags=["v9.10.1","v9.6.0","v9.98.0"]'
+new_work "echo '[\"v9.98.0\",\"v9.98.1\"]'"
+run_step "$WORKFLOWS/e2e.yml" "- id: pick"
+expect "none that can be resolved is a failure" test "$CODE" -ne 0
+expect "with the reason" printed "$WORK/err" "patch failed: util.go:22"
+new_work "echo '[\"v9.98.0\",\"v9.99.0\"]'"
+run_step "$WORKFLOWS/e2e.yml" "- id: pick"
+expect "none that is vetted is a failure, whatever cannot be resolved" test "$CODE" -ne 0
+
+# A BloodHound release on a dawgs nobody has vetted used to fail the weekly run
+# every week until someone listed the version by hand.
+echo "image.yml, the releases the weekly run builds"
+new_work "echo '[\"v9.10.1\",\"v9.99.0\",\"v9.99.1\"]'"
+run_step "$WORKFLOWS/image.yml" "- id: pick" UPSTREAM_TAG=
+expect "one on an unvetted dawgs does not fail it" test "$CODE" -eq 0
+expect "and is not built" printed "$WORK/output" '^tags=\["v9.10.1"\]$'
+expect "but is named in a warning" printed "$WORK/out" '^::warning::.*: v9.99.0 (dawgs v0.99.0), v9.99.1 (dawgs v0.99.0)$'
+run_step "$WORKFLOWS/image.yml" "- id: pick" UPSTREAM_TAG=v9.99.0
+expect "one asked for by name is not filtered (build-image.sh refuses it, and a release with it)" printed "$WORK/output" '^tags=\["v9.99.0"\]$'
+# One that cannot be resolved is built, which fails, rather than keep the others
+# from being built.
+new_work "echo '[\"v9.10.1\",\"v9.98.0\",\"v9.99.0\"]'"
+run_step "$WORKFLOWS/image.yml" "- id: pick" UPSTREAM_TAG=
+expect "one that cannot be resolved keeps its leg, and the others theirs" test "$CODE:$(cat "$WORK/output")" = '0:tags=["v9.10.1","v9.98.0"]'
+expect "the reason is in the log" printed "$WORK/err" "patch failed: util.go:22"
+expect "it is not called unvetted" bash -c '! grep "^::warning::" "$1" | grep -q "v9\.98"' _ "$WORK/out"
+new_work "echo '[\"v9.98.0\"]'"
+run_step "$WORKFLOWS/image.yml" "- id: pick" UPSTREAM_TAG=
+expect "none that can be resolved is a failure" test "$CODE" -ne 0
+expect "which hands no list on" test ! -s "$WORK/output"
+expect "image.yml runs when a dawgs version is listed on main" \
+  bash -c 'awk "/^  push:/,/^permissions:/" "$1" | grep -qF "paths: [internal/engine/dialect/versions.txt]"' _ "$WORKFLOWS/image.yml"
+
+# vet-dawgs.yml, the version it picks, in a repository with an origin. Its gh
+# lists $FAKE_ISSUES.
+echo "vet-dawgs.yml, the dawgs version to vet"
+new_vet_work() {
+  new_work "echo '${1:-}'"
+  printf '#!/bin/sh\necho "gh $*" >> "$(dirname "$0")/../gh.log"\nprintf "%%s\\n" "$FAKE_ISSUES"\n' > "$WORK/bin/gh"
+  chmod +x "$WORK/bin/gh"
+  mkdir -p "$WORK/internal/engine/dialect"
+  printf '# v0.99.0 is only named here.\nv1.0.2 v1\n' > "$WORK/internal/engine/dialect/versions.txt"
+  git init -q --bare "$WORK/origin.git"
+  git -C "$WORK" init -q
+  git -C "$WORK" -c user.email=t@example.invalid -c user.name=t commit -q --allow-empty -m start
+  git -C "$WORK" remote add origin "$WORK/origin.git"
+}
+# propose VERSION pushes the branch report-dawgs.sh pushes for a version that passed.
+propose() { git -C "$WORK" push -q origin "HEAD:refs/heads/vet/dawgs-$1"; }
+vet() { run_step "$WORKFLOWS/vet-dawgs.yml" "- id: pick" GITHUB_REPOSITORY=o/r "$@"; }
+new_vet_work '["v9.10.1","v9.99.0","v9.99.1"]'
+vet DAWGS= FAKE_ISSUES='[]'
+expect "it finds the unvetted one" printed "$WORK/output" '^dawgs=v0.99.0$'
+expect "with the newest release that ships it" printed "$WORK/output" '^upstream=v9.99.1$'
+expect "it counts only its own issues as reports" printed "$WORK/gh.log" '--app github-actions --state all'
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "one already reported is not vetted again" test "$CODE:$(cat "$WORK/output")" = "0:dawgs=
+upstream="
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.01 (BloodHound v9.99.0)"}]'
+expect "a longer version is another version" printed "$WORK/output" '^dawgs=v0.99.0$'
+vet DAWGS=v0.99.0 FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "unless it is asked for by name" printed "$WORK/output" '^dawgs=v0.99.0$'
+vet DAWGS=v0.98.0 FAKE_ISSUES='[]'
+expect "a name no release ships is a failure" test "$CODE" -ne 0
+new_vet_work '["v9.10.1"]'
+vet DAWGS= FAKE_ISSUES='[]'
+expect "with nothing unvetted it picks nothing" test "$CODE:$(cat "$WORK/output")" = "0:dawgs=
+upstream="
+new_vet_work '["v9.98.0","v9.99.0"]'
+vet DAWGS= FAKE_ISSUES='[]'
+expect "a release that cannot be resolved does not keep it from the others" printed "$WORK/output" '^dawgs=v0.99.0$'
+expect "and is named in a warning" printed "$WORK/out" '^::warning::.*: v9.98.0$'
+new_vet_work '["v9.98.0"]'
+vet DAWGS= FAKE_ISSUES='[]'
+expect "with no release resolved it fails" test "$CODE" -ne 0
+
+echo "vet-dawgs.yml, one version at a time"
+new_vet_work '["v9.10.1","v9.99.0","v9.100.0"]'
+propose v0.99.0
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "while a version's branch waits, the next one does too" test "$CODE:$(cat "$WORK/output")" = "0:dawgs=
+upstream="
+expect "the summary names the version that waits" printed "$WORK/summary" 'dawgs v0.100.0 (BloodHound v9.100.0)'
+expect "and the branch it waits for" printed "$WORK/summary" 'vet/dawgs-v0.99.0'
+vet DAWGS=v0.100.0 FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "one asked for by name does not wait" printed "$WORK/output" '^dawgs=v0.100.0$'
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"},{"title":"dawgs v0.100.0 (BloodHound v9.100.0)"}]'
+expect "with nothing else to vet there is nothing to say" test "$CODE:$(cat "$WORK/summary")" = "0:"
+vet DAWGS= FAKE_ISSUES='[]'
+expect "a branch without its issue does not hold up its own version" printed "$WORK/output" '^dawgs=v0.99.0$'
+cp "$WORK/internal/engine/dialect/versions.txt" "$WORK/before"
+printf 'v0.99.0 legacy\n' >> "$WORK/internal/engine/dialect/versions.txt"
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "once it is merged the next one goes, though the branch is still there" printed "$WORK/output" '^dawgs=v0.100.0$'
+cp "$WORK/before" "$WORK/internal/engine/dialect/versions.txt"
+git -C "$WORK" push -q origin --delete vet/dawgs-v0.99.0
+vet DAWGS= FAKE_ISSUES='[{"title":"dawgs v0.99.0 (BloodHound v9.99.0)"}]'
+expect "once it is deleted too, and the version turned down is not vetted again" printed "$WORK/output" '^dawgs=v0.100.0$'
+git -C "$WORK" remote set-url origin "$WORK/nowhere.git"
+vet DAWGS= FAKE_ISSUES='[]'
+expect "it fails when it cannot list the branches" test "$CODE" -ne 0
+
+# The report can be megabytes long. What cannot be shown has to be said to be missing.
+echo "vet-dawgs.yml, the translation report"
+new_work
+cat > "$WORK/build/dawgs-diff.sh" <<'STAND_IN'
+#!/bin/sh
+echo "### dawgs v0.9.3 to $1"
+awk -v n="$QUERIES" 'BEGIN { for (i = 1; i <= n; i++) printf "```diff\n- old é %d\n+ new é %d\n```\n", i, i }'
+STAND_IN
+chmod +x "$WORK/build/dawgs-diff.sh"
+diff_step() { run_step "$WORKFLOWS/vet-dawgs.yml" "- id: diff" DAWGS=v0.99.0 RUN_URL=https://example.invalid/run/1 "$@"; }
+handed_on() { sed -e 1d -e '$d' "$WORK/output"; }   # the report output, without its delimiters
+fences() { grep -c '^```' "$1"; }
+diff_step QUERIES=3
+expect "a short one is shown whole" cmp -s "$WORK/report.md" "$WORK/summary"
+expect "and handed on whole" test "$(handed_on)" = "$(cat "$WORK/report.md")"
+diff_step QUERIES=40000
+expect "a long one is written whole" test "$(fences "$WORK/report.md")" -eq 80000
+handed_on > "$WORK/handed"
+for part in "summary:the summary:1048576" "handed:what the issue gets:60000"; do
+  file="$WORK/${part%%:*}"; what="${part#*:}"; what="${what%:*}"
+  expect "$what fits" test "$(wc -c < "$file")" -le "${part##*:}"
+  expect "$what holds most of what fits" test "$(wc -c < "$file")" -ge $((${part##*:} * 3 / 4))
+  expect "$what closes its last code block" test "$(($(fences "$file") % 2))" -eq 0
+  lines=$(($(wc -l < "$file") - 3))   # less a closing fence, an empty line and the last one
+  expect "$what holds the report's first $lines lines, whole" cmp -s <(head -n "$lines" "$file") <(head -n "$lines" "$WORK/report.md")
+  expect "$what ends in where the rest is" bash -c 'tail -n 1 "$1" | grep -q "dawgs-diff-v0.99.0.*(https://example.invalid/run/1)"' _ "$file"
+done
+printf '#!/bin/sh\necho partial\nexit 1\n' > "$WORK/build/dawgs-diff.sh"
+diff_step
+expect "it fails when build/dawgs-diff.sh does" test "$CODE:$(cat "$WORK/output")" = "1:"
+expect "the whole report is kept with the run" bash -c 'grep -A3 "uses: actions/upload-artifact" "$1" | grep -F "dawgs-diff-\${{ needs.find.outputs.dawgs }}" | grep -qF "path: report.md"' _ "$WORKFLOWS/vet-dawgs.yml"
+
+# A job that runs into its own bound is cancelled; a step that runs into its bound
+# fails, and the report is filed.
+echo "vet-dawgs.yml, a hang fails a step before it cancels the job"
+for step in "suites:./build/dawgs-suites.sh" "e2e:./build/e2e.sh" "diff:id: diff"; do
+  job="${step%%:*}"
+  whole="$(awk -v job="  $job:" '$0 == job { on = 1; next } on && $1 == "timeout-minutes:" { print $2; exit }' "$WORKFLOWS/vet-dawgs.yml")"
+  part="$(step_field "$WORKFLOWS/vet-dawgs.yml" "${step#*:}" timeout-minutes)"
+  expect "$job: the step's ${part:-(none)} minutes are under the job's $whole" test "${part:-999}" -lt "$whole"
+done
+
+echo "vet-dawgs.yml, what can fail and who can write"
+new_vet_work; printf '#!/bin/sh\nexit 1\n' > "$WORK/build/upstream-tags.sh"
+vet DAWGS= FAKE_ISSUES='[]'
+expect "it fails when build/upstream-tags.sh fails" test "$CODE" -ne 0
+# The write token goes to one job. release.yml calls image.yml with less, and a
+# called workflow that asks for more than its caller has does not start at all.
+expect "only the report job can write" test "$(grep -c ': write$' "$WORKFLOWS/vet-dawgs.yml")" -eq 2
+expect "and image.yml asks for no more than release.yml grants it" test "$(grep ': write$' "$WORKFLOWS/image.yml" | tr -d ' ')" = "packages:write"
 
 # image.yml stamps the images it builds with a driver version. A release must
 # stamp the tag it was triggered by: `git describe` names the nearest

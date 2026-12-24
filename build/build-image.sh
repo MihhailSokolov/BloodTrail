@@ -3,12 +3,15 @@
 #
 # Build a BloodHound CE image with the BloodTrail driver compiled in.
 #
-#   build/build-image.sh <upstream-tag> [driver-version] [--push] [--platform linux/amd64,linux/arm64] [--dawgs-only]
+#   build/build-image.sh <upstream-tag> [driver-version] [--push] [--platform linux/amd64,linux/arm64] [--dawgs-only | --dawgs-status]
 #
 # --platform defaults to the Docker daemon's own platform for a local build, and
 # to linux/amd64 for a --push. --dawgs-only stops once the dawgs version the
 # image would ship has been checked (see dawgs_shift_reason below) and prints
-# that version, alone, on stdout; nothing is built.
+# that version, alone, on stdout; nothing is built. --dawgs-status is the same,
+# except that it prints "vetted <version>", and that a version the suites have
+# never been run against is an answer, "unvetted <version>", and not a failure.
+# Anything else that would stop the build still fails.
 #
 # Steps: shallow-clone upstream at the tag, apply patches/bloodhound-driver.patch,
 # vendor the driver source under packages/go/bloodtrail (the upstream Dockerfile
@@ -17,7 +20,7 @@
 # upstream Dockerfile.
 set -euo pipefail
 
-usage() { sed -n '2,11p' "$0"; exit 2; }
+usage() { sed -n '2,14p' "$0"; exit 2; }
 
 TAG="${1:-}"; [[ -n "$TAG" ]] || usage; shift
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,12 +32,13 @@ if [[ -n "$DRIVER_VERSION" && "$DRIVER_VERSION" != --* ]]; then shift; else DRIV
 # The image tag and the version stamped into the driver are the same string,
 # without the "v" a git tag carries.
 DRIVER_VERSION="${DRIVER_VERSION#v}"
-PUSH=""; PLATFORM=""; DAWGS_ONLY=""
+PUSH=""; PLATFORM=""; DAWGS_ONLY=""; DAWGS_STATUS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --push) PUSH="--push"; shift ;;
     --platform) PLATFORM="$2"; shift 2 ;;
     --dawgs-only) DAWGS_ONLY="1"; shift ;;
+    --dawgs-status) DAWGS_ONLY="1"; DAWGS_STATUS="vetted "; shift ;;
     *) usage ;;
   esac
 done
@@ -79,9 +83,8 @@ DAWGS="github.com/specterops/dawgs"
 # with, and nothing said so: v9.6.0 pins v0.7.0 and its image carried v0.8.0.
 # The build now names both versions and stops unless the exact pair is listed in
 # dawgs_shift_reason below, with the reason it is acceptable. Where upstream pins
-# the same version as the image resolves (v9.7.0 and v9.7.1 today) nothing needs
-# listing there, but the version must still be one the suites have run against:
-# see dawgs_tested_versions.
+# the same version as the image resolves nothing needs listing there, but the
+# version must still be one the suites have run against: see dawgs_tested_versions.
 #
 # Argument: "<upstream tag> <pinned by upstream> <resolved>". Prints the reason,
 # or nothing when the pair is not listed.
@@ -92,64 +95,17 @@ dawgs_shift_reason() {
   esac
 }
 
-# The dawgs versions the unit and integration suites have been run against, on
-# top of the one this repository's own go.mod names (which ci.yml's test job runs
-# them against on every change and which is always accepted). An image is built
-# only on one of these. The release workflow and the weekly alias build run this
-# script for every supported upstream release and run no suite themselves, so
-# without this list a new release that pins a dawgs nobody has tried would
-# publish an image before any suite ran on it, which is how v9.7.1's image
-# shipped v0.8.1 untested. It fails here instead (v9.8.0's weekly build did, on
-# v0.9.0, and v9.9.0's on v0.9.3, until each was listed below), and so
-# does ci.yml's dawgs job, which resolves every supported release the same way,
-# until the version is listed. List it in the change whose dawgs job then runs the
-# suites against it (for every supported release that resolves to it), and merge
-# that only if they pass. The same change gives the version its row in the
-# engine's dialect table (internal/engine/dialect/dialect.go), whose unit test
-# TestTableMatchesTestedVersions fails until the table equals this list plus
-# go.mod's version; the engine turns itself off on a version the table lacks.
-#
-#   v0.8.0  what go.mod names; ci.yml's test job.
-#   v0.8.1  ci.yml's dawgs job, for the releases that pin it (v9.7.1). Checked when
-#           it was listed: the unit and integration suites pass unchanged under
-#           it (4,191 runs, 0 failures); it only changes the PostgreSQL edge schema.
-#   v0.9.0  ci.yml's dawgs job, for the releases that pin it (v9.8.0). Checked when
-#           it was listed: the unit and integration suites pass unchanged under it
-#           (8,421 runs, 0 failures, the same tests skipped as under v0.8.0). It
-#           binds every string literal of the SQL it generates as a parameter
-#           instead of inlining it, and translate.Translated now returns
-#           format.Formatted; the engine calls only TranslateWithOptions.
-#   v0.9.3  ci.yml's dawgs job, for the releases that pin it (v9.9.0). Checked when
-#           it was listed: the unit and integration suites pass unchanged under it
-#           (8,421 runs, 0 failures, every test's outcome the same as under v0.8.0).
-#           It joins OPTIONAL MATCH on IS NOT DISTINCT FROM and left-joins the whole
-#           optional pattern, and lowers a string predicate whose needle is not a
-#           literal to an escaped LIKE pattern and one on toLower(property) to an
-#           added ILIKE. No served answer moves: the engine declines every multi-hop
-#           OPTIONAL MATCH, the one-step ones it serves join only on nodes a
-#           mandatory MATCH bound (never NULL), and the rewritten predicates match
-#           the same rows in PostgreSQL 18. It needs Go 1.27.2, which `go get`
-#           switches to.
-#   v1.0.0  ci.yml's dawgs job, for the releases that pin it (v9.10.0). Checked when
-#           it was listed: the unit and integration suites pass under it (10,398 runs,
-#           0 failures; 26 skipped, the same on v1.0.2). It changes semantics the
-#           engine reproduces: integer and float values, column names, typed
-#           comparisons, text and null rules, edge uniqueness, an uncapped expansion
-#           depth and a new allShortestPaths harness, plus a traversal budget the
-#           engine does not apply (PostgreSQL refuses where it answers). The engine
-#           follows them under a dialect it detects from the linked dawgs version
-#           (v0.8.0 to v0.9.3 keep the legacy rules; an unknown version turns the
-#           engine off) and confirms against PostgreSQL at startup, again turning
-#           itself off on any disagreement. It needs Go 1.27.3, which `go get`
-#           switches to.
-#   v1.0.2  ci.yml's dawgs job, for the releases that pin it (v9.10.1). Checked when
-#           it was listed: the unit and integration suites pass unchanged under it
-#           (10,398 runs, 0 failures, every test's outcome the same as under v1.0.0).
-#           It adds budgeted translations for allShortestPaths and for endpoint
-#           inequality on top of v1.0.0; the engine's dialect and startup self-check
-#           apply unchanged, and no served answer moves. v1.0.1 was never vetted and
-#           is not listed. It needs Go 1.27.3, which `go get` switches to.
-dawgs_tested_versions() { echo "v0.8.0 v0.8.1 v0.9.0 v0.9.3 v1.0.0 v1.0.2"; }
+# The dawgs versions the unit and integration suites have been run against:
+# internal/engine/dialect/versions.txt, the list the engine embeds and turns
+# itself off outside of. An image is built only on one of these, or on the one
+# this repository's own go.mod names. The release workflow and the weekly image
+# build run this script and run no suite themselves, so without the check a new
+# BloodHound release that pins a dawgs nobody has tried would publish an image
+# before any suite ran on it, which is how v9.7.1's image shipped v0.8.1
+# untested. .github/workflows/vet-dawgs.yml runs the suites against such a
+# version and proposes its row.
+DAWGS_VERSIONS="$REPO_ROOT/internal/engine/dialect/versions.txt"
+dawgs_tested_versions() { awk '!/^[[:space:]]*(#|$)/ { print $1 }' "$DAWGS_VERSIONS" | paste -s -d ' ' -; }
 
 # check_dawgs fails the build unless UPSTREAM_DAWGS and RESOLVED_DAWGS are equal or
 # the pair is listed in dawgs_shift_reason, and RESOLVED_DAWGS is this repository's
@@ -181,13 +137,14 @@ check_dawgs() {
     exit 1
   fi
   if [[ "$RESOLVED_DAWGS" != "$own" && " $(dawgs_tested_versions) " != *" $RESOLVED_DAWGS "* ]]; then
+    # --dawgs-status exists to ask this very question, so here it is an answer.
+    if [[ -n "$DAWGS_STATUS" ]]; then printf 'unvetted %s\n' "$RESOLVED_DAWGS" >&3; exit 0; fi
     {
       echo "error: the image would ship dawgs $RESOLVED_DAWGS (upstream $TAG pins $UPSTREAM_DAWGS), which the suites have never been run against."
       echo "  The unit and integration suites run against $own, the version go.mod names, and against the versions in"
-      echo "  dawgs_tested_versions in build/build-image.sh ($(dawgs_tested_versions)). Nothing that builds an image runs a suite,"
-      echo "  so a build on any other dawgs would ship a library BloodTrail's tests never saw. Add $RESOLVED_DAWGS to"
-      echo "  dawgs_tested_versions in build/build-image.sh: ci.yml's dawgs job then runs the suites against it for every"
-      echo "  supported release that resolves to it, and the change should merge only if they pass."
+      echo "  internal/engine/dialect/versions.txt ($(dawgs_tested_versions)). Nothing that builds an image runs a suite,"
+      echo "  so a build on any other dawgs would ship a library BloodTrail's tests never saw. The vet-dawgs workflow"
+      echo "  runs the suites against a new version and proposes its row; build/README.md says how to do it by hand."
     } >&2
     exit 1
   fi
@@ -227,7 +184,7 @@ UPSTREAM_DAWGS="$(cd "$WORK" && go list -m -f '{{.Version}}' "$DAWGS")" || UPSTR
 (cd "$WORK" && go mod edit -require="$MODULE@v0.0.0" -replace="$MODULE=./$VENDOR_DIR" && go mod tidy)
 RESOLVED_DAWGS="$(cd "$WORK" && go list -m -f '{{.Version}}' "$DAWGS")" || RESOLVED_DAWGS=""
 check_dawgs
-if [[ -n "$DAWGS_ONLY" ]]; then printf '%s\n' "$RESOLVED_DAWGS" >&3; exit 0; fi
+if [[ -n "$DAWGS_ONLY" ]]; then printf '%s%s\n' "$DAWGS_STATUS" "$RESOLVED_DAWGS" >&3; exit 0; fi
 (cd "$WORK" && go build ./cmd/api/src/cmd/bhapi)   # fail fast before the long Docker build
 rm -f "$WORK/bhapi"
 

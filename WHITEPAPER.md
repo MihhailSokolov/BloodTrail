@@ -7,8 +7,8 @@ then walk through the design and the implementation one component at a time, wit
 source files and functions involved, so that a reader can move from the explanation straight into
 the code.
 
-The paper describes BloodTrail as of release v0.3.0, built against
-BloodHound CE v9.6.0 and later, and so against every DAWGS version from v0.8.0 to v1.0.2 that those
+The paper describes BloodTrail as of its latest revision (after release v0.3.0), built against
+BloodHound CE v9.6.0 and later, and so against every DAWGS version from v0.8.0 to v1.0.3 that those
 releases' images resolve ([§2.4](#24-dawgs-the-layer-between-bloodhound-and-its-database)).
 Operator-facing instructions (installation, configuration, troubleshooting) live in the
 [README](README.md); measured results live in [BENCHMARK.md](BENCHMARK.md).
@@ -247,13 +247,16 @@ can inspect the tree to understand any question, whichever way it was asked.
 
 **Versions.** Each BloodHound release pins one DAWGS version in its `go.mod`: v9.6.0 pins v0.7.0
 (its BloodTrail image carries v0.8.0, [§5.1](#51-the-patch)), v9.7.0 v0.8.0, v9.7.1 v0.8.1, v9.8.0
-v0.9.0, v9.9.0 to v9.9.2 v0.9.3, v9.10.0 v1.0.0 and v9.10.1 v1.0.2. DAWGS v1.0 changed what a
-number of Cypher constructs return, how deep a pattern may go and how numbers are decoded
-([§2.6](#26-cypher-and-how-dawgs-translates-it)), so BloodTrail reproduces two rule sets, called
-**dialects**: `legacy` for v0.8.0 to v0.9.3 and `v1` for v1.0.0 and v1.0.2, chosen from the DAWGS
-version the binary links ([§5.2](#52-registration-and-open)). Where DAWGS's behaviour differs
-between the two, this paper says which versions each behaviour applies to; "v0.x" means the
-`legacy` versions and "v1.0" both `v1` versions.
+v0.9.0, v9.9.0 to v9.9.2 v0.9.3, v9.10.0 v1.0.0, v9.10.1 v1.0.2, and v9.11.0 and v9.11.2 v1.0.3.
+DAWGS v1.0 changed what a number of Cypher constructs return, how deep a pattern may go and how
+numbers are decoded ([§2.6](#26-cypher-and-how-dawgs-translates-it)), so BloodTrail reproduces two
+rule sets, called **dialects**: `legacy` for v0.8.0 to v0.9.3 and `v1` for v1.0.0, v1.0.2 and
+v1.0.3, chosen from the DAWGS version the binary links ([§5.2](#52-registration-and-open)). Where
+DAWGS's behaviour differs between the two, this paper says which versions each behaviour applies to;
+"v0.x" means the `legacy` versions and "v1.0" every `v1` version. v1.0.3 differs from v1.0.2 in one
+thing, a shortest-path search with one end bound by an earlier `MATCH`
+([§2.6](#26-cypher-and-how-dawgs-translates-it)), so what this paper says of v1.0.2 holds for v1.0.3
+too.
 
 ### 2.5 The PostgreSQL backend
 
@@ -431,7 +434,10 @@ follows.
   PostgreSQL refuses every `shortestPath` and `allShortestPaths` query there (SQLSTATE `25006`); a
   read with no isolation option, which is how BloodHound reads, opens no explicit transaction and is
   unaffected. And v1.0.2's `FetchAllShortestPaths` refuses a start that is also the end whether or
-  not the node has an outgoing edge.
+  not the node has an outgoing edge. v1.0.3 changes one thing more: a `shortestPath` or
+  `allShortestPaths` with exactly one end bound by an earlier `MATCH`, which every version before it
+  refused with an error (`42P01`), is answered. BloodTrail leaves that shape to PostgreSQL under
+  every version ([§11.3](#113-what-the-planner-accepts)).
 - **Property conditions** are mostly evaluated on the **text** form of the property. In DAWGS v0.x
   (v1.0's changes follow below), `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, `IN [...]`,
   `coalesce(...)`, `<`/`>` comparisons and arithmetic all read `properties ->> 'k'` and cast it to
@@ -2732,19 +2738,20 @@ The planner is **default-deny**: it accepts an explicit list of shapes and decli
   steps (`*0`, `*0..0`) is served on a plain pattern: one row per start node that also meets the
   pattern's far end, its path that one node (`buildStep`).
 - **Shortest paths.** At most one `shortestPath`/`allShortestPaths` per query, as the only pattern
-  of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH`
-  clause, no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its
-  stage. DAWGS compiles the pattern into a call of its search functions, whose filters run as SQL
-  text that cannot see the query's earlier parts: after an earlier binding, PostgreSQL fails with
-  `42P01` ("missing FROM-clause entry"), or, after a `WITH`, answers only when DAWGS's selectivity
-  model happens to start the search from the side that carries the join. And DAWGS applies a later
-  clause's conditions after the search has picked its paths, where BloodTrail would narrow the
-  endpoints first. The minimum length must be 1, and the pattern's second-written endpoint must be
-  constrained (by a kind, or a property or id condition): without a constraint there, DAWGS's end
-  test becomes a test of whether the node the search starts from has an incoming edge of any kind
-  (an outgoing one when it searches backwards), which drops the one-hop paths of every start
-  without one. A bare first-written endpoint is fine. An `allShortestPaths` query is served only
-  when its DAWGS translation shows which of PostgreSQL's answers it gets
+  of the query's first stage: nothing may be bound before it (no earlier pattern or `MATCH` clause,
+  no `WITH` before it, not inside an `OPTIONAL MATCH`), and no pattern may follow it in its stage.
+  DAWGS compiles the pattern into a call of its search functions, whose filters run as SQL text that
+  cannot see the query's earlier parts: after an earlier binding, PostgreSQL fails with `42P01`
+  ("missing FROM-clause entry"), or, after a `WITH`, answers only when DAWGS's selectivity model
+  happens to start the search from the side that carries the join. (DAWGS v1.0.3 passes the ids of
+  one earlier-bound endpoint in from outside, so PostgreSQL answers that shape there.) And DAWGS
+  applies a later clause's conditions after the search has picked its paths, where BloodTrail would
+  narrow the endpoints first. The minimum length must be 1, and the pattern's second-written
+  endpoint must be constrained (by a kind, or a property or id condition): without a constraint
+  there, DAWGS's end test becomes a test of whether the node the search starts from has an incoming
+  edge of any kind (an outgoing one when it searches backwards), which drops the one-hop paths of
+  every start without one. A bare first-written endpoint is fine. An `allShortestPaths` query is
+  served only when its DAWGS translation shows which of PostgreSQL's answers it gets
   ([§11.7](#117-executing-the-pattern)).
 - **`OPTIONAL MATCH`.** One, as the last reading clause of a single-stage query or of the stage
   before a `WITH` (one after a `WITH` is declined when executed), after a mandatory `MATCH`, sharing
@@ -4653,13 +4660,13 @@ analysis run, and then checks, through BloodHound's HTTP API and the container l
    v9.6.0 returns on PostgreSQL, with one exception: the whole-graph count after the sourceless
    delete, a pinned 131, came from BloodTrail's own answer in an earlier CI run (it agrees with the
    fixture's node counts, a cross-check rather than a measurement on stock PostgreSQL, and holds for
-   the ingest and analysis of both releases the test runs against, v9.6.0 and v9.10.1). Every
-   checked answer must carry its `cypher engine served` or `path engine served` marker, and the
-   phase must log no `snapshot rebuilt` and no `fallback entered`. The one `allShortestPaths` query
-   whose answer differs between DAWGS v0.x (the overall shortest paths) and v1.0 (each reachable
-   user's own shortest path, per pair) is expected per the DAWGS version the release under test
-   resolves, and a version the test does not list fails it. With `CHECK_SERVED=0` the script checks
-   the same expectations against BloodHound on the PostgreSQL driver;
+   the ingest and analysis of v9.10.1 and v9.11.2 too). Every checked answer must carry its `cypher
+   engine served` or `path engine served` marker, and the phase must log no `snapshot rebuilt` and
+   no `fallback entered`. The one `allShortestPaths` query whose answer differs between DAWGS v0.x
+   (the overall shortest paths) and v1.0 (each reachable user's own shortest path, per pair) is
+   expected per the DAWGS version the release under test resolves, and a version the test does not
+   list fails it. With `CHECK_SERVED=0` the script checks the same expectations against BloodHound
+   on the PostgreSQL driver;
 5. a restart with a snapshot directory saves the file on shutdown and then either uses it (no
    reload, matching stamp) or rejects it for one of two legitimate reasons: a counter gap the
    buffered writes could not cover, with PostgreSQL ahead of the file, or a fallback-shaped write
@@ -4872,56 +4879,71 @@ after an early run in which a declined query kept PostgreSQL busy for 17.5 hours
    resolves, and fails unless they are equal or that exact (release, pinned, resolved) triple is
    listed with its reason in `dawgs_shift_reason` (v9.6.0, v0.7.0 to v0.8.0, is the only entry), and
    unless the resolved version is the one BloodTrail's own `go.mod` names or one listed in
-   `dawgs_tested_versions`, the versions the suites run against (v0.8.0, v0.8.1, v0.9.0, v0.9.3,
-   v1.0.0 and v1.0.2 today). An image therefore never silently ships a DAWGS that no suite has run
-   against, as the v9.7.1 image once did (v0.8.1). Each listed version also needs its row in the
-   engine's dialect table ([`dialect.go`](internal/engine/dialect/dialect.go)), added in the same
-   change, which a unit test (`TestTableMatchesTestedVersions`) keeps equal to that list plus
-   `go.mod`'s version; a version the table lacks would build, and run with the engine off.
-   `--dawgs-only` stops after this check and prints the resolved version;
+   [`versions.txt`](internal/engine/dialect/versions.txt), the versions the suites have been run
+   against. An image therefore never silently ships a DAWGS that no suite has run against, as the
+   v9.7.1 image once did (v0.8.1). The engine embeds the same file as its dialect table
+   ([`dialect.go`](internal/engine/dialect/dialect.go)), so a version the build accepts always has a
+   dialect. `--dawgs-only` stops after this check and prints the resolved version;
 5. compiles the API server once as a quick check;
 6. builds the image with BloodHound's own Dockerfile, for the host's platform in a local build (a
    pushed build defaults to `linux/amd64`; releases build both `linux/amd64` and `linux/arm64`).
 
 Images are published to `ghcr.io/mihhailsokolov/bloodtrail` as `<upstream>-bt<version>` (for example
 `v9.7.1-bt0.1.2`), plus a moving `<upstream>` alias, updated by every image build (and, for
-supported releases that have none, by a weekly job). A released installer only ever uses its own
-exact `<upstream>-bt<version>` image; if that image does not exist it stops before changing anything
-and names the alias, which `--image` can select explicitly.
+supported releases that have none, by a job that runs weekly and when a DAWGS version is newly
+listed). A released installer only ever uses its own exact `<upstream>-bt<version>` image; if that
+image does not exist it stops before changing anything and names the alias, which `--image` can
+select explicitly.
 
 ### 18.2 Supported versions and CI
 
 The supported BloodHound versions are every stable release from **v9.6.0** on, derived from
 upstream's own release list by [`build/upstream-tags.sh`](build/upstream-tags.sh) (v9.6.0, v9.7.0,
-v9.7.1, v9.8.0, v9.9.0, v9.9.1, v9.9.2, v9.10.0 and v9.10.1 at the time of writing). The same list
-drives:
+v9.7.1, v9.8.0, v9.9.0, v9.9.1, v9.9.2, v9.10.0, v9.10.1, v9.11.0 and v9.11.2 at the time of
+writing). The same list drives:
 
 - the CI patch guard, which checks on every change that the patch still applies to each supported
   release;
 - the release workflow, which builds an `<upstream>-bt<version>` image for each supported release
   and verifies that each can be pulled anonymously **before** publishing the installer;
-- a weekly workflow that builds the moving alias for any supported release that lacks one.
+- a workflow that builds the moving alias for any supported release that lacks one, weekly and when a
+  DAWGS version is newly listed.
 
 CI also runs the unit and integration suites with the race detector, the linter over all the code
 (the integration-tagged test code included), the tests of the benchmark and build scripts, and the
 full end-to-end install-and-rollback test, OpenGraph phase included, against the oldest and the
-newest supported release (v9.6.0 and v9.10.1 today;
-[§16.3](#163-the-blind-spot-and-the-end-to-end-test)). A `dawgs-versions` job resolves every
-supported release with `build-image.sh --dawgs-only` (`build/dawgs-suites.sh --list`), and a `dawgs`
-job runs the unit and integration suites against each DAWGS version they resolve to other than the
-one in `go.mod`, one matrix leg per version (`build/dawgs-suites.sh --dawgs`; v0.8.1 for v9.7.1,
-v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1, today).
-The releases in between otherwise get only the patch guard on each change; their images are
-compiled, patch applied, by the release and weekly workflows, and no end-to-end run covers them. The
-two workflows that run on pull requests, `ci.yml` and `e2e.yml`, each end in one aggregate job,
-`ci-ok` and `e2e-ok`, that fails unless every job before it succeeded, so that a branch rule can
-require those two checks by name. Every third-party action the workflows use is pinned to a full
-commit SHA, and goreleaser to an exact version, since a tag runs whatever it points to when the job
-runs, with that job's token. The release workflow stamps its images with the tag it was triggered by
-(image.yml's `driver_version` input, which a hand-run rebuild of a release's images can set too),
-not with what `git describe` makes of the commit, which names a release candidate's annotated tag
-when one sits on the same commit. `build/test-workflows.sh` (`make test-build-scripts`) checks the
-pins and runs the workflows' key shell steps against stand-ins.
+newest supported release whose DAWGS is listed in `versions.txt`
+([§16.3](#163-the-blind-spot-and-the-end-to-end-test)). A `dawgs-versions` job resolves every
+supported release (`build/dawgs-suites.sh --list`), and a `dawgs` job runs the unit and integration
+suites against each listed DAWGS version they resolve to other than the one in `go.mod`, one matrix
+leg per version (`build/dawgs-suites.sh --dawgs`).
+
+A BloodHound release that ships a DAWGS version not listed yet still goes through the patch guard,
+but is left out of the suites, the end-to-end test and the image builds, with a warning. A daily
+workflow, [`vet-dawgs.yml`](.github/workflows/vet-dawgs.yml), vets such a version instead, one
+version at a time: it runs the suites and the end-to-end test against it, and compares the SQL it
+generates with that of the nearest older listed version for every Cypher query the two repositories
+hold (`build/dawgs-diff.sh`, about 6,500 queries), setting apart the ones the engine answers itself.
+That comparison is there because the suites cannot see a changed answer to a query they do not hold.
+The workflow files the outcome as an issue, keeps the whole comparison as an artifact of the run
+and, when everything passed, pushes a branch that lists the version. A person reads the comparison
+and merges it, which starts the image builds. Only the release workflow fails outright while a
+supported release is waiting, since it promises an image for each. A release whose DAWGS version
+cannot be determined, say because the patch no longer applies to it, is not left out: it turns
+`ci.yml` red, and fails in the end-to-end and image workflows on a leg of its own, beside those of
+the other releases.
+
+The releases between the oldest and the newest otherwise get only the patch guard on each change;
+their images are compiled, patch applied, by the release and weekly workflows, and no end-to-end run
+covers them. The two workflows that run on pull requests, `ci.yml` and `e2e.yml`, each end in one
+aggregate job, `ci-ok` and `e2e-ok`, that fails unless every job before it succeeded, so that a
+branch rule can require those two checks by name. Every third-party action the workflows use is
+pinned to a full commit SHA, and goreleaser to an exact version, since a tag runs whatever it points
+to when the job runs, with that job's token. The release workflow stamps its images with the tag it
+was triggered by (image.yml's `driver_version` input, which a hand-run rebuild of a release's images
+can set too), not with what `git describe` makes of the commit, which names a release candidate's
+annotated tag when one sits on the same commit. `build/test-workflows.sh` (`make
+test-build-scripts`) checks the pins and runs the workflows' key shell steps against stand-ins.
 
 ### 18.3 The installer
 
@@ -5466,7 +5488,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | **DAWGS** | SpecterOps' library between BloodHound and its database |
 | **Decline** | Passing a query, unchanged, to the PostgreSQL driver |
 | **Dense id** | A node's position `0 … N−1` in the replica, assigned in database-id order |
-| **Dialect** | The rule set the engine reproduces, `legacy` (DAWGS v0.8.0 to v0.9.3) or `v1` (v1.0.0 and v1.0.2), chosen from the DAWGS version the binary links and confirmed at startup |
+| **Dialect** | The rule set the engine reproduces, `legacy` (DAWGS v0.8.0 to v0.9.3) or `v1` (v1.0.0, v1.0.2 and v1.0.3), chosen from the DAWGS version the binary links and confirmed at startup |
 | **Differential test** | A test that asks BloodTrail and PostgreSQL the same question and compares the answers |
 | **Driver** | Code that implements DAWGS's interfaces for one database |
 | **FALLBACK** | The state in which every query goes to PostgreSQL while a fresh replica loads |

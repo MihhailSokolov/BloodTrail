@@ -628,28 +628,30 @@ a quarter more ingest time ([BENCHMARK.md](BENCHMARK.md#opengraph), [bench/oggen
 Developed and continuously validated against `github.com/specterops/bloodhound`
 **v9.6.0** and `github.com/specterops/dawgs` `v0.8.0` (`0ea9646`). CI also runs the unit
 and integration suites against every other dawgs version a supported BloodHound release
-resolves to in its image (v0.8.1 for v9.7.1, v0.9.0 for v9.8.0, v0.9.3 for v9.9.0 to
-v9.9.2, v1.0.0 for v9.10.0 and v1.0.2 for v9.10.1 today), and an image build fails when a
-release would ship a dawgs version that is neither of those nor listed as tested.
+resolves to in its image. [`versions.txt`](internal/engine/dialect/versions.txt) lists the
+versions BloodTrail has been vetted against and the release each came with; no image is
+built for a BloodHound release that ships one it does not list. A new BloodHound release
+often does. A daily workflow then vets the version and proposes the listing, so support
+for that release follows within days rather than at once
+([build/README.md](build/README.md#a-new-dawgs-version)).
 
 dawgs v1.0 changed what some Cypher returns, so the engine reproduces the rules of the
-dawgs version it is linked against: the v0.x rules for v0.8.0 to v0.9.3, the v1.0 rules
-for v1.0.0 and v1.0.2. It picks them from the linked version and checks them against
-PostgreSQL at startup; a dawgs version it does not list, or a check that disagrees, turns
-the engine off with an Error log line (see [Log markers](#log-markers)), and every query
-then goes to PostgreSQL.
+dawgs version it is linked against: the v0.x rules or the v1.0 rules. It picks them from
+the linked version and checks them against PostgreSQL at startup; a dawgs version it
+does not list, or a check that disagrees, turns the engine off with an Error log line
+(see [Log markers](#log-markers)), and every query then goes to PostgreSQL.
 
 **Supported upstream tags** are every stable BloodHound CE release from **v9.6.0** on
 -- derived from upstream's own release list by `build/upstream-tags.sh`, not written
 down. That one list drives the CI patch-application guard, the images each BloodTrail
-release publishes (`<upstream>-bt<version>`, one per supported tag), and a weekly
-workflow that builds the moving `<upstream>` alias for any supported tag that has none
-yet. A new upstream release enters the patch guard on the next CI run, but a released
-CLI installs it only once a BloodTrail release has published its
-`<upstream>-bt<version>` image; until then `--image <upstream>` selects the alias, which
-may be an unreleased build. The validation levels differ, deliberately:
+release publishes (`<upstream>-bt<version>`, one per supported tag), and a workflow that
+builds the moving `<upstream>` alias for any supported tag that has none yet, weekly and
+when a dawgs version is newly listed. A new upstream release enters the patch guard on
+the next CI run, but a released CLI installs it only once a BloodTrail release has
+published its `<upstream>-bt<version>` image; until then `--image <upstream>` selects
+the alias, which may be an unreleased build. The validation levels differ, deliberately:
 
-- **v9.6.0** and the **newest supported tag** (v9.10.1 today) are the tags CI validates
+- **v9.6.0** and the **newest supported tag** whose dawgs is vetted are the tags CI validates
   most deeply: the full install-and-rollback e2e runs against both on every change,
   alongside the patch-application guard.
 - **Tags in between** (v9.7.0 was verified end to end by hand on 2026-09-12) get the

@@ -620,7 +620,9 @@ func TestShortestPathPairFilterLimitOverSharedEndpointMatchesOracle(t *testing.T
 // ("missing FROM-clause entry" / "relation does not exist"). After a WITH
 // the harness frame joins the carried frame only when a condition on it
 // lands on the side dawgs' selectivity model picks as the seed, so pg
-// answers some spellings and rejects near-identical ones (all below).
+// answers some spellings and rejects near-identical ones (all below). dawgs
+// v1.0.3 evaluates the ids of a single earlier-bound endpoint outside the
+// harness, so pg answers those spellings too; the engine declines them all.
 func TestShortestPathAfterEarlierBindingMatchesOracle(t *testing.T) {
 	g := seedPathParityGraph(t, pathParityShortestPathLevelFixture())
 

@@ -18,6 +18,12 @@ on:
       driver_version: { type: string, required: false, default: "" }
   schedule:
     - cron: "17 6 * * 1"   # weekly: build any new upstream release not yet published
+  # A newly listed dawgs version (vet-dawgs.yml proposes it) is what the
+  # releases that ship it were waiting for, so they are built on the merge
+  # rather than the Monday after it.
+  push:
+    branches: [main]
+    paths: [internal/engine/dialect/versions.txt]
 permissions:
   contents: read
   packages: write
@@ -29,13 +35,14 @@ jobs:
   # job calling a reusable workflow may not set a bound of its own, so these
   # two are what stop a hung image build from holding a release open. The
   # bounds come from past runs of this workflow -- `discover` queries the
-  # registry and has never reached a minute, `build` builds a multi-arch image
+  # registry, which has never reached a minute, and clones each release that
+  # has no image yet, `build` builds a multi-arch image
   # per upstream tag and has taken at most 8 minutes (about 6 typically) --
   # and leave several times that, since a bound that trips on a slow registry
   # or a new upstream with more layers would fail a legitimate release.
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       tags: ${{ steps.pick.outputs.tags }}
     steps:
@@ -48,6 +55,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,7 +74,25 @@ jobs:
               missing=$(echo "$missing" | jq -c --arg t "$t" '. + [$t]')
             fi
           done
-          echo "tags=$missing" >> "$GITHUB_OUTPUT"
+          if [ "$missing" = "[]" ]; then
+            echo "tags=[]" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # A release on a dawgs the suites have not been vetted against gets no
+          # image. That is expected for some days after most BloodHound
+          # releases, and vet-dawgs.yml deals with it, so it is said here and
+          # does not fail the run. A release that cannot be resolved (status 3)
+          # stays in the list: its own build fails, and says why, and the
+          # others are built. (A tag asked for by name, above, is not filtered:
+          # build-image.sh refuses it and says why.)
+          code=0
+          status=$(./build/upstream-status.sh "$missing") || code=$?
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
+          waiting=$(printf '%s\n' "$status" | jq -r '[.[] | select(.status == "unvetted") | "\(.upstream) (dawgs \(.dawgs))"] | join(", ")')
+          if [ -n "$waiting" ]; then
+            echo "::warning::no image yet, on a dawgs not vetted yet: $waiting"
+          fi
+          tags=$(printf '%s\n' "$status" | jq -c '[.[] | select(.status != "unvetted").upstream]')
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
   build:
     needs: discover
     if: needs.discover.outputs.tags != '[]'
