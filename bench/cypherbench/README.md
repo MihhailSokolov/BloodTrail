@@ -72,6 +72,10 @@ not hand-transcribed a second time, so the two can never silently drift
 apart. See `internal/graphtest/corpusfixture.go`'s identical rationale for
 its own pre-built-corpus fixture.
 
+`cypherbench` writes no nodes or edges, but asserting the schema creates the
+tables, these kinds and a `bloodtrail_test` graph where they are missing: do not
+point it at a real BloodHound database.
+
 ## `-enforce`
 
 With `-enforce`, `cypherbench` exits nonzero if any shape fails its own

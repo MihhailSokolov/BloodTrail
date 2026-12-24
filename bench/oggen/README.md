@@ -16,7 +16,8 @@ schema for `PUT /api/v2/extensions` that marks every edge kind but
 `sc_Owns` traversable, and `DIR/data/{nodes,rels}-NNNN.json`: chunked
 OpenGraph files, all with `metadata.source_kind` `sc_Base`, nodes before
 edges. Generation is deterministic: the same seed and counts produce
-identical files.
+identical files. A `DIR` that already holds JSON files is refused: a smaller run
+would leave some of them in place, and `bench.py` uploads every file it finds.
 
 The organization:
 

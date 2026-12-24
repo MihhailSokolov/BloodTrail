@@ -2,9 +2,11 @@
 
 `pathbench` benchmarks the in-memory path engine (`internal/engine`) against
 a graph already loaded into PostgreSQL, normally by
-[`bench/adgen`](../adgen). It never writes to the database and never imports
-`bench/adgen` -- it finds its benchmark inputs purely through SQL, using the
-same kind/`objectid` conventions `adgen`'s generated graphs follow.
+[`bench/adgen`](../adgen). It never imports `bench/adgen` -- it finds its
+benchmark inputs purely through SQL, using the same kind/`objectid` conventions
+`adgen`'s generated graphs follow. It writes no nodes or edges, but it does
+assert its schema, which creates the tables, the kinds and a `bloodtrail_test`
+graph where they are missing: do not point it at a real BloodHound database.
 
 ```
 go run ./bench/pathbench -dsn <pg dsn> [-runs 20] [-seed 1] [-enforce] [-cpuprofile <file>]

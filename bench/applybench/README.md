@@ -101,7 +101,9 @@ state, not the state (b) is about. (b) therefore uses its own smaller
 splits its samples at the window's first `"bloodtrail: write-through
 applied"` record so the two states are reported separately rather than
 averaged together. The `APPLYBENCH_LATENCY_DURING_INGEST` line carries
-`during_n`, `delta_n`, `applies` and `served` so the split is auditable.
+`during_n`, `delta_n`, `applies` and `served` so the split is auditable. A run
+in which no query started after that first record fails rather than score an
+empty subset.
 
 **The idle baseline is warmed up and window-matched.** `warmupQueries` (30)
 queries run and are discarded first, and the baseline then samples for as

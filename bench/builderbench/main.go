@@ -59,9 +59,11 @@
 //	go run ./bench/builderbench -dsn <dsn> [-runs 5] [-pg-cap 120s] [-bt-cap 15m] [-enforce] [-cpuprofile <file>]
 //
 // builderbench never imports bench/adgen (a generator, not a library) and
-// never writes to the database at all: it finds every kind name purely by
+// writes no nodes or edges: it finds every kind name purely by
 // duplicating bench/adgen/generate.go's constants, the same convention
-// pathbench follows.
+// pathbench follows. It does assert its schema, which creates the tables, the
+// kinds and a "bloodtrail_test" graph where they are missing, so do not point
+// it at a real BloodHound database.
 //
 // Every shape prints a human-readable line and a machine-greppable
 // BUILDERBENCH_* summary line (grep '^BUILDERBENCH_'), ending in

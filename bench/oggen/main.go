@@ -297,9 +297,24 @@ func readADUsers(dir string) ([]string, error) {
 	return ids, nil
 }
 
+// refuseOldFiles fails if dir holds JSON files already. A smaller run leaves
+// an earlier one's last chunks in place, and bench.py uploads whatever is there.
+func refuseOldFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			return fmt.Errorf("%s holds JSON files already, such as %s. A run overwrites only the files it writes itself, and everything in the directory is uploaded: give -out a new directory, or empty this one", dir, entry.Name())
+		}
+	}
+	return nil
+}
+
 func main() {
 	var (
-		out     = flag.String("out", "oggen-out", "directory to write extension.json and data/*.json into (created if missing)")
+		out     = flag.String("out", "oggen-out", "directory to write extension.json and data/*.json into (created if missing; refused if it holds JSON files)")
 		users   = flag.Int("users", 100000, "sc_User accounts")
 		teams   = flag.Int("teams", 0, "sc_Team teams; 0 means users/10")
 		repos   = flag.Int("repos", 0, "sc_Repository repositories, each with admin/write/read roles; 0 means users/5")
@@ -315,6 +330,12 @@ func main() {
 	// out of range.
 	if *chunk <= 0 {
 		fatal("-chunk must be at least 1, got %d", *chunk)
+	}
+	dataDir := filepath.Join(*out, "data")
+	for _, dir := range []string{*out, dataDir} {
+		if err := refuseOldFiles(dir); err != nil {
+			fatal("%v", err)
+		}
 	}
 
 	cfg := Config{Users: *users, Teams: *teams, Repos: *repos, Seed: *seed}
@@ -334,7 +355,6 @@ func main() {
 
 	nodes, edges := Generate(cfg)
 
-	dataDir := filepath.Join(*out, "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		fatal("%v", err)
 	}

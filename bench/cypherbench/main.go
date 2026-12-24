@@ -51,10 +51,12 @@
 //	go run ./bench/cypherbench -dsn <dsn> [-runs 5] [-pg-cap 120s] [-bt-cap 15m] [-enforce] [-cpuprofile <file>]
 //
 // cypherbench never imports bench/adgen (a generator, not a library) and
-// never writes to the database at all: it finds every adgen kind name
+// writes no nodes or edges: it finds every adgen kind name
 // purely by duplicating bench/adgen/generate.go's constants, the same
-// convention pathbench and builderbench follow. shape4Text's own 67-member
-// edge-kind list is a separate matter -- see extractRelKinds' doc for why
+// convention pathbench and builderbench follow. It does assert its schema,
+// which creates the tables, the kinds and a "bloodtrail_test" graph where they
+// are missing, so do not point it at a real BloodHound database. shape4Text's
+// own 67-member edge-kind list is a separate matter -- see extractRelKinds' doc for why
 // every kind a query alternates over must be asserted into the schema
 // before the query can run at all, on *either* driver.
 //

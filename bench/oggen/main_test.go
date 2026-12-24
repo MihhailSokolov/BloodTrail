@@ -69,6 +69,34 @@ func TestChunkMustBePositive(t *testing.T) {
 	}
 }
 
+// TestRefusesOldFiles pins that a directory holding an earlier run's files is
+// refused and left as it is. bench.py uploads every JSON file it finds there, so
+// the files a smaller run did not overwrite would be measured with its own.
+func TestRefusesOldFiles(t *testing.T) {
+	for _, old := range []string{"extension.json", "data/nodes-0007.json"} {
+		t.Run(old, func(t *testing.T) {
+			out := t.TempDir()
+			path := filepath.Join(out, filepath.FromSlash(old))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, code, timedOut := runOggen(t, 30*time.Second, "-users", "20", "-out", out)
+			if code == 0 || timedOut || !strings.Contains(stderr, filepath.Base(old)) {
+				t.Fatalf("oggen into a directory holding %s: exit %d (timed out: %v), want a refusal naming it; stderr: %q", old, code, timedOut, stderr)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "{}" {
+				t.Fatalf("%s is now %q (%v), want it untouched", old, data, err)
+			}
+			if new, err := filepath.Glob(filepath.Join(out, "data", "rels-*.json")); err != nil || len(new) != 0 {
+				t.Fatalf("a refused run wrote %v (%v)", new, err)
+			}
+		})
+	}
+}
+
 // TestChunkSplitsTheData pins that a valid -chunk still splits nodes and
 // edges into files of at most that many items, nodes-* before rels-*.
 func TestChunkSplitsTheData(t *testing.T) {
