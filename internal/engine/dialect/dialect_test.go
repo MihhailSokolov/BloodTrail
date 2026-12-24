@@ -4,6 +4,7 @@ package dialect
 import (
 	"math"
 	"os"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -14,9 +15,9 @@ import (
 func TestFromDawgsVersion(t *testing.T) {
 	for v, want := range map[string]Dialect{
 		"v0.8.0": Legacy, "v0.8.1": Legacy, "v0.9.0": Legacy, "v0.9.3": Legacy,
-		"v1.0.0": V1, "v1.0.2": V1,
+		"v1.0.0": V1, "v1.0.2": V1, "v1.0.3": V1,
 		"v1.0.1": Unknown, "v0.9.1": Unknown, "v0.10.0": Unknown, "v0.7.0": Unknown,
-		"v1.0.3": Unknown, "(devel)": Unknown, "": Unknown,
+		"v0.99.0": Unknown, "(devel)": Unknown, "": Unknown, "#": Unknown,
 	} {
 		if got := FromDawgsVersion(v); got != want {
 			t.Errorf("%s: got %v want %v", v, got, want)
@@ -50,10 +51,9 @@ func TestStringAndDepthCap(t *testing.T) {
 	}
 }
 
-// The table must hold exactly go.mod's dawgs plus build/build-image.sh's
-// dawgs_tested_versions, so vetting a version and teaching the engine its
-// rules cannot drift apart.
-func TestTableMatchesTestedVersions(t *testing.T) {
+// The build scripts accept go.mod's own dawgs without a row, so nothing else would notice that the
+// engine turns itself off in every image that resolves it.
+func TestTableHasGoModVersion(t *testing.T) {
 	mod, err := os.ReadFile("../../../go.mod")
 	if err != nil {
 		t.Fatal(err)
@@ -62,34 +62,43 @@ func TestTableMatchesTestedVersions(t *testing.T) {
 	if m == nil {
 		t.Fatal("no dawgs requirement in go.mod")
 	}
-	set := map[string]bool{string(m[1]): true}
+	if FromDawgsVersion(string(m[1])) == Unknown {
+		t.Fatalf("versions.txt has no row for %s, the dawgs go.mod names", m[1])
+	}
+}
 
-	script, err := os.ReadFile("../../../build/build-image.sh")
-	if err != nil {
-		t.Fatal(err)
+// A line parseVersions cannot read gives no row and turns the engine off under the version it was
+// meant to list, while build/build-image.sh, which reads only the first field, would still build
+// the image. So every line must be a comment, blank, or a row, and no version listed twice.
+func TestVersionsFileIsWellFormed(t *testing.T) {
+	semver := regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	seen := map[string]bool{}
+	for i, line := range strings.Split(versionsText, "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		version, _, ok := parseVersionLine(line)
+		if !ok || !semver.MatchString(version) || seen[version] {
+			t.Errorf("versions.txt:%d: %q is not a new \"<version> legacy|v1\" row", i+1, line)
+		}
+		seen[version] = true
 	}
-	s := regexp.MustCompile(`(?m)^dawgs_tested_versions\(\)\s*\{\s*echo\s+"([^"]*)"`).FindSubmatch(script)
-	if s == nil {
-		t.Fatal("no dawgs_tested_versions in build/build-image.sh")
+	if len(seen) != len(table) {
+		t.Errorf("%d rows in the file, %d in the table", len(seen), len(table))
 	}
-	for _, v := range strings.Fields(string(s[1])) {
-		set[v] = true
-	}
+}
 
-	want := make([]string, 0, len(set))
-	for v := range set {
-		want = append(want, v)
-	}
-	sort.Strings(want)
-	got := TableVersions()
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("table versions %v, go.mod plus dawgs_tested_versions %v", got, want)
+func TestParseVersionsFailsClosed(t *testing.T) {
+	got := parseVersions("# v7.0.0 v1\nv8.0.0 v1\nv8.0.1 V1\nv8.0.2 unknown\nv8.0.3\nv8.0.4 v1 extra\n\n  v8.0.5 legacy  \n")
+	want := map[string]Dialect{"v8.0.0": V1, "v8.0.5": Legacy}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseVersions = %v, want %v", got, want)
 	}
 }
 
 func TestTableVersionsSortedAndKnown(t *testing.T) {
 	got := TableVersions()
-	if !sort.StringsAreSorted(got) || len(got) != 6 {
+	if !sort.StringsAreSorted(got) || len(got) == 0 {
 		t.Fatalf("TableVersions = %v", got)
 	}
 	for _, v := range got {

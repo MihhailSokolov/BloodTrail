@@ -1152,6 +1152,9 @@ func measureLatencyUnderIngest(ctx context.Context, cfg config, base *baseGraph,
 
 	firstApply, haveFirstApply := capture.firstAfter(msgWriteThroughApplied, windowStart)
 	emptyDelta, populated := splitByFirstApply(samples, firstApply, haveFirstApply)
+	if err := checkDeltaPopulated(populated, len(samples)); err != nil {
+		return err
+	}
 	result.duringDurations = allDurations(samples)
 	result.duringDeltaDurations = populated
 	result.duringWindow = ingestDur
@@ -1208,6 +1211,16 @@ func splitByFirstApply(samples []latencySample, firstApply time.Time, haveFirstA
 		}
 	}
 	return emptyDelta, populated
+}
+
+// checkDeltaPopulated refuses a window whose sampled queries all started
+// before its first Apply: there is nothing for (b) to report then, and the p95
+// of no samples, zero, would meet the -enforce bar.
+func checkDeltaPopulated(populated []time.Duration, sampled int) error {
+	if len(populated) == 0 {
+		return fmt.Errorf("none of the %d queries sampled during ingest started after the window's first %q: raise -ingest or lower -latency-flush, so that a flush lands well before the ingest ends (an ingest unit is two operations)", sampled, msgWriteThroughApplied)
+	}
+	return nil
 }
 
 // allDurations drops samples' timestamps, keeping their durations in order.

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -94,6 +95,13 @@ func runInstallScript(t *testing.T, archive []byte, checksums string, args ...st
 // test make a download fail or stall.
 func runInstallScriptWithCurl(t *testing.T, archive []byte, checksums, curlPrelude string, args ...string) installScriptRun {
 	t.Helper()
+	return runInstallScriptUnder(t, "sh", nil, archive, checksums, curlPrelude, args...)
+}
+
+// runInstallScriptUnder is runInstallScriptWithCurl with the shell that runs
+// the script, and the attributes of its process.
+func runInstallScriptUnder(t *testing.T, shell string, attr *syscall.SysProcAttr, archive []byte, checksums, curlPrelude string, args ...string) installScriptRun {
+	t.Helper()
 	asset := installScriptAsset(t)
 
 	hasher := ""
@@ -158,8 +166,9 @@ exec $HASHER "$@"
 	}
 
 	marker := filepath.Join(dir, "marker")
-	cmd := exec.Command("sh", filepath.Join("..", "..", "scripts", "install.sh"))
+	cmd := exec.Command(shell, filepath.Join("..", "..", "scripts", "install.sh"))
 	cmd.Args = append(cmd.Args, args...)
+	cmd.SysProcAttr = attr
 	cmd.Env = []string{
 		"PATH=" + bin + ":/usr/bin:/bin",
 		"TMPDIR=" + filepath.Join(dir, "tmp"),

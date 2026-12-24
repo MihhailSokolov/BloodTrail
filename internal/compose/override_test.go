@@ -30,6 +30,11 @@ func TestOverrideRender(t *testing.T) {
 	if !strings.HasPrefix(got, "# Written by bloodtrail") {
 		t.Errorf("override should start with a marker comment:\n%s", got)
 	}
+	// Deleting the file by hand leaves the database_switch row on a driver the
+	// stock image does not have.
+	if header, _, _ := strings.Cut(got, "\n"); !strings.Contains(header, "`bloodtrail rollback`") || strings.Contains(header, "Remove this file") {
+		t.Errorf("the marker comment should name the command that undoes the install: %s", header)
+	}
 }
 
 func TestOverrideRendersAStopGracePeriod(t *testing.T) {

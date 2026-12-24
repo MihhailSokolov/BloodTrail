@@ -165,6 +165,12 @@ type Step struct {
 	// here: it must be the only pattern of its query part
 	// (addShortestPathPart, finalizeShortestPaths).
 	EdgeScope int
+
+	// UnrolledRange marks a variable-length Step the running dawgs turns into
+	// fixed steps (unrolledByLegacy, outside an OPTIONAL MATCH). The executor
+	// walks it like any other range, but its edges count as a fixed step's
+	// for relationship uniqueness (Row.usedEdges).
+	UnrolledRange bool
 }
 
 // NodeConstraint accumulates everything Plan determined about one pattern
@@ -577,9 +583,9 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	if !ok {
 		return nil, false
 	}
-	// Variable-length shapes the running dawgs answers wrongly or cannot
-	// run: declined rather than modelled.
-	if expansionSuffixDiverges(stages, d) {
+	// Shapes the running dawgs answers wrongly or cannot run: declined
+	// rather than modelled.
+	if expansionSuffixDiverges(stages, d) || translationGapDiverges(stages, d) {
 		return nil, false
 	}
 
@@ -587,13 +593,13 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	known := map[string]symKind{}
 	countAliases := map[string]bool{}
 	numericScalars := map[string]bool{}
-	textScalars := map[string]bool{}
+	constants := map[string]any{}
 	patternSeq := 0
 	legacyOrOpen := false
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, textScalars, st.reading, d.ExpansionDepthCap(), d)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, constants, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
@@ -622,7 +628,7 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 			known = outputKnown
 			countAliases = countAliasSet(wc)
 			numericScalars = numericScalarSet(wc)
-			textScalars = textScalarSet(wc)
+			constants = constantValues(wc)
 		} else {
 			known = nextKnown
 		}
@@ -672,9 +678,9 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				known = groupKnown
 				countAliases = countAliasSet(*returnGroup)
 				numericScalars = numericScalarSet(*returnGroup)
-				textScalars = textScalarSet(*returnGroup)
+				constants = constantValues(*returnGroup)
 			}
-			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, textScalars, ret, d)
+			proj, order, skip, limit, ok := planReturn(snap, known, countAliases, numericScalars, constants, ret, d)
 			if !ok {
 				return nil, false
 			}
@@ -786,15 +792,13 @@ func numericScalarSet(wc WithClause) map[string]bool {
 	return out
 }
 
-// textScalarSet returns every alias wc carries forward as a string
-// constant -- the text-typed counterpart of numericScalarSet, for
-// sqlClassOf.
-func textScalarSet(wc WithClause) map[string]bool {
-	out := map[string]bool{}
+// constantValues returns the value of every constant wc carries forward, by
+// alias: what sqlClassOf types a reference to one by, and what constantValue
+// computes with.
+func constantValues(wc WithClause) map[string]any {
+	out := make(map[string]any, len(wc.Constants))
 	for _, c := range wc.Constants {
-		if _, ok := c.Value.(string); ok {
-			out[c.Alias] = true
-		}
+		out[c.Alias] = c.Value
 	}
 	return out
 }
@@ -813,6 +817,41 @@ func (q *Query) HasAllShortestPaths() bool {
 		}
 	}
 	return false
+}
+
+// AllShortestPathsHavePatternPredicate reports whether the WHERE clause of a
+// Part with an allShortestPaths() step holds a pattern predicate, at any
+// depth. dawgs applies one to the paths the search returned, while the
+// executor filters the endpoints by it before the search. The answers agree
+// only where the search resolves every pair at its own length
+// (Env.AllShortestPerPair).
+func (q *Query) AllShortestPathsHavePatternPredicate() bool {
+	for i := range q.Parts {
+		for p := &q.Parts[i]; p != nil; p = p.Optional {
+			for _, step := range p.Chains {
+				if step.Shortest == ShortestAll && holdsPatternPredicate(p.Where) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// UnrolledRanges counts the Steps of q planned with Step.UnrolledRange. The
+// plan is right only where dawgs' translation unrolls the same ones.
+func (q *Query) UnrolledRanges() int {
+	count := 0
+	for i := range q.Parts {
+		for p := &q.Parts[i]; p != nil; p = p.Optional {
+			for _, step := range p.Chains {
+				if step.UnrolledRange {
+					count++
+				}
+			}
+		}
+	}
+	return count
 }
 
 // countShortestSteps counts every Step across every given Part whose
@@ -901,10 +940,11 @@ type partBuilder struct {
 	// see directly.
 	numericScalars map[string]bool
 
-	// textScalars names the carried aliases that hold a string on every row:
-	// a `'<string>' AS name` WithConstant. sqlClassOf types a reference to
-	// one as text, as dawgs does (`s0.i0` is a text column).
-	textScalars map[string]bool
+	// constants holds the value of each carried `<literal> AS name`
+	// WithConstant, a float64 or a string. sqlClassOf types a reference to a
+	// string one as text, as dawgs does (`s0.i0` is a text column), and
+	// constantValue computes with them.
+	constants map[string]any
 
 	// patternSeq numbers path patterns across the whole Query (Step.Pattern);
 	// every partBuilder of one Plan call shares it.
@@ -960,6 +1000,10 @@ type partBuilder struct {
 	// that CTE by name, which PostgreSQL rejects (42P01, missing FROM-clause
 	// entry), so checkPatternPredicate declines.
 	multiClause bool
+
+	// optional marks the builder of an OPTIONAL MATCH's Part, none of whose
+	// ranges dawgs v0.x unrolls (Step.UnrolledRange).
+	optional bool
 }
 
 // planPart builds one Part from reading (that stage's ReadingClauses),
@@ -970,14 +1014,14 @@ type partBuilder struct {
 // symbol table (carried forward as-is unless the caller applies a WITH on
 // top of it). d is the plan's dialect, for the relationship-uniqueness scope
 // (Step.EdgeScope).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars, textScalars map[string]bool, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars map[string]bool, constants map[string]any, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
 		nodes:          map[string]*NodeConstraint{},
 		regexes:        regexes,
 		numericScalars: numericScalars,
-		textScalars:    textScalars,
+		constants:      constants,
 		patternSeq:     patternSeq,
 		legacyOrOpen:   legacyOrOpen,
 		depthCap:       depthCap,
@@ -1050,7 +1094,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		return part, pb.known, true
 	}
 
-	optPart, optKnown, ok := planOptionalPart(snap, regexes, numericScalars, textScalars, pb, optionalClause)
+	optPart, optKnown, ok := planOptionalPart(snap, regexes, numericScalars, constants, pb, optionalClause)
 	if !ok {
 		return Part{}, nil, false
 	}
@@ -1103,7 +1147,7 @@ func splitOptionalMatch(reading []*cypher.ReadingClause) (mandatory []*cypher.Re
 // it came from the mandatory side -- and without it the optional pattern's
 // bare `(u)` would anchor on a full scan where the mandatory one anchored on
 // a kind bitmap.
-func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, numericScalars, textScalars map[string]bool, outer *partBuilder, rc *cypher.ReadingClause) (Part, map[string]symKind, bool) {
+func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, numericScalars map[string]bool, constants map[string]any, outer *partBuilder, rc *cypher.ReadingClause) (Part, map[string]symKind, bool) {
 	if rc.Unwind != nil || rc.Match == nil || len(rc.Match.Pattern) == 0 {
 		return Part{}, nil, false
 	}
@@ -1114,12 +1158,13 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		nodes:          map[string]*NodeConstraint{},
 		regexes:        regexes,
 		numericScalars: numericScalars,
-		textScalars:    textScalars,
+		constants:      constants,
 		patternSeq:     outer.patternSeq,
 		legacyOrOpen:   outer.legacyOrOpen,
 		depthCap:       outer.depthCap,
 		dialect:        outer.dialect,
 		multiClause:    true,
+		optional:       true,
 		// Anonymous nodes go on numbering from the mandatory side's: a
 		// counter restarted here named the optional `(:G)` like the
 		// mandatory `()`, and the two were joined as one node.
@@ -1607,6 +1652,7 @@ func (pb *partBuilder) addPatternPart(part *cypher.PatternPart) bool {
 		}
 		step.Pattern = pattern
 		step.EdgeScope = scope
+		step.UnrolledRange = pb.dialect == dialect.Legacy && !pb.optional && unrolledByLegacy(rel)
 		pb.chains = append(pb.chains, step)
 		fromSym = toSym
 	}
@@ -2080,7 +2126,8 @@ func (pb *partBuilder) shortestStepsAreIsolated() bool {
 // an id() anchor, an objectid anchor, or at least one pushed single-symbol
 // WHERE predicate -- the same things dawgs puts into a shortest-path
 // harness's endpoint filter, so finalizeShortestPaths asks it about the
-// pattern's second-written endpoint.
+// pattern's second-written endpoint. The predicates dawgs does not put there
+// (pattern predicates, say) are searchEndUnfiltered's to decline.
 //
 // The original implementation of finalizeShortestPaths' "at least one
 // endpoint constrained" rule (since narrowed to the second-written endpoint
@@ -3213,11 +3260,21 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 		// dawgs types a property under a unary sign as a BOOLEAN -- `-n.v`
 		// is `- (p ->> 'v')::bool` -- which PostgreSQL rejects for any data,
 		// while the evaluator negated the number.
-		if e != nil && propertyRead(unwrapBareArithmetic(e.Right)) {
+		if e == nil {
+			return false
+		}
+		operand := unwrapBareArithmetic(e.Right)
+		if propertyRead(operand) {
+			return false
+		}
+		// Nor does it cast a coalesce() of properties alone, whose text has
+		// no sign (`- text`), and a null has no type to choose one by
+		// (`operator is not unique: - unknown`).
+		if _, untyped := untypedCoalesce(operand); untyped || pb.sqlClassOf(operand) == classNull {
 			return false
 		}
 		// An arithmetic operand is always a value position.
-		return e != nil && pb.checkExpr(e.Right, false)
+		return pb.checkExpr(e.Right, false) && pb.numericOperand(operand)
 
 	default:
 		return false
@@ -3711,7 +3768,7 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 			if !equalityTypingOK(left, partial.Right) || !equalityTypingOK(partial.Right, left) {
 				return false
 			}
-			if !pb.equalityShapeServed(left, partial.Right) {
+			if !pb.equalityShapeServed(left, partial.Right) || !pb.aliasCastServed(left, partial.Right) {
 				return false
 			}
 		case cypher.OperatorLessThan, cypher.OperatorLessThanOrEqualTo,
@@ -3733,6 +3790,12 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 			// against another property, and any coalesce()/arithmetic
 			// wrapping around a property operand) must delegate instead.
 			if !pb.relationalComparisonSafe(left, partial.Right) {
+				return false
+			}
+			// dawgs v1.0 reads a bare alias as float8 here, whatever it is
+			// compared with (`(i0)::float8 < cypher_size(...)`).
+			castToFloat := pb.dialect == dialect.V1 && isVariableOperand(left)
+			if !castToFloat && !pb.aliasCastServed(left, partial.Right) {
 				return false
 			}
 		case cypher.OperatorIs, cypher.OperatorIsNot:
@@ -3833,11 +3896,12 @@ func (pb *partBuilder) checkComparison(cmp *cypher.Comparison, predicatePosition
 // of execution.
 //
 // The cast needs a plain property (isPlainPropertyLookup) and a partner
-// dawgs can type. A parenthesised property stays `->>` text, and so does a
-// property compared with a bare WITH alias, which dawgs leaves untyped:
-// `(n.x) < 5` is `(p ->> 'x') < 5` and `n.x < days` is `(p ->> 'x') <
-// s0.i0`, both `text < integer` -- errors PostgreSQL raises before reading
-// a row. Arithmetic over the alias does carry a type, so `n.x < days * 1`
+// dawgs can type (castsPartner). A parenthesised property stays `->>` text,
+// and so does a property compared with a WITH alias, or a sign or arithmetic
+// over aliases alone, which dawgs leaves untyped: `(n.x) < 5` is `(p ->>
+// 'x') < 5` and `n.x < days * secs` is `(p ->> 'x') < s0.i0 * s0.i1`, both
+// `text < integer` -- errors PostgreSQL raises before reading a row. A
+// literal beside the alias gives the arithmetic a type, so `n.x < days * 1`
 // casts.
 //
 // All of the above is dialect.Legacy. dawgs v1.0 casts nothing here: a
@@ -3854,12 +3918,20 @@ func (pb *partBuilder) relationalComparisonSafe(left, right cypher.Expression) b
 	case leftNumeric && rightNumeric:
 		return true
 	case leftNumeric && isPlainPropertyLookup(right):
-		return !isVariableOperand(left)
+		return castsPartner(left)
 	case rightNumeric && isPlainPropertyLookup(left):
-		return !isVariableOperand(right)
+		return castsPartner(right)
 	default:
 		return false
 	}
+}
+
+// castsPartner reports whether dawgs v0.x infers a type for expr that it
+// casts a plain property compared with it to (hintCast).
+func castsPartner(expr cypher.Expression) bool {
+	_, hint := operandTyping(expr)
+	_, ok := hintCast(hint)
+	return ok
 }
 
 // isVariableOperand reports whether expr, parentheses aside, is a bare
@@ -4148,7 +4220,7 @@ const (
 // signed operand; boolean for a boolean literal or coalesce() and any
 // predicate; an array for a list literal, labels() and split(). A WITH
 // alias takes its constant's or aggregate's type (numericScalars,
-// textScalars, a collect alias), and a node or edge variable is its own
+// constants, a collect alias), and a node or edge variable is its own
 // class.
 func (pb *partBuilder) sqlClassOf(expr cypher.Expression) sqlClass {
 	switch e := expr.(type) {
@@ -4226,10 +4298,11 @@ func (pb *partBuilder) sqlClassOf(expr cypher.Expression) sqlClass {
 		if e == nil {
 			return classUnknown
 		}
+		_, isText := pb.constants[e.Symbol].(string)
 		switch {
 		case pb.numericScalars[e.Symbol]:
 			return classNumber
-		case pb.textScalars[e.Symbol]:
+		case isText:
 			return classText
 		case pb.known[e.Symbol] == symCollectAlias:
 			return classArray
@@ -4292,7 +4365,20 @@ func (pb *partBuilder) textOperand(expr cypher.Expression) bool {
 // WITH 'a\\'` against toLower() is `like '%a\'` -- is an error there. The
 // evaluator matches every other such pattern the way LIKE does. Under
 // dialect.V1 no needle is unescaped, so every one is served.
+//
+// Two other needles have SQL PostgreSQL rejects under dawgs v0.x: an empty
+// list has no type, `(array []::anyarray)::text`, and a bare id() is written
+// `n0.id`, a name no FROM clause carries once a later clause has read the
+// node out of a subquery.
 func likeNeedleServed(d dialect.Dialect, op cypher.Operator, subject, needle cypher.Expression) bool {
+	if d == dialect.Legacy {
+		if emptyListLiteral(needle) {
+			return false
+		}
+		if call, isCall := needle.(*cypher.FunctionInvocation); isCall && strings.EqualFold(call.Name, cypher.IdentityFunction) {
+			return false
+		}
+	}
 	if !likeNeedle(d, subject, needle) {
 		return true
 	}
@@ -4306,6 +4392,12 @@ func likeNeedleServed(d dialect.Dialect, op cypher.Operator, subject, needle cyp
 	}
 	_, err = parseLikePattern(likePatternFor(sop, decoded))
 	return err == nil
+}
+
+// emptyListLiteral reports whether expr, parentheses aside, is `[]`.
+func emptyListLiteral(expr cypher.Expression) bool {
+	list, ok := unwrapParens(expr).(*cypher.ListLiteral)
+	return ok && list != nil && len(*list) == 0
 }
 
 // isNonBareScalarLiteral reports whether expr denotes a numeric, boolean, or
@@ -4433,6 +4525,13 @@ func (pb *partBuilder) checkInOperands(left, right cypher.Expression, membership
 		return false
 	}
 	if _, untyped := untypedCoalesce(unwrapParens(right)); untyped {
+		return false
+	}
+	// Under dawgs v1.0 every coalesce() is jsonb, which PostgreSQL compares
+	// with no list's elements (`jsonb = bigint`). The translator refuses a
+	// bare one, but not one in parentheses.
+	if fi, ok := unwrapParens(left).(*cypher.FunctionInvocation); ok && fi != nil && pb.dialect == dialect.V1 &&
+		strings.EqualFold(fi.Name, cypher.CoalesceFunction) && !emptyListLiteral(right) {
 		return false
 	}
 	// A list element that is itself a list makes dawgs build a nested array,
@@ -4945,9 +5044,15 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 // a runtime ErrUnsupported bail on the very first row, wasting the whole
 // materialization pass before falling back to delegation anyway.
 //
-// Two additional rejections, both specific to `+`, both delegating the
-// whole query rather than ever risking a per-row wrong (or pg-refused)
-// answer:
+// A step that is not a concatenation needs operands PostgreSQL has numeric
+// operators for (numericOperand), a WITH alias left of a function call has to
+// survive the cast dawgs gives it (aliasCastServed), and the steps that read
+// no row are computed here (constantStepsServed).
+//
+// Two additional rejections, both delegating the whole query rather than
+// ever risking a per-row wrong (or pg-refused) answer. The first is specific
+// to `+`; the second holds for every operator, and only a `+` can meet the
+// static text that makes such an operand safe:
 //
 //  1. Two raw property lookups added together: pg's own translation
 //     statically types this as string concatenation, unconditionally,
@@ -5043,27 +5148,160 @@ func (pb *partBuilder) checkArithmetic(ae *cypher.ArithmeticExpression) bool {
 		// raises for any data, where the evaluator cast and computed. (`+`
 		// of two properties is the concatenation case rejected below.)
 		if p.Operator != cypher.OperatorAdd || (curKind != addStaticText && rKind != addStaticText) {
+			if curKind == addStaticText || !pb.numericOperand(p.Right) || (i == 0 && !pb.numericOperand(ae.Left)) {
+				return false
+			}
+			if curKind == addUnresolved || rKind == addUnresolved {
+				return false
+			}
 			if parenthesisedPropertyLookup(p.Right) || (i == 0 && parenthesisedPropertyLookup(ae.Left)) {
 				return false
 			}
 			if i == 0 && p.Operator != cypher.OperatorAdd && propertyRead(ae.Left) && propertyRead(p.Right) {
 				return false
 			}
+			if i == 0 && pb.sqlClassOf(ae.Left) == classNull && pb.sqlClassOf(p.Right) == classNull {
+				return false // `operator is not unique: unknown * unknown`
+			}
+		} else if pb.sqlClassOf(p.Right) == classArray || (i == 0 && pb.sqlClassOf(ae.Left) == classArray) {
+			// `text || text[]` appends to the array: it is no text.
+			return false
 		}
 
-		if p.Operator == cypher.OperatorAdd {
-			if i == 0 && curKind == addPropertyLookup && rKind == addPropertyLookup {
-				return false
-			}
-			if curKind != addStaticText && rKind != addStaticText &&
-				(curKind == addUnresolved || rKind == addUnresolved) {
-				return false
-			}
+		if p.Operator == cypher.OperatorAdd && i == 0 && curKind == addPropertyLookup && rKind == addPropertyLookup {
+			return false
+		}
+
+		// What stands left of this step's operator, as dawgs nests the chain.
+		prefix := &cypher.ArithmeticExpression{Left: ae.Left, Partials: ae.Partials[:i]}
+		if !pb.aliasCastServed(prefix, p.Right) {
+			return false
 		}
 
 		curKind = nextAddKind(p.Operator, curKind, rKind)
 	}
-	return true
+	return pb.constantStepsServed(ae)
+}
+
+// numericOperand reports whether PostgreSQL has arithmetic operators for
+// expr's type: a number, a null, or an operand this package leaves untyped (a
+// plain property, which dawgs casts to its partner's type). For text, a
+// boolean, a list or an entity it has none -- `text + integer` -- and fails
+// the statement while analysing it, where the evaluator errors only once a
+// row reaches the step.
+func (pb *partBuilder) numericOperand(expr cypher.Expression) bool {
+	switch pb.sqlClassOf(expr) {
+	case classNumber, classNull, classUnknown:
+		return true
+	}
+	return false
+}
+
+// constantStepsServed reports whether the steps of ae that read no row, the
+// ones up to its first operand that is not constant, compute. PostgreSQL
+// folds them while planning, so an overflow in `90 * 24 * 60 * 60 * 1000`
+// fails the statement whatever the data, where the evaluator meets it only
+// once a row reaches the expression. A step PostgreSQL computes and the
+// evaluator cannot (`1.5 + 1` is an exact numeric) is declined with them: it
+// could be served only while no row reached it.
+func (pb *partBuilder) constantStepsServed(ae *cypher.ArithmeticExpression) bool {
+	n := 0
+	for pb.isConstant(ae.Left) && n < len(ae.Partials) && pb.isConstant(ae.Partials[n].Right) {
+		n++
+	}
+	if n == 0 {
+		return true
+	}
+	_, err := pb.constantValue(&cypher.ArithmeticExpression{Left: ae.Left, Partials: ae.Partials[:n]})
+	return err == nil
+}
+
+// isConstant reports whether expr reads nothing from a row: a literal, a WITH
+// constant, or a sign or arithmetic over those.
+func (pb *partBuilder) isConstant(expr cypher.Expression) bool {
+	return everyOperand(expr, func(operand cypher.Expression) bool {
+		switch e := operand.(type) {
+		case *cypher.Literal:
+			return e != nil
+		case *cypher.Variable:
+			if e == nil {
+				return false
+			}
+			_, ok := pb.constants[e.Symbol]
+			return ok
+		}
+		return false
+	})
+}
+
+// everyOperand reports whether leaf holds for expr, or, when expr is a sign
+// or arithmetic, for every operand under it, parentheses aside.
+func everyOperand(expr cypher.Expression, leaf func(cypher.Expression) bool) bool {
+	switch e := unwrapParens(expr).(type) {
+	case *cypher.UnaryAddOrSubtractExpression:
+		return e != nil && everyOperand(e.Right, leaf)
+	case *cypher.ArithmeticExpression:
+		if e == nil || !everyOperand(e.Left, leaf) {
+			return false
+		}
+		for _, p := range e.Partials {
+			if p == nil || !everyOperand(p.Right, leaf) {
+				return false
+			}
+		}
+		return true
+	default:
+		return leaf(e)
+	}
+}
+
+// constantValue computes an expression isConstant accepts.
+func (pb *partBuilder) constantValue(expr cypher.Expression) (any, error) {
+	row := &Row{}
+	for alias, v := range pb.constants {
+		row.SetScalar(alias, v)
+	}
+	val, _, err := EvalValue(&Env{Snap: pb.snap, Dialect: pb.dialect}, row, expr)
+	return val, err
+}
+
+// aliasCastServed reports whether left keeps its value next to a function
+// call on its right, in a comparison or an arithmetic step. dawgs infers no
+// type for a WITH alias, nor for a sign or arithmetic over aliases alone, and
+// casts such an operand to the type of the call: `(i0)::int =
+// jsonb_array_length(...)::int`. A cast to an integer rounds a fraction, so
+// that 1.5 equals a size() of 2, and fails on a number out of range; only a
+// constant that is a whole number in range is served there. The integer calls
+// are size(), int4 in dawgs v0.x and int8 in v1.0, and v0.x's integer
+// coalesce(), an int8 (v1.0's is jsonb). id() is a column, not a call. A
+// COUNT alias on its own is a whole number no size() outgrows.
+func (pb *partBuilder) aliasCastServed(left, right cypher.Expression) bool {
+	call, isCall := right.(*cypher.FunctionInvocation)
+	if !isCall || call == nil || !everyOperand(left, isVariableOperand) {
+		return true
+	}
+	int4 := false
+	switch strings.ToLower(call.Name) {
+	case cypher.ListSizeFunction:
+		int4 = pb.dialect == dialect.Legacy
+	case cypher.CoalesceFunction:
+		if kind, typed := coalesceCastKind(call); pb.dialect == dialect.V1 || !typed || kind != coalesceInt8 {
+			return true
+		}
+	default:
+		return true
+	}
+	if !pb.isConstant(left) {
+		count, isVariable := unwrapBareArithmetic(left).(*cypher.Variable)
+		return isVariable && pb.numericScalars[count.Symbol]
+	}
+	val, err := pb.constantValue(left)
+	f, isNumber := val.(float64)
+	if err != nil || !isNumber {
+		return false
+	}
+	n, whole := exactInteger(f)
+	return whole && (!int4 || n >= minInt4 && n <= maxInt4)
 }
 
 // --- WITH ------------------------------------------------------------------
@@ -5564,7 +5802,7 @@ func aggregateOutputName(item *cypher.ProjectionItem) (string, bool) {
 // each column is named (ProjectionOutput.OutputName, OutputNameV1); under
 // dialect.V1 an unaliased item is servable whatever its shape, since dawgs
 // v1.0 names it by its own text.
-func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars, textScalars map[string]bool, ret *cypher.Return, d dialect.Dialect) (Projection, []OrderKey, int64, int64, bool) {
+func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, numericScalars map[string]bool, constants map[string]any, ret *cypher.Return, d dialect.Dialect) (Projection, []OrderKey, int64, int64, bool) {
 	if ret == nil || ret.Projection == nil {
 		return Projection{}, nil, 0, -1, false
 	}
@@ -5574,7 +5812,7 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 	}
 
 	pb := &partBuilder{snap: snap, known: known, regexes: map[string]*regexp.Regexp{},
-		numericScalars: numericScalars, textScalars: textScalars, dialect: d}
+		numericScalars: numericScalars, constants: constants, dialect: d}
 
 	var items []ProjectionOutput
 	projectedAliases := map[string]bool{}

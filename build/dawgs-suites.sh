@@ -18,11 +18,12 @@
 # An image ships whatever dawgs build/build-image.sh resolves for its upstream
 # release: upstream's own pin, or the driver's when that is higher. v9.7.1 pins
 # v0.8.1 while go.mod says v0.8.0, so its image shipped a dawgs no suite had ever
-# run against. build-image.sh --dawgs-only fails here, and so does this script,
-# for a release that resolves a dawgs that is neither go.mod's nor listed in that
-# script's dawgs_tested_versions (a new upstream release pinning a dawgs nobody
-# has tried), or whose resolved dawgs differs from its own pin without being
-# listed in dawgs_shift_reason. What it accepts, it runs the suites against.
+# run against. --list covers every vetted version (build/upstream-status.sh,
+# internal/engine/dialect/versions.txt) and names, as a warning, any release it
+# leaves out because its dawgs is not vetted yet; no image is built for that one
+# either, and .github/workflows/vet-dawgs.yml runs --dawgs against it. A release
+# that cannot be resolved, or whose dawgs differs from its own pin without being
+# listed in build-image.sh's dawgs_shift_reason, fails this script.
 #
 # Needs jq and Go, network access to GitHub and the Go module proxy, and
 # BLOODTRAIL_TEST_PG for the integration suite. It edits go.mod and go.sum while
@@ -37,44 +38,36 @@ USAGE="usage: build/dawgs-suites.sh [--list] '<JSON array of upstream tags>' | -
 # resolve_list TAGS PROGRESS_FD prints the distinct resolved versions other than
 # go.mod's as a compact JSON array on stdout; the progress lines go to PROGRESS_FD.
 resolve_list() {
-  local tags="$1" fd="$2" tag_list
-  # Anything but a non-empty JSON array of tag strings would loop zero times below
-  # and pass without having checked a single release.
-  if ! tag_list="$(printf '%s' "$tags" | jq -er 'if type == "array" and length > 0 and all(.[]; type == "string" and length > 0) then .[] else error("not a non-empty array of tag strings") end' 2>&1)"; then
-    echo "error: the argument must be a non-empty JSON array of upstream tags, like build/upstream-tags.sh prints, got: $tags" >&2
-    echo "$tag_list" >&2
-    exit 2
-  fi
-
-  local own
+  local tags="$1" fd="$2" status own left versions
   # Explicit `|| exit`: errexit does not reach inside a command substitution, and
   # this function runs inside one (and bash 3.2 has no inherit_errexit).
   own="$(go list -m -f '{{.Version}}' "$DAWGS")" || exit 1
   echo "==> this repository is built against dawgs $own" >&"$fd"
+  # Any failure, a single unresolved release included: the job this feeds has to
+  # cover every release or be red.
+  status="$(./build/upstream-status.sh "$tags")" || exit 1
 
-  # What each supported release resolves to, and the distinct versions other than own.
-  local extra=() tag resolved v seen
-  for tag in $tag_list; do
-    resolved="$(./build/build-image.sh "$tag" --dawgs-only)" || exit 1
-    echo "==> $tag resolves dawgs $resolved" >&"$fd"
-    if [[ "$resolved" != "$own" ]]; then
-      seen=""
-      for v in ${extra[@]+"${extra[@]}"}; do [[ "$v" == "$resolved" ]] && seen=1; done
-      [[ -n "$seen" ]] || extra+=("$resolved")
-    fi
-  done
-  if [[ ${#extra[@]} -eq 0 ]]; then
-    echo "==> every supported release resolves dawgs $own; the test job's suites already cover it" >&"$fd"
-    echo '[]'
-  else
-    printf '%s\n' "${extra[@]}" | jq -R . | jq -sc . || exit 1
+  # A release on a dawgs nobody has vetted gets no image (build-image.sh refuses
+  # it), and vet-dawgs.yml runs these suites against it. Failing here as well
+  # turned every open pull request red whenever BloodHound released.
+  left="$(jq -r '.[] | select(.status == "unvetted") | "\(.upstream) (dawgs \(.dawgs))"' <<< "$status")" || exit 1
+  if [[ -n "$left" ]]; then
+    echo "${GITHUB_ACTIONS:+::warning::}not covered, on a dawgs the suites have not been vetted against: ${left//$'\n'/, }" >&"$fd"
   fi
+
+  versions="$(jq -c --arg own "$own" '[.[] | select(.status == "vetted" and .dawgs != $own).dawgs] | reduce .[] as $v ([]; if index([$v]) then . else . + [$v] end)' <<< "$status")" || exit 1
+  if [[ "$versions" == "[]" ]]; then
+    echo "==> every supported release on a vetted dawgs resolves $own; the test job's suites already cover it" >&"$fd"
+  fi
+  echo "$versions"
 }
 
 # run_suites VERSION runs both suites against dawgs VERSION and restores go.mod
-# and go.sum on the way out.
+# and go.sum on the way out. Without a database the integration tests skip
+# themselves, and the suite passes without having run.
 run_suites() {
   local version="$1"
+  : "${BLOODTRAIL_TEST_PG:?set it to the DSN of a scratch PostgreSQL; the integration suite skips every test without one}"
   trap 'git checkout -- go.mod go.sum' EXIT
   echo "==> the unit and integration suites against dawgs $version"
   go get "$DAWGS@$version"

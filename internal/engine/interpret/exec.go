@@ -2981,8 +2981,11 @@ func bindPatternPathVal(rows []*Row, part *Part, stepIdxs []int, seq []string, p
 // a 105ms one, all of it spent discovering what the degrees said up front.
 //
 // Degrees come from the base CSR (DegreeHint), which ignores relationship
-// kind and any overlay -- both make it an OVER-estimate of the fan, never an
-// under-estimate, so a component it clears is genuinely small.
+// kind and any overlay. Ignoring the kind only ever makes the fan look
+// larger. Ignoring the overlay can make it look smaller: edges the delta
+// added are not counted, and a node it added has degree 0. So a component
+// this clears is not proved small, and one it misjudges is expanded until the
+// row budget itself declines it, at the cost this check exists to avoid.
 func treeRowEstimate(env *Env, part *Part, stepIdxs []int, anchor string, rows []*Row) (int64, bool) {
 	for _, idx := range stepIdxs {
 		st := &part.Chains[idx]

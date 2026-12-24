@@ -8,7 +8,11 @@ package compose
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"path"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -33,6 +37,62 @@ type Service struct {
 	// StopGracePeriod is the service's stop_grace_period as the resolved
 	// configuration prints it, undecoded (GracePeriod reads it).
 	StopGracePeriod json.RawMessage `json:"stop_grace_period"`
+	Ports           []Port          `json:"ports"`
+	Volumes         []Volume        `json:"volumes"`
+}
+
+// Port is one of a service's published ports. Published, the port on the host,
+// is kept undecoded: compose prints a string, which can be a range, and earlier
+// releases printed a number (Service.PublishedAt reads it).
+type Port struct {
+	HostIP    string          `json:"host_ip"`
+	Target    int             `json:"target"`
+	Published json.RawMessage `json:"published"`
+	Protocol  string          `json:"protocol"`
+}
+
+// Volume is one of a service's mounts. For a bind mount, Source is the path on
+// the host, which compose prints absolute.
+type Volume struct {
+	Type   string `json:"type"`
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// PublishedAt is the host address the service's TCP port target is published
+// on, as host:port. One published on every address of the host is given on
+// loopback. ok is false when the port is not published, or on a host port the
+// configuration does not settle (none given, or a range).
+func (s Service) PublishedAt(target int) (address string, ok bool) {
+	for _, p := range s.Ports {
+		if p.Target != target || (p.Protocol != "" && p.Protocol != "tcp") {
+			continue
+		}
+		published := strings.Trim(string(p.Published), `"`)
+		if n, err := strconv.Atoi(published); err != nil || n < 1 || n > 65535 {
+			continue
+		}
+		host := p.HostIP
+		switch host {
+		case "", "0.0.0.0":
+			host = "127.0.0.1"
+		case "::":
+			host = "::1"
+		}
+		return net.JoinHostPort(host, published), true
+	}
+	return "", false
+}
+
+// BindSource is the host path of the service's bind mount at target, the path
+// inside the container; ok is false when there is none.
+func (s Service) BindSource(target string) (source string, ok bool) {
+	for _, v := range s.Volumes {
+		if v.Type == "bind" && path.Clean(v.Target) == target {
+			source, ok = v.Source, true
+		}
+	}
+	return source, ok
 }
 
 // GracePeriod reads the service's stop_grace_period: how long Docker waits

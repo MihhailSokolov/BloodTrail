@@ -20,29 +20,15 @@ image carries v0.8.0 (the driver's engine does not compile against v0.7.0). The 
 prints the version upstream pins and the one the image resolves, and fails the build when they
 differ unless that exact pair is listed, with the reason, in `dawgs_shift_reason` in
 `build-image.sh` (v9.6.0: v0.7.0 to v0.8.0 is the only entry). It also fails for a resolved
-version that is neither the one `go.mod` names nor in `dawgs_tested_versions`, the versions the
-unit and integration suites are run against (v0.8.0, v0.8.1, v0.9.0, v0.9.3, v1.0.0 and v1.0.2
-today). The
-release and weekly image workflows run this script for every supported release and run no suite
-themselves, so a new upstream release that pins a dawgs nobody has tried would otherwise publish
-an image before any suite ran on it, which is how v9.7.1's image came to ship v0.8.1 while
-`go.mod` said v0.8.0. Such a build now fails (v9.8.0's did, on v0.9.0, and v9.9.0's on v0.9.3,
-until each was listed), and so does `ci.yml`'s `dawgs-versions` job (`build/dawgs-suites.sh
---list`, which resolves every supported release the same way), until the version is listed; its
-`dawgs` job then runs the suites against it, one matrix leg per version, as it already does against
-v0.8.1, v0.9.0, v0.9.3, v1.0.0 and v1.0.2, and the change should merge only if they pass.
-`--dawgs-only` stops after these checks and prints the resolved
-version. `build/test-build-image.sh` tests both scripts against stand-ins for git, go and
-docker.
-
-Vetting a dawgs version also means a row for it in the engine's dialect table
-(`internal/engine/dialect/dialect.go`), in the same change that lists it in
-`dawgs_tested_versions`: the engine reproduces one of two rule sets, `legacy` (v0.8.0 to v0.9.3)
-or `v1` (v1.0.0 and v1.0.2), and turns itself off, with an Error log line, on a version the table
-does not name. `TestTableMatchesTestedVersions` fails until the table equals `go.mod`'s version
-plus `dawgs_tested_versions`. A row claims the version behaves as its rule set says; the startup
-self-check probes only a few of those behaviours, so it is the suites that back the claim, and a
-version that fits neither rule set needs engine work first.
+version that is neither the one `go.mod` names nor listed in
+[`internal/engine/dialect/versions.txt`](../internal/engine/dialect/versions.txt), the versions
+BloodTrail has been vetted against. The release and weekly image workflows run no suite
+themselves, so without this check a new upstream release that pins a dawgs nobody has tried would
+publish an image before any suite ran on it, which is how v9.7.1's image came to ship v0.8.1 while
+`go.mod` said v0.8.0. `--dawgs-only` stops after these checks and prints the resolved version;
+`--dawgs-status` prints `vetted <version>` or `unvetted <version>` instead of failing on one that
+is not listed. `build/test-build-image.sh` tests this script and the ones below against stand-ins
+for git, go, docker and gh.
 
 Vendoring copies the driver's root Go files plus `internal/engine` -- the in-memory path
 engine -- into `packages/go/bloodtrail`, which the upstream Dockerfile's builder stage already
@@ -72,9 +58,9 @@ against the new name and verify an anonymous pull of the exact `<tag>-bt<version
 new CLI will ask for.)
 
 Requires a Go toolchain new enough for the upstream tag being built, since the script runs
-`go mod tidy` and a compile in that checkout (v9.10.0 and v9.10.1 name Go 1.27.4 in their `go.mod`,
-v9.9.0 names 1.27.3; dawgs v1.0.0 and v1.0.2 themselves need 1.27.3, and BloodTrail's own `go.mod`
-names 1.26.4), Docker with Buildx, and network access to GitHub.
+`go mod tidy` and a compile in that checkout (v9.11.2 names Go 1.27.5 in its `go.mod`, where
+BloodTrail's own names 1.26.4; the `go` command fetches a newer toolchain by itself unless
+`GOTOOLCHAIN` says otherwise), Docker with Buildx, and network access to GitHub.
 
 A local build targets the Docker daemon's own platform unless `--platform` says otherwise,
 so on Apple Silicon it produces a native `linux/arm64` image:
@@ -86,6 +72,73 @@ without complaint, and the engine is CPU-bound enough that emulation distorts it
 than it distorts BloodHound's HTTP layer: an `amd64` image on an M3 measured a full scan at
 775ms against 122ms native. `docker image inspect <image> --format '{{.Architecture}}'`
 says what you actually built. A `--push` without `--platform` still publishes `linux/amd64`.
+
+## A new dawgs version
+
+Most BloodHound releases pin a new dawgs, and BloodTrail cannot ship on one unseen: dawgs decides
+what PostgreSQL returns for a Cypher query, and the engine has to return the same.
+[`versions.txt`](../internal/engine/dialect/versions.txt) is the one list of the versions it has
+been vetted against. Each row gives the rule set ("dialect") the engine answers in under that
+version: `legacy` for v0.x, `v1` for v1.0. The engine embeds the file and turns itself off, with an
+Error log line, on a version it does not list; the build scripts and workflows read the same file.
+
+What happens when a release ships one that is not listed:
+
+1. **Nothing turns red.** `ci.yml`, `e2e.yml` and `image.yml` leave the release out, with a warning
+   that names it (`build/upstream-status.sh` tells them which releases are vetted). It has no image
+   yet, so the installer cannot install it, and no other release is affected. (A release whose dawgs
+   cannot be determined at all, say because the patch no longer applies to it, does turn `ci.yml`
+   red, and its own leg of `e2e.yml` and `image.yml`; the other releases' legs go on.)
+2. **`vet-dawgs.yml` vets the version**, within a day. It lists the version in its own checkout
+   (`build/list-dawgs.sh`, with the dialect of the nearest listed version below it), and runs the
+   unit and integration suites against it (`build/dawgs-suites.sh --dawgs`), the end-to-end test on
+   the newest release that ships it, and `build/dawgs-diff.sh`, which reports every Cypher query
+   that the new version translates to different SQL.
+3. **It files an issue** with the outcome and the report (`build/report-dawgs.sh`). If everything
+   passed, it has also pushed a branch, `vet/dawgs-<version>`, that lists the version, and the issue
+   links to the pull request to open from it. If something failed, the run is red, once. The report
+   can be too long for an issue, or even for the run's summary; both then say that they are cut, and
+   the run's artifact `dawgs-diff-<version>` is the whole of it. (Artifacts expire;
+   `build/dawgs-diff.sh <version>` on the branch prints it again.)
+4. **Somebody reads the report, opens the pull request and merges it.** Merging starts
+   `image.yml`, which builds the moving `<upstream>` alias of every release that was waiting. A
+   released CLI asks for `<upstream>-bt<its own version>` instead, so it installs such a release
+   only from the next BloodTrail release on, or when `--image` names the alias.
+
+The step left to a person is the report's last section: queries the engine answers itself that the
+new version translates differently. The suites compare the engine with PostgreSQL on the queries they
+hold, and a changed answer to any other query passes them. For each query there, decide whether the
+new SQL still returns what the engine returns. There were none of them for v1.0.3 and 2,632 for
+v1.0.0. The section covers Cypher text only, so read the report's list of changed files as well, even
+when the section is missing because it would be empty: a change to dawgs' schema, driver or query
+builder shows only there. The person who opens the pull request is also what makes `ci.yml` and
+`e2e.yml` run on it: GitHub does not run them on one that a workflow opened with its own token.
+
+Versions are vetted one at a time. While a `vet/dawgs-*` branch is neither merged nor deleted, the
+daily run picks no other version, and its summary names the ones that wait. To turn a version down,
+delete its branch: the next one then goes ahead, and the one turned down is not vetted again as long
+as its issue exists, open or closed. A run started by hand with a version filled in does not wait,
+but the branch it pushes conflicts with one that is still there, and it leaves a branch the version
+already has as it is; delete that branch first to have it made anew.
+
+If vetting failed because dawgs changed what a query returns, the engine needs work before the
+version can be listed. When the change touches queries it answers, that may be a new dialect
+(`internal/engine/dialect/dialect.go`), or declining them. When only the test is out of date, as
+when v9.11.0 retired relationship kinds the end-to-end test named, fix the test. Either way, run the
+workflow again by hand with the version filled in, or run its steps locally:
+
+    ./build/list-dawgs.sh v1.0.3 "BloodHound v9.11.0."          # adds the row; edit its note
+    ./build/dawgs-suites.sh --dawgs v1.0.3                      # refuses to run without BLOODTRAIL_TEST_PG
+    ./build/dawgs-diff.sh v1.0.3
+    ./build/e2e.sh v9.11.2
+
+A BloodTrail release (`release.yml`) is the one place that still fails while a supported BloodHound
+release is waiting. It publishes an image for every supported version before its installer, so it
+is held until the version is vetted.
+
+The workflow depends on two repository settings: Actions must be allowed to run on a schedule
+(GitHub suspends scheduled workflows in a public repository after 60 days without activity; the
+Actions tab offers to enable them again), and issues must be enabled.
 
 ## End-to-end test
 
@@ -114,7 +167,8 @@ run against that same fixture, still installed, before rollback:
    same two fixture objects, and assert HTTP 200.
 4. `GET /api/v2/groups/{object_id}/members` and two `POST /api/v2/graphs/cypher` queries copied
    from BloodHound's own pre-built query corpus, each asserted against its own served-marker delta
-   the same way step 2 was -- `builder engine served` and `cypher engine served` are logged at
+   the same way step 2 was (the `shortestPath` one without the relationship kinds the release under
+   test does not register, `build/e2e-known-kinds.sh`) -- `builder engine served` and `cypher engine served` are logged at
    Debug, already visible since the stack's first boot.
 5. **OpenGraph** (`build/e2e-opengraph.sh`, with `testdata/opengraph`). Register an extension
    schema (`PUT /api/v2/extensions`), then upload three OpenGraph files through
@@ -135,19 +189,18 @@ run against that same fixture, still installed, before rollback:
    it was pinned (run 36621234497), not from stock PostgreSQL. It agrees with the
    118 nodes that BloodHound v9.6.0's ingest and analysis of the SharpHound fixture leave
    before the OpenGraph phase, plus the 13 that `graph.json` adds, but that is a
-   cross-check, not a measurement on stock PostgreSQL. A run against v9.10.1, the other
-   release the e2e workflow runs, answers 131 as well; it must be re-derived when either
-   release changes. Where dawgs v0.x and v1.0 answer differently, the expectation follows the
-   release under test: `e2e.sh` resolves the release's dawgs version with
+   cross-check, not a measurement on stock PostgreSQL. Runs against v9.10.1 and v9.11.2
+   answer 131 as well; it must be re-derived when a release changes what ingest or
+   analysis leaves. Where dawgs v0.x and v1.0 answer differently, the expectation
+   follows the release under test: `e2e.sh` resolves the release's dawgs version with
    `build-image.sh <tag> --dawgs-only` and passes it as `DAWGS_VERSION`, and
-   `build/e2e-dialect.sh` maps it to `legacy` (v0.x) or `v1` (v1.0), failing on a version
-   it does not list. The one such query is `allShortestPaths` with only the end constrained:
-   v0.x keeps the overall shortest paths (GHX_USER_3's two edges), v1.0 answers every
-   reachable user's own shortest path per pair. Every answer must carry its
-   `cypher engine served` or `path engine served`
-   marker, and the phase must log no `snapshot rebuilt` and no `fallback entered`.
-   `CHECK_SERVED=0` runs the same expectations against a BloodHound on the PostgreSQL
-   driver.
+   `build/e2e-dialect.sh` maps it to `legacy` (v0.x) or `v1` (v1.0), failing on a
+   version it does not list. The one such query is `allShortestPaths` with only the end
+   constrained: v0.x keeps the overall shortest paths (GHX_USER_3's two edges), v1.0
+   answers every reachable user's own shortest path per pair. Every answer must carry
+   its `cypher engine served` or `path engine served` marker, and the phase must log no
+   `snapshot rebuilt` and no `fallback entered`. `CHECK_SERVED=0` runs the same
+   expectations against a BloodHound on the PostgreSQL driver.
 6. **Snapshot-file restart.** Enable `BLOODTRAIL_SNAPSHOT_DIR` with a bind-mounted host
    directory (so the file survives the container recreate the config change itself causes),
    then `docker compose restart` the same container -- no further config change, so the
@@ -221,7 +274,10 @@ to publish the CLI until each of those exact tags is anonymously pullable. In or
    not have known about -- dispatch the `image` workflow from the release tag
    (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0`), once the patch
    guard shows the patch applies to it; until then the released CLI refuses to install
-   on that upstream version rather than take the alias.
+   on that upstream version rather than take the alias. This works only if the release tag's
+   own `versions.txt` lists the dawgs that upstream release ships, since the build runs from
+   the tag. If the version was listed later, the build refuses it, and the way to support that
+   upstream release is a new BloodTrail release.
 5. On a clean host with a BloodHound CE deployment, run the documented one-liner
    (`curl -fsSL …/install.sh | sh -s -- install`) end to end, including
    `bloodtrail rollback`.

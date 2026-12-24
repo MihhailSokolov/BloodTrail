@@ -231,6 +231,11 @@ type Engine struct {
 	// state/base rechecks at publish time (compact.go's own doc walks
 	// through why that is enough).
 	compacting atomic.Bool
+	// folding is the segments the running compaction captured, which a
+	// segment-stack collapse leaves alone (collapseSegmentStackIfNeeded);
+	// nil when none runs. Set by claimCompaction, cleared by
+	// releaseCompaction.
+	folding atomic.Pointer[[]*snapshot.Segment]
 
 	// bgCtx/bgCancel scope the engine's own background work (the fallback
 	// recovery goroutine, and a running compaction) to the engine's
@@ -306,6 +311,10 @@ type Engine struct {
 	// draw a second connection from e.pool while their caller holds one
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
+
+	// kindRefreshes counts CheckKinds calls, so that a load can tell that one
+	// was made since it began (recheckKinds).
+	kindRefreshes atomic.Uint64
 
 	// edgeKeys is the edge table's unique-key layout, read once from the
 	// catalog for the lookups by (start, end, kind) that read-back and
@@ -458,9 +467,13 @@ func New(pgDriver *pg.Driver, pool *pgxpool.Pool, cfg Config) *Engine {
 // kindNamesByID resolves KindIDs back to their graph.Kind names, in ids'
 // order -- mapKindNames' production default (New, above).
 //
-// The serving View's kind table answers first. PostgreSQL's kind table only
-// ever adds rows, so an id the View names is named the same in PostgreSQL,
-// and the View names every kind its nodes and edges carry: the load reads
+// The serving View's kind table answers first. dawgs only ever adds rows to
+// PostgreSQL's kind table; BloodHound also renames and deletes rows, on a
+// connection of its own, and calls RefreshKinds after it, which ends the
+// serving of a View whose names no longer match (CheckKinds). So an id the
+// View names is named the same in PostgreSQL, up to the moment between such
+// a change and that call, where the stock driver's kind cache is behind too.
+// The View names every kind its nodes and edges carry: the load reads
 // the whole table, a snapshot-file boot merges it into the file's
 // (mergeFileKinds), and the applier registers each kind a write introduces.
 // The View read is the current one, not the one a query captured: hydration
@@ -521,8 +534,8 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 
 // kindIDByName resolves a kind name to its KindID -- mapKind's production
 // default (New, above), the name-to-id direction of kindNamesByID, on the
-// same rules: the current View's kind table first (an id never moves, so
-// a name the View holds has that id in PostgreSQL), then one kind-table
+// same rules: the current View's kind table first (a name the View holds
+// has that id in PostgreSQL, by the same argument), then one kind-table
 // query on the serving path's own pool, never the pg driver's kind mapper.
 // A name the kind table holds no row for is an error, as a failed query is,
 // and every caller declines on either: the PostgreSQL answer for a kind
@@ -594,6 +607,84 @@ func (e *Engine) ViewGraphMatches(graphID int32) bool {
 	defer e.applyMu.Unlock()
 	view := e.snap.Load()
 	return view == nil || view.Base().GraphID == graphID
+}
+
+// CheckKinds compares the kinds the serving View names with PostgreSQL's
+// kind table, and enters fallback if one of them has another name there or is
+// gone. Driver.RefreshKinds calls it: BloodHound renames and deletes kind
+// rows on a connection of its own (an asset group tag's kind follows the
+// tag), which moves no watermark and runs no Apply, and then calls
+// RefreshKinds. A View kept past that would go on answering to the old name.
+//
+// The View is taken first and PostgreSQL read afterwards. A View only ever
+// names kinds whose rows had committed when it was built, so one the later
+// read lacks, or holds under another name, has really changed. Rows
+// PostgreSQL has and the View lacks are kinds added since, which contradict
+// nothing (kindIDByName and the read-back look those up): BloodHound calls
+// RefreshKinds after every registration, during ingest too, and that must
+// cost no more than this one query. The View is taken under applyMu, so an
+// Apply that read a new kind's row before the change has published it, and
+// is compared, and a later one reads the row as it is now.
+//
+// The change has committed whether or not the caller is still waiting, so
+// the query runs as Apply's read-back does: not on ctx's cancellation but
+// under applyReadBackBound, cut short once the engine is stopping
+// (cutShortAtShutdown), and a failure enters fallback, since nothing
+// then vouches for the View's names. It runs on the serving path's pool
+// (servePool), never on BloodHound's: a caller can hold a connection of that
+// one, as an ingest batch registering its kinds does.
+//
+// Fallback is entered through Apply, whose epoch bump also refuses a rebuild
+// that read the kind table before the change and is still loading. A load
+// that is under way when there is nothing to compare, or nothing differs, is
+// not refused: it finds the call counted and compares once it is adopted
+// (recheckKinds).
+func (e *Engine) CheckKinds(ctx context.Context) {
+	if !e.cfg.Enabled || e.dialectOff() {
+		return
+	}
+	e.kindRefreshes.Add(1)
+	e.compareKinds(ctx)
+}
+
+// recheckKinds is called once a load has been adopted, with the kindRefreshes
+// it read before it began: it compares the adopted View's kinds if CheckKinds
+// has been called since, which may have been after the load read the kind
+// table. A call counted too late for this one finds the View serving and
+// compares it itself: it counts first and looks at the View afterwards, under
+// the applyMu every adoption holds.
+func (e *Engine) recheckKinds(ctx context.Context, refreshes uint64) {
+	if e.kindRefreshes.Load() != refreshes {
+		e.compareKinds(ctx)
+	}
+}
+
+// compareKinds is CheckKinds' comparison; it does nothing while the engine
+// serves no View.
+func (e *Engine) compareKinds(ctx context.Context) {
+	e.applyMu.Lock()
+	view, serving := e.serveState()
+	e.applyMu.Unlock()
+	if !serving {
+		return
+	}
+
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.applyReadBackBound())
+	defer cancel()
+	defer e.cutShortAtShutdown(cancel)()
+	var reason string
+	if pgKinds, err := queryKindTable(readCtx, e.servePool()); err != nil {
+		reason = fmt.Sprintf("RefreshKinds: could not compare the replica's kinds with PostgreSQL's: %v", err)
+	} else if changed := view.Kinds().NamesMissingFrom(pgKinds); len(changed) > 0 {
+		named := changed[:min(len(changed), missingKindsLogged)]
+		reason = fmt.Sprintf("RefreshKinds: kinds the replica names were renamed or deleted in PostgreSQL (%d): %s", len(changed), strings.Join(named, ", "))
+	} else {
+		return
+	}
+
+	scope := NewWriteScope()
+	scope.Changes().RecordFallback(reason)
+	e.Apply(ctx, scope)
 }
 
 // Fresh returns the engine's current View and whether the engine is
@@ -732,6 +823,7 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	// rather than wrongly resolving a generation it does not contain. See
 	// WatermarkTrusted (watermark.go) for the whole argument.
 	settledGen := e.settledDirtyGen.Load()
+	kindRefreshes := e.kindRefreshes.Load() // before the load too (recheckKinds)
 	// Read before the load begins too, so every request it counts was made
 	// before the load read PostgreSQL (rebuildRequestsServed's doc).
 	pre := rebuildStart{
@@ -832,6 +924,7 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 		slog.Duration("duration", time.Since(start)),
 		slog.String("trigger", trigger),
 	)
+	e.recheckKinds(ctx, kindRefreshes)
 	return true, nil
 }
 
@@ -999,12 +1092,13 @@ const (
 	// outright, so this is also a cheap, snapshot-free pre-check before
 	// parsing is even attempted).
 	reasonParams = "params"
-	// reasonUnsupported is TryCypher-only: covers both a text that fails to
+	// reasonUnsupported is TryCypher-only: covers a text holding a NUL byte,
+	// which PostgreSQL refuses wherever it stands, a text that fails to
 	// parse at all (frontend.ParseCypher, the same dawgs Cypher frontend and
 	// zero-filter *frontend.Context the real pg-backed driver's own
 	// compileText uses -- see drivers/pg/compiler.go@v0.8.0 -- returned an
 	// error) and a text that parses but interpret.Plan declines (ok=false):
-	// both mean exactly the same thing to a caller of TryCypher --
+	// all mean exactly the same thing to a caller of TryCypher --
 	// "delegate the whole query to PostgreSQL, which will parse/plan it
 	// itself" -- and PostgreSQL's own driver re-parses the identical text
 	// from scratch, so a parse failure's own error content is deliberately
@@ -1025,17 +1119,22 @@ const (
 	// reported that dawgs' own PostgreSQL translator would not also accept
 	// this query, so serving it from memory could produce a result
 	// PostgreSQL itself would never return. See gate.go's package doc for
-	// why this check exists at all.
+	// why this check exists at all. It also fires when the translation is one
+	// PostgreSQL answers otherwise than the query is written
+	// (translatesAsWritten, gate_answer.go), or unrolls other ranges into
+	// fixed steps than the plan expects (gateQuestion.unrolledRanges).
 	reasonTranslateGate = "translate_gate"
-	// reasonShortestSemantics: PostgreSQL's answer to the query's shortest
-	// paths is not one the engine reproduces. In TryCypher, the query plans
-	// an allShortestPaths() step but its translation does not say which of
-	// PostgreSQL's answers it gets (traverse.ModeAll or
-	// traverse.ModeAllPerPair) -- its asp harnesses disagree, it has none,
-	// or (dialect.V1) it calls one whose answer the engine does not
-	// reproduce (harnessSemantics, gate.go). Under dialect.V1 it also covers
-	// a shortest-path query, Cypher or FetchAllShortestPaths, in a read
-	// transaction PostgreSQL refuses shortest paths in (shortestPathTxStable).
+	// reasonShortestSemantics: PostgreSQL's answer to the query's shortest paths
+	// is not one the engine reproduces. In TryCypher, the query plans an
+	// allShortestPaths() step but its translation does not say which of
+	// PostgreSQL's answers it gets (traverse.ModeAll or traverse.ModeAllPerPair)
+	// -- its asp harnesses disagree, it has none, or (dialect.V1) it calls one
+	// whose answer the engine does not reproduce (harnessSemantics, gate.go) --
+	// or the answer is the overall shortest one and the WHERE holds a pattern
+	// predicate (interpret.Query.AllShortestPathsHavePatternPredicate). Under
+	// dialect.V1 it also covers a shortest-path query, Cypher or
+	// FetchAllShortestPaths, in a read transaction PostgreSQL refuses shortest
+	// paths in (shortestPathTxStable).
 	reasonShortestSemantics = "shortest_semantics"
 	// reasonBudget is TryCypher-only: interpret.Execute reported
 	// interpret.ErrBudget -- the query's row or work budget (maxCypherRows/
@@ -1156,11 +1255,12 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //
 //  2. len(params) > 0 -- decline reasonParams.
 //
-//  3. text fails to parse (frontend.ParseCypher, the same zero-filter
-//     *frontend.Context and dawgs Cypher frontend the real pg-backed
-//     driver's own compileText uses) -- decline reasonUnsupported, logging
-//     only the reason, never the parse error's own content (see
-//     reasonUnsupported's doc).
+//  3. text holds a NUL byte, which PostgreSQL accepts in no statement and
+//     no parameter, or fails to parse (frontend.ParseCypher, the same
+//     zero-filter *frontend.Context and dawgs Cypher frontend the real
+//     pg-backed driver's own compileText uses) -- decline
+//     reasonUnsupported, logging only the reason, never the parse error's
+//     own content (see reasonUnsupported's doc).
 //
 //  4. no snapshot has ever been adopted (serveState returns a nil View) --
 //     decline reasonNoSnapshot.
@@ -1265,6 +1365,11 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	if strings.IndexByte(text, 0) >= 0 {
+		e.decline(ctx, reasonUnsupported, nil)
+		return nil, false
+	}
+
 	rq, err := frontend.ParseCypher(frontend.NewContext(), text)
 	if err != nil || rq == nil {
 		e.decline(ctx, reasonUnsupported, nil)
@@ -1297,12 +1402,13 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	// method's own step 7 doc -- or reuses the verdict of an earlier
 	// translation with the same inputs (gate_cache.go).
 	verdict := e.gate.gateVerdictFor(ctx, text, rq, snap, e.cfg.Dialect, gateQuestion{
-		allShortest: q.HasAllShortestPaths(),
-		columns:     len(q.Returning.Items),
-		sortItems:   len(q.Order),
-		orderChecks: q.OrderAliasesV1,
+		allShortest:    q.HasAllShortestPaths(),
+		unrolledRanges: q.UnrolledRanges(),
+		columns:        len(q.Returning.Items),
+		sortItems:      len(q.Order),
+		orderChecks:    q.OrderAliasesV1,
 	})
-	if !verdict.translated {
+	if !verdict.translated || !verdict.asWritten {
 		e.decline(ctx, reasonTranslateGate, nil)
 		return nil, false
 	}
@@ -1314,6 +1420,13 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	if q.HasAllShortestPaths() {
 		switch verdict.semantics {
 		case allShortestOverall:
+			// The shortest length is the one over the pairs the search is
+			// given, and PostgreSQL's search is not given the pairs a pattern
+			// predicate leaves, but all of them.
+			if q.AllShortestPathsHavePatternPredicate() {
+				e.decline(ctx, reasonShortestSemantics, nil)
+				return nil, false
+			}
 		case allShortestPerPair:
 			perPair = true
 		default:

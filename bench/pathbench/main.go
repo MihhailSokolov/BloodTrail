@@ -9,9 +9,11 @@
 //	go run ./bench/pathbench -dsn <dsn> [-runs 20] [-seed 1] [-enforce] [-cpuprofile <file>]
 //
 // pathbench never imports bench/adgen (a generator, not a library) and
-// never writes to the database: it opens the pg driver + pool exactly the
+// writes no nodes or edges: it opens the pg driver + pool exactly the
 // way bench/adgen does (same schema/default-graph assertion, so the
-// "bloodtrail_test" default graph resolves the same way), then finds its
+// "bloodtrail_test" default graph resolves the same way, and it, the tables
+// and the kinds are created where they are missing, so do not point it at a
+// real BloodHound database), then finds its
 // benchmark inputs purely through SQL against the node table's kind_ids and
 // properties->>'objectid' columns -- the same conventions bench/adgen's
 // generated graphs follow, without depending on its Go types.

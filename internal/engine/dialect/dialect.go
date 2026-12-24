@@ -16,6 +16,7 @@
 package dialect
 
 import (
+	_ "embed"
 	"math"
 	"reflect"
 	"runtime"
@@ -42,15 +43,40 @@ const (
 // dawgsModule is the module path of the dawgs driver BloodTrail plugs into.
 const dawgsModule = "github.com/specterops/dawgs"
 
-// table maps every vetted dawgs version to its dialect. Keep it equal to go.mod's dawgs plus
-// dawgs_tested_versions in build/build-image.sh.
-var table = map[string]Dialect{
-	"v0.8.0": Legacy,
-	"v0.8.1": Legacy,
-	"v0.9.0": Legacy,
-	"v0.9.3": Legacy,
-	"v1.0.0": V1,
-	"v1.0.2": V1,
+// versionsText is the list of vetted dawgs versions and their dialects. It is a text file because
+// the build scripts read it too (its own header names them all), so there is one list to keep.
+//
+//go:embed versions.txt
+var versionsText string
+
+// table maps every vetted dawgs version to its dialect.
+var table = parseVersions(versionsText)
+
+// parseVersions reads versions.txt: one "<version> <dialect>" per line, blank lines and lines
+// starting with # aside. A line it cannot read gives no row, which leaves that version Unknown and
+// the engine off under it; TestVersionsFileIsWellFormed fails on such a line.
+func parseVersions(text string) map[string]Dialect {
+	rows := map[string]Dialect{}
+	for _, line := range strings.Split(text, "\n") {
+		if version, d, ok := parseVersionLine(line); ok {
+			rows[version] = d
+		}
+	}
+	return rows
+}
+
+// parseVersionLine reads one line of versions.txt; ok is false for one that holds no row.
+func parseVersionLine(line string) (version string, d Dialect, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) != 2 || strings.HasPrefix(fields[0], "#") {
+		return "", Unknown, false
+	}
+	for _, known := range []Dialect{Legacy, V1} {
+		if fields[1] == known.String() {
+			return fields[0], known, true
+		}
+	}
+	return "", Unknown, false
 }
 
 // String returns the dialect's name for logs.

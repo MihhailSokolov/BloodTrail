@@ -96,12 +96,14 @@ jobs:
   # higher. `test` runs the suites against the version go.mod names; v9.7.1 pins
   # a newer one, and its image shipped a dawgs no suite had ever run against.
   # dawgs-versions lists every OTHER version the supported releases resolve to,
-  # and `dawgs` runs the suites against each, one matrix leg per version. The
-  # list step fails for a release that resolves a dawgs that is neither go.mod's
-  # nor in dawgs_tested_versions in build/build-image.sh (the rule that also
-  # stops the release and weekly image builds, which run no suite of their own),
-  # and for one whose resolved dawgs differs from its own pin without
-  # dawgs_shift_reason listing why (see build/README.md).
+  # and `dawgs` runs the suites against each, one matrix leg per version. A
+  # release that resolves a dawgs that is neither go.mod's nor in
+  # internal/engine/dialect/versions.txt is left out with a warning: no image is
+  # built for it (build/build-image.sh), vet-dawgs.yml runs the suites against
+  # its dawgs, and failing here would hold up every open pull request each time
+  # BloodHound releases. The list step does fail for a release whose resolved
+  # dawgs differs from its own pin without dawgs_shift_reason listing why (see
+  # build/README.md).
   dawgs-versions:
     needs: upstreams
     runs-on: ubuntu-latest

@@ -345,52 +345,66 @@ func harnessSemantics(stmt pgsql.Statement, d dialect.Dialect) allShortestSemant
 	return semantics
 }
 
-// functionCalls collects every pgsql.FunctionCall in stmt. It walks the
-// tree by reflection because dawgs' own walk.PgSQL stops at the first node
-// type its cursor does not know, and the harness sits right behind one:
-// shortestPathSearchCTE selects `*` (pgsql.Wildcard) from the harness call.
-func functionCalls(stmt pgsql.Statement) []pgsql.FunctionCall {
-	var (
-		calls    []pgsql.FunctionCall
-		seen     = map[uintptr]bool{}
-		callType = reflect.TypeOf(pgsql.FunctionCall{})
-		visit    func(v reflect.Value)
-	)
-	visit = func(v reflect.Value) {
+// functionCalls collects every pgsql.FunctionCall in node.
+func functionCalls(node pgsql.SyntaxNode) []pgsql.FunctionCall {
+	var calls []pgsql.FunctionCall
+	walkStatement(node, func(v reflect.Value) {
+		if v.Type() == functionCallType {
+			calls = append(calls, v.Interface().(pgsql.FunctionCall))
+		}
+	})
+	return calls
+}
+
+// walkStatement calls visit on every struct and slice in node, outermost
+// first. It walks the tree by reflection because dawgs' own walk.PgSQL stops
+// at the first node type its cursor does not know, and the harness sits right
+// behind one: shortestPathSearchCTE selects `*` (pgsql.Wildcard) from the
+// harness call. Of a future (a pattern predicate, translated after the
+// expression around it) only the node it stands for is walked, as only that
+// is written into the SQL.
+func walkStatement(node pgsql.SyntaxNode, visit func(reflect.Value)) {
+	seen := map[uintptr]bool{}
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
 		switch v.Kind() {
 		case reflect.Interface:
 			if !v.IsNil() {
-				visit(v.Elem())
+				walk(v.Elem())
 			}
 		case reflect.Pointer:
 			if v.IsNil() || seen[v.Pointer()] {
 				return
 			}
 			seen[v.Pointer()] = true
-			visit(v.Elem())
+			walk(v.Elem())
 		case reflect.Struct:
-			if v.Type() == callType {
-				calls = append(calls, v.Interface().(pgsql.FunctionCall))
+			if v.Type().Implements(futureType) {
+				walk(reflect.ValueOf(v.Interface().(pgsql.SyntaxNodeFuture).Unwrap()))
+				return
 			}
+			visit(v)
 			for i := 0; i < v.NumField(); i++ {
 				if v.Type().Field(i).IsExported() {
-					visit(v.Field(i))
+					walk(v.Field(i))
 				}
 			}
 		case reflect.Slice, reflect.Array:
+			visit(v)
 			for i := 0; i < v.Len(); i++ {
-				visit(v.Index(i))
+				walk(v.Index(i))
 			}
 		case reflect.Map:
 			iter := v.MapRange()
 			for iter.Next() {
-				visit(iter.Value())
+				walk(iter.Value())
 			}
 		}
 	}
-	visit(reflect.ValueOf(stmt))
-	return calls
+	walk(reflect.ValueOf(node))
 }
+
+var futureType = reflect.TypeOf((*pgsql.SyntaxNodeFuture)(nil)).Elem()
 
 // nonEmptyTextArgument reports whether expr is a string literal (possibly
 // wrapped in a type cast) with at least one character.

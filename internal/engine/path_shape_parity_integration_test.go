@@ -151,8 +151,9 @@ func (g *pathParityGraph) render(result graph.Result) ([]string, error) {
 }
 
 // renderValue renders a path as its node names and edge kinds in order (a
-// path with no nodes at all renders as a bare "path:"), a node by name and
-// anything else with its Go type.
+// path with no nodes at all renders as a bare "path:"), a node by name, a
+// relationship by its ends' names and its kind, and anything else with its Go
+// type.
 func (g *pathParityGraph) renderValue(mapper graph.ValueMapper, v any) string {
 	switch typed := v.(type) {
 	case nil:
@@ -173,6 +174,10 @@ func (g *pathParityGraph) renderValue(mapper graph.ValueMapper, v any) string {
 	var node graph.Node
 	if mapper.Map(v, &node) && node.ID != 0 {
 		return "node:" + g.names[node.ID]
+	}
+	var rel graph.Relationship
+	if mapper.Map(v, &rel) && rel.Kind != nil {
+		return "edge:" + g.names[rel.StartID] + "-" + rel.Kind.String() + "->" + g.names[rel.EndID]
 	}
 	return fmt.Sprintf("%T:%v", v, v)
 }
@@ -620,7 +625,9 @@ func TestShortestPathPairFilterLimitOverSharedEndpointMatchesOracle(t *testing.T
 // ("missing FROM-clause entry" / "relation does not exist"). After a WITH
 // the harness frame joins the carried frame only when a condition on it
 // lands on the side dawgs' selectivity model picks as the seed, so pg
-// answers some spellings and rejects near-identical ones (all below).
+// answers some spellings and rejects near-identical ones (all below). dawgs
+// v1.0.3 evaluates the ids of a single earlier-bound endpoint outside the
+// harness, so pg answers those spellings too; the engine declines them all.
 func TestShortestPathAfterEarlierBindingMatchesOracle(t *testing.T) {
 	g := seedPathParityGraph(t, pathParityShortestPathLevelFixture())
 

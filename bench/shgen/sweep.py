@@ -105,14 +105,17 @@ def run_one(api, query, repeats, timeout):
     """Returns a record for one query: latency stats and result size, or the
     error/timeout that stopped it. A 404 means 'no results', which BloodHound
     returns for an empty graph response -- that is a legitimate timing, not a
-    failure, so it is recorded with size 0."""
-    samples, size, status = [], None, "ok"
+    failure, so it is recorded with size 0. Every run's size is kept, the
+    warm-up's included: runs that disagree with each other are reported with
+    repeats_disagree and each run's size in repeat_sizes, never as whichever
+    size came last (sweepdiff.py refuses such a query)."""
+    samples, sizes, statuses = [], [], []
     for i in range(repeats + 1):
         api.settle()
         try:
             _, body = api.cypher(query, timeout)
             payload = json.loads(body).get("data") or {}
-            size = len(payload.get("nodes") or {})
+            size, status = len(payload.get("nodes") or {}), "ok"
         except urllib.error.HTTPError as e:
             raw = e.read()[:300].decode("utf-8", "replace")
             if e.code == 404:
@@ -124,16 +127,21 @@ def run_one(api, query, repeats, timeout):
             if elapsed >= timeout * 0.9:
                 return {"status": "timeout", "timeout_s": timeout}
             return {"status": "error", "detail": str(e)[:200]}
+        sizes.append(size)
+        statuses.append(status)
         if i:
             samples.append(api.attempt_s * 1000)
     samples.sort()
-    return {
-        "status": status,
+    record = {
+        "status": statuses[0],
         "p50_ms": round(statistics.median(samples), 1),
         "min_ms": round(samples[0], 1),
         "max_ms": round(samples[-1], 1),
-        "result_size": size,
+        "result_size": sizes[0],
     }
+    if any(size != sizes[0] for size in sizes):
+        record.update(repeats_disagree=True, repeat_sizes=sizes)
+    return record
 
 
 def main():

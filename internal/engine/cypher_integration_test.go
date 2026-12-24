@@ -559,6 +559,13 @@ func TestTryCypherAggregationQuery(t *testing.T) {
 	kindComputer := graph.StringKind("Computer")
 	kindAdminTo := graph.StringKind("AdminTo")
 
+	// The query also names MemberOf, which no edge here has. PostgreSQL's
+	// translation refuses a kind its table lacks, so it has to exist whatever
+	// ran against this database before.
+	if _, err := pgDriver.AssertKinds(ctx, graph.Kinds{graph.StringKind("MemberOf")}); err != nil {
+		t.Fatalf("assert MemberOf: %v", err)
+	}
+
 	if err := pgDriver.WriteTransaction(ctx, func(tx graph.Transaction) error {
 		computer, err := tx.CreateNode(graph.NewProperties(), kindComputer)
 		if err != nil {

@@ -6,7 +6,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -178,8 +180,10 @@ func TestTranslateGateAllShortestSemantics(t *testing.T) {
 		dialect dialect.Dialect
 		text    string
 		want    allShortestSemantics
-		// v1 holds a V1 case's expectations by dawgs version; "" applies to
-		// every v1.0 version without an entry of its own.
+		// v1 holds a V1 case's expectations by the dawgs version that
+		// introduced them: each applies until a later entry replaces it, and
+		// "" from the first. A new dawgs release therefore gets its
+		// predecessor's, and fails here only if it translates differently.
 		v1 map[string]v1Want
 	}{
 		{name: "no path", dialect: dialect.Legacy, text: `MATCH (n:User) RETURN n`, want: allShortestNone},
@@ -263,10 +267,8 @@ func TestTranslateGateAllShortestSemantics(t *testing.T) {
 			var wantFns []string
 			checkFns := false
 			if tc.dialect == dialect.V1 {
-				expect, ok := tc.v1[version]
-				if !ok {
-					expect, ok = tc.v1[""]
-				}
+				since, ok := latestVersionUpTo(tc.v1, version)
+				expect := tc.v1[since]
 				if !ok {
 					t.Fatalf("no expectation for dawgs %s", version)
 				}
@@ -290,6 +292,55 @@ func TestTranslateGateAllShortestSemantics(t *testing.T) {
 				t.Fatalf("harnessSemantics(%q, %s) = %d, want %d", tc.text, tc.dialect, got, want)
 			}
 		})
+	}
+}
+
+// latestVersionUpTo returns the highest of byVersion's keys that is not above
+// version, "" being below every version; ok is false when there is none.
+func latestVersionUpTo[T any](byVersion map[string]T, version string) (latest string, ok bool) {
+	for v := range byVersion {
+		if slices.Compare(versionNumbers(v), versionNumbers(version)) > 0 {
+			continue
+		}
+		if !ok || slices.Compare(versionNumbers(v), versionNumbers(latest)) > 0 {
+			latest, ok = v, true
+		}
+	}
+	return latest, ok
+}
+
+// versionNumbers is "v1.0.2" as [1 0 2], a pre-release suffix aside, and nil
+// for "".
+func versionNumbers(version string) []int {
+	release, _, _ := strings.Cut(strings.TrimPrefix(version, "v"), "-")
+	var numbers []int
+	for _, field := range strings.Split(release, ".") {
+		if n, err := strconv.Atoi(field); err == nil {
+			numbers = append(numbers, n)
+		}
+	}
+	return numbers
+}
+
+func TestLatestVersionUpTo(t *testing.T) {
+	both := map[string]int{"v1.0.0": 0, "v1.0.2": 0}
+	withDefault := map[string]int{"": 0, "v1.0.10": 0}
+	for _, tc := range []struct {
+		from          map[string]int
+		version, want string
+		ok            bool
+	}{
+		{both, "v1.0.0", "v1.0.0", true},
+		{both, "v1.0.1", "v1.0.0", true},
+		{both, "v1.0.2", "v1.0.2", true},
+		{both, "v1.0.10", "v1.0.2", true},
+		{both, "v0.9.3", "", false},
+		{withDefault, "v1.0.9", "", true},
+		{withDefault, "v1.1.0", "v1.0.10", true},
+	} {
+		if got, ok := latestVersionUpTo(tc.from, tc.version); got != tc.want || ok != tc.ok {
+			t.Errorf("latestVersionUpTo(%v, %s) = (%q, %v), want (%q, %v)", tc.from, tc.version, got, ok, tc.want, tc.ok)
+		}
 	}
 }
 

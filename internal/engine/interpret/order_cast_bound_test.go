@@ -5,7 +5,12 @@ package interpret
 import (
 	"encoding/json"
 	"errors"
+	"math"
+	"reflect"
 	"testing"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
 // TestCastPropertyForOrderBoundsAtTwoPow53 pins castPropertyForOrder's two
@@ -54,5 +59,76 @@ func TestCastPropertyForOrderBoundsAtTwoPow53(t *testing.T) {
 				t.Fatalf("castPropertyForOrder(%#v) = (%v, %v), want (%v, nil)", tc.v, got, err, tc.want)
 			}
 		})
+	}
+}
+
+// TestOrderCastsAPropertyBesideANull: PostgreSQL casts the property of
+// `(p ->> 'v')::int > jsonb_array_length(p -> 'l')::int` whether or not
+// size() is NULL, so a value the cast rejects fails the statement on a node
+// that has no list as well. A missing property is NULL and casts.
+func TestOrderCastsAPropertyBesideANull(t *testing.T) {
+	const kiUser snapshot.KindID = 1
+	kinds := map[snapshot.KindID]string{kiUser: "User"}
+	matching := execNodeSpec{1, []snapshot.KindID{kiUser}, map[string]any{"v": 5, "l": []any{"a"}}}
+
+	for name, props := range map[string]map[string]any{
+		"text":        {"v": "abc"},
+		"fraction":    {"v": 5.5},
+		"past int4":   {"v": 3000000000},
+		"a JSON null": {"v": "abc", "l": nil},
+	} {
+		snap := buildExecSnapshot(t, kinds, []execNodeSpec{matching, {2, []snapshot.KindID{kiUser}, props}}, nil)
+		for _, query := range []string{
+			`MATCH (n:User) WHERE n.v > size(n.l) RETURN n`,
+			`MATCH (n:User) WHERE size(n.l) < n.v RETURN n`,
+		} {
+			if err := execExpectErr(t, snap, query, generousBudget); !errors.Is(err, ErrRuntimeCast) {
+				t.Errorf("%s, %s: got %v, want %v", name, query, err, ErrRuntimeCast)
+			}
+		}
+	}
+
+	snap := buildExecSnapshot(t, kinds, []execNodeSpec{
+		matching,
+		{2, []snapshot.KindID{kiUser}, map[string]any{"v": 7}},
+		{3, []snapshot.KindID{kiUser}, map[string]any{"l": []any{}}},
+		{4, []snapshot.KindID{kiUser}, map[string]any{"v": nil}},
+	}, nil)
+	got, served := servedIDs(t, snap, `MATCH (n:User) WHERE n.v > size(n.l) RETURN n`)
+	if !served || !reflect.DeepEqual(got, []uint64{1}) {
+		t.Errorf("castable values beside a null: served %v, %v; want [1], true", got, served)
+	}
+}
+
+// TestSignOfZeroFollowsPostgres: only float8 has a negative zero. The text
+// '-0' cast to float8 is one, and a minus sign over an integer or a numeric
+// zero -- every number literal is one or the other -- is plain zero.
+func TestSignOfZeroFollowsPostgres(t *testing.T) {
+	const kiZero snapshot.KindID = 1
+	snap := buildExecSnapshot(t, map[snapshot.KindID]string{kiZero: "Zero"}, []execNodeSpec{
+		{1, []snapshot.KindID{kiZero}, map[string]any{"text": "-0", "zero": 0, "one": 1}},
+	}, nil)
+	for _, tc := range []struct {
+		expr     string
+		negative bool
+	}{
+		{`n.text * 1.0`, true},
+		{`n.text * 1.0 + 0.0`, false},
+		{`n.zero * 1.0`, false},
+		{`n.zero * -1.5`, true},
+		{`n.one * -0.0`, false},
+		{`n.one * -(0.0)`, false},
+		{`n.one * 1.0 * -(n.zero * 1.0)`, true},
+	} {
+		q := planQuery(t, snap, `MATCH (n:Zero) RETURN `+tc.expr+` AS x`)
+		rs, err := Execute(&Env{Dialect: dialect.Legacy, Snap: snap}, q, generousBudget)
+		if err != nil || len(rs.Rows) != 1 {
+			t.Errorf("%s: %v rows, error %v; want one row", tc.expr, rs, err)
+			continue
+		}
+		f, isNum := rs.Rows[0][0].Scalar.(float64)
+		if !isNum || f != 0 || math.Signbit(f) != tc.negative {
+			t.Errorf("%s = %v; want a zero with negative = %v", tc.expr, rs.Rows[0][0].Scalar, tc.negative)
+		}
 	}
 }

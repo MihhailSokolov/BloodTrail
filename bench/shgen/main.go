@@ -11,17 +11,35 @@ package main
 
 import (
 	"archive/zip"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
+// refuseOldFiles fails if dir holds JSON files already. A smaller run leaves
+// an earlier one's last chunks in place, and bench.py uploads whatever is there.
+func refuseOldFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			return fmt.Errorf("%s holds JSON files already, such as %s. A run overwrites only the files it writes itself, and everything in the directory is uploaded: give -out a new directory, or empty this one", dir, entry.Name())
+		}
+	}
+	return nil
+}
+
 func main() {
 	var (
-		out       = flag.String("out", "shgen-out", "directory to write the collection JSON files into (created if missing)")
+		out       = flag.String("out", "shgen-out", "directory to write the collection JSON files into (created if missing; refused if it holds JSON files)")
 		users     = flag.Int("users", 100000, "total User principals across all domains (Administrator and krbtgt come on top, per domain)")
 		computers = flag.Int("computers", 0, "total Computer principals; 0 means users/2")
 		groups    = flag.Int("groups", 0, "total non-well-known Group principals; 0 means users/20 (minimum 4 per domain for the seeded attack paths)")
@@ -62,6 +80,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "warning: fewer than %d computers per domain; the session/delegation attack paths will be partially absent\n", attackComputerReserve)
 	}
 
+	if err := refuseOldFiles(*out); err != nil {
+		fatal("%v", err)
+	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
 		fatal("creating %s: %v", *out, err)
 	}

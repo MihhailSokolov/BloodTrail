@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -85,9 +86,12 @@ const maxSegments = 32
 // ~25-28s at 5M is dominated by rebuilding the base, independent of the
 // delta that tipped it (bench/applybench/README.md).
 //
-// The bytes default stays a coarse memory guard for oversized property
-// bags, not a tuning point: at ordinary bag sizes the entries side trips
-// first by a wide margin.
+// The bytes default stays a coarse memory guard, not a tuning point: it
+// allows 8 KiB per entry at the entries default, so at ordinary bag sizes the
+// entries side trips first. What reaches it is a delta of oversized property
+// bags, or one whose writes keep rewriting the same nodes: that adds few
+// entries, but superseded bags stay in memory with whatever else their write
+// left current (Segment.ApproxBytes), until a fold.
 const (
 	DefaultCompactEntries = 65_536
 	DefaultCompactBytes   = 512 * size.Mebibyte
@@ -186,7 +190,7 @@ func compactionThresholdExceeded(compactEntries int, compactBytes size.Size, ent
 
 // collapseSegmentStackIfNeeded is the synchronous half of this file's two size
 // bounds: once view's segment stack has grown past maxSegments, it
-// collapses the ENTIRE stack into one merged Segment (MergeSegments --
+// collapses the stack into one merged Segment (MergeSegments --
 // oldest first, newest wins, exactly like the lazy per-read collapse every
 // overlay accessor already performs, snapshot/view.go's ensureDelta) and
 // publishes the result as the engine's new current View, replacing view.
@@ -200,29 +204,36 @@ func compactionThresholdExceeded(compactEntries int, compactBytes size.Size, ent
 // same critical section that just published view needs no synchronization
 // of its own beyond that lock.
 //
-// This can invalidate a concurrently-running background compaction's own
-// captured segment prefix (runCompaction/adoptCompaction, below): a
-// compaction that captured view's segments BEFORE this collapse fires no
-// longer finds that exact prefix in the View this produces (it now holds
-// ONE merged Segment where the compaction's capture saw many). That is
-// discovered and handled safely by adoptCompaction's own pointer-identity
-// check, which simply discards the stale fold rather than mis-adopt it --
-// see its doc (segmentsAfter). Losing that compaction's work to a rare
-// mid-flight merge is an acceptable cost -- it is simply retried by the
-// very write that next grows the delta past threshold again -- for keeping
-// this collapse itself simple: replace everything, rather than track which
-// prefix some other goroutine might currently be depending on.
+// While a background compaction runs, the segments it captured (e.folding)
+// are left as they are, and it is the ones added since that are counted and
+// merged: adoptCompaction only adopts a fold whose segments are still, by
+// pointer, the start of the stack (segmentsAfter). On a large graph a fold
+// takes tens of seconds, so were the whole stack replaced here, writes that
+// keep arriving would have every fold discarded, and the delta would never be
+// compacted while they do. The stack then holds at most maxSegments+1
+// captured segments and as many new ones, which costs a reader no more than
+// the same entries in fewer segments would.
 //
 // Returns the View the caller should treat as current from this point on:
-// either view unchanged (SegmentCount() <= maxSegments, the common case),
-// or the freshly collapsed and already-published replacement.
+// either view unchanged (the common case), or the freshly collapsed and
+// already-published replacement.
 func (e *Engine) collapseSegmentStackIfNeeded(ctx context.Context, view *snapshot.View) *snapshot.View {
 	segs := view.Segments()
-	if len(segs) <= maxSegments {
+	tail := segs
+	if folding := e.folding.Load(); folding != nil {
+		if added, ok := segmentsAfter(segs, *folding); ok {
+			tail = added
+		}
+	}
+	if len(tail) <= maxSegments {
 		return view
 	}
 
-	merged := snapshot.NewView(view.Base()).WithSegment(snapshot.MergeSegments(segs))
+	merged := snapshot.NewView(view.Base())
+	for _, seg := range segs[:len(segs)-len(tail)] {
+		merged = merged.WithSegment(seg)
+	}
+	merged = merged.WithSegment(snapshot.MergeSegments(tail))
 	// The base is the one view already had, warm since it was adopted; the
 	// View is new, and so are its overlay projections, which are built here
 	// rather than by the next query -- see View.Warm, and Apply, which warms
@@ -318,7 +329,7 @@ func (e *Engine) maybeStartCompaction(ctx context.Context, view *snapshot.View) 
 		return
 	}
 
-	if !e.compacting.CompareAndSwap(false, true) {
+	if !e.claimCompaction(segs) {
 		return
 	}
 
@@ -328,6 +339,24 @@ func (e *Engine) maybeStartCompaction(ctx context.Context, view *snapshot.View) 
 		slog.Uint64("bytes", bytes),
 	)
 	go e.runCompaction(view.Base(), segs)
+}
+
+// claimCompaction claims the one compaction that may run at a time, for the
+// fold of segs, and reports whether it did. The caller holds applyMu, so no
+// collapse can come between its reading segs off the View and this.
+func (e *Engine) claimCompaction(segs []*snapshot.Segment) bool {
+	if !e.compacting.CompareAndSwap(false, true) {
+		return false
+	}
+	e.folding.Store(&segs)
+	return true
+}
+
+// releaseCompaction gives the claim up. The segments go first: once
+// compacting is false, a new claim may store its own.
+func (e *Engine) releaseCompaction() {
+	e.folding.Store(nil)
+	e.compacting.Store(false)
 }
 
 // maintainAfterPublish runs the two size-triggered maintenance steps every
@@ -363,21 +392,12 @@ func (e *Engine) maintainAfterPublish(ctx context.Context, view *snapshot.View) 
 // either an exact prefix of the other's (by pointer, element for element) or
 // the two have diverged onto different bases entirely (a rebuild).
 //
-// That is NOT the only case this function can see, though, and it would be
-// wrong to claim it were: collapseSegmentStackIfNeeded (this file, above) is
-// a second, deliberate way for one View's segments slice to depart from
-// another's, and it does not fit either half of the append-only claim above
-// -- it REPLACES the entire stack with one freshly merged Segment, same
-// base, so the result is neither a prefix of the pre-collapse slice nor
-// prefixed by it (a length-1 slice holding a brand-new *Segment against a
-// longer one holding the originals). adoptCompaction's caller already rules
-// out the diverged-base case (its own current.Base() == capturedBase check)
-// before this ever runs, so by the time this is called, a length/pointer
-// mismatch has exactly one remaining explanation in this codebase: a
-// collapseSegmentStackIfNeeded collapse racing the fold this is validating
-// (see its own doc) -- not a mysterious third case with no explanation, and
-// not "impossible" either. Either way, this reports the mismatch honestly as
-// "no valid tail" rather than guessing at one.
+// The other way for a stack to change is collapseSegmentStackIfNeeded, which
+// REPLACES segments with one freshly merged Segment over the same base. It
+// leaves the ones a running compaction captured alone, so adoptCompaction,
+// whose caller has already ruled out another base, finds a mismatch only if
+// something published a stack without regard to the fold. That is reported
+// as "no valid tail" rather than guessed at.
 func segmentsAfter(current, captured []*snapshot.Segment) (tail []*snapshot.Segment, ok bool) {
 	if len(current) < len(captured) {
 		return nil, false
@@ -413,10 +433,9 @@ func segmentsAfter(current, captured []*snapshot.Segment) (tail []*snapshot.Segm
 //     Refusing is always safe: the recovery rebuild that follows publishes
 //     its own trustworthy base regardless of what this compaction does.
 //  3. segmentsAfter(current.Segments(), capturedSegs) must find capturedSegs
-//     as an exact, identical prefix -- see its own doc for the one thing
-//     that can make this fail (a concurrent collapseSegmentStackIfNeeded
-//     collapsing across the capture boundary) and why finding it false is
-//     always the correct, safe answer rather than a bug.
+//     as an exact, identical prefix. A collapse during the fold keeps them
+//     (collapseSegmentStackIfNeeded), so this guards against anything else
+//     that would replace what was folded.
 //
 // No epoch check, and deliberately: applyEpoch exists so a rebuild can tell
 // whether a WRITE landed while it loaded (adoptRebuiltView's own doc) --
@@ -556,7 +575,7 @@ func (e *Engine) runCompaction(capturedBase *snapshot.Snapshot, capturedSegs []*
 	released := false
 	defer func() {
 		if !released {
-			e.compacting.Store(false)
+			e.releaseCompaction()
 		}
 	}()
 
@@ -579,7 +598,7 @@ func (e *Engine) runCompaction(capturedBase *snapshot.Snapshot, capturedSegs []*
 	// goroutine finally returns, by which point the gate may belong to a
 	// newer compaction.
 	released = true
-	e.compacting.Store(false)
+	e.releaseCompaction()
 
 	// carried_edges is what explains a post-compaction save that is skipped
 	// although nothing is wrong: a delta edge whose endpoint has not arrived
@@ -641,7 +660,7 @@ func (e *Engine) foldAndAdoptCompaction(capturedBase *snapshot.Snapshot, capture
 
 	folded, pending, err := snapshot.FoldWithPendingEdges(capturedBase, capturedSegs)
 	if err != nil {
-		e.cfg.Log.WarnContext(e.bgCtx, "bloodtrail: compaction failed", slog.Any("error", err))
+		e.foldFailed(capturedBase, err)
 		return nil, 0, false
 	}
 
@@ -669,4 +688,44 @@ func (e *Engine) foldAndAdoptCompaction(capturedBase *snapshot.Snapshot, capture
 		carriedEdges = pending.EdgeCount()
 	}
 	return folded, carriedEdges, true
+}
+
+// foldFailed handles a fold that returned an error rather than a snapshot.
+// The error is a property of what was folded -- more distinct property names
+// than one snapshot can index, or a property arena past its size limit -- so
+// the next fold of the same base and delta would fail the same way. Serving
+// on would leave a delta nothing can ever compact, growing with every write
+// and folded again at each one past the threshold. So it enters fallback, as
+// a panic in the fold does: the rebuild loads a base from what PostgreSQL
+// holds now, without the delta and without whatever only its superseded
+// states still named. If that load fails too, the recovery loop retries it on
+// its own backoff and every query goes to PostgreSQL meanwhile
+// (runFallbackRebuild, apply.go).
+//
+// An error of a fold adoptCompaction would have discarded anyway is only
+// logged as discarded, on the same terms: the engine is stopping, or it no
+// longer serves from capturedBase, so a rebuild has replaced it or is about
+// to. A segment stack that merely collapsed meanwhile is not such a case: it
+// still holds the captured delta, which still cannot be folded.
+func (e *Engine) foldFailed(capturedBase *snapshot.Snapshot, err error) {
+	discarded := func(reason string) {
+		e.cfg.Log.InfoContext(e.bgCtx, "bloodtrail: compaction discarded",
+			slog.String("reason", reason),
+			slog.Any("error", err),
+		)
+	}
+	if e.bgCtx.Err() != nil {
+		discarded("engine stopping")
+		return
+	}
+
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+
+	if current := e.snap.Load(); current == nil || current.Base() != capturedBase || e.state.Load() != stateServing {
+		discarded("base or segment stack changed while folding")
+		return
+	}
+	e.cfg.Log.WarnContext(e.bgCtx, "bloodtrail: compaction failed", slog.Any("error", err))
+	e.enterFallback(e.bgCtx, fmt.Sprintf("compaction failed: %v", err))
 }

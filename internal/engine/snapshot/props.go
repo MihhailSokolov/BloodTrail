@@ -4,6 +4,7 @@ package snapshot
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -459,6 +460,12 @@ func allDecimalDigits(b []byte) bool {
 	return true
 }
 
+// ErrLimit is wrapped by the error of a snapshot that cannot be built because
+// its properties are past what one can address: maxPropID's names or
+// maxPropArena's bytes. Building it again from the same graph fails the same
+// way.
+var ErrLimit = errors.New("the graph is past a limit of the in-memory snapshot")
+
 // maxPropID is the largest value PropID (a uint16) can hold, and therefore
 // the largest number of distinct property names minus one -- math.MaxUint16
 // distinct names (ids 0..maxPropID) is exactly as many as a PropID can ever
@@ -488,7 +495,7 @@ func (b *Builder) internProp(name string) (PropID, error) {
 		return id, nil
 	}
 	if len(b.propNames) > maxPropID {
-		return 0, fmt.Errorf("snapshot: internProp: more than %d distinct property names (PropID, a uint16, would wrap)", maxPropID+1)
+		return 0, fmt.Errorf("snapshot: internProp: more than %d distinct property names (PropID, a uint16, would wrap): %w", maxPropID+1, ErrLimit)
 	}
 	if b.propIDs == nil {
 		b.propIDs = make(map[string]PropID)
@@ -521,7 +528,7 @@ const maxPropArena = uint64(math.MaxUint32)
 func appendPropBytes(arena *[]byte, payload []byte) (ref, length uint32, err error) {
 	start := uint64(len(*arena))
 	if start+uint64(len(payload)) > maxPropArena {
-		return 0, 0, fmt.Errorf("snapshot: property arena would exceed %d bytes (propEntry.ref, a uint32, would wrap)", maxPropArena)
+		return 0, 0, fmt.Errorf("snapshot: property arena would exceed %d bytes (propEntry.ref, a uint32, would wrap): %w", maxPropArena, ErrLimit)
 	}
 	*arena = append(*arena, payload...)
 	return uint32(start), uint32(len(payload)), nil

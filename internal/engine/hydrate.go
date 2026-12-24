@@ -84,11 +84,13 @@ type writeQuiet struct {
 }
 
 // sampleWriteQuiet takes a writeQuiet. It must run before the View is
-// captured. dirtyGen is read before settledDirtyGen, so equal values mean
-// every failure counted up to that read had settled.
+// captured. applyEpoch is read first, and dirtyGen after settledDirtyGen, so
+// equal values mean no failure was unsettled in between (writesQuiet's doc).
 func (e *Engine) sampleWriteQuiet() writeQuiet {
-	q := writeQuiet{epoch: e.applyEpoch.Load(), dirty: e.dirtyGen.Load()}
-	q.quiet = e.inflightBumps.Load() == 0 && e.settledDirtyGen.Load() == q.dirty
+	q := writeQuiet{epoch: e.applyEpoch.Load()}
+	settled, inflight := e.settledDirtyGen.Load(), e.inflightBumps.Load()
+	q.dirty = e.dirtyGen.Load()
+	q.quiet = inflight == 0 && q.dirty == settled
 	return q
 }
 

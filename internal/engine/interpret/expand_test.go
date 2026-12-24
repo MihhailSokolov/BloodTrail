@@ -2082,10 +2082,15 @@ func TestExpandConvertPathErrorsOnNoMatchingForwardEdge(t *testing.T) {
 
 	// node 1 -> node 2 exists in the CSR, but only under kind kindE, never
 	// kindGhost: no forward-CSR slot matches this fabricated hop.
-	_, err := convertPath(env, traverse.Path{
+	ghost := traverse.Path{
 		Nodes: []snapshot.NodeID{n1, n2},
 		Kinds: []snapshot.KindID{kindGhost},
-	})
+	}
+	edges, err := resolvePathHops(env, &workMeter{}, []traverse.Path{ghost})
+	if err != nil {
+		t.Fatalf("resolvePathHops: %v", err)
+	}
+	_, err = convertPath(edges, ghost)
 	if !errors.Is(err, errConvertPathEdgeNotFound) {
 		t.Fatalf("convertPath() error = %v, want errConvertPathEdgeNotFound", err)
 	}

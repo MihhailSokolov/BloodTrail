@@ -69,9 +69,9 @@ func (t *KindTable) Len() int {
 // that t lacks. t itself is never changed: a table is shared by every View
 // built on its snapshot.
 //
-// The merge is append-only, the way PostgreSQL's kind table grows: a kind
-// keeps its id for good, so a pair can only add to t, never contradict it.
-// A pair that does -- an id t holds under another name, or a name t holds
+// The merge is append-only, the way dawgs grows PostgreSQL's kind table: a
+// pair can add to t, never change what it holds.
+// A pair that would -- an id t holds under another name, or a name t holds
 // under another id -- means the two tables describe different kind ids, and
 // MergeNames fails rather than choosing a side. So does byID holding one
 // name under two ids, which no kind table can.

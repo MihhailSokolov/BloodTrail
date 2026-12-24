@@ -24,7 +24,7 @@ type Override struct {
 // Render produces the override YAML. Keys are sorted for stable output.
 func (o Override) Render() string {
 	var b strings.Builder
-	b.WriteString("# Written by bloodtrail. Remove this file and the COMPOSE_FILE entry in .env to undo.\n")
+	b.WriteString("# Written by bloodtrail; run `bloodtrail rollback` to undo.\n")
 	b.WriteString("services:\n")
 	fmt.Fprintf(&b, "  %s:\n", o.Service)
 	fmt.Fprintf(&b, "    image: %s\n", o.Image)

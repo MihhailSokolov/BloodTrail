@@ -164,6 +164,27 @@ func TestUndirectedSelfLoopFollowsTheDialectInTheExecutor(t *testing.T) {
 	})
 }
 
+// TestUnrolledRangeSharesNoEdge: dawgs v0.x writes an unnamed `*1..1` or
+// `*2..2` as fixed steps (Step.UnrolledRange), so no other step of its
+// pattern may use its edges, a range on either side of it included. Two
+// ranges it does not unroll may share an edge there. v1.0 lets no two steps
+// share one.
+func TestUnrolledRangeSharesNoEdge(t *testing.T) {
+	x, y, z := euNode(1, "x", euUser), euNode(2, "y", euUser), euNode(3, "z", euUser)
+	const names = ` RETURN a.name AS a, b.name AS b, c.name AS c`
+	exactThenRange := []string{"x|y|x", "x|y|z", "y|x|y", "y|x|z"}
+	runEdgeUniquenessCases(t, []execNodeSpec{x, y, z}, []execEdgeSpec{{500, 1, 2, euE}, {501, 2, 1, euE}, {502, 2, 3, euE}}, []edgeUniquenessCase{
+		{`MATCH (a)-[:E*2..2]->(b)-[:E*2..2]->(c)` + names, nil, nil},
+		{`MATCH (a)-[:E*2..2]->(b)-[:E*1..2]->(c)` + names, []string{"y|y|z"}, []string{"y|y|z"}},
+		{`MATCH (a)-[:E*1..2]->(b)-[:E*2..2]->(c)` + names, []string{"y|x|z"}, []string{"y|x|z"}},
+		{`MATCH (a)-[:E*1..1]->(b)-[:E*1..2]->(c)` + names, exactThenRange, exactThenRange},
+		{`MATCH (a)-[:E*1..1]->(b)-[:E*1..1]->(c)-[:E*1..1]->(d)` + names, []string{"y|x|y"}, []string{"y|x|y"}},
+		{`MATCH (a)-[:E*1..2]->(b)-[:E*1..2]->(c)` + names,
+			[]string{"x|x|x", "x|x|y", "x|x|z", "x|y|x", "x|y|y", "x|y|z", "y|x|x", "y|x|y", "y|x|z", "y|y|x", "y|y|y", "y|y|z"},
+			[]string{"x|y|x", "x|y|z", "y|x|y", "y|x|z", "y|y|z"}},
+	})
+}
+
 // TestUndirectedPatternPredicateSelfLoopFollowsTheDialect: `(a)-[:R]-(:Z)`
 // counts a's own self-loop under V1, where the edge must join a and the
 // labelled end either way round, and not under Legacy, where the labelled end

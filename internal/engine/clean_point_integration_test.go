@@ -330,6 +330,62 @@ func TestCleanPointFallsBackWhenTheExportFails(t *testing.T) {
 	}
 }
 
+// TestCleanPointConnectsThroughThePoolsBeforeConnect: the exporter's
+// connection is opened outside a pool, and must still run the pool's
+// BeforeConnect. BloodHound sets one under enable_rds_iam_auth to put a fresh
+// token into every new connection's config; the password in the pool's own
+// config is the one it started with. A hook that fails makes no clean point.
+func TestCleanPointConnectsThroughThePoolsBeforeConnect(t *testing.T) {
+	ctx := context.Background()
+	f := openTornReadFixture(t, ctx) // creates the schema and the kinds
+
+	cfg, err := pgxpool.ParseConfig(graphtest.PGAvailable(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := cfg.ConnConfig.Password
+	cfg.ConnConfig.Password = "expired"
+	var hookErr atomic.Pointer[error]
+	cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+		if err := hookErr.Load(); err != nil {
+			return *err
+		}
+		cc.Password = fresh
+		return nil
+	}
+	pool, err := pg.NewPool(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	open := func() *Engine {
+		eng := New(f.pgDriver, pool, Config{Enabled: true, Dialect: graphtest.TestDialect(), Log: testEngineLogger()})
+		t.Cleanup(func() {
+			stopEngineAndCloseWritePool(eng)
+			eng.CloseServeReadPool()
+		})
+		if err := eng.RebuildNow(ctx, "manual"); err != nil {
+			t.Fatalf("RebuildNow: %v", err)
+		}
+		return eng
+	}
+
+	eng := open()
+	eng.Apply(ctx, NewWriteScope())
+	if !pairedNow(eng) {
+		t.Fatalf("no clean point through a pool whose BeforeConnect supplies the password: %+v", eng.CleanPointStats())
+	}
+
+	refused := open()
+	failure := errors.New("no token")
+	hookErr.Store(&failure)
+	refused.Apply(ctx, NewWriteScope())
+	if st := refused.CleanPointStats(); pairedNow(refused) || st.ExportFailed != 1 {
+		t.Fatalf("with a failing BeforeConnect: paired %v, %+v, want no pair and one failure", pairedNow(refused), st)
+	}
+}
+
 // TestCleanPointFallsBackWhenTheImportIsRefused: a snapshot PostgreSQL will
 // not import -- its exporter's backend gone (an idle-in-transaction timeout,
 // a pooler dropping the session), or an import that reached another server

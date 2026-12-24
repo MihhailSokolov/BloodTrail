@@ -5,6 +5,8 @@ package verify
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,6 +43,55 @@ func TestWaitForAPITimesOut(t *testing.T) {
 	defer srv.Close()
 	if err := WaitForAPI(context.Background(), srv.Client(), srv.URL, 50*time.Millisecond); err == nil {
 		t.Fatal("expected timeout")
+	}
+}
+
+// TestWaitForAPITimeoutNamesTheFlag pins that the error of an API that is not
+// where it was looked for says how to name another address.
+func TestWaitForAPITimeoutNamesTheFlag(t *testing.T) {
+	down := httptest.NewServer(http.NotFoundHandler())
+	refused := down.URL
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	defer notFound.Close()
+	down.Close()
+	for name, url := range map[string]string{"refused": refused, "another server": notFound.URL} {
+		err := WaitForAPI(context.Background(), &http.Client{Timeout: time.Second}, url, time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "--api-url") || !strings.Contains(err.Error(), url) {
+			t.Errorf("%s: the error does not name the address and --api-url: %v", name, err)
+		}
+	}
+}
+
+// TestOnlyTheLivenessRequestSkipsCertificateVerification covers a deployment
+// that serves TLS with a certificate this host does not trust. Whether the API
+// answers can be asked without knowing who answers, since the request carries
+// nothing; the smoke test's login carries the admin password, and still
+// refuses such a server.
+func TestOnlyTheLivenessRequestSkipsCertificateVerification(t *testing.T) {
+	var logins atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/login" {
+			logins.Add(1)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // the refused handshakes
+	srv.StartTLS()
+	defer srv.Close()
+	for name, client := range map[string]*http.Client{
+		"default transport": {Timeout: time.Second},
+		"own transport":     {Timeout: time.Second, Transport: &http.Transport{}},
+	} {
+		if err := WaitForAPI(context.Background(), client, srv.URL, time.Second); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		smoke := Smoke{Client: client, BaseURL: srv.URL, User: "admin", Password: "test-only"}
+		if err := smoke.Run(context.Background(), time.Second); err == nil || !strings.Contains(err.Error(), "certificate") {
+			t.Errorf("%s: the login accepted a certificate it cannot verify: %v", name, err)
+		}
+	}
+	if n := logins.Load(); n != 0 {
+		t.Errorf("the admin password was sent to an unverified server %d times", n)
 	}
 }
 

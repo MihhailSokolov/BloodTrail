@@ -18,10 +18,11 @@ _spec.loader.exec_module(sweep)
 
 
 @contextlib.contextmanager
-def local_api(limited=(), latency=0.007):
+def local_api(limited=(), latency=0.007, sizes=()):
     """A local HTTP server standing in for BloodHound: request number n
     (1-based, retries included) is answered HTTP 429 with Retry-After: 1 if n
-    is in `limited`, and otherwise 200 after `latency` seconds. Yields its port."""
+    is in `limited`, and otherwise 200 after `latency` seconds, with sizes[n-1]
+    nodes (2 past the end of the list), or 404 for none. Yields its port."""
     seen = {"n": 0}
     lock = threading.Lock()
 
@@ -41,8 +42,9 @@ def local_api(limited=(), latency=0.007):
                 self.end_headers()
                 return
             time.sleep(latency)
-            body = json.dumps({"data": {"nodes": {"1": {}, "2": {}}, "edges": []}}).encode()
-            self.send_response(200)
+            size = sizes[n - 1] if n - 1 < len(sizes) else 2
+            body = json.dumps({"data": {"nodes": {str(i): {} for i in range(size)}, "edges": []}}).encode()
+            self.send_response(200 if size else 404)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -76,6 +78,28 @@ class SweepTimingTest(unittest.TestCase):
             record = sweep.run_one(api, "MATCH (n) RETURN n", 3, 10)
         self.assertGreaterEqual(record["p50_ms"], 30, record)
         self.assertLess(record["p50_ms"], 500, record)
+
+
+class SweepSizeTest(unittest.TestCase):
+    def run_sizes(self, *sizes):
+        with local_api(sizes=sizes, latency=0) as port:
+            api = sweep.API(port, pace=0)
+            api.token = "t"
+            return sweep.run_one(api, "MATCH (n) RETURN n", len(sizes) - 1, 10)
+
+    def test_runs_that_agree_are_recorded_as_one_size(self):
+        for size, status in ((9, "ok"), (0, "empty")):
+            record = self.run_sizes(size, size, size)
+            self.assertEqual((record["status"], record["result_size"]), (status, size), record)
+            self.assertNotIn("repeats_disagree", record)
+
+    def test_runs_that_disagree_are_reported_as_such(self):
+        # status and result_size are the first run's, as in bench.py.
+        for sizes, status in (([9, 9, 5], "ok"), ([5, 9, 9], "ok"), ([0, 0, 5], "empty"), ([5, 0, 5], "ok")):
+            record = self.run_sizes(*sizes)
+            self.assertTrue(record.get("repeats_disagree"), record)
+            self.assertEqual(record["repeat_sizes"], sizes, record)
+            self.assertEqual((record["status"], record["result_size"]), (status, sizes[0]), record)
 
 
 if __name__ == "__main__":

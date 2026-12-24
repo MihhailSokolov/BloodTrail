@@ -37,7 +37,7 @@ import (
 //
 // Soundness. The snapshot S is exported first, and only then is the write
 // path read: no write open (inflightBumps zero, dirtyGen equal to
-// settledDirtyGen, dirtyGen read first), the engine SERVING, the View still
+// settledDirtyGen, dirtyGen read last), the engine SERVING, the View still
 // current. A write W through this driver that committed before S was counted
 // open before its first statement (writeQuiet's doc), so before S. Since then
 // it can have been retired only by an Apply, which must have finished before
@@ -231,11 +231,18 @@ func (e *Engine) hardCap() time.Duration {
 }
 
 // writesQuiet reports whether no write is open: none bumped and unresolved,
-// none whose bump failed still unsettled. dirtyGen is read before
-// settledDirtyGen, as sampleWriteQuiet reads them.
+// none whose bump failed still unsettled.
+//
+// settledDirtyGen is read first and dirtyGen last. Both only grow and
+// settledDirtyGen never exceeds dirtyGen, so equal values mean that no
+// failure was unsettled at any instant between the two reads, the one at
+// which inflightBumps was read included. The other way round, a write whose
+// bump fails and is abandoned between the reads (ResolveAbandonedWrite
+// settles outside applyMu) makes up for one still open, and the two compare
+// equal with that write open.
 func (e *Engine) writesQuiet() bool {
-	dirty := e.dirtyGen.Load()
-	return e.inflightBumps.Load() == 0 && e.settledDirtyGen.Load() == dirty
+	settled := e.settledDirtyGen.Load()
+	return e.inflightBumps.Load() == 0 && e.dirtyGen.Load() == settled
 }
 
 // markCleanPoint makes a clean point for the current View when no write is
@@ -405,7 +412,17 @@ func (e *Engine) prepareCleanPoint(ctx context.Context) {
 		}()
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanPointConnectBound)
 		defer cancel()
-		cc := e.pool.Config().ConnConfig
+		// The pool's own BeforeConnect runs first, as it does for every
+		// connection the pool opens: BloodHound puts a fresh token into the
+		// config there under enable_rds_iam_auth, and the password stored in
+		// the pool's config is the one it started with, long expired.
+		cfg := e.pool.Config()
+		cc := cfg.ConnConfig
+		if cfg.BeforeConnect != nil {
+			if err = cfg.BeforeConnect(cctx, cc); err != nil {
+				return
+			}
+		}
 		cc.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 		conn, err = connectSnapshotExporter(cctx, cc)
 	}()

@@ -240,13 +240,22 @@ func (t *observingTransaction) wrote() bool {
 // CreateNode delegates, then, once the delegate reports success, records
 // the new node's own database id (only ever known from its return value,
 // which this method used to discard) as a ChangeSet read-back key.
+//
+// An error, or no node, records a fallback instead: dawgs returns the error
+// of reading the row its INSERT returned (a number the client cannot decode,
+// say) after PostgreSQL ran that INSERT, so nothing names a row that commits
+// with the transaction if the caller carries on. A transaction that rolls
+// back never applies the record (Driver.WriteTransaction), so the ordinary
+// failed create costs nothing.
 func (t *observingTransaction) CreateNode(properties *graph.Properties, kinds ...graph.Kind) (*graph.Node, error) {
 	ensureBumped(t.ctx, t.eng, t.current())
 	node, err := t.Transaction.CreateNode(properties, kinds...)
-	if err == nil && node != nil {
-		t.current().Changes().RecordNodeID(node.ID)
+	if err != nil || node == nil {
+		t.current().Changes().RecordFallback(fmt.Sprintf("CreateNode: no id for a row it may have created: %v", err))
+		return node, err
 	}
-	return node, err
+	t.current().Changes().RecordNodeID(node.ID)
+	return node, nil
 }
 
 // UpdateNode records node's own database id as a ChangeSet read-back key
@@ -264,14 +273,17 @@ func (t *observingTransaction) UpdateNode(node *graph.Node) error {
 // CreateRelationshipByIDs delegates, then, once the delegate reports
 // success, records the new relationship's own database id (only ever known
 // from its return value, which this method used to discard) as a ChangeSet
-// read-back key.
+// read-back key -- or a fallback when there is none, for CreateNode's
+// reason.
 func (t *observingTransaction) CreateRelationshipByIDs(startNodeID, endNodeID graph.ID, kind graph.Kind, properties *graph.Properties) (*graph.Relationship, error) {
 	ensureBumped(t.ctx, t.eng, t.current())
 	rel, err := t.Transaction.CreateRelationshipByIDs(startNodeID, endNodeID, kind, properties)
-	if err == nil && rel != nil {
-		t.current().Changes().RecordEdgeID(rel.ID)
+	if err != nil || rel == nil {
+		t.current().Changes().RecordFallback(fmt.Sprintf("CreateRelationshipByIDs: no id for a row it may have created: %v", err))
+		return rel, err
 	}
-	return rel, err
+	t.current().Changes().RecordEdgeID(rel.ID)
+	return rel, nil
 }
 
 // UpdateRelationship records relationship's own database id as a ChangeSet
@@ -505,25 +517,28 @@ type observingNodeQuery struct {
 func (q *observingNodeQuery) slotRef() **engine.WriteScope { return scopeSlot(&q.scope, q.shared) }
 func (q *observingNodeQuery) current() *engine.WriteScope  { return *q.slotRef() }
 
-// Filter records criteria and delegates to the inner query, returning this
-// same wrapper so the fluent chain keeps flowing through observingNodeQuery
-// -- without this, a subsequent .Delete()/.Update() on the chain's result
-// would reach the inner query directly, skipping this wrapper's scope
-// marking entirely.
+// Filter records a copy of criteria taken now (snapshotCriteria) and
+// delegates it to the inner query, returning this same wrapper so the fluent
+// chain keeps flowing through observingNodeQuery -- without this, a
+// subsequent .Delete()/.Update() on the chain's result would reach the inner
+// query directly, skipping this wrapper's scope marking entirely. dawgs
+// copies the criteria at this same call, so what the caller changes in it
+// afterwards reaches neither PostgreSQL nor the record.
 func (q *observingNodeQuery) Filter(criteria graph.Criteria) graph.NodeQuery {
+	criteria = snapshotCriteria(criteria)
 	q.criteria = append(q.criteria, criteria)
 	q.NodeQuery = q.NodeQuery.Filter(criteria)
 	return q
 }
 
-// Filterf calls criteriaDelegate once to record its result, then passes
-// criteriaDelegate itself through to the inner query's own Filterf --
-// rather than a closure fixed to the already-observed value -- so the
-// inner query's own semantics for calling the provider are unaffected
-// (mirroring observingRelationshipQuery.Filterf's identical reasoning).
+// Filterf calls criteriaDelegate once, as dawgs' own Filterf does, records a
+// copy of the result, and hands the inner query's Filterf a provider of that
+// copy, so what is recorded is what PostgreSQL runs even if a second call
+// would have returned something else (mirroring recordingNodeQuery.Filterf).
 func (q *observingNodeQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.NodeQuery {
-	q.criteria = append(q.criteria, criteriaDelegate())
-	q.NodeQuery = q.NodeQuery.Filterf(criteriaDelegate)
+	criteria := snapshotCriteria(criteriaDelegate())
+	q.criteria = append(q.criteria, criteria)
+	q.NodeQuery = q.NodeQuery.Filterf(func() graph.Criteria { return criteria })
 	return q
 }
 
@@ -654,24 +669,24 @@ func (r *observingRelationshipQuery) slotRef() **engine.WriteScope {
 }
 func (r *observingRelationshipQuery) current() *engine.WriteScope { return *r.slotRef() }
 
-// Filter records criteria and delegates to the inner query, returning this
-// same wrapper so the fluent chain keeps flowing through
+// Filter records a copy of criteria and delegates it to the inner query,
+// returning this same wrapper so the fluent chain keeps flowing through
 // observingRelationshipQuery (see observingNodeQuery.Filter's doc for why
-// that matters).
+// both matter).
 func (r *observingRelationshipQuery) Filter(criteria graph.Criteria) graph.RelationshipQuery {
+	criteria = snapshotCriteria(criteria)
 	r.criteria = append(r.criteria, criteria)
 	r.RelationshipQuery = r.RelationshipQuery.Filter(criteria)
 	return r
 }
 
-// Filterf calls criteriaDelegate once to record its result, then passes
-// criteriaDelegate itself through to the inner query's own Filterf -- rather
-// than a closure fixed to the already-observed value -- so the inner
-// query's own semantics for calling the provider are unaffected (mirroring
-// recordingRelationshipQuery.Filterf's identical reasoning).
+// Filterf calls criteriaDelegate once, records a copy of the result and
+// hands the inner query's Filterf a provider of that copy; see
+// observingNodeQuery.Filterf's doc.
 func (r *observingRelationshipQuery) Filterf(criteriaDelegate graph.CriteriaProvider) graph.RelationshipQuery {
-	r.criteria = append(r.criteria, criteriaDelegate())
-	r.RelationshipQuery = r.RelationshipQuery.Filterf(criteriaDelegate)
+	criteria := snapshotCriteria(criteriaDelegate())
+	r.criteria = append(r.criteria, criteria)
+	r.RelationshipQuery = r.RelationshipQuery.Filterf(func() graph.Criteria { return criteria })
 	return r
 }
 

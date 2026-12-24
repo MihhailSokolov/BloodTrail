@@ -37,6 +37,10 @@ ASSET="bloodtrail_${OS}_${ARCH}.tar.gz"
 # its own per-user directory and ignores it.
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/bloodtrail.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+# A shell that a signal ends does not always run its EXIT trap: dash, which is
+# sh on Debian and Ubuntu, does not. Exiting from a trap of its own does run it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # curl has no time limit of its own: a connection that stalls (a proxy that
 # accepts and never answers, a server that stops sending) would hold this

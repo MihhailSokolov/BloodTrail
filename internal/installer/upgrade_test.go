@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -307,6 +308,107 @@ func TestRollbackKeepPostgresFinishesOnARerun(t *testing.T) {
 	}
 	if manifest.Exists(dir) {
 		t.Fatal("the rerun did not finish")
+	}
+}
+
+// TestRollbackNamesItsOwnRerun pins the command a failed rollback says to
+// rerun, at every step that can fail after it has started changing things: the
+// one that finishes this rollback. A --keep-postgres rollback finished without
+// the flag would send the deployment back to the graph from before the install.
+func TestRollbackNamesItsOwnRerun(t *testing.T) {
+	psql := "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
+	for _, keep := range []bool{true, false} {
+		rowSQL, want := "delete from database_switch", "rerun `bloodtrail rollback`"
+		if keep {
+			rowSQL, want = keepPostgresRowSQL, "rerun `bloodtrail rollback --keep-postgres`"
+		}
+		for _, c := range []struct {
+			name string
+			fail func(installed, restored string) string
+		}{
+			{"the driver row", func(installed, _ string) string { return installed + psql + rowSQL }},
+			{"the restart", func(_, restored string) string { return restored + "up -d" }},
+			{"the lineage", func(_, restored string) string { return restored + psql + endLineageSQL }},
+			{"the API", nil},
+			{"the override file", nil},
+		} {
+			t.Run(fmt.Sprintf("%s, keep %v", c.name, keep), func(t *testing.T) {
+				dir, composeFile := setupProject(t)
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+				defer api.Close()
+				installed, restored := installedProject(t, dir, composeFile, manifest.Manifest{InstallerVersion: "v0.3.0", Switched: true})
+				fake := keepPostgresFake(installed, restored, "bloodtrail")
+				fake.Outputs[installed+psql+"delete from database_switch"] = nil
+				if c.fail != nil {
+					fake.Errors = map[string]error{c.fail(installed, restored): errors.New("connection refused")}
+				}
+				if c.name == "the override file" {
+					// A directory with something in it cannot be removed as a file.
+					// It is no compose file either, so every command goes without it.
+					override := filepath.Join(dir, "docker-compose.bloodtrail.yml")
+					if err := errors.Join(os.Remove(override), os.MkdirAll(filepath.Join(override, "x"), 0o755)); err != nil {
+						t.Fatal(err)
+					}
+					for key, output := range fake.Outputs {
+						if rest, ok := strings.CutPrefix(key, installed); ok {
+							fake.Outputs[restored+rest] = output
+						}
+					}
+				}
+				opts := rollbackOptions(composeFile, api.URL, keep)
+				opts.VerifyTimeout = 10 * time.Millisecond
+				err := Rollback(context.Background(), Deps{Runner: fake, HTTP: api.Client(), Out: &bytes.Buffer{}}, opts)
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("want %q in the error, got %v", want, err)
+				}
+			})
+		}
+	}
+}
+
+// TestRollbackNamesItsOwnRerunForAnEnvItCannotRestore is the same for the
+// .env rollback cannot tell how to restore, which stops it at the start.
+func TestRollbackNamesItsOwnRerunForAnEnvItCannotRestore(t *testing.T) {
+	dir, composeFile := setupProject(t)
+	installedProject(t, dir, composeFile, manifest.Manifest{InstallerVersion: "v0.1.1"})
+	m, err := manifest.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.EnvComposeFileWritten = nil // as the installs of v0.1.0 to v0.1.2 left it
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("COMPOSE_FILE=docker-compose.yml\nCOMPOSE_FILE=docker-compose.yml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = Rollback(context.Background(), Deps{Runner: &dockerx.FakeRunner{}, Out: &bytes.Buffer{}}, rollbackOptions(composeFile, "", true))
+	if err == nil || !strings.Contains(err.Error(), "rerun `bloodtrail rollback --keep-postgres`") {
+		t.Errorf("want the rerun with its flag, got %v", err)
+	}
+}
+
+// TestPlainRollbackAfterAKeepPostgresOneSaysWhatItDoes covers a plain rollback
+// run where a --keep-postgres one stopped: it goes ahead, and says first that
+// it leaves the graph the other was keeping.
+func TestPlainRollbackAfterAKeepPostgresOneSaysWhatItDoes(t *testing.T) {
+	for _, started := range []bool{true, false} {
+		t.Run(fmt.Sprintf("started %v", started), func(t *testing.T) {
+			dir, composeFile := setupProject(t)
+			api := okAPI(t)
+			installedProject(t, dir, composeFile, manifest.Manifest{InstallerVersion: "v0.3.0", Switched: true, KeepPostgres: started})
+			d := &simDeployment{t: t, row: "pg", rowPresent: true}
+			var out bytes.Buffer
+			if err := Rollback(context.Background(), simDeps(d, api, &out), rollbackOptions(composeFile, api.URL, false)); err != nil {
+				t.Fatal(err)
+			}
+			if d.rowPresent {
+				t.Errorf("the plain rollback left the row %q", d.row)
+			}
+			if first, _, _ := strings.Cut(out.String(), "\n"); strings.Contains(first, "--keep-postgres") != started {
+				t.Errorf("the first line is %q; want it to name --keep-postgres: %v", first, started)
+			}
+		})
 	}
 }
 

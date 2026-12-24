@@ -244,6 +244,22 @@ func TestSplitByFirstApply(t *testing.T) {
 	}
 }
 
+// TestCheckDeltaPopulated pins that a window none of whose samples queried a
+// populated delta is an error: the percentile of no samples is zero, which
+// meets any latency bar.
+func TestCheckDeltaPopulated(t *testing.T) {
+	sample := []latencySample{{at: time.Now(), d: time.Second}}
+
+	_, populated := splitByFirstApply(sample, sample[0].at.Add(time.Second), true)
+	if err := checkDeltaPopulated(populated, len(sample)); err == nil {
+		t.Error("no error for a window whose only sample came before the first Apply")
+	}
+	_, populated = splitByFirstApply(sample, sample[0].at, true)
+	if err := checkDeltaPopulated(populated, len(sample)); err != nil {
+		t.Errorf("a window with a sample after the first Apply: %v", err)
+	}
+}
+
 // TestResolveRunID pins both halves of the objectid-namespacing fix: an
 // explicit -run-id is used verbatim (so an operator can correlate two runs
 // deliberately), and an absent one produces a fresh value per invocation

@@ -18,7 +18,9 @@ groups), `-domains` = 1 per 250k users, forest root `MEGACORP.LOCAL` (children
 `DIVNN.MEGACORP.LOCAL`, trusted bidirectionally with the root). Output is one
 set of `{"data":[...],"meta":{...}}` files per object type, chunked at
 `-chunk` objects per file; `-zip` additionally bundles everything into one
-archive for UI drag-and-drop. Generation is fully deterministic -- the same
+archive for UI drag-and-drop. A `DIR` that already holds JSON files is refused:
+a smaller run would leave some of them in place, and `bench.py` uploads every
+file it finds. Generation is fully deterministic -- the same
 seed and counts produce byte-identical files -- and streams object by object,
 so memory stays flat at any scale (500k users / 250k computers: ~775k
 objects, ~730 MB of JSON, ~30 MB zipped, generated in a few seconds).

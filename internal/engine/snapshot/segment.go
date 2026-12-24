@@ -68,15 +68,19 @@ type Segment struct {
 	// Segment half of View.NumbersCanonical (valueshape.go).
 	nonCanonicalNumberProps map[string]struct{}
 
-	// approxBytes memoizes ApproxBytes' result, computed once by
-	// computeSegmentApproxBytes at construction time (SegmentBuilder.Build
-	// or MergeSegments) rather than walked afresh on every call. A Segment
-	// is immutable for the whole of its lifetime once built (this type's
-	// own doc), so computing this once is exactly as accurate as computing
-	// it on every call, and turns ApproxBytes into a plain field read --
-	// see ApproxBytes' own doc for why that matters to compact.go's
-	// deltaSize, the trigger heuristic this field exists to make cheap.
-	approxBytes uint64
+	// approxBytes is what this segment holds itself (computeSegmentApproxBytes),
+	// and retainedBytes what it keeps alive in other segments
+	// (retainedSourceBytes; zero for a segment SegmentBuilder built).
+	// ApproxBytes is their sum. Both are computed once, at construction time
+	// (SegmentBuilder.Build or MergeSegments), rather than walked afresh on
+	// every call. A Segment is immutable for the whole of its lifetime once
+	// built (this type's own doc), so computing them once is exactly as
+	// accurate as computing them on every call, and turns ApproxBytes into
+	// two field reads -- see ApproxBytes' own doc for why that matters to
+	// compact.go's deltaSize, the trigger heuristic these fields exist to
+	// make cheap.
+	approxBytes   uint64
+	retainedBytes uint64
 }
 
 // NodeSegState is one node's post-write state as recorded in a Segment:
@@ -272,52 +276,75 @@ func (s *Segment) NodesByObjectID(objectid string) []uint64 {
 	return s.objectIndex[objectid]
 }
 
-// Approximate per-entry byte overheads used by ApproxBytes, in the same
+// Approximate byte overheads used by ApproxBytes, in the same
 // fixed/estimated spirit as Snapshot's and PropStore's own constants.
+//
+// Go allocates a map in power-of-two tables filled to at most 7/8, so one
+// entry costs between 1.1 and 2.3 slots depending on the entry count; the
+// map constants below sit in the middle of that range for their key and
+// value sizes. TestSegmentApproxBytesTracksTheHeapASegmentHolds holds the
+// whole estimate to the measured heap.
 const (
-	approxSegNodeStateMapEntryBytes = 40 // uint64 key + NodeSegState value + map bucket overhead
-	approxSegEdgeStateMapEntryBytes = 40 // uint64 key + EdgeSegState value + map bucket overhead
-	approxSegObjectIndexEntryBytes  = 24 // map bucket/pointer overhead for one objectIndex key
+	// approxSegmentBytes is what any non-empty segment costs before its
+	// first entry: the struct, its map headers and the maps' smallest
+	// tables. It is most of what a one-node or one-edge write holds, and a
+	// merged segment can pin thousands of those.
+	approxSegmentBytes = 1024
+
+	approxSegNodeStateMapEntryBytes = 160 // uint64 key + NodeSegState value + map overhead
+	approxSegEdgeStateMapEntryBytes = 80  // uint64 key + EdgeSegState value + map overhead
+	approxSegObjectIndexEntryBytes  = 64  // string key + slice value + map overhead for one objectIndex key
+	approxSegNameEntryBytes         = 56  // string header in names + ids map entry
 )
 
-// ApproxBytes returns this segment's own directly-owned memory footprint,
-// as estimated once by computeSegmentApproxBytes at construction time (see
-// approxBytes' own doc for why this is a memoized field read, not a fresh
-// walk of this segment's maps on every call).
+// ApproxBytes estimates the memory this segment keeps alive: what it holds
+// itself (computeSegmentApproxBytes) and, for one produced by MergeSegments,
+// what its node states keep alive in the segments that wrote them
+// (retainedSourceBytes). Superseded property bags are included in the
+// latter, since a source segment is freed only as a whole.
+//
+// Summed over a View's segments this is what the delta costs, which is what
+// BLOODTRAIL_COMPACT_BYTES bounds (compact.go's deltaBytes). Two segments of
+// one View never share a source: a merge always replaces every segment it
+// read, in the View as well.
+//
+// Both parts are memoized at construction time, so this is not a fresh walk
+// of this segment's maps on every call.
 func (s *Segment) ApproxBytes() uint64 {
-	return s.approxBytes
+	return s.approxBytes + s.retainedBytes
 }
 
-// computeSegmentApproxBytes computes the estimate ApproxBytes returns: this
-// segment's id slices, state maps, added-kinds table, objectid index, and
-// (for a segment built directly by SegmentBuilder) its own prop-name table
-// and arena. Called exactly once per segment, by SegmentBuilder.Build and
-// MergeSegments, right after every other field is already set -- s itself
-// is never mutated again after that (Segment's own doc), so there is no
-// later point at which recomputing this could ever produce a different
+// computeSegmentApproxBytes estimates what this segment holds itself: its id
+// slices, state maps, property entries, added-kinds table, objectid index,
+// and (for a segment built directly by SegmentBuilder) its own prop-name
+// table and arena. Called exactly once per segment, by SegmentBuilder.Build
+// and MergeSegments, right after every other field is already set -- s
+// itself is never mutated again after that (Segment's own doc), so there is
+// no later point at which recomputing this could ever produce a different
 // answer.
 //
-// This deliberately does not follow a NodeSegState's seg pointer to any
-// *other* segment: a Segment produced by MergeSegments carries some
-// NodeSegState values that alias data owned by the input segments passed to
-// MergeSegments (see its doc) rather than anything reachable from this
-// segment's own arena/names fields, which stay empty in that case. Counting
-// those would mean either double-counting shared inputs referenced by more
-// than one merge, or having to walk and deduplicate every input segment's
-// identity -- more machinery than a rough, non-authoritative estimate (in
-// the same spirit as Snapshot's and PropStore's own ApproxBytes) is worth.
-// The memory those inputs hold is the caller's to account for, by the same
-// reasoning that decides how long to keep them reachable at all.
+// A node state carried over by MergeSegments costs a merged segment only its
+// map entry here: its kind list, objectid and property entries are still the
+// arrays of the segment that wrote it (NodeSegState.seg), and are counted
+// there -- see retainedSourceBytes.
 func computeSegmentApproxBytes(s *Segment) uint64 {
 	var total uint64
+
+	if len(s.nodeIDs) > 0 || len(s.edgeIDs) > 0 || len(s.addedKinds) > 0 {
+		total += approxSegmentBytes
+	}
 
 	total += uint64(len(s.nodeIDs)) * bytesPerUint64
 	total += uint64(len(s.edgeIDs)) * bytesPerUint64
 
 	total += uint64(len(s.nodeStates)) * approxSegNodeStateMapEntryBytes
 	for _, st := range s.nodeStates {
+		if st.seg != s {
+			continue
+		}
 		total += uint64(len(st.KindIDs)) * bytesPerKindID
 		total += uint64(len(st.ObjectID))
+		total += uint64(len(st.entries)) * bytesPerPropEntry
 	}
 
 	total += uint64(len(s.edgeStates)) * approxSegEdgeStateMapEntryBytes
@@ -326,16 +353,39 @@ func computeSegmentApproxBytes(s *Segment) uint64 {
 	for _, name := range s.names {
 		total += uint64(len(name))
 	}
-	total += uint64(len(s.ids)) * approxPropNameMapEntryBytes
+	total += uint64(len(s.names)) * approxSegNameEntryBytes
 
 	total += uint64(len(s.addedKinds)) * approxKindTableMapEntryBytes
 
-	for k, ids := range s.objectIndex {
-		total += uint64(len(k))
+	// The keys are the ObjectID strings counted with the states above.
+	for _, ids := range s.objectIndex {
 		total += approxSegObjectIndexEntryBytes
 		total += uint64(len(ids)) * bytesPerUint64
 	}
 
+	return total
+}
+
+// retainedSourceBytes is what a merged segment keeps alive beyond itself: the
+// own size of every distinct segment one of its node states points at. One
+// such state keeps the whole of that segment reachable -- its arena, names
+// and maps, and every property bag a later write has since superseded -- so
+// each is counted in full, and once.
+//
+// The states a merge carries over always point at the segment SegmentBuilder
+// built them in, never at an earlier merge's result, so this stays right for
+// a merge of merges, whose sources are found the same way: a source that no
+// state reads from any more is no longer counted, as it is no longer held.
+func retainedSourceBytes(merged *Segment) uint64 {
+	var total uint64
+	counted := make(map[*Segment]struct{})
+	for _, st := range merged.nodeStates {
+		if _, ok := counted[st.seg]; ok {
+			continue
+		}
+		counted[st.seg] = struct{}{}
+		total += st.seg.approxBytes
+	}
 	return total
 }
 
@@ -677,8 +727,21 @@ func buildSegmentObjectIndex(nodeIDs []uint64, nodeStates map[uint64]NodeSegStat
 // the whole of its lifetime: nothing merged ever needs to invalidate, and
 // no input is ever mutated by being merged. Skipping a full re-encode this
 // way is why MergeSegments costs O(total node/edge count across segs)
-// rather than O(total node/edge count plus total prop-bag size).
+// rather than O(total node/edge count plus total prop-bag size). What it
+// costs in memory is that every input a surviving node state came from stays
+// reachable, superseded bags included, until a fold copies the live ones out;
+// the result's ApproxBytes counts those inputs (retainedSourceBytes).
 func MergeSegments(segs []*Segment) *Segment {
+	merged := mergeSegments(segs)
+	merged.retainedBytes = retainedSourceBytes(merged)
+	return merged
+}
+
+// mergeSegments is MergeSegments without retainedBytes, for a merged segment
+// that is never layered on a View itself: View.ensureDelta merges the whole
+// stack for every write, and what that result points at is held, and counted,
+// by the stack it was merged from.
+func mergeSegments(segs []*Segment) *Segment {
 	nodeStates := make(map[uint64]NodeSegState)
 	edgeStates := make(map[uint64]EdgeSegState)
 	addedKinds := make(map[KindID]string)

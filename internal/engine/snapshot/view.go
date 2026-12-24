@@ -42,7 +42,7 @@ type View struct {
 	// memoized projection below is derived from merged, so they all call
 	// ensureDelta first.
 	deltaOnce sync.Once
-	merged    *Segment // MergeSegments(segments); nil when segments is empty
+	merged    *Segment // mergeSegments(segments); nil when segments is empty
 
 	// virtualPgIDs holds the database ids of every delta-added node --
 	// present in merged with a non-tombstoned effective state, but with no
@@ -300,7 +300,7 @@ func (v *View) ensureDelta() {
 		if len(v.segments) == 0 {
 			return
 		}
-		v.merged = MergeSegments(v.segments)
+		v.merged = mergeSegments(v.segments)
 
 		baseN := v.base.NodeCount()
 		var added []uint64
@@ -1122,7 +1122,8 @@ const approxDeltaAdjEntryBytes = 48
 
 // ApproxBytes estimates this View's resident memory footprint: the base
 // snapshot's own footprint (Snapshot.ApproxBytes), every layered segment's
-// ApproxBytes, and the overlay projections Warm builds, which it builds here
+// ApproxBytes (with it, whatever a merged segment keeps alive of the segments
+// it replaced), and the overlay projections Warm builds, which it builds here
 // first if nothing has yet, so the figure does not depend on which accessors
 // happened to run before it. Those are: the merged delta segment and the
 // virtual id assignment; the liveness, override, edge-tombstone, dirty and
@@ -1154,9 +1155,11 @@ func (v *View) ApproxBytes() uint64 {
 	v.Warm()
 
 	if v.merged != nil {
-		// MergeSegments always builds a new Segment, even from one input,
-		// so it is not among the segments counted above.
-		total += v.merged.ApproxBytes()
+		// mergeSegments always builds a new Segment, even from one input,
+		// so its own tables are not among the segments counted above. The
+		// segments its node states point at are: each is one of v.segments,
+		// or retained by one of them and counted there.
+		total += v.merged.approxBytes
 	}
 	total += uint64(len(v.virtualPgIDs)) * bytesPerUint64
 	total += uint64(len(v.pgToVirtual)) * approxIdIndexEntryBytes

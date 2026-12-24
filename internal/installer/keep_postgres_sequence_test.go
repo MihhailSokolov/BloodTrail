@@ -34,6 +34,45 @@ type simDeployment struct {
 	watermark    bool
 	nodes, edges int
 	migrateTo    [2]int // what the next migration leaves in PostgreSQL
+
+	// The rest describes a deployment that differs from the usual one, a
+	// Neo4j graph of 10|20 behind composeConfigJSON's services.
+	config         []byte  // what `docker compose config` prints; nil for the usual services
+	overrideConfig []byte  // the same once the installer's override is one of the files; nil for config
+	neo4j          *[2]int // the Neo4j graph; nil for 10|20
+	image          string  // the image the bloodhound container runs, as `docker compose ps` names it
+	quiet          bool    // whether the container's log shows no Info line, the driver's own included
+	calls          []string
+}
+
+// configFor is what `docker compose config` prints for the files line names.
+func (s *simDeployment) configFor(line string) []byte {
+	switch {
+	case s.overrideConfig != nil && strings.Contains(line, "docker-compose.bloodtrail.yml"):
+		return s.overrideConfig
+	case s.config != nil:
+		return s.config
+	}
+	return composeConfigJSON(upstreamImage, "neo4j")
+}
+
+// neo4jCount answers cypher-shell with the Neo4j graph's nodes (0) or edges (1).
+func (s *simDeployment) neo4jCount(which int) []byte {
+	graph := [2]int{10, 20}
+	if s.neo4j != nil {
+		graph = *s.neo4j
+	}
+	return []byte(fmt.Sprintf("count\n%d\n", graph[which]))
+}
+
+// called reports whether a command that ended in suffix ran.
+func (s *simDeployment) called(suffix string) bool {
+	for _, c := range s.calls {
+		if strings.HasSuffix(c, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 var setRowValue = regexp.MustCompile(`insert into database_switch \(driver\) values \('([a-z0-9+_-]+)'\)`)
@@ -44,25 +83,28 @@ func (s *simDeployment) Run(ctx context.Context, stdin io.Reader, name string, a
 
 func (s *simDeployment) RunEnv(_ context.Context, _ []string, _ io.Reader, name string, args ...string) ([]byte, error) {
 	line := strings.Join(append([]string{name}, args...), " ")
+	s.calls = append(s.calls, line)
 	const psql = "exec -T app-db psql -v ON_ERROR_STOP=1 -U bloodhound -d bloodhound -tAc "
 	if i := strings.Index(line, psql); i >= 0 {
 		return s.sql(line[i+len(psql):])
 	}
 	switch {
 	case strings.HasSuffix(line, " config --format json"):
-		return composeConfigJSON(upstreamImage, "neo4j"), nil
+		return s.configFor(line), nil
 	case strings.HasSuffix(line, " ps --format json bloodhound"):
-		return []byte(`[{"ID":"cafe01"}]`), nil
+		return []byte(fmt.Sprintf(`[{"ID":"cafe01","Image":%q}]`, s.image)), nil
 	case strings.HasPrefix(line, "docker inspect -f "):
 		return []byte("cafe01 2026-09-02T00:00:00Z\n"), nil
 	case strings.HasSuffix(line, " logs --no-color bloodhound"):
 		return []byte("boot\n"), nil
+	case strings.Contains(line, " logs --no-color --since ") && s.quiet:
+		return nil, nil
 	case strings.Contains(line, " logs --no-color --since "):
 		return []byte("BloodTrail driver active version=test mode=engine backend=pg engine=true\n"), nil
 	case strings.HasSuffix(line, "MATCH (n) RETURN count(n)"):
-		return []byte("count\n10\n"), nil
+		return s.neo4jCount(0), nil
 	case strings.HasSuffix(line, "MATCH ()-[r]->() RETURN count(r)"):
-		return []byte("count\n20\n"), nil
+		return s.neo4jCount(1), nil
 	case strings.HasSuffix(line, " exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound"):
 		return []byte("PGDMP"), nil
 	case strings.HasPrefix(line, "docker image inspect "), strings.HasSuffix(line, " up -d"), strings.HasSuffix(line, " restart bloodhound"):

@@ -1,0 +1,197 @@
+name: vet-dawgs
+# A BloodHound release that pins a dawgs version nobody has vetted gets no image
+# (build/build-image.sh). This workflow does the vetting: it finds such a
+# version, runs against it everything that says whether the engine can answer
+# under it, and reports the outcome in an issue -- with a branch that lists the
+# version, ready to open as a pull request, when everything passed. A person
+# merges it, because the suites cannot see every wrong answer (build/README.md,
+# "A new dawgs version"). Merging it starts image.yml, which builds the images.
+#
+# It is red when vetting a version failed, once per version, and when it could
+# not look for one. A version it has filed an issue about is left alone,
+# whatever became of the issue; to vet one again, run the workflow by hand and
+# name it.
+on:
+  workflow_dispatch:
+    inputs:
+      dawgs: { description: "dawgs version to vet, e.g. v1.0.3 (empty: the first one not reported yet)", required: false, default: "" }
+  schedule:
+    - cron: "17 4 * * *"   # daily: BloodHound releases on any weekday
+permissions:
+  contents: read
+# Two runs at once would vet, and report, the same version.
+concurrency:
+  group: vet-dawgs
+# Third-party actions are pinned to a full commit SHA, with the release it
+# belongs to noted beside it; build/test-workflows.sh checks every one.
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      dawgs: ${{ steps.pick.outputs.dawgs }}
+      upstream: ${{ steps.pick.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      # The first unvetted version this workflow has filed no issue about, with
+      # the newest BloodHound release that ships it. One at a time: a row takes
+      # its dialect from the one below it, and two branches that each add one
+      # conflict, so while the branch of a version is neither merged (its
+      # version listed here) nor deleted, no other is picked. That version
+      # itself is, if a run pushed the branch and then failed to file the issue.
+      # Only this workflow's own issues count; anyone can open one with such a
+      # title. A release that cannot be resolved (status 3) turns image.yml and
+      # ci.yml red; here it only must not keep the others from being vetted.
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAWGS: ${{ inputs.dawgs }}
+        run: |
+          all=$(./build/upstream-tags.sh)
+          code=0
+          status=$(./build/upstream-status.sh "$all") || code=$?
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
+          unresolved=$(printf '%s\n' "$status" | jq -r '[.[] | select(.status == "unresolved").upstream] | join(", ")')
+          if [ -n "$unresolved" ]; then
+            echo "::warning::left out, because their dawgs could not be resolved: $unresolved"
+          fi
+          issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --app github-actions --state all --limit 1000 --json title)
+          branches=$(git ls-remote --heads origin 'refs/heads/vet/dawgs-*')
+          listed=$(awk '!/^[[:space:]]*(#|$)/ { print $1 }' internal/engine/dialect/versions.txt)
+          plan=$(jq -cn --argjson status "$status" --argjson issues "$issues" --arg branches "$branches" --arg listed "$listed" --arg dawgs "$DAWGS" '
+            ([$branches | split("\n")[] | select(contains("/vet/dawgs-")) | split("/vet/dawgs-")[1]] - ($listed | split("\n"))) as $open
+            | reduce ($status[] | select(.status == "unvetted")) as $r ({}; .[$r.dawgs] = $r.upstream)
+            | to_entries
+            | map(select(if $dawgs != "" then .key == $dawgs
+                         else .key as $v | any($issues[]; .title | startswith("dawgs \($v) ")) | not end))
+            | map(select($dawgs != "" or $open == [] or (.key as $v | $open | index([$v])))) as $ready
+            | {pick: ($ready | first), waiting: (if $ready == [] then . else [] end), open: $open}')
+          pick=$(printf '%s\n' "$plan" | jq -r '.pick // empty | "\(.key) \(.value)"')
+          printf '%s\n' "$plan" | jq -r '
+            select(.waiting != []) | (.waiting | map("dawgs \(.key) (BloodHound \(.value))") | join(", "))
+              + " waits: one version is vetted at a time, and "
+              + (.open | map("`vet/dawgs-\(.)`") | join(", "))
+              + " is neither merged nor deleted (build/README.md, \"A new dawgs version\")."' | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$pick" ] && [ -n "$DAWGS" ]; then
+            echo "::error::no supported BloodHound release ships an unvetted dawgs $DAWGS"; exit 1
+          fi
+          echo "to vet: ${pick:-nothing new}"
+          echo "dawgs=${pick% *}" >> "$GITHUB_OUTPUT"
+          echo "upstream=${pick#* }" >> "$GITHUB_OUTPUT"
+  # The bounds on suites and e2e are those of the same jobs in ci.yml and e2e.yml.
+  # The long step of each job has a lower one of its own: a job that runs into
+  # its bound is cancelled, a step that does fails, and `report` then says so.
+  suites:
+    needs: find
+    if: needs.find.outputs.dawgs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env: { POSTGRES_USER: bloodtrail, POSTGRES_PASSWORD: bloodtrail, POSTGRES_DB: bloodtrail }
+        ports: ["55432:5432"]
+        options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      DAWGS: ${{ needs.find.outputs.dawgs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      - run: ./build/list-dawgs.sh "$DAWGS"
+      - run: ./build/dawgs-suites.sh --dawgs "$DAWGS"
+        timeout-minutes: 26
+        env:
+          BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
+  e2e:
+    needs: find
+    if: needs.find.outputs.dawgs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DAWGS: ${{ needs.find.outputs.dawgs }}
+      UPSTREAM: ${{ needs.find.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - run: ./build/list-dawgs.sh "$DAWGS"
+      - run: ./build/e2e.sh "$UPSTREAM"
+        timeout-minutes: 50
+      - name: Collect logs on failure
+        if: failure()
+        run: docker compose --project-directory .build/e2e -f .build/e2e/docker-compose.yml logs --no-color > e2e-logs.txt || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with: { name: "e2e-logs-${{ needs.find.outputs.upstream }}", path: e2e-logs.txt }
+  diff:
+    needs: find
+    if: needs.find.outputs.dawgs != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DAWGS: ${{ needs.find.outputs.dawgs }}
+    outputs:
+      report: ${{ steps.diff.outputs.report }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      - run: ./build/list-dawgs.sh "$DAWGS"
+      # The whole report is the run's artifact, since it can be megabytes long:
+      # a step's summary holds 1 MiB, and an issue 65,536 characters. What does
+      # not fit is left out by whole lines, and the reader told where it is. The
+      # delimiter is random because the report quotes text from dawgs.
+      - id: diff
+        timeout-minutes: 12
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ./build/dawgs-diff.sh "$DAWGS" > report.md
+          # first BYTES prints that much of it (in the C locale awk counts bytes).
+          first() {
+            LC_ALL=C awk -v max="$1" -v rest="**Cut short here.** The whole report is the artifact dawgs-diff-$DAWGS of [the run]($RUN_URL)." '
+              { size += length($0) + 1 }
+              size > max { cut = 1; exit }
+              { print }
+              /^```/ { fenced = !fenced }
+              END { if (cut) { if (fenced) print "```"; print ""; print rest } }' report.md
+          }
+          first 900000 >> "$GITHUB_STEP_SUMMARY"
+          end="end-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            echo "report<<$end"
+            first 50000
+            echo "$end"
+          } >> "$GITHUB_OUTPUT"
+      # overwrite: a re-run of this job uploads under the same name.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: "dawgs-diff-${{ needs.find.outputs.dawgs }}", path: report.md, if-no-files-found: error, overwrite: true }
+  # The only job that can write to the repository; it runs no dawgs code.
+  report:
+    needs: [find, suites, e2e, diff]
+    if: ${{ !cancelled() && needs.find.outputs.dawgs != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: ./build/report-dawgs.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAWGS: ${{ needs.find.outputs.dawgs }}
+          UPSTREAM: ${{ needs.find.outputs.upstream }}
+          SUITES: ${{ needs.suites.result }}
+          E2E: ${{ needs.e2e.result }}
+          DIFF: ${{ needs.diff.result }}
+          REPORT: ${{ needs.diff.outputs.report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

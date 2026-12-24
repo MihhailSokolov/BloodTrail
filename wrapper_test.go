@@ -1419,6 +1419,8 @@ func (f *fakePGBackend) DeleteRelationshipsByKinds(context.Context, graph.Kinds)
 	return f.deleteErr
 }
 
+func (f *fakePGBackend) RefreshKinds(context.Context) error { return nil }
+
 // TestDriverCapabilityWritesSettleByWhereTheErrorArose pins
 // settleOverrideWrite and settleDeleteFailure: an error that proves nothing
 // was executed resolves without an Apply, but an error that may have

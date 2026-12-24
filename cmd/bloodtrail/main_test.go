@@ -59,6 +59,21 @@ func TestKeepPostgresIsARollbackFlag(t *testing.T) {
 	}
 }
 
+// TestAPIURLIsEmptyUnlessGiven pins that a command line without --api-url
+// leaves the address to the installer, which takes it from the project's
+// published ports: a default filled in here would look like the operator's
+// choice.
+func TestAPIURLIsEmptyUnlessGiven(t *testing.T) {
+	for _, command := range []string{"install", "verify", "rollback"} {
+		if opts, err := parseFlags(command, []string{"--yes"}, io.Discard); err != nil || opts.APIURL != "" {
+			t.Errorf("%s: API URL %q, err = %v; want none", command, opts.APIURL, err)
+		}
+		if opts, err := parseFlags(command, []string{"--api-url", "https://bh.example"}, io.Discard); err != nil || opts.APIURL != "https://bh.example" {
+			t.Errorf("%s --api-url: API URL %q, err = %v", command, opts.APIURL, err)
+		}
+	}
+}
+
 func TestConfirmFrom(t *testing.T) {
 	cases := []struct {
 		name   string

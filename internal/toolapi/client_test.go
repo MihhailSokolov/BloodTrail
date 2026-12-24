@@ -4,8 +4,10 @@ package toolapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -128,5 +130,67 @@ func TestMigrateCancelsAMigrationItStopsWaitingFor(t *testing.T) {
 				t.Errorf("the error does not say the migration was cancelled: %v", err)
 			}
 		})
+	}
+}
+
+// flakyStatus is a tool API whose status requests answer with states in turn,
+// "" standing for a request that fails, and with the last one from then on.
+type flakyStatus struct {
+	states []string
+	asked  int
+	onFail func()
+}
+
+func (f *flakyStatus) Do(_ context.Context, method, _ string) (int, []byte, error) {
+	if method != http.MethodGet {
+		return http.StatusAccepted, nil, nil
+	}
+	state := f.states[min(f.asked, len(f.states)-1)]
+	f.asked++
+	if state == "" {
+		if f.onFail != nil {
+			f.onFail()
+		}
+		return 0, nil, errors.New("docker: Error response from daemon: timeout")
+	}
+	return http.StatusOK, []byte(`{"state":"` + state + `"}`), nil
+}
+
+// TestWaitUntilIdleToleratesFailedPolls pins how a migration of hours survives
+// a status request that fails: five in a row are asked again, the sixth is
+// returned, and an answer in between starts the count over.
+func TestWaitUntilIdleToleratesFailedPolls(t *testing.T) {
+	five := []string{"", "", "", "", ""}
+	for _, c := range []struct {
+		name   string
+		states []string
+		ok     bool
+		asked  int
+	}{
+		{"five in a row", append(slices.Clone(five), StateIdle), true, 6},
+		{"five in a row, twice", slices.Concat(five, []string{StateMigrating}, five, []string{StateIdle}), true, 12},
+		{"six in a row", append(slices.Clone(five), "", StateIdle), false, 6},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api := &flakyStatus{states: c.states}
+			err := (Client{BaseURL: "http://x", Transport: api}).WaitUntilIdle(context.Background(), time.Microsecond, time.Hour)
+			if (err == nil) != c.ok || api.asked != c.asked {
+				t.Errorf("asked %d times, error %v; want %d times, success %v", api.asked, err, c.asked, c.ok)
+			}
+			if err != nil && !contains(err.Error(), "daemon: timeout") {
+				t.Errorf("the error is not the failed request's: %v", err)
+			}
+		})
+	}
+}
+
+// TestWaitUntilIdleStopsAtAnInterruptedPoll pins that an interrupt, which is
+// what makes the request under way fail, is not taken for a failed poll.
+func TestWaitUntilIdleStopsAtAnInterruptedPoll(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	api := &flakyStatus{states: []string{""}, onFail: cancel}
+	if err := (Client{BaseURL: "http://x", Transport: api}).WaitUntilIdle(ctx, time.Hour, time.Hour); err == nil || api.asked != 1 {
+		t.Errorf("asked %d times, error %v; want one request and its error", api.asked, err)
 	}
 }

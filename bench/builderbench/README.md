@@ -199,7 +199,9 @@ realistically sized graph (see the 5M workflow below), the same way
 database, not just the one about to be loaded -- fine for a disposable test
 database (integration tests reseed their own data on every run), but don't
 point it at anything you care about. `builderbench` itself never writes any
-graph data of its own.
+graph data of its own, but it does assert its schema, which creates the tables,
+the kinds and a `bloodtrail_test` graph where they are missing: do not point it
+at a real BloodHound database either.
 
 ### Smoke-testing the `-pg-cap` path
 

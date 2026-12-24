@@ -420,10 +420,10 @@ difference: re-run the harness to establish it.
   whether autoanalyze has run yet.
 
 ```bash
-go run ./bench/shgen -users 20000 -out shgen-out
-go run ./bench/oggen -users 100000 -ad shgen-out -out oggen-out
+go run ./bench/shgen -users 20000 -out shgen-20k
+go run ./bench/oggen -users 100000 -ad shgen-20k -out oggen-out
 # One arm at a time, each on an empty database:
 python3 bench/oggen/bench.py --port 8080 --password "$PASS" --label stock-pg \
-    --ad shgen-out --data oggen-out --delete --repeats 7 --out og-stock.json
+    --ad shgen-20k --data oggen-out --delete --repeats 7 --out og-stock.json
 python3 bench/shgen/compare.py og-stock.json og-bloodtrail.json
 ```

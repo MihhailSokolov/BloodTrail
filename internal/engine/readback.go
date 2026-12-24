@@ -272,9 +272,11 @@ type readbackResult struct {
 // Then the candidates (viewCandidates): the View rows cs's write may have
 // removed without naming them by key -- every node or edge a kind-scoped
 // delete criteria (NodeKindCriteria, EdgeKindCriteria) matches in view, and
-// every node view still knows under an objectid (2) found on no row. They
-// are re-read by id exactly like (1) and (3) (rereadByID), in the same
-// chunks, skipping any id the lookups above already answered: a present
+// every node view knows under an objectid of (2) that no row (1) or (2)
+// returned: that objectid may be on no row any more, or on a node created
+// since (unansweredObjectIDs). They are re-read by id exactly like (1) and
+// (3) (rereadByID), in the same chunks, skipping any id the lookups above
+// already answered: a present
 // candidate joins the node or edge results -- restaged as PostgreSQL holds
 // it now -- and an absent one joins absentNodeIDs or absentEdgeIDs. This is
 // what makes a kind-scoped delete a read-back like every other write rather
@@ -561,13 +563,7 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 	}
 
 	if view != nil {
-		var absentObjectIDs []string
-		for _, oid := range objectIDs {
-			if len(oidToIDs[oid]) == 0 {
-				absentObjectIDs = append(absentObjectIDs, oid)
-			}
-		}
-		candidates, err := collectViewCandidates(view, criteriaKinds, cs, absentObjectIDs, candidateStagingBound(view))
+		candidates, err := collectViewCandidates(view, criteriaKinds, cs, unansweredObjectIDs(view, objectIDs, nodesByID), candidateStagingBound(view))
 		if err != nil {
 			return nil, err
 		}
@@ -868,6 +864,25 @@ func rekeyedEndpointIDs(view *snapshot.View, nodesByID map[uint64]nodeState, obj
 	return ids
 }
 
+// unansweredObjectIDs returns the objectids among objectIDs under which view
+// knows a node that nodesByID, the rows read so far, does not hold. That
+// PostgreSQL has a row under an objectid says nothing about that node: a
+// delete may have removed it and another write created a new one under the
+// same objectid, all before this read-back.
+func unansweredObjectIDs(view *snapshot.View, objectIDs []string, nodesByID map[uint64]nodeState) []string {
+	var out []string
+	for _, objectID := range objectIDs {
+		dense, _ := view.NodesByObjectID(objectID)
+		for _, n := range dense {
+			if _, answered := nodesByID[view.GraphID(n)]; !answered {
+				out = append(out, objectID)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // rereadByID re-reads, through read, every candidate id the ChangeSet's own
 // keyed lookups have not already answered -- neither found (a key of found)
 // nor reported absent (an element of absent) -- adding each present row to
@@ -913,12 +928,12 @@ func rereadByID[S any](candidates []uint64, found map[uint64]S, absent []uint64,
 }
 
 // kindCatalog resolves kind names and kind ids against PostgreSQL's own
-// `kind` table. That table is global rather than per-graph, and append-only
-// as far as the pinned dawgs v0.8.0 is concerned (query/sql's
-// insert_or_get_kind.sql only ever adds a row; nothing there deletes or
-// renames one), so a name's id never changes under a running engine -- which
-// is what lets every caller below treat an answer the View's own kind table
-// already holds as current and skip the lookup entirely.
+// `kind` table. That table is global rather than per-graph. dawgs only ever
+// adds rows to it (query/sql's insert_or_get_kind.sql); BloodHound can rename
+// or delete one, and calls RefreshKinds after it, which retires a View that
+// names the kind (Engine.CheckKinds). That is what lets every caller below
+// treat an answer the View's own kind table already holds as current and skip
+// the lookup entirely.
 //
 // It exists as a seam for two reasons, both about dawgs' pg.KindMapper --
 // the obvious resolver, and the wrong one for read-back:
@@ -1150,8 +1165,8 @@ func resolveCriteriaKinds(ctx context.Context, catalog kindCatalog, view *snapsh
 // entries costs one lookup, not one per entry.
 //
 // view's own kind table answers first, for no round trip at all: a kind the
-// View names has the id it names (kindCatalog's own doc: the kind table is
-// append-only, so an id never moves under a running engine), and a write's
+// View names has the id it names (kindCatalog's own doc: a View whose kinds
+// changed in PostgreSQL is retired), and a write's
 // own kinds were necessarily asserted before anything could reference them,
 // so this is the common case for a triple's kind. Every name left --
 // typically none -- is resolved in ONE kind-table query

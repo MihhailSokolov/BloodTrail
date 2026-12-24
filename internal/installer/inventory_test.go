@@ -15,6 +15,10 @@ func TestUpstreamTagFromImage(t *testing.T) {
 		// number has to be normalised.
 		{"docker.io/specterops/bloodhound:9.6.0", "v9.6.0"},
 		{"docker.io/specterops/bloodhound:9.6.0-rc1", "v9.6.0-rc1"},
+		// A BloodTrail image is tagged after the release it was built from.
+		{"ghcr.io/x/bloodtrail:v9.6.0-bt0.1.0", "v9.6.0"},
+		{"ghcr.io/x/bloodtrail:v9.6.0-rc1-bt0.2.0-rc2", "v9.6.0-rc1"},
+		{"ghcr.io/x/bloodtrail:v9.6.0", "v9.6.0"},
 		// A moving tag names no particular release: refuse to guess.
 		{"docker.io/specterops/bloodhound:latest", ""},
 		{"registry.internal:5000/bloodhound", ""},

@@ -10,10 +10,10 @@ test-bench-scripts:
 	python3 -m unittest discover -s bench/oggen -p '*_test.py'
 	python3 -m unittest discover -s bench/shgen -p '*_test.py'
 
-# build/build-image.sh's dawgs check and build/dawgs-suites.sh, run against
-# stand-ins for git, go and docker (nothing is cloned, compiled or built), and
-# the workflows' key shell steps and action pins (build/test-workflows.sh). CI
-# runs this target.
+# build/build-image.sh's dawgs check and the scripts around it, run against
+# stand-ins for git, go, docker and gh (nothing is cloned, compiled, built or
+# reported), and the workflows' key shell steps and action pins
+# (build/test-workflows.sh). CI runs this target.
 test-build-scripts:
 	./build/test-build-image.sh
 	./build/test-workflows.sh

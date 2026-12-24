@@ -130,7 +130,7 @@ func dropAppendedComposeFileLine(env string, m manifest.Manifest, lines []compos
 	}
 	if len(appended) != 1 || len(kept) != 1 || !legacyWrote(m, withoutOverride(appended[0].Files, entry)) {
 		return env, "", fmt.Errorf("COMPOSE_FILE is set on lines %s, and it is not clear which was added by an earlier install: it is the one that lists %s and nothing but the files that install wrote; "+
-			"delete that line by hand (the other is the one docker compose should keep) and rerun `bloodtrail rollback`", joinAnd(numbers), compose.OverrideFileName)
+			"delete that line by hand (the other is the one docker compose should keep)", joinAnd(numbers), compose.OverrideFileName)
 	}
 	if restored, err = compose.RemoveComposeFileLineAt(env, appended[0].Line); err != nil {
 		return env, "", err

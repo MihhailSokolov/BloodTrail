@@ -191,3 +191,33 @@ func TestTryCypherSelfLoopVarLengthDeclines(t *testing.T) {
 		assertSameSet(t, enginePaths, oraclePaths, false)
 	})
 }
+
+// TestVarLengthExactRangeUniquenessMatchesOracle: dawgs unrolls an unnamed
+// directed range of exactly one or two hops into fixed steps, whose edges
+// every other step of the pattern avoids, while v0.x lets two ranges it does
+// not unroll share an edge. x and y point at each other, so a second range
+// that repeats an edge of the first answers more rows than one that may not.
+func TestVarLengthExactRangeUniquenessMatchesOracle(t *testing.T) {
+	g := seedPathParityGraph(t, pathParityFixture{
+		nodes: []pathParityNode{{name: "x", kinds: []string{"N"}}, {name: "y", kinds: []string{"N"}}, {name: "z", kinds: []string{"N"}}},
+		edges: []pathParityEdge{{"x", "y", "E"}, {"y", "x", "E"}, {"y", "z", "E"}},
+	})
+	for _, query := range []string{
+		`MATCH (a)-[:E*2..2]->(b)-[:E*2..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*2..2]->(b)-[:E*1..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*1..2]->(b)-[:E*2..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*1..2]->(b)-[:E*1..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*1..1]->(b)-[:E*1..1]->(c)-[:E*1..1]->(d) RETURN a.name, b.name, c.name, d.name`,
+		`MATCH (a)-[:E*1..1]->(b)-[:E*1..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*1..2]->(b)-[:E*1..1]->(c)-[:E*1..2]->(d) RETURN a.name, b.name, c.name, d.name`,
+		`MATCH (a)-[:E]->(b)-[:E*2..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*2..2]->(b)-[:E]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*3..3]->(b)-[:E*1..2]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH (a)-[:E*2..3]->(b)-[:E*2..3]->(c) RETURN a.name, b.name, c.name`,
+		`MATCH p = (a)-[:E*1..1]->(b)-[:E*1..2]->(c) RETURN p`,
+		`MATCH (a:N) OPTIONAL MATCH (a)-[:E*2..2]->(b) RETURN a, b`,
+		`MATCH (a:N) OPTIONAL MATCH (a)-[:E*1..1]->(b) RETURN a, b`,
+	} {
+		t.Run(query, func(t *testing.T) { g.assertServesOracle(t, query) })
+	}
+}

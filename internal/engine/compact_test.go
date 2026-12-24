@@ -373,11 +373,11 @@ func TestAdoptCompactionDiscardsWhenNotServing(t *testing.T) {
 
 // TestAdoptCompactionDiscardsWhenSegmentTailCollapsed covers the third
 // refusal condition -- segmentsAfter finding the captured prefix no longer
-// intact -- via the one production path that can actually cause it: a
-// concurrent collapseSegmentStackIfNeeded collapsing the ENTIRE segment stack
-// (including the captured prefix) into one merged Segment while a fold was
-// in flight. The base pointer is unchanged and state stays serving, so
-// only the prefix-identity check can be what refuses this.
+// intact. The engine's own collapse leaves that prefix alone while a fold
+// runs (TestCompactionIsAdoptedHoweverManyWritesArriveDuringTheFold), so the
+// collapsed stack is published by hand here. The base pointer is unchanged
+// and state stays serving, so only the prefix-identity check can be what
+// refuses this.
 func TestAdoptCompactionDiscardsWhenSegmentTailCollapsed(t *testing.T) {
 	ctx := context.Background()
 	baseView := buildApplyView(t)
@@ -395,8 +395,7 @@ func TestAdoptCompactionDiscardsWhenSegmentTailCollapsed(t *testing.T) {
 		t.Fatalf("Fold: %v", err)
 	}
 
-	// Simulate collapseSegmentStackIfNeeded firing mid-fold: the same base,
-	// but the one captured segment replaced by a merged Segment that is a
+	// The same base, but the one captured segment replaced by a merged Segment that is a
 	// different, freshly-built *Segment (not pointer-equal to capturedSegs[0],
 	// even though it carries equivalent content).
 	collapsed := snapshot.NewView(capturedBase).WithSegment(snapshot.MergeSegments(capturedSegs))
