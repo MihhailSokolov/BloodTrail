@@ -119,3 +119,50 @@ func TestServiceStopGracePeriod(t *testing.T) {
 		t.Errorf("parsed stop_grace_period = %v, %v, %v", got, set, ok)
 	}
 }
+
+// TestServicePublishedAt pins where a service's port is found on the host.
+func TestServicePublishedAt(t *testing.T) {
+	for _, c := range []struct {
+		name, ports, want string
+	}{
+		{"as upstream's compose file has it", `[{"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"8888","protocol":"tcp"}]`, "127.0.0.1:8888"},
+		{"on every address", `[{"mode":"ingress","target":8080,"published":"80","protocol":"tcp"}]`, "127.0.0.1:80"},
+		{"on every IPv4 address", `[{"host_ip":"0.0.0.0","target":8080,"published":"80"}]`, "127.0.0.1:80"},
+		{"on every IPv6 address", `[{"host_ip":"::","target":8080,"published":"80"}]`, "[::1]:80"},
+		{"on one address", `[{"host_ip":"192.0.2.7","target":8080,"published":"80"}]`, "192.0.2.7:80"},
+		{"a number, from earlier compose releases", `[{"target":8080,"published":8888,"protocol":"tcp"}]`, "127.0.0.1:8888"},
+		{"beside other ports", `[{"target":2112,"published":"1"},{"target":8080,"published":"2","protocol":"udp"},{"target":8080,"published":"3"}]`, "127.0.0.1:3"},
+		{"a range", `[{"target":8080,"published":"8000-8010"}]`, ""},
+		{"no host port", `[{"target":8080,"protocol":"tcp"}]`, ""},
+		{"none", `null`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, err := ParseConfig([]byte(`{"name":"bh","services":{"bloodhound":{"ports":` + c.ports + `}}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := cfg.Services["bloodhound"].PublishedAt(8080); got != c.want || ok != (c.want != "") {
+				t.Errorf("PublishedAt = %q, %v; want %q", got, ok, c.want)
+			}
+		})
+	}
+}
+
+// TestServiceBindSource pins which mounts name a file on the host.
+func TestServiceBindSource(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"name":"bh","services":{"bloodhound":{"volumes":[
+  {"type":"volume","source":"data","target":"/data"},
+  {"type":"bind","source":"/srv/bh/config.json","target":"/bloodhound.config.json","read_only":true,"bind":{}}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := cfg.Services["bloodhound"]
+	if got, ok := svc.BindSource("/bloodhound.config.json"); !ok || got != "/srv/bh/config.json" {
+		t.Errorf("BindSource of the file = %q, %v", got, ok)
+	}
+	for _, target := range []string{"/data", "/elsewhere"} {
+		if got, ok := svc.BindSource(target); ok {
+			t.Errorf("BindSource(%s) = %q; it is no bind mount", target, got)
+		}
+	}
+}

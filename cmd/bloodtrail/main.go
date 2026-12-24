@@ -116,7 +116,7 @@ func parseFlags(command string, args []string, errOut io.Writer) (installer.Opti
 	fs.StringVar(&opts.ProjectDir, "project-dir", "", "compose project directory (default: directory of the compose file)")
 	fs.StringVar(&opts.Image, "image", "", "BloodTrail image to install (default: derived from the running upstream tag)")
 	fs.StringVar(&opts.ImageRepo, "image-repo", installer.DefaultImageRepo, "image repository used to derive the default image")
-	fs.StringVar(&opts.APIURL, "api-url", installer.DefaultAPIURL, "BloodHound API base URL as reachable from this machine")
+	fs.StringVar(&opts.APIURL, "api-url", "", "BloodHound API base URL as reachable from this machine (default: where the compose project publishes BloodHound's port, else "+installer.DefaultAPIURL+")")
 	fs.StringVar(&opts.AdminUser, "admin-user", installer.DefaultAdminUser, "admin user for the authenticated smoke test")
 	fs.StringVar(&opts.AdminPassword, "admin-password", "", "admin password; enables the ingest-and-search smoke test (or set BLOODTRAIL_ADMIN_PASSWORD)")
 	fs.BoolVar(&opts.Yes, "yes", false, "do not ask for confirmation")

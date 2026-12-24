@@ -206,3 +206,20 @@ func TestComposeRestartNamesTheService(t *testing.T) {
 		t.Fatalf("expected one call, got %v", fake.Calls)
 	}
 }
+
+// TestConfigJSONUndoesTheDoubledDollarSigns pins that the configuration comes
+// back with the values the project holds: `docker compose config` prints a
+// compose file, where a literal $ is written $$.
+func TestConfigJSONUndoesTheDoubledDollarSigns(t *testing.T) {
+	fake := &FakeRunner{Outputs: map[string][]byte{
+		"docker compose --project-directory /srv/bh -f /srv/bh/docker-compose.yml config --format json": []byte(`{"a":"no dollar","b":"one$$two","c":"$$$$$$"}`),
+	}}
+	c := Compose{Runner: fake, File: "/srv/bh/docker-compose.yml", ProjectDir: "/srv/bh"}
+	out, err := c.ConfigJSON(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"a":"no dollar","b":"one$two","c":"$$$"}`; string(out) != want {
+		t.Errorf("ConfigJSON = %s, want %s", out, want)
+	}
+}

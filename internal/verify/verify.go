@@ -6,6 +6,7 @@ package verify
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"strings"
@@ -26,7 +27,13 @@ const apiPollInterval = 500 * time.Millisecond
 // normally gets a 401; that still proves the API is up and routing, so it
 // counts as ready. Any other outcome — 5xx, other 4xx, or a connection error
 // — keeps polling until the deadline.
+//
+// The server's certificate is not verified (livenessClient): BloodHound can
+// serve TLS with a self-signed one, and these requests ask only whether it
+// answers.
 func WaitForAPI(ctx context.Context, client *http.Client, baseURL string, timeout time.Duration) error {
+	client = livenessClient(client)
+	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(timeout)
 	url := strings.TrimRight(baseURL, "/") + "/api/version"
 	for {
@@ -43,9 +50,9 @@ func WaitForAPI(ctx context.Context, client *http.Client, baseURL string, timeou
 		}
 		if time.Now().After(deadline) {
 			if err != nil {
-				return fmt.Errorf("API at %s not ready after %s: %w", baseURL, timeout, err)
+				return fmt.Errorf("API at %s not ready after %s: %w (if BloodHound answers at another address, pass it with --api-url)", baseURL, timeout, err)
 			}
-			return fmt.Errorf("API at %s not ready after %s: HTTP %d", baseURL, timeout, resp.StatusCode)
+			return fmt.Errorf("API at %s not ready after %s: HTTP %d (if BloodHound answers at another address, pass it with --api-url)", baseURL, timeout, resp.StatusCode)
 		}
 		select {
 		case <-ctx.Done():
@@ -53,6 +60,26 @@ func WaitForAPI(ctx context.Context, client *http.Client, baseURL string, timeou
 		case <-time.After(apiPollInterval):
 		}
 	}
+}
+
+// livenessClient is client without certificate verification, for requests that
+// send nothing and trust nothing in the answer. Everything else, the smoke
+// test's login first, goes through client itself. A client with a transport of
+// another kind is returned as a copy that verifies as it does.
+func livenessClient(client *http.Client) *http.Client {
+	probe := *client
+	if probe.Transport == nil {
+		probe.Transport = http.DefaultTransport
+	}
+	if transport, ok := probe.Transport.(*http.Transport); ok {
+		transport = transport.Clone()
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		}
+		transport.TLSClientConfig.InsecureSkipVerify = true
+		probe.Transport = transport
+	}
+	return &probe
 }
 
 // LogsContain reports whether marker is in what the service's container has

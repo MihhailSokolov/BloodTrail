@@ -98,19 +98,33 @@ func (c Client) Status(ctx context.Context) (string, error) {
 	return payload.State, nil
 }
 
-// WaitUntilIdle polls Status until it reports idle or the timeout passes.
+// toleratedStatusFailures is how many status requests in a row may fail before
+// WaitUntilIdle gives up. A migration can take hours and is asked about every
+// few seconds, each time through a container of its own, so a request that
+// fails once says little about the migration.
+const toleratedStatusFailures = 5
+
+// WaitUntilIdle polls Status until it reports idle or the timeout passes. It
+// asks again after a failed request, up to toleratedStatusFailures in a row,
+// and returns the error of the next one. A request that fails because ctx is
+// done, or past the timeout, is returned at once.
 func (c Client) WaitUntilIdle(ctx context.Context, poll, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	failures := 0
 	for {
 		state, err := c.Status(ctx)
-		if err != nil {
-			return err
-		}
-		if state == StateIdle {
+		switch {
+		case err != nil:
+			failures++
+			if ctx.Err() != nil || failures > toleratedStatusFailures || time.Now().After(deadline) {
+				return err
+			}
+		case state == StateIdle:
 			return nil
-		}
-		if time.Now().After(deadline) {
+		case time.Now().After(deadline):
 			return stillMigratingError{state: state, timeout: timeout}
+		default:
+			failures = 0
 		}
 		select {
 		case <-ctx.Done():
@@ -144,7 +158,8 @@ const cancelTimeout = time.Minute
 // (PUT /pg-migration/cancel), which would otherwise go on inserting into
 // PostgreSQL behind an install that has already given up on it. The cancel
 // runs on a context detached from ctx, which is done in the second case,
-// with a bound of its own. A failed status request is returned as it is: the
+// with a bound of its own. When the wait ends because the status requests kept
+// failing (toleratedStatusFailures), their error is returned as it is: the
 // migrator's state is then unknown, and a cancel of one that is idle fails.
 func (c Client) MigrateNeoToPG(ctx context.Context, poll, timeout time.Duration) error {
 	if err := c.StartNeoToPG(ctx); err != nil {

@@ -4,10 +4,13 @@ package installer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,8 +23,12 @@ const (
 	bloodhoundService = "bloodhound"
 	appDBService      = "app-db"
 	graphDBService    = "graph-db"
-	defaultPGUser     = "bloodhound"
-	defaultPGDatabase = "bloodhound"
+
+	// configFileTarget is where BloodHound reads its configuration file in
+	// the container (the image's entrypoint names it). The image has one of
+	// its own there; upstream's example compose file shows how to mount
+	// another over it.
+	configFileTarget = "/bloodhound.config.json"
 )
 
 // upstreamTagPattern matches a plausible Docker image tag.
@@ -36,9 +43,10 @@ var versionTagPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+`)
 
 // upstreamTagFromImage derives the version tag BloodTrail images are built
 // against from the final path segment of image (so a registry host:port
-// prefix is never mistaken for a tag). It refuses digest references ("@"),
-// untagged images and the moving "latest" tag, returning "" so the caller
-// requires --image instead of guessing.
+// prefix is never mistaken for a tag). A BloodTrail image's own tag
+// ("v9.6.0-bt0.1.0") gives the upstream one it was built from. It refuses
+// digest references ("@"), untagged images and the moving "latest" tag,
+// returning "" so the caller requires --image instead of guessing.
 func upstreamTagFromImage(image string) string {
 	seg := image
 	if i := strings.LastIndex(image, "/"); i >= 0 {
@@ -51,7 +59,7 @@ func upstreamTagFromImage(image string) string {
 	if i < 0 {
 		return ""
 	}
-	tag := seg[i+1:]
+	tag, _, _ := strings.Cut(seg[i+1:], "-bt")
 	if tag == "" || tag == "latest" {
 		return ""
 	}
@@ -70,7 +78,8 @@ type inventory struct {
 	Image         string // current bloodhound image
 	UpstreamTag   string // derived from the last path segment of Image
 	DriverRow     *string
-	ActiveDriver  string // row if present, else bhe_graph_driver, else "neo4j"
+	ActiveDriver  string // the driver BloodHound boots with (resolveDriver); "unknown" when DriverErr is set
+	DriverErr     error  // why the driver could not be told, when it could not
 	PGUser, PGDB  string
 	Nodes, Edges  int64 // from PostgreSQL when the graph is there, else Neo4j best effort, else -1
 	CountSource   string
@@ -107,7 +116,9 @@ func takeInventory(ctx context.Context, c dockerx.Compose) (inventory, dbswitch.
 	if present {
 		inv.DriverRow = &row
 	}
-	inv.ActiveDriver = resolveDriver(row, present, svc)
+	if inv.ActiveDriver, inv.DriverErr = resolveDriver(row, present, svc); inv.DriverErr != nil {
+		inv.ActiveDriver = "unknown"
+	}
 
 	// Best effort for status, which only reports the size. Install, which
 	// checks a migration against the Neo4j count, does not settle for it:
@@ -131,29 +142,112 @@ func takeInventory(ctx context.Context, c dockerx.Compose) (inventory, dbswitch.
 }
 
 // appDBStore reaches BloodHound's application database the way the project
-// configures it: its PostgreSQL user and database, or BloodHound's defaults.
+// configures it, by the postgres image's own rules: the user is POSTGRES_USER,
+// or postgres, and the database is POSTGRES_DB, or named after the user.
 func appDBStore(c dockerx.Compose, cfg compose.Config) dbswitch.Store {
-	store := dbswitch.Store{Compose: c, Service: appDBService, User: defaultPGUser, Database: defaultPGDatabase}
-	if u := cfg.Services[appDBService].Environment["POSTGRES_USER"]; u != "" {
-		store.User = u
+	env := cfg.Services[appDBService].Environment
+	user := postgresSetting(env, "POSTGRES_USER", "postgres")
+	return dbswitch.Store{Compose: c, Service: appDBService, User: user, Database: postgresSetting(env, "POSTGRES_DB", user)}
+}
+
+// postgresSetting is the postgres image's setting name, or byDefault without
+// one. The image also takes the value from a file named by <name>_FILE, which
+// the configuration does not show; upstream's own value is assumed then.
+func postgresSetting(env map[string]string, name, byDefault string) string {
+	switch {
+	case env[name] != "":
+		return env[name]
+	case env[name+"_FILE"] != "":
+		return "bloodhound"
 	}
-	if d := cfg.Services[appDBService].Environment["POSTGRES_DB"]; d != "" {
-		store.Database = d
-	}
-	return store
+	return byDefault
 }
 
 // resolveDriver names the graph driver BloodHound boots with: the
-// database_switch row when there is one (row, present), else the
-// bhe_graph_driver setting of the bloodhound service, else neo4j.
-func resolveDriver(row string, present bool, svc compose.Service) string {
+// database_switch row when there is one (row, present), else BloodHound's
+// graph_driver setting (bloodhoundSetting), else neo4j. It fails when the
+// setting cannot be told, rather than take the deployment for a Neo4j one.
+func resolveDriver(row string, present bool, svc compose.Service) (string, error) {
 	if present {
-		return row
+		return row, nil
 	}
-	if d := svc.Environment["bhe_graph_driver"]; d != "" {
-		return d
+	driver, err := bloodhoundSetting(svc, "graph_driver")
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("cannot tell which graph driver BloodHound runs, there being no database_switch row: %w", err)
+	case driver == "":
+		return "neo4j", nil
 	}
-	return "neo4j"
+	return driver, nil
+}
+
+// bloodhoundSetting is the setting name (graph_driver or log_level) of
+// BloodHound's configuration as the bloodhound service gives it: the
+// environment variable bhe_<name>, else the top-level key name of a
+// configuration file mounted from the host over the image's own; "" when
+// neither sets it. That is BloodHound's order, which reads the file first and
+// lets the environment override it.
+func bloodhoundSetting(svc compose.Service, name string) (string, error) {
+	value, err := environmentSetting(svc, name)
+	if value != "" || err != nil {
+		return value, err
+	}
+	file, mounted := svc.BindSource(configFileTarget)
+	if !mounted {
+		return "", nil
+	}
+	// Decoded as BloodHound decodes it, which matches keys in any case.
+	var settings struct {
+		GraphDriver string `json:"graph_driver"`
+		LogLevel    string `json:"log_level"`
+	}
+	data, err := os.ReadFile(file)
+	if err == nil {
+		err = json.Unmarshal(data, &settings)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the %s service sets no bhe_%s, and BloodHound's configuration file, mounted from %s, cannot be read for it: %w; set bhe_%s in the service's environment, which wins over the file, to what the deployment uses",
+			bloodhoundService, name, file, err, name)
+	}
+	return map[string]string{"graph_driver": settings.GraphDriver, "log_level": settings.LogLevel}[name], nil
+}
+
+// environmentSetting is the setting name as the bloodhound service's
+// environment gives it, "" when it does not. BloodHound reads its bhe_
+// variables without regard to case and trims them, so two spellings of one can
+// be there at once; when they disagree the answer is an error.
+func environmentSetting(svc compose.Service, name string) (string, error) {
+	var values []string
+	for key, value := range svc.Environment {
+		if value = strings.TrimSpace(value); value != "" && strings.EqualFold(strings.TrimSpace(key), "bhe_"+name) {
+			values = append(values, value)
+		}
+	}
+	slices.Sort(values)
+	switch values = slices.Compact(values); len(values) {
+	case 0:
+		return "", nil
+	case 1:
+		return values[0], nil
+	}
+	return "", fmt.Errorf("the %s service sets bhe_%s more than once, to %q, under spellings that differ only in case, and which one BloodHound takes depends on the order of its environment; keep one", bloodhoundService, name, values)
+}
+
+// infoLinesHidden reports whether the bloodhound service's log levels keep
+// BloodTrail's Info lines, the one it logs when it starts among them, out of
+// the log. BloodHound shows them unless its log_level is WARN or ERROR (it
+// ignores a level it does not know), and BLOODTRAIL_LOG_LEVEL set to info or
+// debug shows them whatever that is. When the levels cannot be told, or
+// BLOODTRAIL_LOG_LEVEL is a value the driver refuses to start with, the answer
+// is no.
+func infoLinesHidden(svc compose.Service) bool {
+	switch strings.ToLower(strings.TrimSpace(svc.Environment["BLOODTRAIL_LOG_LEVEL"])) {
+	case "", "warn", "warning", "error":
+	default:
+		return false
+	}
+	level, err := bloodhoundSetting(svc, "log_level")
+	return err == nil && (strings.EqualFold(level, "WARN") || strings.EqualFold(level, "ERROR"))
 }
 
 // neo4jCounts needs cypher-shell inside graph-db and NEO4J_AUTH. The inventory

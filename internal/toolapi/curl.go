@@ -47,6 +47,10 @@ func (s CurlContainerTransport) Do(ctx context.Context, method, url string) (int
 		"-sS", "-o", "-", "-w", "\n%{http_code}",
 		"--connect-timeout", strconv.Itoa(int(connectTimeout.Seconds())),
 		"--max-time", strconv.Itoa(int(requestTimeout.Seconds())),
+		// Docker hands a container the proxies of its client's config.json as
+		// environment variables, and curl would ask a proxy for a name only
+		// the compose network knows.
+		"--noproxy", "*",
 		"-X", method, url)
 	if err != nil {
 		return 0, nil, fmt.Errorf("curl container: %w", err)

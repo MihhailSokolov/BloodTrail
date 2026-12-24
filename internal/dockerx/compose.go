@@ -51,9 +51,18 @@ func (s Compose) run(ctx context.Context, stdin io.Reader, sub ...string) ([]byt
 	return s.Runner.Run(ctx, stdin, "docker", s.Args(sub...)...)
 }
 
-// ConfigJSON returns the fully resolved project as JSON.
+// ConfigJSON returns the fully resolved project as JSON, with the values the
+// containers get. What docker compose prints is a compose file again, in
+// which it writes every $ as $$ so that reading it back does not interpolate;
+// that is undone here, since a password with a $ in it would otherwise be
+// used with two. A value taken from here has to have its $ doubled again
+// before it is written into a compose file.
 func (s Compose) ConfigJSON(ctx context.Context) ([]byte, error) {
-	return s.run(ctx, nil, "config", "--format", "json")
+	out, err := s.run(ctx, nil, "config", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	return bytes.ReplaceAll(out, []byte("$$"), []byte("$")), nil
 }
 
 // Up starts or updates the project in the background. It deliberately does not
