@@ -2278,8 +2278,13 @@ func (pb *partBuilder) pushdown(conjunct cypher.Expression) bool {
 	}
 	pb.extractObjectIDAnchor(sym, conjunct)
 	pb.extractKindConjunct(sym, conjunct)
+	indexed := nc.PropIndexed
 	pb.extractStringAnchor(sym, conjunct)
-	pb.extractValueAnchor(sym, conjunct)
+	if nc.PropIndexed == indexed {
+		// The string index did not just resolve this conjunct. When it did,
+		// the value index could only repeat its answer.
+		pb.extractValueAnchor(sym, conjunct)
+	}
 	pb.extractRegexAnchor(sym, conjunct)
 	return true
 }

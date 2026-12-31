@@ -461,9 +461,9 @@ func allDecimalDigits(b []byte) bool {
 }
 
 // ErrLimit is wrapped by the error of a snapshot that cannot be built because
-// its properties are past what one can address: maxPropID's names or
-// maxPropArena's bytes. Building it again from the same graph fails the same
-// way.
+// the graph is past what one can address: maxPropID's property names,
+// maxPropArena's bytes, or maxRowOffset's property values or kind labels.
+// Building it again from the same graph fails the same way.
 var ErrLimit = errors.New("the graph is past a limit of the in-memory snapshot")
 
 // maxPropID is the largest value PropID (a uint16) can hold, and therefore
@@ -534,18 +534,39 @@ func appendPropBytes(arena *[]byte, payload []byte) (ref, length uint32, err err
 	return uint32(start), uint32(len(payload)), nil
 }
 
+// maxRowOffset is the largest number of property values, and of kind labels,
+// a snapshot can hold over all its nodes: PropStore.nodeOffsets and
+// Snapshot.KindOffsets count them in a uint32. Past it the offsets would wrap
+// and every later node read some other node's row, as with maxPropArena.
+const maxRowOffset = uint64(math.MaxUint32)
+
+// nextRowOffset returns the offset that ends a node's row of more entries
+// after have earlier ones, or an error once that does not fit. what names the
+// entries.
+func nextRowOffset(have, more int, what string) (uint32, error) {
+	end := uint64(have) + uint64(more)
+	if end > maxRowOffset {
+		return 0, fmt.Errorf("snapshot: more than %d %s (a row offset, a uint32, would wrap): %w", maxRowOffset, what, ErrLimit)
+	}
+	return uint32(end), nil
+}
+
 // commitNodeProps interns each parsed property's name, appends its payload
 // (if any) to the Builder's shared arena, sorts the node's entries by
 // PropID, and appends them to the Builder's flat entries/offsets arrays.
 // Called only after parseNodeProps has already validated the whole bag, so
-// the only way this can now fail is internProp's own PropID-wrap guard
-// (see its doc) -- and on that error, nothing here has yet been appended to
+// the only way this can now fail is one of the limits ErrLimit lists
+// -- and on that error, nothing here has yet been appended to
 // b.propEntries/b.propOffsets (entries is a local slice, only committed
 // to Builder state once the whole loop succeeds), so the Builder's
 // property-storage state is left exactly as it was before this call, the
 // same "no partial mutation on error" contract AddNode's own doc promises
 // for a parse failure.
 func (b *Builder) commitNodeProps(parsed []parsedProp) error {
+	end, err := nextRowOffset(len(b.propEntries), len(parsed), "property values")
+	if err != nil {
+		return err
+	}
 	entries := make([]propEntry, len(parsed))
 	for i, pp := range parsed {
 		propID, err := b.internProp(pp.name)
@@ -566,7 +587,7 @@ func (b *Builder) commitNodeProps(parsed []parsedProp) error {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].prop < entries[j].prop })
 
 	b.propEntries = append(b.propEntries, entries...)
-	b.propOffsets = append(b.propOffsets, uint32(len(b.propEntries)))
+	b.propOffsets = append(b.propOffsets, end)
 	return nil
 }
 

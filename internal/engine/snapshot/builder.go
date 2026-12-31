@@ -3,6 +3,7 @@ package snapshot
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 )
@@ -100,7 +101,7 @@ func (b *Builder) AddParsedNode(databaseID uint64, kinds []KindID, props ParsedP
 // concurrency contract this relies on.
 //
 // commitNodeProps runs BEFORE id/kinds are staged, deliberately: its only
-// failure mode (internProp's PropID-wrap guard -- see its own doc) must
+// failure mode (a limit of the snapshot -- see its own doc) must
 // leave this node completely unstaged, the same "no partial mutation on
 // error" contract AddNode's own doc promises for a parse failure --
 // reversing the order would instead leave b.ids/b.kindsFlat/b.kindOffsets
@@ -110,13 +111,17 @@ func (b *Builder) addParsedNode(databaseID uint64, kinds []KindID, parsed []pars
 	if n := len(b.ids); n > 0 && databaseID <= b.ids[n-1] {
 		return fmt.Errorf("databaseID %d is not strictly greater than previous %d", databaseID, b.ids[n-1])
 	}
+	kindsEnd, err := nextRowOffset(len(b.kindsFlat), len(kinds), "kind labels")
+	if err != nil {
+		return err
+	}
 	if err := b.commitNodeProps(parsed); err != nil {
 		return err
 	}
 
 	b.ids = append(b.ids, databaseID)
 	b.kindsFlat = append(b.kindsFlat, kinds...)
-	b.kindOffsets = append(b.kindOffsets, uint32(len(b.kindsFlat)))
+	b.kindOffsets = append(b.kindOffsets, kindsEnd)
 	return nil
 }
 
@@ -159,7 +164,7 @@ type preparedProps struct {
 //
 // Like addParsedNode, databaseID must be strictly greater than every
 // previously staged node's databaseID, checked before anything else is
-// touched. internProp's PropID-wrap guard is this method's only other
+// touched. The limits ErrLimit lists are this method's only other
 // failure mode; on that error, b.ids/b.kindsFlat/b.kindOffsets/
 // b.propEntries/b.propOffsets are left exactly as they were before this
 // call, the same "no partial mutation on error" contract addParsedNode's
@@ -170,6 +175,15 @@ type preparedProps struct {
 func (b *Builder) addPreparedNode(databaseID uint64, kinds []KindID, props preparedProps) error {
 	if n := len(b.ids); n > 0 && databaseID <= b.ids[n-1] {
 		return fmt.Errorf("databaseID %d is not strictly greater than previous %d", databaseID, b.ids[n-1])
+	}
+
+	kindsEnd, err := nextRowOffset(len(b.kindsFlat), len(kinds), "kind labels")
+	if err != nil {
+		return err
+	}
+	propsEnd, err := nextRowOffset(len(b.propEntries), len(props.entries), "property values")
+	if err != nil {
+		return err
 	}
 
 	entries := make([]propEntry, len(props.entries))
@@ -196,11 +210,11 @@ func (b *Builder) addPreparedNode(databaseID uint64, kinds []KindID, props prepa
 	sort.Slice(entries, func(i, j int) bool { return entries[i].prop < entries[j].prop })
 
 	b.propEntries = append(b.propEntries, entries...)
-	b.propOffsets = append(b.propOffsets, uint32(len(b.propEntries)))
+	b.propOffsets = append(b.propOffsets, propsEnd)
 
 	b.ids = append(b.ids, databaseID)
 	b.kindsFlat = append(b.kindsFlat, kinds...)
-	b.kindOffsets = append(b.kindOffsets, uint32(len(b.kindsFlat)))
+	b.kindOffsets = append(b.kindOffsets, kindsEnd)
 	return nil
 }
 
@@ -335,25 +349,15 @@ func finalizeDerived(s *Snapshot) {
 	}
 	s.idIndex = idIndex
 
-	// maxKind and kindBitmaps mirror the original inline Build logic: every
-	// node's kind (from NodeKinds/KindOffsets) sets its bitmap bit and is a
-	// MaxKindID candidate; every edge's kind (from OutKinds, one entry per
+	// Every node's kind (from NodeKinds/KindOffsets) belongs to a set and is
+	// a MaxKindID candidate; every edge's kind (from OutKinds, one entry per
 	// edge regardless of direction) is a MaxKindID candidate too, but never
-	// touches a bitmap (bitmaps are node-kind-only).
+	// touches a set (they are node-kind-only).
+	s.kindBitmaps = nodeKindSets(n, s.KindOffsets, s.NodeKinds)
 	var maxKind KindID
-	kindBitmaps := make(map[KindID]*Bitset)
-	for i := 0; i < n; i++ {
-		lo, hi := s.KindOffsets[i], s.KindOffsets[i+1]
-		for _, k := range s.NodeKinds[lo:hi] {
-			if k > maxKind {
-				maxKind = k
-			}
-			bm, ok := kindBitmaps[k]
-			if !ok {
-				bm = NewBitset(n)
-				kindBitmaps[k] = bm
-			}
-			bm.Set(NodeID(i))
+	for _, k := range s.NodeKinds {
+		if k > maxKind {
+			maxKind = k
 		}
 	}
 	for _, k := range s.OutKinds {
@@ -361,7 +365,6 @@ func finalizeDerived(s *Snapshot) {
 			maxKind = k
 		}
 	}
-	s.kindBitmaps = kindBitmaps
 	s.MaxKindID = maxKind
 
 	// edgeKindSeen: which kinds label at least one edge at all. Sized from
@@ -406,6 +409,66 @@ func finalizeDerived(s *Snapshot) {
 	s.selfLoopKinds = selfLoopKinds
 
 	finalizePropStore(s.Props, n)
+}
+
+// nodeKindSets returns, for every kind one of n nodes carries, the set of
+// nodes carrying it; node i's kinds are kinds[offsets[i]:offsets[i+1]].
+//
+// Members are counted before any set is made, so each is made once, in the
+// form its size calls for (sparseSet). Giving every kind a bit per node, as
+// this once did, cost n/8 bytes for a kind a single node carries, and a graph
+// can hold 32,767 kinds: a few thousand nodes naming kinds of their own, one
+// OpenGraph upload, multiplied the memory of a million-node replica.
+func nodeKindSets(n int, offsets []uint32, kinds []KindID) map[KindID]*Bitset {
+	sets := make(map[KindID]*Bitset)
+	if len(kinds) == 0 {
+		return sets
+	}
+
+	// A tally per kind id between the smallest and the largest in use, rather
+	// than a map: this is asked twice for every label a node carries.
+	type tally struct {
+		members int
+		seenAt  int      // 1 + the last node counted, so a repeated label counts once
+		ids     []NodeID // a sparse set's members, in node order
+		vector  *Bitset
+	}
+	lowest, highest := slices.Min(kinds), slices.Max(kinds)
+	tallies := make([]tally, int(highest)-int(lowest)+1)
+	for i := 0; i < n; i++ {
+		for _, k := range kinds[offsets[i]:offsets[i+1]] {
+			if t := &tallies[int(k)-int(lowest)]; t.seenAt != i+1 {
+				t.seenAt = i + 1
+				t.members++
+			}
+		}
+	}
+	for j := range tallies {
+		if t := &tallies[j]; sparseSet(t.members, n) {
+			t.ids = make([]NodeID, 0, t.members)
+		} else {
+			t.vector = NewBitset(n)
+		}
+	}
+	for i := 0; i < n; i++ {
+		for _, k := range kinds[offsets[i]:offsets[i+1]] {
+			if t := &tallies[int(k)-int(lowest)]; t.vector != nil {
+				t.vector.Set(NodeID(i))
+			} else {
+				t.ids = appendDistinctTail(t.ids, NodeID(i))
+			}
+		}
+	}
+	for j := range tallies {
+		switch t := &tallies[j]; {
+		case t.members == 0:
+		case t.vector != nil:
+			sets[KindID(int(lowest)+j)] = t.vector
+		default:
+			sets[KindID(int(lowest)+j)] = newSparseBitset(t.ids)
+		}
+	}
+	return sets
 }
 
 // finalizePropStore rebuilds p's name->PropID map from its dense names

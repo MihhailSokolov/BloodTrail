@@ -1229,7 +1229,7 @@ type Snapshot struct {
 
     // derived at build or load time, never stored in the file:
     idIndex       map[uint64]NodeID   // database id -> dense id
-    kindBitmaps   map[KindID]*Bitset  // one bitset per node kind
+    kindBitmaps   map[KindID]*Bitset  // one node set per node kind
     selfLoopKinds map[KindID]struct{} // edge kinds that have at least one self-loop
     edgeKindSeen  []bool              // does any edge carry kind k?
     // plus lazily built, memoized read indexes (§6.3)
@@ -1247,8 +1247,12 @@ The field choices follow from the workload:
 - **Finding an edge by its database id** needs no hash map: `edgeIDPerm` lists forward slots in
   ascending edge-id order, and `EdgeByID` binary-searches it.
 - **Node kinds** are stored twice: a flat per-node list (a node may carry several kinds), and one
-  **dense, uncompressed bitset per node kind**, sized to the node count, so "every `User`" is a
-  ready-made set with an O(1) member count.
+  **node set per node kind**, so "every `User`" is a ready-made set with an O(1) member count. A set
+  is a dense, uncompressed bitset sized to the node count, unless at most one node in 128 carries
+  the kind. Then it is a sorted list of its members, with a small hash table over them to answer
+  membership tests (`newSparseBitset`). Callers cannot tell the two apart. The second form exists
+  because an OpenGraph upload names its own kinds: with a full-width bitset for each, 9,000 kinds
+  that one node each carried took 1.1 GB on a million-node graph.
 - **Edges carry no properties in the replica.** Edge properties are fetched from PostgreSQL only for
   the edges a served answer actually returns ([§8.4](#84-completing-the-answer)). This keeps the
   replica's size driven mainly by topology; edges outnumber nodes about ten to one in the synthetic
@@ -1364,11 +1368,21 @@ always re-checked, but must never omit one. None is stored in the snapshot file.
 | Index | File | What it holds | Built | Used for |
 |---|---|---|---|---|
 | String index | [`propindex.go`](internal/engine/snapshot/propindex.go) | For one property: the nodes carrying it as text, sorted by value, and sorted by *reversed* value | Lazily, per property | `=`, `STARTS WITH` (binary search), `ENDS WITH` (binary search on reversed text: "ends with `-512`" becomes "starts with `215-`"), `CONTAINS` (scan of the carriers) |
-| Value index | [`valueindex.go`](internal/engine/snapshot/valueindex.go) | For one property: each exact value → nodes, and for list properties each element → nodes | Lazily, per property | `n.p = <literal>`, `'x' IN n.listProp`, and OR-combinations of those |
+| Value index | [`valueindex.go`](internal/engine/snapshot/valueindex.go), [`valueindexcache.go`](internal/engine/snapshot/valueindexcache.go) | For one property: the hash of each exact value → nodes, and for list properties the hash of each element → nodes | Lazily, per property, within a byte bound (below) | `n.p = <literal>`, `'x' IN n.listProp`, and OR-combinations of those |
 | Distinct-value count | [`valueindex.go`](internal/engine/snapshot/valueindex.go) | How many different text values a property has (the count stops early at a cap) | Lazily, memoized | Deciding whether to evaluate a regular expression once per distinct value |
 | Value shape | [`valueshape.go`](internal/engine/snapshot/valueshape.go) | Whether any node carries the property as something other than text (or other than a list of text) | Lazily, per property | Guarding the text-based anchors (below) |
 | Number spellings | [`valueshape.go`](internal/engine/snapshot/valueshape.go), [`props.go`](internal/engine/snapshot/props.go) | Whether any number the property holds, as its value or inside a list or object, is stored in a non-canonical spelling (`View.NumbersCanonical`) | **Eagerly** for a new base (one pass over the property store), and once per segment when it is built | Declining every read of such a property ([§11.2](#112-matching-dawgss-semantics)) |
 | Edge-kind endpoints | [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go) | For each edge kind: the sorted list of nodes with such an edge going out, and separately coming in | **Eagerly**, for every new base before it is adopted, outside the publishing lock (`Snapshot.Warm` through `warmNewBase`, which also derives the number-spelling facts) | Starting a search from the rare side of a rare edge kind |
+
+**What a value index costs.** The value index stores no values, only a 32-bit hash of each, sorted,
+and packed lists of node ids: 4 bytes per node listed and 8 per distinct value, so at most 12 bytes
+per value the property holds. Two values with the same hash share a list, which adds a candidate the
+re-check then drops, and never loses one. Which properties are indexed depends on what clients ask
+about, so one base keeps at most 64 bytes per node of these indexes, or 64 MiB if that is more
+(`valueIndexBytes`). When a new one does not fit, the least recently used are dropped, and built
+again if asked for. An index that would exceed the whole bound alone is never used: the property is
+marked, and its queries take the candidates they would take without an index. A text equality the
+string index has just answered does not build one.
 
 **Why the value-shape guard exists.** The string index only contains nodes whose value *is* text.
 But DAWGS v0.x evaluates `STARTS WITH`, `CONTAINS`, `IN [...]` and similar on the *text form* of any
@@ -1477,12 +1491,12 @@ follows.
   few thousand written nodes, the map-only version made
   `MATCH (u:User) WHERE u.name CONTAINS 'ADMIN'` spend 790 ms of engine time, against 75 ms with an
   edges-only delta.
-- **Kinds.** `NodesOfKind(k)` returns the base bitset when there are no segments, and otherwise a
-  memoized merged bitset: base bits for nodes no segment overrides, plus live segment nodes that
-  carry `k`. A kind that no base node and no live segment node carries gets one shared empty set and
-  is not memoized. Any name in the kind table is a valid label, relationship kinds included, and
-  memoizing a full-width bitset for each one asked about once let a client hold 131 KB per kind per
-  view on a million-node graph.
+- **Kinds.** `NodesOfKind(k)` returns the base's set when there are no segments, and otherwise a
+  memoized merged one, in whichever of the two forms its size calls for: base members no segment
+  overrides, plus live segment nodes that carry `k`. A kind that no base node and no live segment
+  node carries gets one shared empty set and is not memoized. Any name in the kind table is a valid
+  label, relationship kinds included, and memoizing a full-width bitset for each one asked about
+  once let a client hold 131 KB per kind per view on a million-node graph.
 - **Adjacency.** A node's edges are its base CSR slots, minus slots whose edge a segment touched
   (tracked in a bitset over forward slots) and minus edges to dead nodes, followed by the segments'
   own live edges. Walking that union through a callback for every node was the dominant cost of
@@ -1566,6 +1580,7 @@ layered view it came from are equivalent, compared by database id.
 [`kinds.go`](internal/engine/snapshot/kinds.go), [`props.go`](internal/engine/snapshot/props.go),
 [`propindex.go`](internal/engine/snapshot/propindex.go),
 [`valueindex.go`](internal/engine/snapshot/valueindex.go),
+[`valueindexcache.go`](internal/engine/snapshot/valueindexcache.go),
 [`valueshape.go`](internal/engine/snapshot/valueshape.go),
 [`deltapropindex.go`](internal/engine/snapshot/deltapropindex.go),
 [`edgekindindex.go`](internal/engine/snapshot/edgekindindex.go),
@@ -2960,7 +2975,8 @@ planner tries to turn it into a candidate set:
   searched for, the literal itself.
 - **Values.** `n.p = <literal>`, `'x' IN n.list` (text literal, and only if the property holds lists
   of text), and OR-combinations of those use the value index, but only if the result is at least
-  four times smaller than the alternative. A code comment records that an unselective
+  four times smaller than the alternative. A text equality the text lookup above has just answered
+  skips this step, which could only find the same nodes. A code comment records that an unselective
   `t.enabled = true` (900k of 920k nodes) would otherwise have turned a 0.85× query into a 2.8× one.
 - **Regular expressions.** `n.p =~ '...'` is evaluated **once per distinct value** of the property,
   when there are few distinct values (for example, "Computers with unsupported operating systems"
@@ -4690,7 +4706,7 @@ size from fixed per-element sizes:
 | Each edge | 28 | Targets 4 + 4 and kinds 2 + 2 for the forward and reverse CSR (12 bytes: the bare path-search topology), plus the database edge id 8, the reverse-to-forward pointer 4 and the edge-id permutation 4 (16 bytes: what builder serving needs) |
 | Each node | 52 | Database id 8, forward and reverse offsets 8 + 8, kind offset 4, and an estimated 24 for its entry in the id map |
 | Each kind label on a node | 2 | `NodeKinds` |
-| Each distinct node kind | N/8 + 24 | One full-width bitset |
+| Each distinct node kind | 120, plus N/8 or 12 to 20 per node carrying it | A map entry and the set's own fields, plus one full-width bitset, or for a kind at most one node in 128 carries, a member list (4) and a hash table (8 to 16) |
 | Each property value | 24 + its bytes | One `propEntry`, plus its text or JSON in the arena |
 | Each node's property list | 4 | Its offset |
 | Each objectid index entry | 24 | The key shares the arena's bytes |
@@ -4706,6 +4722,10 @@ not include the eagerly built edge-kind index, its memo of relationship-kind uni
 ([§6.3](#63-read-indexes-that-postgresql-does-not-have); it also holds every view's merged copies,
 and is bounded at eight unions of 4 bytes per node with a 64 MiB floor, about 145 MiB at 4.76
 million nodes), the lazily built property indexes and value-shape memos, or Go's own heap overhead.
+Of the property indexes, the string index takes up to 12 bytes per text value of each property
+queried (three lists of node ids), and the value indexes of one base together at most 64 bytes per
+node with a 64 MiB floor, about 291 MiB at 4.76 million nodes
+([§6.3](#63-read-indexes-that-postgresql-does-not-have)).
 For a view with segments (`View.ApproxBytes`) it adds each segment, with the earlier segments a
 merged one still refers to ([§6.4](#64-segments-the-write-through-deltas)), and then every helper
 structure `View.Warm` builds, building them first if nothing has: the merged segment and the virtual
@@ -4742,8 +4762,11 @@ collecting. The README therefore recommends setting `GOMEMLIMIT` on the BloodHou
 benchmark graph, `GOMEMLIMIT=2800MiB` took the container from 3.9 GiB resident to 1.6–2.2 GiB with
 no loss of speed. A reasonable value is about three times the size BloodTrail logs (as `bytes`) on
 its `snapshot rebuilt` line, since the derived indexes and each query's working set live alongside
-the replica. `GOMEMLIMIT` is a soft limit; raising `GOGC` instead does the opposite of what is
-wanted (`GOGC=400` got the container killed for lack of memory).
+the replica. The indexes alone are a small part of that: on 100,000 users with realistic property
+bags, one equality query on each of their 27 properties took the heap from 97 to 116 MiB. On a graph
+of only a few tens of megabytes, allow for the value indexes' 64 MiB on top
+([§15.2](#152-what-the-estimate-leaves-out)). `GOMEMLIMIT` is a soft limit; raising `GOGC` instead
+does the opposite of what is wanted (`GOGC=400` got the container killed for lack of memory).
 
 Within a single Cypher query, the live-rows budget (2,000,000 intermediate rows,
 [§11.9](#119-budgets)) is what bounds working memory.
@@ -5445,10 +5468,12 @@ in the [README](README.md).
   ([§17.5](#175-opengraph)). The updates happen one at a time.
 - **Memory grows with the graph.** Everything is held in memory, so the RAM a deployment needs grows
   with its graph ([Section 15](#15-memory)).
-- **At most 65,536 distinct property names, and 4 GiB of property text.** Properties are indexed by
-  a 16-bit name id and a 32-bit offset into one byte arena ([§6.2](#62-node-properties)). BloodHound
-  itself declares about 200 names, but OpenGraph uploads choose theirs freely, so one that puts
-  identifiers in property names can pass the first limit. A graph past either cannot be loaded:
+- **At most 65,536 distinct property names, 4 GiB of property text, and 4,294,967,295 property values
+  or kind labels.** Properties are indexed by a 16-bit name id and a 32-bit offset into one byte
+  arena ([§6.2](#62-node-properties)), and each node's values and kinds by 32-bit offsets into one
+  array of each. BloodHound itself declares about 200 names, but OpenGraph uploads choose theirs
+  freely, so one that puts identifiers in property names can pass the first limit. The last is out
+  of reach in practice: that many values would take about 103 GB. A graph past any cannot be loaded:
   every load fails with the reason in the log and is retried, and every query goes to PostgreSQL
   until the graph is back under it ([§14.1](#141-compaction)).
 - **Some writes cost a full reload**: free-form commands, updates or deletes by filters BloodTrail
@@ -5756,7 +5781,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | **Apply** | Folding a committed write's touched keys into the replica as a new segment |
 | **Base snapshot** | The complete, immutable, array-packed copy of the graph beneath the segments |
 | **BFS** | Breadth-first search: exploring a graph one ring of neighbours at a time |
-| **Bitset** | A set of nodes stored as one bit per node |
+| **Bitset** | A set of nodes stored as one bit per node; the type of that name in the code also holds small sets as a list |
 | **Collation** | The rules a database uses to order text |
 | **Commit** | The moment a transaction's changes become permanent and visible |
 | **Compaction** | Folding the segments into a new base, in memory |

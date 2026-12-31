@@ -4,8 +4,13 @@ package interpret
 
 import (
 	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/specterops/dawgs/cypher/frontend"
+
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -185,5 +190,52 @@ func TestValueAnchorRefusesMarginalPostings(t *testing.T) {
 	if len(nc.PropCandidates)*valueAnchorMargin > n {
 		t.Fatalf("anchored on %d candidates against %d nodes, which does not clear the margin",
 			len(nc.PropCandidates), n)
+	}
+}
+
+// TestStringEqualityBuildsNoValueIndex: the string index resolves a lone
+// string equality, and the value index could only repeat its answer. It was
+// built all the same, to be asked for a count, and at a million nodes that
+// kept 134 MB for `n.name = 'x'`. What planning allocates shows it: an index
+// takes several bytes for every node, and resolving one name a few hundred.
+func TestStringEqualityBuildsNoValueIndex(t *testing.T) {
+	const n = 20_000
+	snap := buildValueAnchorFixture(t, n)
+	planned := func(query string) (nc *NodeConstraint, allocated uint64) {
+		parsed, err := frontend.ParseCypher(frontend.NewContext(), query)
+		if err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		// Planning alone: the parser allocates more than an index does.
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		q, ok := Plan(parsed, snap, dialect.Legacy)
+		runtime.ReadMemStats(&after)
+		if !ok {
+			t.Fatalf("%s: not planned", query)
+		}
+		return q.Parts[0].Nodes["n"], after.TotalAlloc - before.TotalAlloc
+	}
+	// STARTS WITH warms the string index, and is no question a value index
+	// answers.
+	planned(`MATCH (n) WHERE n.name STARTS WITH 'N000001' RETURN n`)
+	for _, query := range []string{
+		`MATCH (n) WHERE n.name = 'N000007' RETURN n`,
+		`MATCH (n:Base) WHERE n.name = 'N000007' RETURN n`,
+		`MATCH (n:Base) WHERE 'N000007' = n.name RETURN n`,
+		`MATCH (n:Base {name: 'N000007'}) RETURN n`,
+		`MATCH (n:Base) WHERE n.name = 'nobody' RETURN n`,
+	} {
+		want := 1
+		if strings.Contains(query, "nobody") {
+			want = 0
+		}
+		nc, allocated := planned(query)
+		if !nc.PropIndexed || len(nc.PropCandidates) != want {
+			t.Errorf("%s: anchored %v on %d candidates, want %d", query, nc.PropIndexed, len(nc.PropCandidates), want)
+		}
+		if allocated > 2*n {
+			t.Errorf("%s: planning allocated %d bytes for %d nodes, so it indexed them", query, allocated, n)
+		}
 	}
 }

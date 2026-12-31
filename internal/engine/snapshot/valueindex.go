@@ -3,10 +3,14 @@
 package snapshot
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"hash/maphash"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
+	"sync"
 )
 
 // valueIndex is one property's EXACT-match postings: the nodes carrying each
@@ -32,12 +36,123 @@ import (
 type valueIndex struct {
 	prop PropID
 
-	// scalar maps a value's canonical key to the nodes carrying exactly that
-	// value; element does the same for each member of a list value. A node
-	// with a list value appears in element once per distinct member and not
-	// in scalar at all.
-	scalar  map[string][]NodeID
-	element map[string][]NodeID
+	// scalar holds the nodes carrying each value; element does the same for
+	// each member of a list value. A node with a list value appears in
+	// element once per distinct member and not in scalar at all.
+	scalar  postings
+	element postings
+
+	// nonString: some node carries the property as a scalar other than a
+	// string, a JSON null included.
+	nonString bool
+
+	// mixedOnce guards mixed, which runs of scalar hold more than one
+	// distinct string -- see mixedRuns.
+	mixedOnce sync.Once
+	mixed     map[int]struct{}
+}
+
+// postings lists the nodes carrying each of a set of values, packed: the
+// values' hashes ascending, and per hash one run of ascending node ids.
+//
+// The value itself is not kept. The property store already holds it, and a
+// map from value to nodes held its key a second time, beside a slice and a
+// map slot per value: 134 MB for the names of a million nodes, more than
+// their text. This takes 4 bytes per node listed and 8 per distinct value.
+//
+// Two values can share a hash, so a run is a SUPERSET of the nodes carrying
+// the value looked up, by about one in four billion per distinct value of the
+// property. It is never short, and every caller re-verifies what a candidate
+// source returns. The hash is seeded per process (valueSeed), so nobody can
+// choose values that collide.
+type postings struct {
+	hashes []uint32
+	starts []uint32 // len(hashes)+1; hashes[i]'s run is nodes[starts[i]:starts[i+1]]
+	nodes  []NodeID
+}
+
+// newPostings packs entries, each a value's hash in its upper half and the
+// id of a node carrying that value in its lower. They must come in ascending
+// order of node, no two of them equal, and are used up.
+func newPostings(entries []uint64) postings {
+	if len(entries) == 0 {
+		return postings{}
+	}
+	entries = sortedByHash(entries)
+	distinct := 1
+	for i := 1; i < len(entries); i++ {
+		if entries[i]>>32 != entries[i-1]>>32 {
+			distinct++
+		}
+	}
+	p := postings{
+		hashes: make([]uint32, 0, distinct),
+		starts: make([]uint32, 0, distinct+1),
+		nodes:  make([]NodeID, len(entries)),
+	}
+	for i, e := range entries {
+		if i == 0 || e>>32 != entries[i-1]>>32 {
+			p.hashes = append(p.hashes, uint32(e>>32))
+			p.starts = append(p.starts, uint32(i))
+		}
+		p.nodes[i] = NodeID(e)
+	}
+	p.starts = append(p.starts, uint32(len(entries)))
+	return p
+}
+
+// sortedByHash returns entries ordered by their upper halves, equal ones
+// staying in the order they came in: a radix sort, a byte at a time. The
+// result may share entries' storage, and entries is overwritten.
+//
+// A comparison sort knows nothing of the order the entries already have. It
+// made the index of a property with a handful of values, over a million
+// nodes, three times as slow to build as the map it replaces.
+func sortedByHash(entries []uint64) []uint64 {
+	from, to := entries, make([]uint64, len(entries))
+	for shift := 32; shift < 64; shift += 8 {
+		var next [257]int // next[b+1] counts byte b, then next[b] is where its next entry goes
+		for _, e := range from {
+			next[int(uint8(e>>shift))+1]++
+		}
+		for b := 1; b < len(next); b++ {
+			next[b] += next[b-1]
+		}
+		for _, e := range from {
+			b := uint8(e >> shift)
+			to[next[b]] = e
+			next[b]++
+		}
+		from, to = to, from
+	}
+	return from
+}
+
+// run returns the i'th run of node ids: read-only, shared with every caller.
+func (p *postings) run(i int) []NodeID {
+	return p.nodes[p.starts[i]:p.starts[i+1]:p.starts[i+1]]
+}
+
+// of returns the nodes carrying a value of the given hash, nil when none do.
+func (p *postings) of(hash uint32) []NodeID {
+	i, ok := slices.BinarySearch(p.hashes, hash)
+	if !ok {
+		return nil
+	}
+	return p.run(i)
+}
+
+func (p *postings) bytes() int64 {
+	return int64(len(p.hashes)+len(p.starts))*bytesPerUint32 + int64(len(p.nodes))*bytesPerNodeID
+}
+
+// side returns the postings a lookup reads: element's for list membership,
+// scalar's for equality.
+func (idx *valueIndex) side(element bool) *postings {
+	if element {
+		return &idx.element
+	}
+	return &idx.scalar
 }
 
 // valueKey encodes v canonically, matching the equality this package's
@@ -66,75 +181,122 @@ func valueKey(v any) (string, bool) {
 	}
 }
 
-// valueIndexFor builds prop's postings once and memoizes them. nil means the
-// property is not interned in this snapshot at all.
-func (s *Snapshot) valueIndexFor(prop PropID) *valueIndex {
-	s.valueIdxMu.Lock()
-	defer s.valueIdxMu.Unlock()
-	if idx, ok := s.valueIdx[prop]; ok {
-		return idx
-	}
-	if int(prop) >= len(s.Props.names) {
-		return nil
-	}
+// valueSeed and textSeed key the hashes postings are stored under: textSeed a
+// string's, valueSeed every other scalar's, so the two never meet by design.
+var valueSeed, textSeed = maphash.MakeSeed(), maphash.MakeSeed()
 
-	idx := &valueIndex{
-		prop:    prop,
-		scalar:  make(map[string][]NodeID),
-		element: make(map[string][]NodeID),
+// valueHash hashes v so that two values share a hash whenever valueKey gives
+// them one key. ok is false for a composite value, as valueKey's is.
+func valueHash(v any) (uint32, bool) {
+	switch val := v.(type) {
+	case nil:
+		return scalarHash('z', 0), true
+	case bool:
+		return boolHash(val), true
+	case float64:
+		return numberHash(val), true
+	case string:
+		return uint32(maphash.String(textSeed, val)), true
+	default:
+		return 0, false
 	}
+}
 
-	// Built straight off the stored entries rather than through
-	// PropStore.Value, which boxes every value into an `any` and -- for an
-	// ARRAY -- runs encoding/json over its raw text. One index over a
-	// million-node graph would be a million allocations and, for a list
-	// property, a million JSON parses; measured, that was most of a
-	// quarter-second landing on whichever query happened to touch the
-	// property first.
+func scalarHash(tag byte, payload uint64) uint32 {
+	var b [9]byte
+	b[0] = tag
+	binary.LittleEndian.PutUint64(b[1:], payload)
+	return uint32(maphash.Bytes(valueSeed, b[:]))
+}
+
+func boolHash(b bool) uint32 {
+	if b {
+		return scalarHash('b', 1)
+	}
+	return scalarHash('b', 0)
+}
+
+func numberHash(f float64) uint32 {
+	if f == 0 {
+		f = 0 // -0 and 0 are equal under ==, so they must hash identically
+	}
+	return scalarHash('f', math.Float64bits(f))
+}
+
+// buildValueIndex indexes prop's values, or returns nil when the finished
+// index would take more than limit bytes -- in which case it stops as soon as
+// it knows.
+//
+// Built straight off the stored entries rather than through PropStore.Value,
+// which boxes every value into an `any` and -- for an ARRAY -- runs
+// encoding/json over its raw text. One index over a million-node graph would
+// be a million allocations and, for a list property, a million JSON parses;
+// measured, that was most of a quarter-second landing on whichever query
+// happened to touch the property first.
+func (s *Snapshot) buildValueIndex(prop PropID, limit int64) *valueIndex {
+	idx := &valueIndex{prop: prop}
+	// A posting takes bytesPerNodeID whatever it shares its value with, and
+	// postings.starts counts them in a uint32.
+	most := min(limit/bytesPerNodeID, math.MaxUint32)
+
+	var scalars, elements []uint64 // newPostings' entries
+	var hashes []uint32
 	n := s.NodeCount()
-	var elems []string
-	// Element keys repeat heavily -- a list property's vocabulary is a
-	// handful of values shared by every node that carries it -- so they are
-	// interned rather than rebuilt per node. Looking up with a []byte key is
-	// allocation-free in Go; only a genuinely new value allocates.
-	interned := make(map[string]string)
 	for i := 0; i < n; i++ {
-		lo, hi := s.Props.nodeOffsets[i], s.Props.nodeOffsets[i+1]
-		entries := s.Props.entries[lo:hi]
-		j := sort.Search(len(entries), func(j int) bool { return entries[j].prop >= prop })
-		if j >= len(entries) || entries[j].prop != prop {
+		e, ok := s.Props.entry(NodeID(i), prop)
+		if !ok {
 			continue
 		}
-		e := entries[j]
 		if e.kind == propKindArray {
-			elems = s.Props.arrayElementKeys(elems[:0], e, interned)
 			// A node appears once per DISTINCT element: `'x' IN n.prop` is a
 			// membership test, so repeats in the stored list would otherwise
 			// make the same node a repeated candidate, and a candidate
-			// source must be a set.
-			//
-			// Nodes are visited in ascending order and each appends only
-			// itself, so an element this node already contributed is the
-			// one whose postings END with this node: one look at the tail
-			// per element. Comparing every element with every earlier one,
-			// as this once did, cost k(k-1)/2 comparisons for one k-element
-			// list -- 1.2 s for 40,000 elements -- under the mutex every
-			// value-index lookup on the snapshot waits behind.
-			for _, key := range elems {
-				idx.element[key] = appendDistinctTail(idx.element[key], NodeID(i))
+			// source must be a set. Sorting finds them in k log k; comparing
+			// every element with every earlier one, as this once did, cost
+			// k(k-1)/2 comparisons for one k-element list -- 1.2 s for
+			// 40,000 elements.
+			hashes = s.Props.arrayElementHashes(hashes[:0], e)
+			slices.Sort(hashes)
+			for _, h := range slices.Compact(hashes) {
+				elements = append(elements, uint64(h)<<32|uint64(i))
 			}
-			continue
+		} else if h, ok := s.Props.entryHash(e); ok {
+			idx.nonString = idx.nonString || e.kind != propKindString
+			scalars = append(scalars, uint64(h)<<32|uint64(i))
 		}
-		if key, ok := s.Props.entryKey(e); ok {
-			idx.scalar[key] = append(idx.scalar[key], NodeID(i))
+		if int64(len(scalars)+len(elements)) > most {
+			return nil
 		}
 	}
 
-	if s.valueIdx == nil {
-		s.valueIdx = make(map[PropID]*valueIndex)
+	idx.scalar, idx.element = newPostings(scalars), newPostings(elements)
+	if idx.cost() > limit {
+		return nil
 	}
-	s.valueIdx[prop] = idx
 	return idx
+}
+
+// mixedRuns returns which of scalar's runs hold more than one distinct
+// string, because their hashes are equal: the runs whose first node cannot
+// speak for the others. Read once per index, by NodesMatchingString only, and
+// only over a property all of whose scalars are strings.
+func (idx *valueIndex) mixedRuns(p *PropStore) map[int]struct{} {
+	idx.mixedOnce.Do(func() {
+		for i := range idx.scalar.hashes {
+			ids := idx.scalar.run(i)
+			first, _ := p.stringValue(ids[0], idx.prop)
+			for _, id := range ids[1:] {
+				if s, _ := p.stringValue(id, idx.prop); s != first {
+					if idx.mixed == nil {
+						idx.mixed = make(map[int]struct{})
+					}
+					idx.mixed[i] = struct{}{}
+					break
+				}
+			}
+		}
+	})
+	return idx.mixed
 }
 
 // NodesWithValueByName returns the nodes whose property `name` is exactly
@@ -159,6 +321,7 @@ func (v *View) NodesWithArrayElementByName(name string, val any) ([]NodeID, bool
 
 func (v *View) valuePostings(name string, val any, element bool) ([]NodeID, bool) {
 	key, keyable := valueKey(val)
+	hash, _ := valueHash(val)
 	if !keyable {
 		return nil, false
 	}
@@ -170,11 +333,7 @@ func (v *View) valuePostings(name string, val any, element bool) ([]NodeID, bool
 		if idx == nil {
 			return nil, false
 		}
-		postings := idx.scalar
-		if element {
-			postings = idx.element
-		}
-		base = postings[key]
+		base = idx.side(element).of(hash)
 	} else if !v.Overlay() {
 		// The base never saw this property and there is no delta for a node
 		// to be hiding in.
@@ -199,6 +358,7 @@ func (v *View) valuePostings(name string, val any, element bool) ([]NodeID, bool
 // was meant to avoid.
 func (v *View) ValuePostingCount(name string, val any, element bool) (int, bool) {
 	key, keyable := valueKey(val)
+	hash, _ := valueHash(val)
 	if !keyable {
 		return 0, false
 	}
@@ -209,11 +369,7 @@ func (v *View) ValuePostingCount(name string, val any, element bool) (int, bool)
 		if idx == nil {
 			return 0, false
 		}
-		postings := idx.scalar
-		if element {
-			postings = idx.element
-		}
-		n = len(postings[key])
+		n = len(idx.side(element).of(hash))
 	} else if !v.Overlay() {
 		return 0, true
 	}
@@ -235,82 +391,70 @@ func (v *View) ValuePopulation(name string) (int, bool) {
 	if idx == nil {
 		return 0, false
 	}
-	total := 0
-	for _, ids := range idx.scalar {
-		total += len(ids)
-	}
-	for _, ids := range idx.element {
-		total += len(ids)
-	}
+	total := len(idx.scalar.nodes) + len(idx.element.nodes)
 	if v.Overlay() {
 		total += v.deltaPropFor(name).count()
 	}
 	return total, true
 }
 
-// entryKey renders a non-array entry's canonical key without boxing it.
-func (p *PropStore) entryKey(e propEntry) (string, bool) {
+// entry returns node n's stored value for prop, and whether it has one.
+func (p *PropStore) entry(n NodeID, prop PropID) (propEntry, bool) {
+	entries := p.entries[p.nodeOffsets[n]:p.nodeOffsets[n+1]]
+	i := sort.Search(len(entries), func(i int) bool { return entries[i].prop >= prop })
+	if i >= len(entries) || entries[i].prop != prop {
+		return propEntry{}, false
+	}
+	return entries[i], true
+}
+
+// entryHash is valueHash of a non-array entry, without boxing it.
+func (p *PropStore) entryHash(e propEntry) (uint32, bool) {
 	switch e.kind {
 	case propKindNull:
-		return "z", true
+		return scalarHash('z', 0), true
 	case propKindFalse:
-		return "b0", true
+		return boolHash(false), true
 	case propKindTrue:
-		return "b1", true
+		return boolHash(true), true
 	case propKindNumber, propKindNumberNonCanonical:
-		return numberKey(e.num), true
+		return numberHash(e.num), true
 	case propKindString:
-		return "s" + p.stringAt(e.ref, e.len), true
+		return uint32(maphash.String(textSeed, p.stringAt(e.ref, e.len))), true
 	default:
-		return "", false
+		return 0, false
 	}
 }
 
-func numberKey(f float64) string {
-	if f == 0 {
-		f = 0 // -0 and 0 are equal under ==, so they must key identically
-	}
-	return "f" + strconv.FormatUint(math.Float64bits(f), 16)
-}
-
-// arrayElementKeys appends the canonical key of each element of an array
+// arrayElementHashes appends valueHash of each scalar element of an array
 // entry to dst.
 //
 // A flat array of plain scalars -- which is what BloodHound's list properties
 // are -- is read straight out of the arena text. Anything else (an escape
 // sequence, a nested array or object) falls back to encoding/json, so the
 // fast scanner never has to be right about the hard cases.
-func (p *PropStore) arrayElementKeys(dst []string, e propEntry, interned map[string]string) []string {
+func (p *PropStore) arrayElementHashes(dst []uint32, e propEntry) []uint32 {
 	raw := p.arena[e.ref : e.ref+e.len]
-	if keys, ok := scanFlatArrayKeys(dst, raw, interned); ok {
-		return keys
+	if hashes, _, ok := scanFlatArray(dst, raw); ok {
+		return hashes
 	}
 	var v []any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return dst
 	}
 	for _, el := range v {
-		if key, ok := valueKey(el); ok {
-			dst = append(dst, key)
+		if h, ok := valueHash(el); ok {
+			dst = append(dst, h)
 		}
 	}
 	return dst
 }
 
-// scanFlatArrayKeys reads a JSON array of plain scalars, reporting false for
-// anything it is not certain of so the caller can fall back.
-func scanFlatArrayKeys(dst []string, raw []byte, interned map[string]string) ([]string, bool) {
-	intern := func(prefix string, b []byte) string {
-		if interned == nil {
-			return prefix + string(b)
-		}
-		if got, ok := interned[string(b)]; ok {
-			return got
-		}
-		key := prefix + string(b)
-		interned[string(b)] = key
-		return key
-	}
+// scanFlatArray reads a JSON array of plain scalars, appending valueHash of
+// each to dst and reporting whether all of them are strings. ok is false for
+// anything it is not certain of, so the caller can fall back.
+func scanFlatArray(dst []uint32, raw []byte) (hashes []uint32, stringsOnly, ok bool) {
+	stringsOnly = true
 	i := 0
 	skipSpace := func() {
 		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
@@ -319,16 +463,16 @@ func scanFlatArrayKeys(dst []string, raw []byte, interned map[string]string) ([]
 	}
 	skipSpace()
 	if i >= len(raw) || raw[i] != '[' {
-		return dst, false
+		return dst, false, false
 	}
 	i++
 	for {
 		skipSpace()
 		if i >= len(raw) {
-			return dst, false
+			return dst, false, false
 		}
 		if raw[i] == ']' {
-			return dst, true
+			return dst, stringsOnly, true
 		}
 		switch raw[i] {
 		case '"':
@@ -336,42 +480,44 @@ func scanFlatArrayKeys(dst []string, raw []byte, interned map[string]string) ([]
 			start := i
 			for i < len(raw) && raw[i] != '"' {
 				if raw[i] == '\\' {
-					return dst, false // an escape: let encoding/json decode it
+					return dst, false, false // an escape: let encoding/json decode it
 				}
 				i++
 			}
 			if i >= len(raw) {
-				return dst, false
+				return dst, false, false
 			}
-			dst = append(dst, intern("s", raw[start:i]))
+			dst = append(dst, uint32(maphash.Bytes(textSeed, raw[start:i])))
 			i++
 		case '[', '{':
-			return dst, false // nested: not a flat array
+			return dst, false, false // nested: not a flat array
 		case 't', 'f', 'n':
+			stringsOnly = false
 			start := i
 			for i < len(raw) && raw[i] >= 'a' && raw[i] <= 'z' {
 				i++
 			}
 			switch string(raw[start:i]) {
 			case "true":
-				dst = append(dst, "b1")
+				dst = append(dst, boolHash(true))
 			case "false":
-				dst = append(dst, "b0")
+				dst = append(dst, boolHash(false))
 			case "null":
-				dst = append(dst, "z")
+				dst = append(dst, scalarHash('z', 0))
 			default:
-				return dst, false
+				return dst, false, false
 			}
 		default:
+			stringsOnly = false
 			start := i
 			for i < len(raw) && raw[i] != ',' && raw[i] != ']' && raw[i] != ' ' {
 				i++
 			}
 			f, err := strconv.ParseFloat(string(raw[start:i]), 64)
 			if err != nil {
-				return dst, false
+				return dst, false, false
 			}
-			dst = append(dst, numberKey(f))
+			dst = append(dst, numberHash(f))
 		}
 		skipSpace()
 		if i < len(raw) && raw[i] == ',' {
@@ -379,9 +525,9 @@ func scanFlatArrayKeys(dst []string, raw []byte, interned map[string]string) ([]
 			continue
 		}
 		if i < len(raw) && raw[i] == ']' {
-			return dst, true
+			return dst, stringsOnly, true
 		}
-		return dst, false
+		return dst, false, false
 	}
 }
 
@@ -430,7 +576,9 @@ func (s *Snapshot) stringDistinctAtMost(prop PropID, cap int) (int, bool) {
 	s.distinctMu.Lock()
 	if got, ok := s.distinctCount[prop]; ok {
 		s.distinctMu.Unlock()
-		return got, true
+		// An earlier question with a larger cap may have finished a count
+		// this one would have given up on.
+		return got, got <= cap
 	}
 	if lower, ok := s.distinctAtLeast[prop]; ok && lower > cap {
 		// Already known to hold more distinct values than this cap allows.
@@ -494,29 +642,35 @@ func (v *View) NodesMatchingString(name string, match func(string) bool) ([]Node
 	prop, interned := v.PropIDByName(name)
 	var out []NodeID
 	if interned {
-		idx := v.base.valueIndexFor(prop)
-		if idx == nil {
-			return nil, false
-		}
 		// A LIST value is not in idx.scalar at all -- and `->>` renders it as
 		// its JSON text, which the pattern may well match -- so its presence
 		// refuses the question just as a non-string scalar does below. So
-		// does any value the index could not key (an object).
+		// does any value the index could not key (an object). Asked before
+		// the index is built, so a refusal does not pay for one.
 		if shape, ok := v.base.valueShapeFor(prop); !ok || shape.nonString {
 			return nil, false
 		}
-		for key, ids := range idx.scalar {
-			if len(key) == 0 || key[0] != 's' {
-				// Past the valueShape check above, only a stored JSON null
-				// can land here. It extracts to SQL NULL and matches no
-				// text predicate, so refusing is merely conservative -- the
-				// delta side, which asks the flag alone, lets one through.
-				// Any other non-string would be the case the check exists
-				// for: interpret declines a string predicate over it, and
-				// an index that skipped it would serve a SHORT answer.
-				return nil, false
-			}
-			if match(key[1:]) {
+		idx := v.base.valueIndexFor(prop)
+		if idx == nil || idx.nonString {
+			// Past the valueShape check above, only a stored JSON null can
+			// set the flag. It extracts to SQL NULL and matches no text
+			// predicate, so refusing is merely conservative -- the delta
+			// side, which asks valueShape's flag alone, lets one through. Any
+			// other non-string would be the case the check exists for:
+			// interpret declines a string predicate over it, and an index
+			// that skipped it would serve a SHORT answer.
+			return nil, false
+		}
+		mixed := idx.mixedRuns(v.base.Props)
+		for i := range idx.scalar.hashes {
+			ids := idx.scalar.run(i)
+			if _, several := mixed[i]; several {
+				for _, id := range ids {
+					if s, _ := v.base.Props.stringValue(id, prop); match(s) {
+						out = append(out, id)
+					}
+				}
+			} else if s, _ := v.base.Props.stringValue(ids[0], prop); match(s) {
 				out = append(out, ids...)
 			}
 		}

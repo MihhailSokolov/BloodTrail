@@ -2,6 +2,7 @@
 package snapshot
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"unsafe"
@@ -776,8 +777,10 @@ func sourceOfSlot(s *Snapshot, fwdIdx uint64) NodeID {
 // delta-upserted edge's current state is authoritative over whatever the
 // stale base slot still holds (pg's edge-property-merge upserts, and any
 // hypothetical kind/endpoint change), so returning that stale slot index
-// would be actively wrong rather than merely incomplete. Use
-// EdgeStateByID for any id this misses on while Overlay() is true.
+// would be actively wrong rather than merely incomplete. It misses as well
+// when the delta deleted the edge's source or target without a record for the
+// edge itself. Use EdgeStateByID for any id this misses on while Overlay() is
+// true.
 func (v *View) EdgeByID(id uint64) (fwdIdx uint64, ok bool) {
 	if v.Overlay() {
 		v.ensureDelta()
@@ -787,7 +790,14 @@ func (v *View) EdgeByID(id uint64) (fwdIdx uint64, ok bool) {
 			}
 		}
 	}
-	return v.base.EdgeByID(id)
+	fwdIdx, ok = v.base.EdgeByID(id)
+	if !ok || !v.Overlay() {
+		return fwdIdx, ok
+	}
+	if !v.Alive(sourceOfSlot(v.base, fwdIdx)) || !v.Alive(v.base.OutTargets[fwdIdx]) {
+		return 0, false
+	}
+	return fwdIdx, true
 }
 
 // EdgeStateByID returns edge id's overlay-complete effective state --
@@ -908,12 +918,12 @@ func containsKindID(kinds []KindID, k KindID) bool {
 // has no words, so Set is a no-op on it and sharing it is safe.
 var noNodes = NewBitset(0)
 
-// NodesOfKind returns the bitset of dense NodeIDs carrying kind k. With no
-// overlay that is the base snapshot's own bitset. On an overlay it is a
-// merged bitset sized to NodeCount(), memoized lazily per (View, kind) under
-// kindBitmapMu: Views are short-lived between commits, so this trades a
-// small map lookup for never recomputing the same kind's bitmap twice
-// against one View.
+// NodesOfKind returns the set of dense NodeIDs carrying kind k. With no
+// overlay that is the base snapshot's own set. On an overlay it is a merged
+// one, memoized lazily per (View, kind) under kindBitmapMu: Views are
+// short-lived between commits, so this trades a small map lookup for never
+// recomputing the same kind's set twice against one View. Either way a kind
+// few nodes carry costs memory by its members, not by the graph (Bitset).
 //
 // The one exception is a kind that no base node and no live delta node
 // carries. It answers with noNodes, an empty set sized to nothing, and is
@@ -967,38 +977,57 @@ func (v *View) deltaCarriesKind(k KindID) bool {
 	return ok
 }
 
-// buildKindBitmap computes NodesOfKind(k)'s merged result: copy the base
-// bitmap's bits for every base node the delta didn't override at all, then
-// let the merged delta's effective kind membership decide every
-// delta-touched node (base-overridden or virtual) -- set if its effective,
-// non-tombstoned state carries k, otherwise left clear. This naturally
-// covers a base node losing k, gaining it, or a virtual node carrying it
-// from the start.
+// buildKindBitmap computes NodesOfKind(k)'s merged result: the base set's
+// members the delta didn't override at all, and every delta-touched node
+// (base-overridden or virtual) whose effective, non-tombstoned state carries
+// k. This naturally covers a base node losing k, gaining it, or a virtual
+// node carrying it from the start.
+//
+// The form of the result follows from the two counts, before anything is
+// allocated (sparseSet): their sum is an upper bound on the members, since
+// an overridden base node is only counted twice, never missed.
 func (v *View) buildKindBitmap(k KindID) *Bitset {
 	v.ensureDelta()
-	out := NewBitset(v.NodeCount())
 
-	base := v.base.NodesOfKind(k)
-	base.Iterate(func(id NodeID) bool {
-		if _, overridden := v.override(id); overridden {
-			return true // decided entirely by the merged delta below
-		}
-		out.Set(id)
-		return true
-	})
-
+	var delta []NodeID
 	if v.merged != nil {
 		v.merged.IterNodes(func(pgID uint64, st NodeSegState) bool {
 			if st.Tombstoned || !containsKindID(st.KindIDs, k) {
 				return true
 			}
 			if nid, ok := v.Dense(pgID); ok {
-				out.Set(nid)
+				delta = append(delta, nid)
 			}
 			return true
 		})
 	}
+	base := v.base.NodesOfKind(k)
 
+	if atMost := base.Count() + len(delta); sparseSet(atMost, v.NodeCount()) {
+		ids := make([]NodeID, 0, atMost)
+		base.Iterate(func(id NodeID) bool {
+			if _, overridden := v.override(id); !overridden {
+				ids = append(ids, id)
+			}
+			return true
+		})
+		// A delta-added node's dense id follows every base id, but the delta
+		// lists its nodes by database id, added and overridden ones mixed.
+		ids = append(ids, delta...)
+		slices.Sort(ids)
+		return newSparseBitset(ids)
+	}
+
+	out := NewBitset(v.NodeCount())
+	base.Iterate(func(id NodeID) bool {
+		if _, overridden := v.override(id); !overridden {
+			out.Set(id)
+		}
+		return true
+	})
+	for _, id := range delta {
+		out.Set(id)
+	}
 	return out
 }
 
@@ -1171,13 +1200,13 @@ func (v *View) ApproxBytes() uint64 {
 	v.kindBitmapMu.Lock()
 	for _, bm := range v.kindBitmaps {
 		total += approxKindBitmapEntryBytes
-		total += uint64(len(bm.words)) * bytesPerUint64
+		total += bm.approxBytes()
 	}
 	v.kindBitmapMu.Unlock()
 
 	for _, bits := range []*Bitset{v.deadBits, v.overBits, v.edgeTombSlots, v.dirtyOut, v.dirtyIn, v.deltaOutBits, v.deltaInBits} {
 		if bits != nil {
-			total += uint64(len(bits.words)) * bytesPerUint64
+			total += bits.approxBytes()
 		}
 	}
 
@@ -1211,11 +1240,10 @@ func (v *View) PropValue(n NodeID, id PropID) (any, bool) {
 		if st.Tombstoned {
 			return nil, false
 		}
-		name := v.base.Props.Name(id)
-		if name == "" {
+		if int(id) >= len(v.base.Props.names) {
 			return nil, false
 		}
-		return st.PropValueByName(name)
+		return st.PropValueByName(v.base.Props.Name(id))
 	}
 	return v.base.Props.Value(n, id)
 }

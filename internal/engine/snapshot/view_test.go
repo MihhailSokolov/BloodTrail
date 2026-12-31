@@ -167,3 +167,75 @@ func TestViewMirrorsBase(t *testing.T) {
 		}
 	}
 }
+
+// TestViewPropValueOfTheEmptyName: "" is a valid JSON key, so a property can
+// be named that, and an overlay reads it by id as it does by name.
+func TestViewPropValueOfTheEmptyName(t *testing.T) {
+	b := NewBuilder(1)
+	if err := b.AddNode(1, nil, []byte(`{"":"base","p":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb SegmentBuilder
+	if err := sb.AddNodeState(1, nil, []byte(`{"":"delta"}`)); err != nil {
+		t.Fatal(err)
+	}
+	base := NewView(s)
+	overlay := base.WithSegment(sb.Build())
+
+	id, ok := overlay.PropIDByName("")
+	if !ok {
+		t.Fatal("the property named \"\" was not interned")
+	}
+	for _, tc := range []struct {
+		what string
+		v    *View
+		want string
+	}{{"base", base, "base"}, {"overlay", overlay, "delta"}} {
+		if got, ok := tc.v.PropValue(0, id); !ok || got != tc.want {
+			t.Errorf("%s: PropValue = %v, %v, want %q", tc.what, got, ok, tc.want)
+		}
+		if got, ok := tc.v.PropValueByName(0, ""); !ok || got != tc.want {
+			t.Errorf("%s: PropValueByName = %v, %v, want %q", tc.what, got, ok, tc.want)
+		}
+		if got, ok := tc.v.PropValue(0, PropID(2)); ok {
+			t.Errorf("%s: an id no property has reads as %v", tc.what, got)
+		}
+	}
+}
+
+// TestViewEdgeByIDMissesADeadEndpoint: an edge whose source or target the
+// delta deleted, without a record for the edge itself, is not in the view,
+// and EdgeByID says so as EdgeStateByID does.
+func TestViewEdgeByIDMissesADeadEndpoint(t *testing.T) {
+	b := NewBuilder(1)
+	for id := uint64(1); id <= 4; id++ {
+		if err := b.AddNode(id, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.AddEdge(12, 1, 2, 5)
+	b.AddEdge(23, 2, 3, 5)
+	b.AddEdge(34, 3, 4, 5)
+	b.AddEdge(41, 4, 1, 5)
+	s, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb SegmentBuilder
+	sb.TombstoneNode(2)
+	v := NewView(s).WithSegment(sb.Build())
+
+	for id, alive := range map[uint64]bool{12: false, 23: false, 34: true, 41: true} {
+		slot, ok := v.EdgeByID(id)
+		if _, _, _, state := v.EdgeStateByID(id); ok != alive || state != alive {
+			t.Errorf("edge %d: EdgeByID answers %v and EdgeStateByID %v, want %v", id, ok, state, alive)
+		}
+		if want, _ := s.EdgeByID(id); alive && slot != want {
+			t.Errorf("edge %d: slot %d, want %d", id, slot, want)
+		}
+	}
+}

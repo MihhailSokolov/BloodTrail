@@ -75,7 +75,11 @@ type Snapshot struct {
 	// written to a file.
 	WatermarkLineage Lineage
 
-	idIndex     map[uint64]NodeID
+	idIndex map[uint64]NodeID
+
+	// kindBitmaps holds the set of nodes carrying each kind, and no entry
+	// for a kind no node carries. A kind few nodes carry costs memory by its
+	// members, not by the graph -- see nodeKindSets.
 	kindBitmaps map[KindID]*Bitset
 
 	// selfLoopKinds holds every edge kind with at least one self-loop edge
@@ -113,8 +117,11 @@ type Snapshot struct {
 	// abandoned, so the walk is not repeated for every later query.
 	distinctAtLeast map[PropID]int
 
-	valueIdxMu sync.Mutex
-	valueIdx   map[PropID]*valueIndex
+	// valueIdxMu guards the memo, which is bounded in bytes (valueindexcache.go);
+	// valueIdxBuildMu is held, alone, while an index is built.
+	valueIdxBuildMu sync.Mutex
+	valueIdxMu      sync.Mutex
+	valueIdx        *valueIndexCache
 
 	// valueShape memoizes which JSON types a property's values take
 	// (valueshape.go), built lazily like stringIdx and guarded for the same
@@ -227,8 +234,8 @@ const (
 
 	// Rough per-entry overhead estimates for the unexported maps, covering
 	// bucket/pointer overhead in addition to the key/value payload.
-	approxIdIndexEntryBytes    = 24 // uint64 key + NodeID value + map bucket overhead
-	approxKindBitmapEntryBytes = 24 // KindID key + *Bitset pointer + map bucket overhead
+	approxIdIndexEntryBytes    = 24  // uint64 key + NodeID value + map bucket overhead
+	approxKindBitmapEntryBytes = 120 // KindID key + *Bitset pointer + map bucket overhead (24), and the Bitset itself (96)
 )
 
 // ApproxBytes estimates the snapshot's resident memory footprint: the sum of
@@ -254,7 +261,7 @@ func (s *Snapshot) ApproxBytes() uint64 {
 
 	for _, bm := range s.kindBitmaps {
 		total += approxKindBitmapEntryBytes
-		total += uint64(len(bm.words)) * bytesPerUint64
+		total += bm.approxBytes()
 	}
 
 	if s.Kinds != nil {

@@ -81,7 +81,7 @@ not show.
   image is BloodHound's own Dockerfile plus a small patch
   ([`patches/bloodhound-driver.patch`](patches/bloodhound-driver.patch)).
 - **An in-memory replica.** The driver keeps the graph in compact arrays (dense node ids,
-  forward and reverse adjacency, one bitmap per node kind) plus every node's property
+  forward and reverse adjacency, one node set per node kind) plus every node's property
   bag and a few indexes PostgreSQL does not have. Edge properties stay in PostgreSQL and
   are fetched for the edges a result actually returns.
 - **Serve or delegate.** Reads made through BloodHound's read transactions are offered to
