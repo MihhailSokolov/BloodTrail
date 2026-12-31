@@ -4027,6 +4027,14 @@ func parenthesisedPropertyLookup(expr cypher.Expression) bool {
 	return propertyRead(expr) && !isPlainPropertyLookup(expr)
 }
 
+// propertyInParens reports whether expr is a property read in parentheses of
+// its own, `(n.v)`: the form whose cast or ordering dawgs leaves out.
+// Parentheses around the variable alone, `(n).v`, do not count.
+func propertyInParens(expr cypher.Expression) bool {
+	paren, ok := expr.(*cypher.Parenthetical)
+	return ok && paren != nil && propertyRead(paren)
+}
+
 // equalityTypingOK reports whether operand, compared by `=`/`<>` against
 // other, has the SQL typing the evaluator reproduces. checkComparison asks
 // it both ways round. Two operand shapes carry a type dawgs decides for
@@ -4139,6 +4147,9 @@ func (pb *partBuilder) equalityShapeServed(left, right cypher.Expression) bool {
 			return false
 		}
 	}
+	if pb.dialect == dialect.V1 && (roundedBesideCoalesceV1(left, right) || roundedBesideCoalesceV1(right, left)) {
+		return false
+	}
 	if _, isList := unwrapParens(left).(*cypher.ListLiteral); isList {
 		return listAgainstProperty(left, right)
 	}
@@ -4155,6 +4166,28 @@ func (pb *partBuilder) equalityShapeServed(left, right cypher.Expression) bool {
 		return propertyEqualityPartner(left, false)
 	}
 	return classesComparable(pb.sqlClassOf(left), pb.sqlClassOf(right))
+}
+
+// roundedBesideCoalesceV1 reports whether computed is arithmetic of type
+// float8 -- over a property, the only operand dawgs casts to it -- and other a
+// coalesce() call. dawgs v1.0 types the call jsonb and compares the two as
+//
+//	to_jsonb(((p ->> 'a')::float8 + 0.2)::numeric + 0.0) = coalesce(...)::jsonb
+//
+// where the cast to numeric keeps 15 significant digits: 0.1 + 0.2 becomes 0.3
+// and equals a stored 0.3, and a stored 1700000000.123456 no longer equals
+// itself. The evaluator compares the float64s.
+func roundedBesideCoalesceV1(computed, other cypher.Expression) bool {
+	call, ok := unwrapParens(other).(*cypher.FunctionInvocation)
+	if !ok || call == nil || !strings.EqualFold(call.Name, cypher.CoalesceFunction) {
+		return false
+	}
+	switch unwrapParens(computed).(type) {
+	case *cypher.ArithmeticExpression, *cypher.UnaryAddOrSubtractExpression:
+		t, _ := operandTyping(computed)
+		return t == sqlNumFloat8
+	}
+	return false
 }
 
 // propertyEqualityPartner reports whether a plain property compared by
@@ -5052,7 +5085,14 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 
 	case cypher.CoalesceFunction:
 		// Only the shapes evalCoalesce reproduces dawgs' casts for.
-		if _, ok := coalesceCastKind(fi); !ok {
+		kind, ok := coalesceCastKind(fi)
+		if !ok {
+			return false
+		}
+		// dawgs v0.x casts a plain property to the call's type and leaves one
+		// in parentheses text, `coalesce((p ->> 'v'), 2)`, which PostgreSQL
+		// refuses whatever the data (42804).
+		if pb.dialect == dialect.Legacy && kind != coalesceText && slices.ContainsFunc(fi.Arguments, propertyInParens) {
 			return false
 		}
 		return pb.checkExprList(fi.Arguments, false)
@@ -5064,6 +5104,11 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		// doc); requiring a literal PropertyLookup argument here is what
 		// rejects size() on anything but a property lookup.
 		if len(fi.Arguments) != 1 {
+			return false
+		}
+		// v0.x leaves a property in parentheses text here too, and
+		// PostgreSQL has no jsonb_array_length(text) (42883).
+		if pb.dialect == dialect.Legacy && propertyInParens(fi.Arguments[0]) {
 			return false
 		}
 		pl, ok := unwrapParens(fi.Arguments[0]).(*cypher.PropertyLookup)
@@ -6414,13 +6459,17 @@ func orderPropertyName(expr cypher.Expression) (string, bool) {
 // exactly the shape the probe found unsafe. Every other alias shape
 // (property lookups, arbitrary function calls, node/edge/path values)
 // rejects outright, delegating the whole query to PostgreSQL.
+//
+// So does a property in parentheses, `ORDER BY (n.v)`: dawgs sorts that by its
+// text (`order by ((p ->> 'v'))`), where 10 comes before 9, whether or not
+// RETURN projects the property.
 func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projectedNumeric, projectedProperty map[string]bool, countAliases map[string]bool, distinct bool, orderableRowProperty func(cypher.Expression) bool) ([]OrderKey, bool) {
 	if order == nil {
 		return nil, true
 	}
 	keys := make([]OrderKey, 0, len(order.Items))
 	for _, item := range order.Items {
-		if item == nil {
+		if item == nil || propertyInParens(item.Expression) {
 			return nil, false
 		}
 		v, ok := unwrapParens(item.Expression).(*cypher.Variable)

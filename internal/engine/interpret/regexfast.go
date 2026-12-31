@@ -49,9 +49,11 @@ type RegexMatcher struct {
 
 	fold bool
 
-	// foldsCase is set when any part of the pattern matches case-
-	// insensitively, which decides how a non-ASCII subject is matched (see
-	// MatchString).
+	// foldsCase is set when the pattern starts with (?i), which decides how a
+	// non-ASCII subject is matched (see MatchString). It is read off the
+	// pattern and not off the parsed regex: Go marks a class like `[Dd]` as
+	// folding with no (?i) in sight, and can parse `(?i)[_]|k` into one class
+	// that carries no mark.
 	foldsCase bool
 }
 
@@ -59,14 +61,14 @@ type RegexMatcher struct {
 // The pattern is compiled as goRegexFor renders it -- with `.` matching a
 // newline, as PostgreSQL's does -- so every consumer asks the same question.
 func NewRegexMatcher(pattern string) (*RegexMatcher, error) {
+	foldsCase := strings.HasPrefix(pattern, "(?i)")
 	pattern = goRegexFor(pattern)
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
-	m := &RegexMatcher{re: re}
+	m := &RegexMatcher{re: re, foldsCase: foldsCase}
 	if parsed, err := syntax.Parse(pattern, syntax.Perl); err == nil {
-		m.foldsCase = foldsCase(parsed)
 		simplified := parsed.Simplify()
 		if lits, fold, ok := searchEquivalentLiterals(simplified); ok {
 			m.literals, m.fold = lits, fold
@@ -75,19 +77,6 @@ func NewRegexMatcher(pattern string) (*RegexMatcher, error) {
 		}
 	}
 	return m, nil
-}
-
-// foldsCase reports whether any node of re matches case-insensitively.
-func foldsCase(re *syntax.Regexp) bool {
-	if re.Flags&syntax.FoldCase != 0 {
-		return true
-	}
-	for _, sub := range re.Sub {
-		if foldsCase(sub) {
-			return true
-		}
-	}
-	return false
 }
 
 // pgFoldSubject prepares a subject for a case-insensitive Go match that must
@@ -495,6 +484,9 @@ func goRegexFor(pattern string) string {
 //     (pgBracketEnd).
 //   - Every bound pg would read as one, read the same way by Go
 //     (pgBracketsAndBoundsAgree).
+//   - No bound on a group with an anchor in it, `(^|$){100}`: pg expands the
+//     repetition and gives up on some of them ("regular expression is too
+//     complex"), from a count that depends on the group (repeatsAnAnchor).
 func PgRegexCompatible(pattern string) bool {
 	if strings.ContainsRune(pattern, '\\') {
 		return false
@@ -503,7 +495,7 @@ func PgRegexCompatible(pattern string) bool {
 	if len(rest) != len(pattern) && !isASCII(rest) {
 		return false
 	}
-	if !pgBracketsAndBoundsAgree(rest) {
+	if !pgBracketsAndBoundsAgree(rest) || repeatsAnAnchor(rest) {
 		return false
 	}
 	for i := strings.Index(rest, "(?"); i >= 0; {
@@ -517,6 +509,35 @@ func PgRegexCompatible(pattern string) bool {
 		i += 2 + next
 	}
 	return true
+}
+
+// repeatsAnAnchor reports whether pattern puts a bound (`{m,n}`) on a group
+// that holds `^` or `$`. A pattern Go cannot parse is left to the compile that
+// follows, which refuses it.
+func repeatsAnAnchor(pattern string) bool {
+	if !strings.ContainsRune(pattern, '{') || !strings.ContainsAny(pattern, "^$") {
+		return false
+	}
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	var walk func(re *syntax.Regexp, bounded bool) bool
+	walk = func(re *syntax.Regexp, bounded bool) bool {
+		switch re.Op {
+		case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+			return bounded
+		case syntax.OpRepeat:
+			bounded = true
+		}
+		for _, sub := range re.Sub {
+			if walk(sub, bounded) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(parsed, false)
 }
 
 // pgMaxRepeat is PostgreSQL's largest repetition count (RE_DUPMAX); a bigger

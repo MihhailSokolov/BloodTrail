@@ -37,6 +37,10 @@ func TestPgRegexCompatibleRefusesDialectDifferences(t *testing.T) {
 		{`a$?`, false},
 		{`^{2}a`, false},
 		{`(?i)^*a`, false},
+		// PostgreSQL: "regular expression is too complex", from some count on.
+		{`(^|$){100}`, false},
+		{`a|(b|$|^){40,}`, false},
+		{`((^|$){10}){10}`, false},
 		{"(?i)\u212a", false},
 
 		{`^a{255}$`, true},
@@ -54,6 +58,8 @@ func TestPgRegexCompatibleRefusesDialectDifferences(t *testing.T) {
 		{`[:a]`, true},
 		{`^JOSÉ$`, true},
 		{`(^)*a`, true},
+		{`(^|b)a{2}$`, true},
+		{`([$^]|a){40}`, true},
 		{`[^*]a`, true},
 		{`^{,2}a`, true},
 		{`^a$`, true},
