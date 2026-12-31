@@ -7,7 +7,7 @@ then walk through the design and the implementation one component at a time, wit
 source files and functions involved, so that a reader can move from the explanation straight into
 the code.
 
-The paper describes BloodTrail as of release v0.4.0, built against
+The paper describes BloodTrail as of release v0.5.0, built against
 BloodHound CE v9.6.0 and later, and so against every DAWGS version from v0.8.0 to v1.0.3 that those
 releases' images resolve ([§2.4](#24-dawgs-the-layer-between-bloodhound-and-its-database)).
 Operator-facing instructions (installation, configuration, troubleshooting) live in the
@@ -90,12 +90,13 @@ search for shortest paths beyond the engine's budgets and go to PostgreSQL;
 
 ### 1.4 Results at a glance
 
-On a hybrid AD/Entra graph of about one million nodes, the 182 benchmark queries (every shipped
-pre-built and selector query, as BloodHound v9.6.0 shipped them, plus queries written to attack
-BloodTrail's weak spots) took **85.56 s** in total on stock BloodHound v9.7.0 with PostgreSQL and
-**7.87 s** with BloodTrail. The slowest shipped query, "Shortest paths to Azure Subscriptions", went
-from **49 s to 63 ms**. The costs are memory (1.92 GiB against 1.21 GiB resident in that run) and
-slower writes: keeping the replica current adds about a quarter to write time.
+On a hybrid AD/Entra graph of about one million nodes, 183 benchmark queries (the shipped pre-built
+and selector queries, plus queries written to attack BloodTrail's weak spots) took **170.3 s** in
+total on stock BloodHound v9.11.2 with PostgreSQL and **6.2 s** with BloodTrail. The slowest shipped
+query that stock BloodHound answers, "Shortest paths to Tier Zero / High Value targets", went from
+**53 s to 38 ms**, and three queries that end in an error on stock were answered. The costs are memory
+(2.67 GiB against 1.00 GiB for the BloodHound container) and slower writes: loading that graph took
+9% longer end to end, and its file ingest 18% longer.
 [Section 17](#17-performance) has the details.
 
 ### 1.5 How to read this paper
@@ -528,7 +529,8 @@ Putting the previous subsections together:
   library that issues a database query for every path segment it expands.
 
 In the benchmark in [Section 17](#17-performance), the shipped "Shortest paths to Azure
-Subscriptions" takes 49 seconds on stock BloodHound with PostgreSQL.
+Subscriptions" takes 47 seconds on stock BloodHound v9.7.0 with PostgreSQL. On v9.11.2 it ends after
+30 seconds with an error, at a DAWGS limit on the size of a search.
 
 ### 2.8 Data-structure toolbox
 
@@ -4948,21 +4950,22 @@ during a second one that replaced its replica, garbage not yet collected include
 
 ### 15.3 Sizing a container
 
-What an operator actually sees is the process's resident memory. In the end-to-end benchmark (about
-one million nodes and 2.4 million edges), BloodHound with BloodTrail held **1.92 GiB** resident
-against 1.21 GiB for stock BloodHound; the difference is larger on an idle server, because the stock
-figure includes PostgreSQL's cache, warmed by the benchmark.
+What an operator actually sees is the memory of the container. In the end-to-end benchmark (about one
+million nodes and 2.4 million edges, `GOMEMLIMIT=2800MiB`), the BloodHound container with BloodTrail
+used **2.5–2.7 GiB** once the graph was loaded and 3.2 GiB at its peak, against 0.9–1.0 GiB and
+2.3 GiB for stock BloodHound. PostgreSQL, in a container of its own, used a little less with
+BloodTrail (0.5–0.6 GiB against 0.6–0.7 GiB).
 
 Go's garbage collector, left alone, lets the heap grow to about twice the live data before
 collecting. The README therefore recommends setting `GOMEMLIMIT` on the BloodHound container. On the
-benchmark graph, `GOMEMLIMIT=2800MiB` took the container from 3.9 GiB resident to 1.6–2.2 GiB with
-no loss of speed. A reasonable value is about three times the size BloodTrail logs (as `bytes`) on
-its `snapshot rebuilt` line, since the derived indexes and each query's working set live alongside
-the replica. The indexes alone are a small part of that: on 100,000 users with realistic property
-bags, one equality query on each of their 27 properties took the heap from 97 to 116 MiB. On a graph
-of only a few tens of megabytes, allow for the value indexes' 64 MiB on top
-([§15.2](#152-what-the-estimate-leaves-out)). `GOMEMLIMIT` is a soft limit; raising `GOGC` instead
-does the opposite of what is wanted (`GOGC=400` got the container killed for lack of memory).
+benchmark graph, an earlier release took 3.9 GiB without it. A reasonable value is about three times
+the size BloodTrail logs (as `bytes`) on its `snapshot rebuilt` line, since the derived indexes and
+each query's working set live alongside the replica. The indexes alone are a small part of that: on
+100,000 users with realistic property bags, one equality query on each of their 27 properties took
+the heap from 97 to 116 MiB. On a graph of only a few tens of megabytes, allow for the value
+indexes' 64 MiB on top ([§15.2](#152-what-the-estimate-leaves-out)). `GOMEMLIMIT` is a soft limit;
+raising `GOGC` instead does the opposite of what is wanted (`GOGC=400` got the container killed for
+lack of memory).
 
 Within a single Cypher query, the live-row budget ([§11.9](#119-budgets)) is what bounds working
 memory: 2,000,000 rows, and 1.9 GiB of rows and everything kept with them, whatever the query's
@@ -5100,68 +5103,69 @@ derived from a measurement and pinned by a test.
 
 ### 17.1 End to end
 
-[`BENCHMARK.md`](BENCHMARK.md) compares two complete BloodHound CE v9.7.0 installations, stock with
-PostgreSQL and with BloodTrail, on the same graph and the same machine. It was measured with the
-BloodTrail engine as of v0.1.1, on the DAWGS v0.8.0 that v9.7.0 pins, and with the pre-built queries
-as `testdata/prebuilt` held them then, extracted from BloodHound v9.6.0; it has not been measured
-again since that corpus was refreshed at v9.10.1. `BENCHMARK.md` also holds a separate, smaller
-comparison on OpenGraph data ([§17.5](#175-opengraph)).
+[`BENCHMARK.md`](BENCHMARK.md) compares complete BloodHound CE installations, stock with PostgreSQL and
+with BloodTrail v0.5.0, on the same graph and the same machine, for BloodHound v9.7.0 and v9.11.2. It
+also holds a separate, smaller comparison on OpenGraph data ([§17.5](#175-opengraph)).
 
 | | |
 |---|---|
-| Host | Apple M3 Pro laptop; Docker VM with 12 CPUs and 7.65 GiB; both images native `linux/arm64` |
-| Graph | 996,587 nodes and 2,435,479 edges, generated by `bench/shgen` and loaded through BloodHound's normal upload: 450,008 users, 220,000 computers, 22,057 groups, 4 domains, 60,000 Entra users, 20,000 Entra devices, 3,000 Entra groups, 601 applications, 20 roles |
-| Queries | 182: every shipped pre-built and selector query, plus adversarial queries written to find BloodTrail's weak spots |
-| Method | One discarded warm-up, then the median of three runs, 0.25 s apart |
+| Host | Apple M3 Pro laptop; Docker VM with 12 CPUs and 7.65 GiB; all images native `linux/arm64` |
+| Graph | 996,594 nodes and 2,377,108 edges on v9.11.2 (996,587 and 2,435,479 on v9.7.0, from the same files), generated by `bench/shgen` and loaded through BloodHound's normal upload: 450,008 users, 220,000 computers, 22,057 groups, 4 domains, 60,000 Entra users, 20,000 Entra devices, 3,000 Entra groups, 601 applications, 20 roles |
+| Queries | every pre-built and selector query, plus 34 adversarial queries written to find BloodTrail's weak spots: v9.11.2's own pre-built queries on v9.11.2, v9.6.0's on v9.7.0 |
+| Method | One discarded warm-up, then the median of three runs, 0.25 s apart; the whole set twice |
 
-| | Stock | BloodTrail |
-|---|---:|---:|
-| Total, all 182 queries | 85.56 s | **7.87 s** (10.9× faster) |
-| Faster / slower / equal | — | 122 / 58 / 2 |
-| Median ratio | 1.00× | 0.70× |
-| Best case | — | 776× faster |
-| Worst case | — | 1.47× slower |
-| Resident memory | 1.21 GiB | 1.92 GiB |
+| First pass | v9.7.0 stock | v9.7.0 BloodTrail | v9.11.2 stock | v9.11.2 BloodTrail |
+|---|---:|---:|---:|---:|
+| Total of the queries both answer (182 and 183) | 89.8 s | **6.7 s** (13.4× faster) | 170.3 s | **6.2 s** (27.7× faster) |
+| Median query | 38.0 ms | 17.2 ms | 35.4 ms | 17.3 ms |
+| Faster / slower / equal | — | 142 / 33 / 7 | — | 156 / 26 / 1 |
+| Best case | — | 985× faster | — | 1,377× faster |
+| Worst case | — | 1.9× slower | — | 1.8× slower |
+| BloodHound container, median after loading | 0.93 GiB | 2.47 GiB | 1.00 GiB | 2.67 GiB |
+| Loading the graph, end to end | 273 s | 302 s (+11%) | 282 s | 307 s (+9%) |
 
-The ten queries that cost stock BloodHound the most:
+The ten queries that cost stock BloodHound v9.11.2 the most:
 
 | Query | Stock | BloodTrail | |
 |---|---:|---:|---|
-| Shortest paths to Azure Subscriptions | 49,192.6 ms | 63.4 ms | 775.9× |
-| ADV2: two variable-length segments in one pattern | 6,504.5 ms | 535.6 ms | 12.1× |
-| Shortest paths from Owned objects | 3,385.9 ms | 22.5 ms | 150.5× |
-| Kerberoastable users with most admin privileges | 2,525.8 ms | 446.9 ms | 5.7× |
-| Shortest paths to Domain Admins from Kerberoastable users | 1,811.6 ms | 147.8 ms | 12.3× |
-| Shortest paths to Domain Admins | 1,754.0 ms | 99.1 ms | 17.7× |
-| Shortest paths from Owned objects (Tier Zero) | 1,602.6 ms | 22.2 ms | 72.2× |
-| Tier Zero AD principals synchronized with Entra ID (`system_tags`) | 1,509.8 ms | 47.1 ms | 32.1× |
-| Tier Zero AD principals synchronized with Entra ID (`Tag_Tier_Zero`) | 1,459.2 ms | 50.1 ms | 29.1× |
-| ADV2: `allShortestPaths` between kind-only endpoints | 1,099.2 ms | 27.3 ms | 40.3× |
+| Shortest paths to Tier Zero / High Value targets (`system_tags`) | 52,734.5 ms | 38.3 ms | 1,377× |
+| Shortest paths to Tier Zero / High Value targets (`Tag_Tier_Zero`) | 52,175.8 ms | 38.7 ms | 1,348× |
+| Kerberoastable users with most admin privileges | 10,505.5 ms | 370.3 ms | 28.4× |
+| ADV2: two variable-length segments in one pattern | 7,780.3 ms | 468.9 ms | 16.6× |
+| Shortest paths to Domain Admins | 7,244.2 ms | 84.2 ms | 86.0× |
+| ADV2: `allShortestPaths` between kind-only endpoints | 6,555.7 ms | 27.2 ms | 241× |
+| Shortest paths to Domain Admins from Kerberoastable users | 5,550.1 ms | 121.5 ms | 45.7× |
+| Tier Zero AD principals synchronized with Entra ID (`system_tags`) | 4,456.3 ms | 51.5 ms | 86.5× |
+| Domain Admins logons to non-Domain Controllers | 2,367.6 ms | 229.8 ms | 10.3× |
+| Shortest paths from Owned objects (`system_tags`) | 1,869.8 ms | 18.7 ms | 100× |
 
-The last row needs a caveat. It was measured with v0.1.1, which answered every `allShortestPaths`
-query pair by pair, but DAWGS translates this query (`u.admincount = true` on the start, a kind only
-on the end) with PostgreSQL's overall-shortest function
-([§2.6](#26-cypher-and-how-dawgs-translates-it)), so the two arms need not have returned the same
-paths. The current engine gives PostgreSQL's answer ([§9.3](#93-the-search-strategies)); the row has
-not been measured again since.
+Three more end in an error on stock v9.11.2, when DAWGS's traversal limit stops them after 30 to 61
+seconds, and are answered with BloodTrail: "Shortest paths to Azure Subscriptions" (21 ms), "Shortest
+paths to systems trusted for unconstrained delegation" (364 ms) and an adversarial `shortestPath`
+between two unconstrained kinds (45 ms). They are in none of the totals.
+
+An earlier set of the same runs, on a busier machine, gave the same picture with smaller margins on
+the small queries: 12.1× and 25.4× in total, 50 slower queries on each version, and 15–16% more time
+to load the graph.
 
 ### 17.2 Where it is slower, and why
 
-Most of the 58 slower queries are ones both installations answer in about 20 ms. Splitting such a
-request's time shows where it goes (15 repetitions each):
+Only 18 queries on v9.7.0 and 10 on v9.11.2 were slower in both passes. One stands out: a `CONTAINS`
+search over 450,008 user names on v9.11.2, at 131 ms against 71 ms. Nearly all the others are ones
+both installations answer in about 20 ms or less. BloodHound logs the time a query spends in the
+graph driver and the time of the whole request, which shows where it goes. For the queries that stock
+answers in under 25 ms, the medians are:
 
-| Query | Installation | Total | Graph transaction | BloodTrail engine | BloodHound's own handling |
-|---|---|---:|---:|---:|---:|
-| Privileged Role Administrator | stock | 17.3 ms | 0.95 ms | — | 16.4 ms |
-| Privileged Role Administrator | BloodTrail | 22.2 ms | 1.38 ms | 1.19 ms | 20.8 ms |
-| Map domain trusts | stock | 19.1 ms | 2.26 ms | — | 16.8 ms |
-| Map domain trusts | BloodTrail | 22.0 ms | 2.05 ms | 1.84 ms | 20.0 ms |
+| Installation | Queries | Total | Graph driver | Rest of BloodHound | Client and network |
+|---|---:|---:|---:|---:|---:|
+| v9.7.0 stock | 70 | 16.5 ms | 0.71 ms | 11.2 ms | 4.5 ms |
+| v9.7.0 BloodTrail | 70 | 16.6 ms | 0.73 ms | 11.1 ms | 4.6 ms |
+| v9.11.2 stock | 81 | 17.5 ms | 1.38 ms | 11.1 ms | 4.6 ms |
+| v9.11.2 BloodTrail | 81 | 16.8 ms | 0.74 ms | 11.3 ms | 4.7 ms |
 
-The graph work is one to two milliseconds on both (on "Map domain trusts" BloodTrail's is the
-smaller). About 18 ms of every such request is BloodHound's own Cypher handling (parsing, rewriting,
-complexity analysis, building the response), which no driver affects; the remaining few milliseconds
-come from general overhead in a process holding a gigabyte more. At this scale the median of three
-runs is also noisy: re-running the 22 worst-looking cases 15 times each turned 9 of them into wins.
+The graph driver takes about a millisecond on either. About 11 ms of every such request is
+BloodHound's own Cypher handling (parsing, rewriting, complexity analysis, building the response),
+which no driver affects, so which side comes out ahead changes from one pass to the next.
 
 ### 17.3 Why the results look the way they do
 
@@ -5268,9 +5272,12 @@ An earlier revision of the end-to-end benchmark got three things wrong; the pitf
 processor architecture and ran under emulation (a full scan took 775 ms instead of 122 ms native),
 so all its numbers were discarded; local builds now target the host's own platform. The two
 installations must never run side by side in the same VM, because they compete for memory.
-BloodHound re-runs its analysis on every start, so each run waits for that to finish, and for
-compaction to go quiet, before measuring. Every database-backed benchmark tool has hard time limits,
-after an early run in which a declined query kept PostgreSQL busy for 17.5 hours.
+BloodHound analyses the graph after a load and again on every start, so each run waits until
+analysis and compaction have gone quiet before measuring. The machine has to be idle too: in a first
+set of runs, taken while macOS was indexing files, small queries spent about half as long again in
+the graph driver with BloodTrail, which looked like a regression, but a repeat on a quiet machine
+did not show it. Every database-backed benchmark tool has hard time limits, after an early run in
+which a declined query kept PostgreSQL busy for 17.5 hours.
 
 ---
 
@@ -5663,9 +5670,10 @@ in the [README](README.md).
   PostgreSQL 13. Where the column cannot be added, the counter still works but no snapshot file is
   written or adopted, and every start rebuilds from PostgreSQL ([§13.1](#131-the-counter)).
 - **Slower writes.** Updating the replica adds roughly a quarter to write time in the write
-  benchmark ([§12.4](#124-apply-step-by-step)), and whole uploads can pay more: +26% on the
-  OpenGraph upload and +40% on the AD forest upload in the OpenGraph benchmark
-  ([§17.5](#175-opengraph)). The updates happen one at a time.
+  benchmark ([§12.4](#124-apply-step-by-step)). Loading the million-node graph took 9–16% longer end
+  to end ([§17.1](#171-end-to-end)), and other uploads can pay more: +26% on the OpenGraph upload
+  and +40% on the AD forest upload in the OpenGraph benchmark ([§17.5](#175-opengraph)). The updates
+  happen one at a time.
 - **Memory grows with the graph.** Everything is held in memory, so the RAM a deployment needs grows
   with its graph ([Section 15](#15-memory)).
 - **At most 65,536 distinct property names, 4 GiB of property text, and 4,294,967,295 property values

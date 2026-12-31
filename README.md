@@ -13,8 +13,8 @@ Anything the engine cannot answer exactly as PostgreSQL would is delegated to Po
 so apart from a few narrow documented cases
 ([below](#what-is-accelerated-and-what-is-not);
 [WHITEPAPER.md §19](WHITEPAPER.md#19-limitations) lists them) the only difference you
-should see is latency. On a 1M-node forest under BloodHound v9.7.0, every shipped query plus
-a set of adversarial ones runs in 7.9s instead of 85.6s ([BENCHMARK.md](BENCHMARK.md)).
+should see is latency. On a 1M-node forest under BloodHound v9.11.2, the shipped queries plus
+a set of adversarial ones run in 6.2s instead of 170s ([BENCHMARK.md](BENCHMARK.md)).
 
 How it works, from the background up, is in [WHITEPAPER.md](WHITEPAPER.md).
 
@@ -68,10 +68,11 @@ The part of the graph that path questions need -- node ids, node kinds and edge 
 fits in well under a gigabyte for 5 million nodes and 50 million edges as
 compressed-sparse-row arrays, and a single CPU core sweeps every edge in under a second
 ([bench/csrbench](bench/csrbench)). On a 1M-node hybrid AD/Entra forest, the worst shipped
-prebuilt goes from 49 seconds to 63ms; 122 of 182 benchmark scenarios are faster, the
-worst case is 1.5x slower (20ms against 13ms), and the cost is memory.
-[BENCHMARK.md](BENCHMARK.md) has every scenario, the method, and what the numbers do
-not show.
+prebuilt that stock BloodHound v9.11.2 answers goes from 53 seconds to 38ms, and two that
+it gives up on are answered in under half a second. 156 of 183 benchmark queries are
+faster and 26 slower, the worst by 1.8x (131ms against 71ms). The cost is memory and
+slower ingest. [BENCHMARK.md](BENCHMARK.md) has every query, the method, and what the
+numbers do not show.
 
 ## How it works
 
@@ -492,11 +493,13 @@ services:
       - GOMEMLIMIT=2800MiB
 ```
 
-Measured on the 1M-node/2.4M-edge benchmark graph, that took the container from 3.9GiB
-resident to 1.6-2.2GiB with no latency cost. Pick a value with headroom over the
-snapshot size, which the engine logs as `bytes` on every `snapshot rebuilt` line in the
-`bloodhound` container's logs (`status` does not report it); allow roughly three times
-that, since the derived read indexes and each query's working set live alongside it.
+On the 1M-node/2.4M-edge benchmark graph, the container used 2.5-2.7GiB with that setting
+and 3.2GiB at its peak, against 0.9-1.0GiB and 2.3GiB for stock BloodHound
+([BENCHMARK.md](BENCHMARK.md)); without it, an earlier release took 3.9GiB. Pick a value
+with headroom over the snapshot size, which the engine logs as `bytes` on every `snapshot
+rebuilt` line in the `bloodhound` container's logs (`status` does not report it); allow
+roughly three times that, since the derived read indexes and each query's working set live
+alongside it.
 
 `GOMEMLIMIT` is a soft target, not a container limit: Go collects harder as it
 approaches, and never fails an allocation to stay under. A hard limit is a separate
