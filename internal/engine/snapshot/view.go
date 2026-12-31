@@ -142,6 +142,18 @@ type View struct {
 	// delta carries no edges.
 	deltaOutBits *Bitset
 	deltaInBits  *Bitset
+
+	// deltaHidden holds the ids of the merged delta's live edges that are in
+	// neither deltaOut nor deltaIn, because an endpoint does not resolve to a
+	// live node -- see EdgeIDsOfTriple.
+	deltaHidden map[edgeIdentity][]uint64
+}
+
+// edgeIdentity is an edge's identity in PostgreSQL's unique key, by the database
+// ids of its endpoints.
+type edgeIdentity struct {
+	start, end uint64
+	kind       KindID
 }
 
 // NewView wraps base in a View with no segments layered on top (Overlay()
@@ -656,6 +668,11 @@ func (v *View) ensureDeltaAdjacency() {
 			s, sOK := v.Dense(st.StartID)
 			e, eOK := v.Dense(st.EndID)
 			if !sOK || !eOK || !v.Alive(s) || !v.Alive(e) {
+				if v.deltaHidden == nil {
+					v.deltaHidden = make(map[edgeIdentity][]uint64)
+				}
+				triple := edgeIdentity{start: st.StartID, end: st.EndID, kind: st.Kind}
+				v.deltaHidden[triple] = append(v.deltaHidden[triple], id)
 				return true
 			}
 			out[s] = append(out[s], deltaEdge{other: e, kind: st.Kind, edgeID: id})
@@ -757,6 +774,50 @@ func (v *View) InEdges(n NodeID, yield func(source NodeID, kind KindID, edgeID u
 			return
 		}
 	}
+}
+
+// EdgeIDsOfTriple returns the id of every edge v holds from database node
+// start to database node end with the given kind. PostgreSQL holds at most
+// one, so more than one, or another than PostgreSQL's, is an edge it has
+// deleted since. An edge v only hides, because it cannot resolve an endpoint
+// yet, counts: it appears as soon as that node does.
+//
+// It costs a binary search of start's base slots, which packForward sorts by
+// target and kind, and a walk of the shorter of the two endpoints' delta
+// lists, so asking it for every edge of a hub does not walk the hub each time.
+func (v *View) EdgeIDsOfTriple(start, end uint64, kind KindID) []uint64 {
+	v.ensureDeltaAdjacency()
+	ids := slices.Clone(v.deltaHidden[edgeIdentity{start: start, end: end, kind: kind}])
+	s, sOK := v.Dense(start)
+	e, eOK := v.Dense(end)
+	if !sOK || !eOK {
+		return ids
+	}
+
+	if base := v.base; int(s) < base.NodeCount() && int(e) < base.NodeCount() {
+		v.ensureEdgeTomb()
+		lo, hi := int(base.OutOffsets[s]), int(base.OutOffsets[s+1])
+		first := lo + sort.Search(hi-lo, func(i int) bool {
+			target := base.OutTargets[lo+i]
+			return target > e || (target == e && base.OutKinds[lo+i] >= kind)
+		})
+		for i := first; i < hi && base.OutTargets[i] == e && base.OutKinds[i] == kind; i++ {
+			if v.edgeTombSlots == nil || !v.edgeTombSlots.Has(NodeID(i)) {
+				ids = append(ids, base.OutEdgeIDs[i])
+			}
+		}
+	}
+
+	edges, other := v.deltaOut[s], e
+	if in := v.deltaIn[e]; len(in) < len(edges) {
+		edges, other = in, s
+	}
+	for _, de := range edges {
+		if de.other == other && de.kind == kind {
+			ids = append(ids, de.edgeID)
+		}
+	}
+	return ids
 }
 
 // sourceOfSlot returns the dense NodeID whose forward-CSR segment contains
@@ -1212,6 +1273,7 @@ func (v *View) ApproxBytes() uint64 {
 
 	total += uint64(len(v.deltaOut)+len(v.deltaIn)) * approxDeltaAdjEntryBytes
 	total += 2 * uint64(v.deltaAdjEdges) * bytesPerDeltaEdge
+	total += uint64(len(v.deltaHidden)) * (approxDeltaAdjEntryBytes + uint64(unsafe.Sizeof(edgeIdentity{})))
 
 	total += v.mergedOut.approxBytes() + v.mergedIn.approxBytes()
 	return total

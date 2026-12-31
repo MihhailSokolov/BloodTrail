@@ -2,6 +2,8 @@
 
 package engine
 
+import "time"
+
 // WriteScope carries the ChangeSet (changes.go) a driver-level write
 // accumulates as it happens, from the moment write_observer.go's overrides
 // start recording onto it until Apply (apply.go) reads it back once the
@@ -40,12 +42,49 @@ type WriteScope struct {
 	// ever settle the watermark trust generation that failure opened. It is
 	// CONSUMED, not merely read, by takeWatermarkBumpFailure below.
 	watermarkBumpFailed bool
+
+	// begun is when NewWriteScope made this scope, before the write's first
+	// statement. outcomeUnknownSince is when NoteOutcomeUnknown was last
+	// called, zero when it was not.
+	begun               time.Time
+	outcomeUnknownSince time.Time
 }
 
 // NewWriteScope returns an empty WriteScope, ready for its Changes()
 // accessor's Record* methods to be called.
 func NewWriteScope() *WriteScope {
-	return &WriteScope{}
+	return &WriteScope{begun: time.Now()}
+}
+
+// NoteOutcomeUnknown records that a call of this write ended without
+// PostgreSQL's own answer: a cancelled context, a lost connection, a panic.
+// PostgreSQL may still be running the statement and commit it later, so Apply
+// waits until it has finished before it reads anything back (fenceWrite). It
+// must be called after the call returned; a later one counts anew.
+func (s *WriteScope) NoteOutcomeUnknown() {
+	s.outcomeUnknownSince = time.Now()
+}
+
+// OutcomeUnknown reports whether NoteOutcomeUnknown was called and the fence
+// has not settled it since, and when.
+func (s *WriteScope) OutcomeUnknown() (since time.Time, unknown bool) {
+	return s.outcomeUnknownSince, !s.outcomeUnknownSince.IsZero()
+}
+
+// outcomeSettled records that PostgreSQL has finished with the write.
+func (s *WriteScope) outcomeSettled() {
+	s.outcomeUnknownSince = time.Time{}
+}
+
+// age is how long ago the write began.
+func (s *WriteScope) age() time.Duration {
+	return time.Since(s.begun)
+}
+
+// replaceChangesWithFallback drops the change log for one fallback record.
+func (s *WriteScope) replaceChangesWithFallback(reason string) {
+	s.changes = ChangeSet{}
+	s.changes.RecordFallback(reason)
 }
 
 // Empty reports whether scope's ChangeSet has recorded anything at all --

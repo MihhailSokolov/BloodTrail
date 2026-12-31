@@ -46,9 +46,10 @@ const triggerFallback = "fallback"
 // the engine's own rather than on the caller's: context.WithoutCancel of
 // it, under this bound.
 //
-// Apply is only ever called once its write's outcome is known -- committed,
-// or for a failed batch, durable as far as it flushed -- so what the
-// read-back has to find out does not depend on the caller still waiting.
+// The read-back only runs once PostgreSQL has finished with its write --
+// committed, or for a failed batch, durable as far as it flushed; one whose
+// outcome is unknown is waited for first (fenceWrite) -- so what it has to
+// find out does not depend on the caller still waiting.
 // A caller whose context ends after the write is the ordinary case:
 // BloodHound's analysis cancels a sink's context to abort it after earlier
 // chunks have flushed (FilteredRelationshipSink.Abort), a client disconnects
@@ -125,10 +126,17 @@ const (
 //
 // scope is the WriteScope the driver's write observers filled in for this
 // write (write_observer.go); scope.Changes() is the ChangeSet naming every
-// key the write touched. Apply is expected to be called once per committed
-// write, from the driver's write path, after the write has actually landed
-// in PostgreSQL -- read-back (below) reads committed state on the pool, so
-// calling it before the commit would replay the pre-write state.
+// key the write touched. Apply is expected to be called once per write that
+// committed, or may have, from the driver's write path, after the write call
+// has returned -- read-back (below) reads committed state on the pool, so
+// running it before the commit would replay the pre-write state.
+//
+// A call can return before PostgreSQL has finished, though: when its context
+// is cancelled or its connection lost, the statement may commit afterwards.
+// The driver marks such a scope, and Apply first waits until that can no
+// longer happen (fenceWrite, write_fence.go), or hands the scope to the
+// background and stops serving when the wait takes too long. An unmarked
+// scope, which is nearly every one, does not wait.
 //
 // Sequence, all of it serialized under applyMu so two concurrent writes can
 // never publish Views derived from the same base and lose one another's
@@ -157,9 +165,11 @@ const (
 //     and the nodes the View knows under an objectid whose rows are others,
 //     or none, are keys too -- the current View's candidates, re-read the same way
 //     (viewCandidates) -- so a write never removes a row PostgreSQL kept,
-//     whichever order concurrent writes' Applies run in. A read-back error
-//     is not survivable either -- the write's effect is unknown -- so it
-//     enters fallback too.
+//     whichever order concurrent writes' Applies run in. So are the rows
+//     the View holds under the identity of one read back with another id
+//     (readback_replaced.go), so none is ever served beside its replacement.
+//     A read-back error is not survivable either -- the write's effect is
+//     unknown -- so it enters fallback too.
 //  5. Turn that read-back result into one immutable delta Segment
 //     (buildApplySegment).
 //  6. Layer the segment onto the current View and publish the result, unless
@@ -191,8 +201,8 @@ const (
 //     BumpWatermark's own UPDATE committed, so this scope's bump has to
 //     resolve regardless of which branch fires.
 //   - If scope's own eager bump FAILED (settleWatermarkFailure), this call is
-//     the proof that the write it guarded has landed -- Apply is only ever
-//     called once a write has actually committed -- which is exactly what
+//     the proof that PostgreSQL has finished with the write it guarded --
+//     the sequence only ever begins once it has -- which is exactly what
 //     settles that failure's watermark trust generation. Settling it BEFORE
 //     the applyEpoch bump below is what lets a concurrent rebuild's
 //     epoch check catch a settle it did not observe (rebuildOnce's own doc);
@@ -205,6 +215,11 @@ const (
 // generations, so no Apply call has to reason about whether some other
 // write's failure has been made good yet.
 func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
+	// First of all: nothing below may run, or read PostgreSQL, before it has
+	// finished with the write.
+	if !e.fenceWrite(ctx, scope) {
+		return
+	}
 	// Before applyMu: the clean point's connection is made here, if it is
 	// needed, so connecting never holds up another write (prepareCleanPoint).
 	e.prepareCleanPoint(ctx)

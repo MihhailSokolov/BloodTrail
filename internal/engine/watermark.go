@@ -1156,8 +1156,8 @@ func (e *Engine) watermarkGensResolved() bool {
 //     effect is even attempted, since the bump is eager (BumpWatermark's own
 //     doc). From that instant, condition 1 is false.
 //   - settledDirtyGen advances only when W's outcome is final in PostgreSQL:
-//     in W's own Apply, which is only ever called once W has committed
-//     (Apply's own doc), or in ResolveAbandonedWrite, for a W whose
+//     in W's own Apply, which gets there only once PostgreSQL has finished
+//     with W (Apply's own doc), or in ResolveAbandonedWrite, for a W whose
 //     driver-level call returned an error and therefore left nothing behind.
 //     A failure whose write is still in flight is counted in dirtyGen and not
 //     in settledDirtyGen, so condition 1 stays false no matter what any other

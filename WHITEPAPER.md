@@ -1103,7 +1103,7 @@ happens when something fails depends on whether the failed write might have reac
 | Call | Error treated as "nothing happened" (no apply) | Error treated as "it may have landed" (fallback and rebuild) |
 |---|---|---|
 | `WriteTransaction` | The code inside returned an error, so PostgreSQL rolled back; or the final COMMIT failed for a transaction that wrote nothing | The code inside succeeded and wrote (or incremented the counter for a write), but the final COMMIT failed: the outcome is unknown |
-| `BatchOperation` | — (always applied: DAWGS's batch commits in chunks, so earlier chunks may be durable, and read-back reads whatever was committed; the error is recorded on the scope all the same, for the one key shape whose meaning depends on it, [§12.2](#122-what-the-observers-record)) | — |
+| `BatchOperation` | — (always applied: DAWGS's batch commits in chunks, so earlier chunks may be durable, and read-back reads whatever was committed, once PostgreSQL has finished with the batch; the error is recorded on the scope all the same, for the one key shape whose meaning depends on it, [§12.2](#122-what-the-observers-record)) | — |
 | `Run`, `WipeGraph` | Any error before the commit step (connection, BEGIN, the statement, the truncate) | An error from the COMMIT itself |
 | `DeleteNodesByKinds`, `DeleteRelationshipsByKinds` | A connection error, or the delete's own up-front refusal of an unknown kind to exclude | Anything else: these deletes run as a single auto-committed statement, and an error can be reported after the delete has already taken effect |
 | `SetDefaultGraph` | Every error (it cannot have written anything), and a success that kept the default graph while any published view was loaded from it ([§5.3](#53-the-wrapper)) | A success that changed the default graph, or kept one that a published view was not loaded from |
@@ -1111,6 +1111,13 @@ happens when something fails depends on whether the failed write might have reac
 "Nothing happened" still settles the watermark bookkeeping (`ResolveAbandonedWrite`, [Section
 13](#13-the-watermark)). "It may have landed" records a fallback, so the engine rebuilds and learns
 the truth from PostgreSQL.
+
+Neither a rebuild nor a batch's read-back is right, though, while the write may *still* land. An
+error that is not PostgreSQL's own answer -- the context was cancelled, the connection was lost --
+only says that the client gave up; PostgreSQL may be running the statement, and may commit it later.
+So the driver also marks a write that ended this way (`noteWriteOutcome`,
+[`write_outcome.go`](write_outcome.go)), and `Apply` waits for PostgreSQL to finish with it before
+anything is read ([§12.6](#126-a-failed-write-postgresql-is-still-running)).
 
 A panic in the code run inside `WriteTransaction`, `BatchOperation` or `ReadTransaction` is not
 caught: it reaches BloodHound unchanged, with its own stack. The driver settles the write on the way
@@ -3593,7 +3600,9 @@ failures. BloodTrail avoids that entirely:
 "Absent on read-back" means the same thing whether the row was deleted directly, removed by a
 cascade, or never created because part of a batch failed, so all of those are handled by the same
 code. The replica converges to exactly what PostgreSQL committed for the touched keys, without
-knowing *how* PostgreSQL got there.
+knowing *how* PostgreSQL got there. It takes one thing for granted, that the write is over by the
+time its keys are read. A write that failed on the client's side may not be, so it is waited for
+first ([§12.6](#126-a-failed-write-postgresql-is-still-running)).
 
 Some writes cannot be described as a list of keys, because their affected rows are not known in
 advance: `DeleteNodesByKinds(include, exclude)`, `DeleteRelationshipsByKinds(kinds)`, and a builder
@@ -3842,6 +3851,20 @@ state, and so is an endpoint another write created whose apply has not run yet, 
 the order their calls finish, not the order their writes committed
 ([§12.1](#121-record-the-keys-then-read-back-the-truth)).
 
+**Rows the view still holds under another id.** A batch is applied when it ends, long after its
+flushes have committed. Until then another write can create a row again that the batch has deleted,
+a node with the same objectid or an edge between the same endpoints with the same kind, and be
+applied first. Published beside the old row, which only the batch's own apply would remove, the new
+one would make the replica serve two rows where PostgreSQL's unique keys never allowed two. So
+read-back asks about the old one as well, however the new one was found (`rereadReplacedNodes`,
+`replacedEdgeIDs` in [`readback_replaced.go`](internal/engine/readback_replaced.go)): the nodes the
+view knows under the objectid of any node read back, and any edge it holds with the endpoints and
+kind of an edge read back (`View.EdgeIDsOfTriple`, a binary search of the start node's base slots
+and a walk of the shorter of the two endpoints' delta lists). They are re-read by id, not
+tombstoned outright, because a node may only have been re-keyed; one that was is then followed to
+the objectid it has now. When the view holds no such row, which is nearly always, this costs no
+query.
+
 **One nameable endpoint: stop inferring, find the edge.** Such a triple is not an unanswerable
 question as long as it still has ONE endpoint that can be named, because that endpoint and the edge
 kind are two thirds of the edge table's own unique key. So read-back stops reasoning about whether a
@@ -3991,8 +4014,9 @@ the engine to FALLBACK.
 
 ### 12.4 Apply, step by step
 
-`Engine.Apply(ctx, scope)` ([`apply.go`](internal/engine/apply.go)) runs under the publishing mutex
-`applyMu`:
+`Engine.Apply(ctx, scope)` ([`apply.go`](internal/engine/apply.go)) first waits for PostgreSQL if the
+write's outcome is unknown ([§12.6](#126-a-failed-write-postgresql-is-still-running)); every other
+write passes that check at once. The rest runs under the publishing mutex `applyMu`:
 
 1. **Watermark bookkeeping**, always: record this write's counter as processed and settle any failed
    bump; settling one requests a rate-limited load to restore trust ([Section
@@ -4007,8 +4031,9 @@ the engine to FALLBACK.
 8. Return if there is no view yet: the startup load will read the post-write state anyway.
 9. **Read back** the touched keys and the view's candidates ([§12.3](#123-reading-back)); an error
    enters FALLBACK. The read-back keeps the caller's context values but not its cancellation or
-   deadline, and runs under a bound of two minutes of its own (`applyReadBackTimeout`): the write
-   has committed by now, so its effect is known whatever became of its caller, and a read-back
+   deadline, and runs under a bound of two minutes of its own (`applyReadBackTimeout`): PostgreSQL
+   has finished with the write by now, so its effect can be read whatever became of its caller, and
+   a read-back
    failed by a caller that went away (an aborted analysis sink, a disconnected client, a shutdown)
    would otherwise cost a full reload. Past two minutes, the reload the fallback starts is the
    cheaper way to the same state, and every other write is waiting on `applyMu` meanwhile. Once
@@ -4104,7 +4129,8 @@ adopted, and logs `bloodtrail: fallback exited`. The triggers are:
   something, a `Run` or `WipeGraph` whose commit fails, a delete-by-kinds error that may have been
   reported after the delete took effect, a failed batch `CreateNodes`, a failed transaction create
   whose transaction committed all the same, and a batch whose code panicked
-  ([§5.5](#55-the-write-side)).
+  ([§5.5](#55-the-write-side)); and any failed write PostgreSQL has not finished with after 5 s
+  ([§12.6](#126-a-failed-write-postgresql-is-still-running)).
 - **Kinds changed behind the driver**: a `RefreshKinds` that finds a kind the view names renamed or
   deleted in PostgreSQL, or cannot compare them ([§5.3](#53-the-wrapper)).
 - **Writes made through a read transaction** ([§5.4](#54-the-read-side)).
@@ -4160,7 +4186,57 @@ kept refusing its loads, reloaded every 30 s for as long as they lasted
 `TestALoopRefusedByWritesStopsOnceAnotherAdoptionEndedTheFallback`). Only tests and the path
 benchmark call `RebuildNow`; in production the loops are the only adopters.
 
-**Code.** [`apply.go`](internal/engine/apply.go): `Apply`, `fallBackOnApplyPanic`,
+### 12.6 A failed write PostgreSQL is still running
+
+When a context is cancelled or a connection breaks, pgx marks the connection closed and returns to
+its caller at once; the request to cancel the statement goes out from a goroutine. PostgreSQL may
+finish and commit that statement a moment later. Read back, or loaded, before that moment, the write
+is missing, and nothing would ever look for it again: its keys are spent, its counter is accounted
+for, and a snapshot file saved from that replica reads as exactly current. An earlier version did
+just that. Cancelling a 200-row flush at a random moment, 17 of 276 batches left the replica without
+rows PostgreSQL had, and a restart kept them missing.
+
+So the driver marks the write whenever what it was told does not prove that PostgreSQL has finished
+(`noteWriteOutcome`, `writeOutcomeProven`). Proof is an `ERROR` from PostgreSQL itself, other than a
+connection failure (class 08) or "statement completion unknown" (40003), a `COMMIT` it answered with
+`ROLLBACK`, or an error that shows nothing was sent, because the context was already done. pgx's own
+`SafeToRetry` is no such proof: it is also true of the "conn closed" a sent `COMMIT` gets when the
+connection breaks. A panic proves nothing. Nor does the result of a builder's `Delete`, `Update` or
+updating `Query` in a batch or a read transaction, because DAWGS returns nil for some that failed.
+
+`Apply` holds a marked write back until PostgreSQL has finished with it (`fenceWrite`,
+[`write_fence.go`](internal/engine/write_fence.go)). Nothing on the client's side knows which server
+process ran the statement, so the wait asks the server. `pg_locks` lists every open transaction and
+the tables it has locked, and `pg_stat_activity` what it is doing. 250 ms after the failure, time for
+a statement still on its way to arrive, the engine looks once and picks the transactions that could
+be the abandoned one; it then looks again, every 10 to 200 ms, until each of those has ended. A
+transaction could be it if it is running a statement that began since the write did, unless two
+looks in a row find it only reading. One that is idle could not, even with changes uncommitted: a
+connection that failed is never used again, so its process had at most one more statement to run.
+This takes no lock, is not held up by readers, by a transaction the caller keeps open, or by writers
+that keep arriving, and needs no knowledge of the connection. PostgreSQL makes a commit visible
+before it releases the transaction's locks, so what is read afterwards holds the write if it
+committed. A failed batch then reads back its keys as usual, without a reload.
+
+The wait is on the calling goroutine and ignores the caller's cancelled context, so it is bounded:
+after 5 s, or 2 s once the engine is stopping, the write is **deferred** (`deferWrite`). The engine
+enters FALLBACK at once, the write's counter stays in flight, so no snapshot file is written
+([§13.1](#131-the-counter)), a load already running is refused at adoption, and none begins
+(`epochForLoad`), until a background task has seen the transaction end and applied the write, as a
+reload (`confirmDeferredWrites`). A process that stops first leaves that to the next one, whose
+first load waits for the transactions writing the graph when it starts (`awaitOrphanedWrites`), as
+it must after a process that was killed. A snapshot file needs no such wait: the abandoned write's
+counter value is past the file's stamp ([§13.2](#132-what-it-proves)).
+
+Any other write that PostgreSQL answered, successful or not, pays one comparison. The query-level
+writes whose result proves nothing pay the 250 ms even when they succeed; BloodHound makes none
+outside its one-time migrations.
+
+**Code.** [`write_outcome.go`](write_outcome.go): `noteWriteOutcome`, `writeOutcomeProven`.
+[`write_fence.go`](internal/engine/write_fence.go): `fenceWrite`, `awaitWriters`, `mayCommit`,
+`serverTransactionsSQL`, `deferWrite`, `confirmDeferredWrites`, `epochForLoad`,
+`awaitOrphanedWrites`, `AwaitOpenWrites`.
+[`apply.go`](internal/engine/apply.go): `Apply`, `fallBackOnApplyPanic`,
 `buildApplySegment`, `kindLookup`, `tombstoneNodeWithCascade`, `viewCandidates`,
 `collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`,
 `rebuildLoopNeeded`, `endSupersededLoop`.
@@ -4171,7 +4247,9 @@ benchmark call `RebuildNow`; in production the loops are the only adopters.
 [`readback.go`](internal/engine/readback.go) (`readBack`, `rereadByID`, `resolveCriteriaKinds`,
 `resolveKindIDs`, `resolveUnknownKinds`, `kindCatalog`, `pgKindCatalog`),
 [`readback_identity.go`](internal/engine/readback_identity.go) (`readBackNodesByIdentity`,
-`identityArbiter`, `identityComparisonTexts`, `identityTripleKeys`).
+`identityArbiter`, `identityComparisonTexts`, `identityTripleKeys`),
+[`readback_replaced.go`](internal/engine/readback_replaced.go) (`rereadReplacedNodes`,
+`replacedEdgeIDs`).
 [`write_observer.go`](write_observer.go): what each observer records
 (`recordBatchCreateNodeIdentity`, `recordNodeUpsertIdentity`, `recordRelationshipUpsertIdentity`,
 `nodeIDsFromCriteria`, `relationshipDeleteScope`, `edgeKindsFromCriteria`, `cypherMutates`).
@@ -4243,9 +4321,9 @@ the write usually holds a connection from BloodHound's pool already: drawing a s
 pool made writers wait on each other once it was saturated, failing every write that had a
 deadline (and losing trust in the counter) and hanging those that had none. It does not run on the
 write's own context either, but on one that keeps the context's values and drops its cancellation
-and deadline, under a bound of 5 s of its own (`bumpWatermarkTimeout`): a write whose caller has
-gone away, such as an API client that disconnected or an analysis sink that was aborted, cannot
-land, and failing its bump on that context counted as a real failure
+and deadline, under a bound of 5 s of its own (`bumpWatermarkTimeout`): a write that begins after
+its caller has gone away, such as an API client that disconnected or an analysis sink that was
+aborted, is never sent, and failing its bump on that context counted as a real failure
 ([§13.3](#133-when-a-bump-fails)) for a write that did nothing. Each bump returns a unique,
 strictly increasing number that belongs to that write. A write that turns out to have had no effect
 is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
@@ -4253,7 +4331,10 @@ is recorded as "finished, nothing to apply" (`ResolveAbandonedWrite`).
 The engine tracks two things in memory:
 
 - `inflightBumps`: bumps whose writes have not resolved yet. A bump is counted here *before* its
-  `UPDATE` is sent, so there is no moment at which it has committed without being counted;
+  `UPDATE` is sent, so there is no moment at which it has committed without being counted, and it
+  leaves only once PostgreSQL has finished with its write: one that failed with its outcome unknown
+  stays in flight until that is certain
+  ([§12.6](#126-a-failed-write-postgresql-is-still-running));
 - `appliedWatermark`, a ledger (`watermarkLedger`) of the counter values this process can account
   for: every value up to the first gap, plus the runs of values resolved out of order above it. A
   value is accounted for when this process resolved the write that bumped it (applied, or
@@ -4353,13 +4434,15 @@ where the refusals alone used to cost nothing. A file is rejected at the next st
 buffered writes cannot cover the gap ([§14.3](#143-boot)).
 That is the limit of what one process can see of another: a load covers another server's counter
 value even when that server's own write had not committed yet when the load read the database, so it
-is a detection, not a coherent cluster. Writes made to PostgreSQL by anything else (`psql`, the
-stock BloodHound image, BloodHound's migrator) never touch the counter. A running replica cannot see
-them at all; like any cache, it cannot see what bypasses it. What keeps them from hiding behind a
-*saved* file whose counter still matches is the lineage, which the installer ends and anything else
-that writes the graph must end ([§13.5](#135-the-lineage)), and, for inserts, the id-sequence check
-([§13.6](#136-rows-inserted-behind-the-counter)). The supported deployment is **one BloodHound API
-server per database**.
+is a detection, not a coherent cluster. (A single server meets the same case after a restart, when a
+statement of its previous process is still running, and there the first load waits for it,
+[§12.6](#126-a-failed-write-postgresql-is-still-running).) Writes made to PostgreSQL by anything
+else (`psql`, the stock BloodHound image, BloodHound's migrator) never touch the counter. A running
+replica cannot see them at all; like any cache, it cannot see what bypasses it. What keeps them from
+hiding behind a *saved* file whose counter still matches is the lineage, which the installer ends
+and anything else that writes the graph must end ([§13.5](#135-the-lineage)), and, for inserts, the
+id-sequence check ([§13.6](#136-rows-inserted-behind-the-counter)). The supported deployment is
+**one BloodHound API server per database**.
 
 ### 13.5 The lineage
 
@@ -4538,7 +4621,10 @@ roughly half a full load from PostgreSQL, because it re-parses no JSON and queri
 
 With `BLOODTRAIL_SNAPSHOT_DIR` set, the replica is saved to `<dir>/graph-<graphID>.btsnap`:
 
-- on a **clean shutdown**, where `Close` folds the current view and writes it. BloodHound hands
+- on a **clean shutdown**, where `Close` folds the current view and writes it. The shutdown itself
+  cancels the writes that are running, and no file is written while one of them is unresolved, so
+  `Close` first gives them up to 2 s (`AwaitOpenWrites`,
+  [§12.6](#126-a-failed-write-postgresql-is-still-running)). BloodHound hands
   `Close` a context that is already cancelled, so the save runs on a detached context, with a 5 s
   limit on its database reads (the counter, then the id-sequence positions it stamps the file with);
   before that was fixed, every shutdown save silently failed. A live BloodHound always has a delta,
@@ -4924,7 +5010,8 @@ corpus runs on.
 | Builder matrix | Every builder shape BloodTrail recognizes, on hand-made and random graphs |
 | Write-through | 15 classes of write (upserts, cascading deletes, deletes by kind, partially failed batches, concurrent writers, a "delete sourceless data" whose exclusions name a kind PostgreSQL registered but no row carries, …). After each recognized write, the very next read must be answered by BloodTrail and match PostgreSQL (for five classes, whole rows including full property bags; for the rest, the values and counts the write changed), and no reload may have happened; one class deliberately forces a fallback and checks the recovery, and one stresses concurrent writers |
 | OpenGraph | BloodHound v9.6.0's OpenGraph calls, unchanged through v9.7.1, replayed through the real driver: uploads with and without a source kind, with kind registration and `RefreshKinds` inside the open batch; objectid-keyed upserts of text, number, boolean and text-list values, multi-kind and stub nodes, and an edge from an AD user, which gains the source kind; endpoints resolved by name and by property, one to nothing; a failed upload that registers its source kind and writes no row; Cypher reads, builder counts and pathfinding over an extension's traversable kinds; deletes by edge kind, of sourceless data and of a source kind. After every step, answers must equal the plain PostgreSQL driver's and be served from memory, with no fallback and no rebuild. Two kinds of read go to PostgreSQL by design and are only compared: the endpoint lookups by name or property, and one Cypher query that names a kind no row carries |
-| Write path under load | Kind-scoped deletes racing writers that create rows of the same kind (in an open transaction, and four writers at once), an objectid re-keyed under a write keyed by the old one (for an endpoint the replica holds; for one it has never seen, where the edge is found by its other endpoint and staged without a reload, inside a cleanly committed write and inside a batch that committed it and then failed alike; and for one where BOTH endpoints are re-keyed, which has no endpoint to query on and falls back instead of dropping the edge -- and does not fall back when the write itself failed), both sides of the fan-out cap that bounds that lookup, and the two failed-batch shapes that say why no narrowing available to read-back is worth its cost ([§12.3](#123-reading-back)); writers on a saturated connection pool (with and without the engine, and a read-back that has to resolve a kind no cache has seen), failed and panicking batches and transactions, updating clauses in a query's final criteria, `AND`ed kind matchers in a relationship delete, builder and path serving on a database with two populated graphs, kind id 32,767, and a compaction that captures an edge before its endpoint |
+| Write path under load | Kind-scoped deletes racing writers that create rows of the same kind (in an open transaction, and four writers at once), an objectid re-keyed under a write keyed by the old one (for an endpoint the replica holds; for one it has never seen, where the edge is found by its other endpoint and staged without a reload, inside a cleanly committed write and inside a batch that committed it and then failed alike; and for one where BOTH endpoints are re-keyed, which has no endpoint to query on and falls back instead of dropping the edge -- and does not fall back when the write itself failed), both sides of the fan-out cap that bounds that lookup, and the two failed-batch shapes that say why no narrowing available to read-back is worth its cost ([§12.3](#123-reading-back)); writers on a saturated connection pool (with and without the engine, and a read-back that has to resolve a kind no cache has seen), failed and panicking batches and transactions, updating clauses in a query's final criteria, `AND`ed kind matchers in a relationship delete, builder and path serving on a database with two populated graphs, kind id 32,767, a compaction that captures an edge before its endpoint, and a row deleted by a batch that is still open and created again through every write path |
+| Writes that commit late | Every kind of write call with its connection cut while the server is held at the `COMMIT`: the commit that follows must reach the replica, and for a batch's keyed writes without a reload. The write fence itself: what it waits for and what it does not, one that gives up (no serving, no load, no snapshot file until the write has ended, then the row), a shutdown during and after the wait, a statement a previous process left running, and none of it for an ordinary write ([§12.6](#126-a-failed-write-postgresql-is-still-running)) |
 | Watermark and startup | The counter moves once per write scope, checked for single calls and for a batch nested in a transaction (once each); the snapshot file loads under BloodHound's real startup order; shutdown saves despite an already-cancelled context, with the write path's pool still open -- also with an `Apply` parked mid-read-back by a table lock when the shutdown begins, whose remaining queries then run on that pool, so its write is replayed instead of costing a fallback, what the engine serves still matches PostgreSQL, and the save still writes its file; and the pool outlives no test that created one, which is what keeps an engine nobody closes from leaking it; a save racing a failed bump removes its own file; a file whose boot panics is deleted and the boot rebuilds. A file saved before kinds were inserted straight into the kind table, as BloodHound v9.10's startup does, is still adopted, names them, and serves a query filtering on one with the answer PostgreSQL and a fresh rebuild give, also once an edge of one is written after the boot or replayed by it, with its kind named from the view; one whose kind ids disagree with PostgreSQL's (a renamed kind, a kind moved to another id, a deleted kind) is refused. The lineage: a file saved before the stock image wrote the graph (the rollback-and-reinstall cycle), before `--replace-postgres-graph` replaced it, or from another lineage with a matching counter is refused on its lineage, also while boot writes are buffered, and on its header alone; a file names the lineage its replica was loaded in; once the column exists, a start does not wait on a reader of the table, and the one start that must add it, finding the table held, gives up after the lock timeout and leaves the column to a later start. The id-sequence check: rows inserted through the plain PostgreSQL driver after the save cost the file its adoption, BloodTrail's own boot-time inserts do not. The installer's lineage statement runs against every shape the table can have, and the `--replace-postgres-graph` truncate ends the lineage. Convergence: a save is refused while an earlier bump's response is still in flight (held back by a proxy after PostgreSQL committed it), and while a second engine's counter is unaccounted for, until a rebuild has loaded its write; a file stamped ahead of the counter at start is refused, and buffered boot writes that contradict the file reject it at once |
 
 Every comparison is paired with **served-answer evidence**: the tests count BloodTrail's "served"
@@ -5594,6 +5681,14 @@ in the [README](README.md).
   cannot list, writes with an unknown outcome, and writes through read transactions. A reload is
   adopted only once no write lands while it runs, so under writes that never pause for that long,
   a FALLBACK lasts until they do ([Section 7](#7-loading-the-replica-from-postgresql)).
+- **A write that lost its connection is found by looking for it.** When a write fails without an
+  answer from PostgreSQL, the engine waits for the transactions that could still commit it
+  ([§12.6](#126-a-failed-write-postgresql-is-still-running)), and can only wait for those it sees. A
+  statement that takes more than 250 ms after the failure to reach its server process is not seen,
+  and if it then commits, the replica misses it until a later write names its rows or a full load
+  runs. A role that may not see another role's activity sees such a statement only while it holds
+  its table lock, and a server that refuses the query altogether leaves the engine in FALLBACK after
+  such a failure until a restart. The wait costs the failed call 250 ms or more, at most 5 s.
 - **Two residual write races inside a failed batch are not followed.** An objectid-keyed edge upsert
   whose endpoint node the replica has not applied yet (the upsert's own new endpoint, or one another
   write created whose apply has not run), and whose objectid another writer re-keys before the
@@ -5807,7 +5902,9 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `path engine declined`, `builder engine declined` | Debug | A query went to PostgreSQL, with a `reason` ([§8.3](#83-declines)); Cypher declines use the path-engine message |
 | `write-through applied` | Debug | A committed write was applied to the replica |
 | `segment stack merged` | Debug | More than 32 segments were merged into one ([§14.1](#141-compaction)) |
-| `fallback entered` / `fallback exited` | Warn / Info | A write could not be followed, BloodHound renamed or deleted a kind the replica names, a compaction failed, or engine work panicked (with `reason`) / a fresh replica was adopted |
+| `fallback entered` / `fallback exited` | Warn / Info | A write could not be followed, or failed and PostgreSQL had not finished with it after 5 s, BloodHound renamed or deleted a kind the replica names, a compaction failed, or engine work panicked (with `reason`) / a fresh replica was adopted |
+| `cannot tell whether a previous process left a write running` | Warn | PostgreSQL refused the query the first load asks before it starts (with `error`); it loads all the same, and a write that a killed process left running would be missing until the next load ([§12.6](#126-a-failed-write-postgresql-is-still-running)) |
+| `could not confirm that PostgreSQL has finished with a failed write` | Debug | A deferred write is still waited for because PostgreSQL could not be asked (with `error`); retried |
 | `write-through apply panicked` | Error | `Apply` panicked after its write committed (with `panic` and `stack`); the engine enters FALLBACK with reason `apply panicked: …` and the write's caller sees success |
 | `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | A background load, the boot's attempt to start from the snapshot file, or a compaction panicked (with `panic` and `stack`); the engine enters FALLBACK with reason `snapshot rebuild panicked: …` / `snapshot file boot panicked: …` / `compaction panicked: …` and keeps retrying the load. The file whose boot panicked is deleted |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted; `trigger` is `startup`, `fallback` or `manual` |
@@ -5856,6 +5953,7 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`pg_read.go`](pg_read.go) | `pgRead`: the PostgreSQL read transaction, opened on its own goroutine when a read first needs it |
 | [`node_query.go`](node_query.go), [`relationship_query.go`](relationship_query.go) | The recording query builders that offer structural queries and `FetchAllShortestPaths` to the engine |
 | [`write_observer.go`](write_observer.go) | The write observers, key recording, `ensureBumped`, `cypherMutates` |
+| [`write_outcome.go`](write_outcome.go) | Whether a write call's error proves that PostgreSQL has finished with the write |
 | [`settings.go`](settings.go) | `BLOODTRAIL_*` settings and size parsing |
 | [`internal/engine/engine.go`](internal/engine/engine.go) | `Engine`, states, the serving gate, decline reasons, full-load adoption, the path and Cypher entry points |
 | [`internal/engine/load.go`](internal/engine/load.go) | `LoadSnapshot`: the full load from PostgreSQL |
@@ -5863,10 +5961,12 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | [`internal/engine/background_panic.go`](internal/engine/background_panic.go) | Recovering a panic in a background rebuild, the snapshot-file boot or compaction into FALLBACK |
 | [`internal/engine/changes.go`](internal/engine/changes.go), [`changes_scope.go`](internal/engine/changes_scope.go) | `ChangeSet` and `WriteScope`: what a write touched |
 | [`internal/engine/readback.go`](internal/engine/readback.go) | Reading touched keys, and the candidates of kind-scoped deletes, back after commit |
+| [`internal/engine/readback_replaced.go`](internal/engine/readback_replaced.go) | Reading back the rows the view still holds under the identity of a row read back with another id |
 | [`internal/engine/readback_identity.go`](internal/engine/readback_identity.go) | Reading back endpoints an upsert named by a property other than a plain objectid string: the comparison texts and arbiter-index probe PostgreSQL answers |
 | [`internal/engine/edgekey.go`](internal/engine/edgekey.go) | Looking edges up by (start, end, kind) for read-back and hydration: the statement, the unique key's layout read from the catalog, and the default graph's own edge partition |
 | [`internal/engine/writepool.go`](internal/engine/writepool.go) | The write path's own two-connection pool |
 | [`internal/engine/servepool.go`](internal/engine/servepool.go) | The serving path's own four-connection pool, and its kind-table lookups |
+| [`internal/engine/write_fence.go`](internal/engine/write_fence.go) | Waiting for PostgreSQL to finish with a write whose outcome is unknown, before it is applied or the graph is loaded |
 | [`internal/engine/cleanpoint.go`](internal/engine/cleanpoint.go) | Clean points: the PostgreSQL snapshot held for the current view, and reads inside it |
 | [`internal/engine/watermark.go`](internal/engine/watermark.go) | The watermark counter and its lineage column, the ledger of accounted counter values, the start-state and id-sequence checks, the file refusals, convergence, trust |
 | [`internal/engine/boot.go`](internal/engine/boot.go), [`bootgap.go`](internal/engine/bootgap.go) | Startup: waiting for the default graph, the dialect self-check, file adoption (with the kind-table merge), the boot buffer |

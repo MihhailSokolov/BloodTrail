@@ -430,11 +430,10 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 // the resulting delta into the in-memory replica before this method returns
 // -- so the very next query already sees this transaction's writes.
 //
-// Apply is called only on success, deliberately: a WriteTransaction that
-// returns an error rolled back, leaving PostgreSQL exactly as it was, so
-// there is no committed effect to replay. (BatchOperation differs -- see its
-// own doc -- because a batch's earlier chunks are already durable by the
-// time a later one fails.)
+// A transaction that rolled back is not applied: it left PostgreSQL exactly
+// as it was, so there is no committed effect to replay. (BatchOperation
+// differs -- see its own doc -- because a batch's earlier chunks are already
+// durable by the time a later one fails.)
 //
 // The error branch splits on WHERE the error arose, because only one of the
 // two sources proves a rollback. A delegate-returned error means the
@@ -447,13 +446,14 @@ func readIsolationStable(options []graph.TransactionOption) (stable bool) {
 // FAILED has to settle its own trust generation -- a rolled-back transaction
 // has no committed effect for a read-back to replay. But an error with a
 // SUCCESSFUL delegate arose in the embedded driver's own final Commit, whose
-// outcome is ambiguous (the write may be durable); that branch records a
-// fallback and Applies instead -- unless the transaction wrote nothing at
-// all, see resolveWriteTransactionFailure's doc. observer is nil only if
-// d.Driver.WriteTransaction's own delegate closure never ran at all, which
-// every supported dawgs version does only on an error it returns before
-// opening the transaction (no configuration, no connection); both branches
-// check it all the same, and the success branch then has nothing to apply.
+// outcome is ambiguous (the write may be durable, or become so later); that
+// branch records a fallback and Applies instead -- unless the transaction
+// wrote nothing at all, see resolveWriteTransactionFailure's doc. observer is
+// nil only if d.Driver.WriteTransaction's own delegate closure never ran at
+// all, which every supported dawgs version does only on an error it returns
+// before opening the transaction (no configuration, no connection); both
+// branches check it all the same, and the success branch then has nothing to
+// apply.
 //
 // observer is declared once, outside the delegate closure below, then
 // reconstructed fresh inside it on every invocation -- matching
@@ -594,7 +594,10 @@ func settleWriteTransactionPanic(ctx context.Context, eng *engine.Engine, observ
 //     a committed write while trusting its own watermark accounting. Record
 //     a fallback and Apply instead: the rebuild reloads PostgreSQL's actual
 //     outcome whichever way the commit went, and Apply resolves the bump
-//     through the ordinary path (the same reasoning as
+//     through the ordinary path. PostgreSQL may even still be running that
+//     COMMIT, so unless the error is its answer the scope is marked for
+//     Apply to wait for it first, which a load begun right away could miss
+//     (noteWriteOutcome). (The same reasoning as
 //     observingTransaction.Commit's own failed-commit branch, which covers a
 //     DELEGATE-issued commit; this covers the embedded driver's final one,
 //     which no wrapper ever sees).
@@ -613,6 +616,7 @@ func resolveWriteTransactionFailure(ctx context.Context, eng *engine.Engine, obs
 	}
 	if _, bumped := observer.scope.Watermark(); delegateErr == nil && (bumped || !observer.scope.Empty()) {
 		observer.scope.Changes().RecordFallback(fmt.Sprintf("WriteTransaction: commit outcome ambiguous: %v", outerErr))
+		_ = noteWriteOutcome(observer.scope, outerErr)
 		eng.Apply(ctx, observer.scope)
 		return
 	}
@@ -662,7 +666,12 @@ func resolveWriteTransactionFailure(ctx context.Context, eng *engine.Engine, obs
 // this safety does not actually depend on the autocommit-vs-transactional
 // question above -- because read-back reads PostgreSQL's own committed
 // state per key -- a key whose write never landed simply reads back as it
-// already was (or as absent), never as the write that failed. The one key
+// already was (or as absent), never as the write that failed. But a key can
+// also have NOT LANDED YET: when a flush's context is cancelled or its
+// connection is lost, pgx returns at once, and PostgreSQL may commit that
+// flush afterwards. Every call that ends in anything but PostgreSQL's own
+// answer therefore marks the scope (noteWriteOutcome), and Apply waits for
+// PostgreSQL to finish with it before it reads anything back. The one key
 // shape where "absent" is ambiguous rather than benign reads the delegate's
 // own outcome to resolve it: settleBatchOutcome marks the scope before the
 // apply, and read-back keys its objectid-endpoint fallback on that mark.
@@ -680,14 +689,22 @@ func (d *Driver) BatchOperation(ctx context.Context, batchDelegate graph.BatchDe
 	defer func() {
 		if !returned {
 			observer.scope.Changes().RecordFallback("BatchOperation: panicked before the batch finished")
+			observer.scope.NoteOutcomeUnknown()
 			d.engine.Apply(ctx, observer.scope)
 		}
 	}()
+	var delegateErr error
 	err := d.Driver.BatchOperation(ctx, func(batch graph.Batch) error {
 		observer.Batch = batch
-		return batchDelegate(observer)
+		delegateErr = batchDelegate(observer)
+		return delegateErr
 	}, options...)
 	returned = true
+	if delegateErr == nil {
+		// The batch's own final flush. What the delegate called has marked
+		// the scope itself.
+		_ = noteWriteOutcome(observer.scope, err)
+	}
 	settleBatchOutcome(observer.scope, err)
 	d.engine.Apply(ctx, observer.scope)
 	return err
@@ -726,7 +743,9 @@ func settleBatchOutcome(scope *engine.WriteScope, err error) {
 }
 
 // Close stops the engine's background goroutines (boot load, fallback
-// recovery), then gives the engine one best-effort chance to persist its
+// recovery), waits briefly for the writes the shutdown itself has just
+// cancelled to settle (engine.AwaitOpenWrites; the save is refused while one
+// is open), then gives the engine one best-effort chance to persist its
 // current View to a snapshot file (engine.SaveSnapshot) while the embedded
 // PostgreSQL driver -- and therefore its connection pool -- is still open,
 // then closes the engine's write-path and serving-path pools
@@ -773,7 +792,8 @@ func settleBatchOutcome(scope *engine.WriteScope, err error) {
 //
 // snapshotSaveTimeout then re-bounds it, so detaching cannot turn a wedged
 // database into a shutdown that hangs until the container runtime's own
-// SIGKILL. In practice it bounds only that watermark round trip: the fold
+// SIGKILL. In practice it bounds only the wait for open writes, which has a
+// shorter bound of its own, and that watermark round trip: the fold
 // and the file write past it (snapshot.Fold, snapshot.WriteSnapshotFile)
 // take no context at all, and WriteSnapshotFile is temp-file-plus-rename,
 // so even a SIGKILL landing mid-write leaves a stray .tmp rather than a
@@ -782,6 +802,7 @@ func (d *Driver) Close(ctx context.Context) error {
 	d.engine.Stop()
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotSaveTimeout)
+	d.engine.AwaitOpenWrites(saveCtx)
 	_ = d.engine.SaveSnapshot(saveCtx)
 	cancel()
 
@@ -914,17 +935,19 @@ var errOverrideWritePanicked = errors.New("panicked before the write returned")
 
 // settleOverridePanic settles the engine's accounting for a driver-level
 // write that a panic -- or runtime.Goexit -- is unwinding through, where the
-// panic proves nothing about whether the write took effect, even though an
-// ERROR from the same call would have: SetDefaultGraph's error branch knows
-// the retarget did not happen, and settleDeleteFailure recognizes the errors
-// dawgs produces before the delete statement is sent, but a panic carries no
-// such evidence and can have arisen after either took effect. So it records
-// reason as a ChangeSet fallback and Applies: the rebuild reloads whatever
-// PostgreSQL actually holds, and the eager bump resolves through the ordinary
-// path instead of staying in flight for the life of the process. Nothing here
-// recovers the panic, so it reaches the caller unchanged.
+// panic proves nothing about whether the write took effect, or still will,
+// even though an ERROR from the same call would have: SetDefaultGraph's error
+// branch knows the retarget did not happen, and settleDeleteFailure
+// recognizes the errors dawgs produces before the delete statement is sent,
+// but a panic carries no such evidence and can have arisen after either took
+// effect. So it records reason as a ChangeSet fallback and Applies: the
+// rebuild reloads whatever PostgreSQL actually holds, and the eager bump
+// resolves through the ordinary path instead of staying in flight for the
+// life of the process. Nothing here recovers the panic, so it reaches the
+// caller unchanged.
 func settleOverridePanic(ctx context.Context, eng *engine.Engine, scope *engine.WriteScope, reason string) {
 	scope.Changes().RecordFallback(reason)
+	scope.NoteOutcomeUnknown()
 	eng.Apply(ctx, scope)
 }
 
@@ -943,9 +966,9 @@ func settleOverridePanic(ctx context.Context, eng *engine.Engine, scope *engine.
 //     did for every error) advanced the applied watermark past a write the
 //     replica never saw: the engine then claimed convergence while still
 //     serving the pre-truncate graph, and a shutdown snapshot was stamped as
-//     matching PostgreSQL. Record the fallback and Apply instead: the
-//     rebuild reloads whatever PostgreSQL actually holds, whichever way the
-//     commit went.
+//     matching PostgreSQL. Record the fallback and Apply instead: once
+//     PostgreSQL has finished with the COMMIT (noteWriteOutcome), the
+//     rebuild reloads whatever it holds, whichever way the commit went.
 func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.WriteScope, err error, reachedCommit bool, fallbackReason string) {
 	if err != nil && !reachedCommit {
 		resolveAbandonedWrite(ctx, eng, scope)
@@ -954,6 +977,7 @@ func settleOverrideWrite(ctx context.Context, eng *engine.Engine, scope *engine.
 	scope.Changes().RecordFallback(fallbackReason)
 	if err != nil {
 		scope.Changes().RecordFallback(fmt.Sprintf("commit outcome ambiguous: %v", err))
+		_ = noteWriteOutcome(scope, err)
 	}
 	eng.Apply(ctx, scope)
 }
@@ -1139,20 +1163,22 @@ func (d *Driver) DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kin
 // on a pooled connection (drivers/pg/driver.go's execDelete: conn.Exec, no
 // transaction), so an error from the statement itself -- a cancelled
 // context, a dropped connection -- can arrive AFTER PostgreSQL applied the
-// delete. Only errors that provably arose before the statement was sent
-// resolve as abandoned (deleteNeverExecuted); every other one records a
-// fallback and Applies, so the rebuild reloads what PostgreSQL actually
-// holds. The recognized kind-scoped delete is not recorded on that path:
-// the fallback's rebuild already reloads every row, so the criteria would
-// add nothing. (Recording it would be harmless too: a criteria is applied as
-// a keyed read-back of the View's candidates, so a delete that did not
-// happen only restages rows PostgreSQL still has.)
+// delete, or while it is still at it. Only errors that provably arose before
+// the statement was sent resolve as abandoned (deleteNeverExecuted); every
+// other one records a fallback and Applies, so the rebuild reloads what
+// PostgreSQL holds once it has finished (noteWriteOutcome). The recognized
+// kind-scoped delete is not recorded on that path: the fallback's rebuild
+// already reloads every row, so the criteria would add nothing. (Recording it
+// would be harmless too: a criteria is applied as a keyed read-back of the
+// View's candidates, so a delete that did not happen only restages rows
+// PostgreSQL still has.)
 func settleDeleteFailure(ctx context.Context, eng *engine.Engine, scope *engine.WriteScope, op string, err error) {
 	if deleteNeverExecuted(err) {
 		resolveAbandonedWrite(ctx, eng, scope)
 		return
 	}
 	scope.Changes().RecordFallback(fmt.Sprintf("%s: outcome ambiguous: %v", op, err))
+	_ = noteWriteOutcome(scope, err)
 	eng.Apply(ctx, scope)
 }
 

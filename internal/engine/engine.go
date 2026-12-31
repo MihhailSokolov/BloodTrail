@@ -322,6 +322,10 @@ type Engine struct {
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
 
+	// fences holds the failed writes PostgreSQL may not have finished with
+	// (fenceWrite, write_fence.go).
+	fences writeFences
+
 	// kindRefreshes counts CheckKinds calls, so that a load can tell that one
 	// was made since it began (recheckKinds).
 	kindRefreshes atomic.Uint64
@@ -857,8 +861,12 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	e.recreateLostWatermark(ctx)
 	// Read BEFORE the load begins: see adoptRebuiltView for why an unchanged
 	// epoch at publish time proves this snapshot cannot be missing an applied
-	// write.
-	epoch := e.applyEpoch.Load()
+	// write. Not before PostgreSQL has finished with every write whose outcome
+	// is unknown, which Apply has not seen yet (epochForLoad).
+	epoch, err := e.epochForLoad(ctx)
+	if err != nil {
+		return false, err
+	}
 	// Also read before the load begins, and deliberately AFTER epoch: this is
 	// the watermark trust generation an adoption resolves (adoptRebuiltView,
 	// below). Reading it before LoadSnapshot is what gives it its meaning --
@@ -1009,9 +1017,11 @@ const memoryLimitHint = "raise BLOODTRAIL_MEMORY_LIMIT above the needed bytes, o
 // committed write.
 //
 // The epoch comparison is the proof, and it is conservative in the safe
-// direction. Apply bumps applyEpoch before it does anything else, and it can
-// only run after its write has committed; so an unchanged epoch means every
-// write applied so far had already committed before this load's read
+// direction. Apply bumps applyEpoch before it does anything else to the
+// replica, and only once PostgreSQL has finished with its write (deferWrite,
+// for a write it could not wait for, moves the epoch and holds later loads
+// back); so an unchanged epoch means every write applied so far had already
+// committed before this load's read
 // transaction began, and is therefore included in the loaded snapshot. A
 // changed epoch may or may not mean a write is actually missing -- an Apply
 // for a write that committed before the load began also changes it -- so the

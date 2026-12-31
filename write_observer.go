@@ -401,10 +401,12 @@ func (t *observingTransaction) WithGraph(graphSchema graph.Graph) graph.Transact
 // error. (observingBatch.Commit makes the opposite choice for a batch, whose
 // failed buffers stay queued for a later flush -- see its doc.) Read-back
 // reads PostgreSQL's own current committed state per key, so applying after
-// a failed commit is always safe, never wrong -- a key whose write never
-// landed (the whole transaction rolled back) simply reads back as it already
-// was, and a key whose write landed via some other path this call cannot see
-// is reconciled exactly as if this call had never run. A recognized
+// a failed commit is safe once PostgreSQL has finished with it, which Apply
+// waits for unless the error is PostgreSQL's own answer (noteWriteOutcome):
+// a key whose write never landed (the whole transaction rolled back) simply
+// reads back as it already was, and a key whose write landed via some other
+// path this call cannot see is reconciled exactly as if this call had never
+// run. A recognized
 // kind-scoped delete is a read-back too: its criteria only choose which of
 // the View's rows to re-read by id (the engine's viewCandidates). A failed
 // Commit still records a fallback first (the in-body comment below), making
@@ -442,6 +444,7 @@ func (t *observingTransaction) Commit() error {
 		// under either commit outcome, at the cost of one background rebuild
 		// on an error path that is already exceptional.
 		t.current().Changes().RecordFallback(fmt.Sprintf("Commit: outcome ambiguous: %v", err))
+		_ = noteWriteOutcome(t.current(), err)
 	}
 	t.eng.Apply(applyContext(t.ctx), t.current())
 	*t.slotRef() = engine.NewWriteScope()
@@ -463,6 +466,7 @@ func (t *observingTransaction) Commit() error {
 // engine.Apply recovers its own panics (Engine.fallBackOnApplyPanic).
 func (t *observingTransaction) settleCommitPanic() {
 	t.current().Changes().RecordFallback("Commit: panicked, outcome unknown")
+	t.current().NoteOutcomeUnknown()
 	t.eng.Apply(applyContext(t.ctx), t.current())
 	*t.slotRef() = engine.NewWriteScope()
 }
@@ -511,11 +515,28 @@ type observingNodeQuery struct {
 	// list when exactly one criteria was recorded; see
 	// nodeIDsFromCriteria's doc.
 	criteria []graph.Criteria
+
+	// autocommit is set for a query of a batch, whose statements commit by
+	// themselves. dawgs' query builder reads such a statement's error before
+	// the statement has ended, so Delete, Update and an updating Query return
+	// nil even when PostgreSQL refused it or the connection was lost: what
+	// they return never proves the outcome (noteOutcome). In a transaction
+	// the COMMIT that follows shows it.
+	autocommit bool
 }
 
 // slotRef and current resolve this wrapper's scope -- see scopeSlot.
 func (q *observingNodeQuery) slotRef() **engine.WriteScope { return scopeSlot(&q.scope, q.shared) }
 func (q *observingNodeQuery) current() *engine.WriteScope  { return *q.slotRef() }
+
+// noteOutcome marks the scope's outcome as unknown after a write of a batch's
+// query, whatever err is, and returns err -- see autocommit.
+func (q *observingNodeQuery) noteOutcome(err error) error {
+	if q.autocommit {
+		q.current().NoteOutcomeUnknown()
+	}
+	return err
+}
 
 // Filter records a copy of criteria taken now (snapshotCriteria) and
 // delegates it to the inner query, returning this same wrapper so the fluent
@@ -590,7 +611,7 @@ func (q *observingNodeQuery) Delete() error {
 	} else {
 		q.current().Changes().RecordFallback("NodeQuery.Delete: unrecognized criteria")
 	}
-	return q.NodeQuery.Delete()
+	return q.noteOutcome(q.NodeQuery.Delete())
 }
 
 // Update records either a recognized InIDs target list or a fallback
@@ -604,7 +625,7 @@ func (q *observingNodeQuery) Update(properties *graph.Properties) error {
 	} else {
 		q.current().Changes().RecordFallback("NodeQuery.Update: unrecognized criteria")
 	}
-	return q.NodeQuery.Update(properties)
+	return q.noteOutcome(q.NodeQuery.Update(properties))
 }
 
 // Query delegates, first bumping the watermark and recording a fallback
@@ -613,14 +634,18 @@ func (q *observingNodeQuery) Update(properties *graph.Properties) error {
 // Delete and Update are built exactly this way -- and nothing here can tell
 // which rows it touches.
 func (q *observingNodeQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
-	recordUpdatingFinalCriteria(q.ctx, q.eng, q.current(), "NodeQuery.Query", finalCriteria)
+	if recordUpdatingFinalCriteria(q.ctx, q.eng, q.current(), "NodeQuery.Query", finalCriteria) {
+		return q.noteOutcome(q.NodeQuery.Query(delegate, finalCriteria...))
+	}
 	return q.NodeQuery.Query(delegate, finalCriteria...)
 }
 
 // Fetch is Query's cursor-shaped twin: the pg driver appends finalCriteria
 // to its own RETURN, so an updating clause among them writes just the same.
 func (q *observingNodeQuery) Fetch(delegate func(cursor graph.Cursor[*graph.Node]) error, finalCriteria ...graph.Criteria) error {
-	recordUpdatingFinalCriteria(q.ctx, q.eng, q.current(), "NodeQuery.Fetch", finalCriteria)
+	if recordUpdatingFinalCriteria(q.ctx, q.eng, q.current(), "NodeQuery.Fetch", finalCriteria) {
+		return q.noteOutcome(q.NodeQuery.Fetch(delegate, finalCriteria...))
+	}
 	return q.NodeQuery.Fetch(delegate, finalCriteria...)
 }
 
@@ -661,6 +686,9 @@ type observingRelationshipQuery struct {
 	// always a single conjunction or bare KindMatcher built in one Filter
 	// call, never several composed together.
 	criteria []graph.Criteria
+
+	// autocommit is observingNodeQuery's -- see its doc.
+	autocommit bool
 }
 
 // slotRef and current resolve this wrapper's scope -- see scopeSlot.
@@ -668,6 +696,14 @@ func (r *observingRelationshipQuery) slotRef() **engine.WriteScope {
 	return scopeSlot(&r.scope, r.shared)
 }
 func (r *observingRelationshipQuery) current() *engine.WriteScope { return *r.slotRef() }
+
+// noteOutcome is observingNodeQuery.noteOutcome's relationship half.
+func (r *observingRelationshipQuery) noteOutcome(err error) error {
+	if r.autocommit {
+		r.current().NoteOutcomeUnknown()
+	}
+	return err
+}
 
 // Filter records a copy of criteria and delegates it to the inner query,
 // returning this same wrapper so the fluent chain keeps flowing through
@@ -747,9 +783,9 @@ func (r *observingRelationshipQuery) Delete() error {
 	kinds, touchAll := relationshipDeleteScope(r.criteria)
 	if touchAll {
 		r.current().Changes().RecordFallback("RelationshipQuery.Delete: unrecognized criteria")
-		return r.RelationshipQuery.Delete()
+		return r.noteOutcome(r.RelationshipQuery.Delete())
 	}
-	if err := r.RelationshipQuery.Delete(); err != nil {
+	if err := r.noteOutcome(r.RelationshipQuery.Delete()); err != nil {
 		r.current().Changes().RecordFallback("RelationshipQuery.Delete: delete failed")
 		return err
 	}
@@ -771,12 +807,14 @@ func (r *observingRelationshipQuery) Update(properties *graph.Properties) error 
 	} else {
 		r.current().Changes().RecordFallback("RelationshipQuery.Update: unrecognized criteria")
 	}
-	return r.RelationshipQuery.Update(properties)
+	return r.noteOutcome(r.RelationshipQuery.Update(properties))
 }
 
 // Query is observingNodeQuery.Query's relationship half -- see its doc.
 func (r *observingRelationshipQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
-	recordUpdatingFinalCriteria(r.ctx, r.eng, r.current(), "RelationshipQuery.Query", finalCriteria)
+	if recordUpdatingFinalCriteria(r.ctx, r.eng, r.current(), "RelationshipQuery.Query", finalCriteria) {
+		return r.noteOutcome(r.RelationshipQuery.Query(delegate, finalCriteria...))
+	}
 	return r.RelationshipQuery.Query(delegate, finalCriteria...)
 }
 
@@ -1090,7 +1128,7 @@ func (b *observingBatch) CreateNode(node *graph.Node) error {
 	if node != nil {
 		recordBatchCreateNodeIdentity(b.current(), node)
 	}
-	return b.Batch.CreateNode(node)
+	return noteWriteOutcome(b.current(), b.Batch.CreateNode(node))
 }
 
 // recordBatchCreateNodeIdentity records observingBatch.CreateNode's
@@ -1176,7 +1214,7 @@ func (b *observingBatch) CreateNodes(nodes []*graph.Node) ([]graph.ID, error) {
 	ids, err := creator.CreateNodes(nodes)
 	if err != nil {
 		b.current().Changes().RecordFallback(fmt.Sprintf("Batch.CreateNodes: outcome ambiguous: %v", err))
-		return ids, err
+		return ids, noteWriteOutcome(b.current(), err)
 	}
 
 	for _, id := range ids {
@@ -1191,7 +1229,7 @@ func (b *observingBatch) CreateNodes(nodes []*graph.Node) ([]graph.ID, error) {
 func (b *observingBatch) DeleteNode(id graph.ID) error {
 	ensureBumped(b.ctx, b.eng, b.current())
 	b.current().Changes().RecordNodeID(id)
-	return b.Batch.DeleteNode(id)
+	return noteWriteOutcome(b.current(), b.Batch.DeleteNode(id))
 }
 
 // Nodes returns an observingNodeQuery wrapping the inner batch's own
@@ -1202,7 +1240,7 @@ func (b *observingBatch) DeleteNode(id graph.ID) error {
 // capable today, and a future change that gives it one must decline
 // whenever wrote() is true.
 func (b *observingBatch) Nodes() graph.NodeQuery {
-	return &observingNodeQuery{NodeQuery: b.Batch.Nodes(), shared: b.slotRef(), eng: b.eng, ctx: b.ctx}
+	return &observingNodeQuery{NodeQuery: b.Batch.Nodes(), shared: b.slotRef(), eng: b.eng, ctx: b.ctx, autocommit: true}
 }
 
 // Relationships returns an observingRelationshipQuery wrapping the inner
@@ -1210,7 +1248,7 @@ func (b *observingBatch) Nodes() graph.NodeQuery {
 // Relationships does. See Nodes' doc immediately above for the identical
 // composition-point note.
 func (b *observingBatch) Relationships() graph.RelationshipQuery {
-	return &observingRelationshipQuery{RelationshipQuery: b.Batch.Relationships(), shared: b.slotRef(), eng: b.eng, ctx: b.ctx}
+	return &observingRelationshipQuery{RelationshipQuery: b.Batch.Relationships(), shared: b.slotRef(), eng: b.eng, ctx: b.ctx, autocommit: true}
 }
 
 // UpdateNodeBy records update's ChangeSet entry via recordNodeUpsertIdentity,
@@ -1218,7 +1256,7 @@ func (b *observingBatch) Relationships() graph.RelationshipQuery {
 func (b *observingBatch) UpdateNodeBy(update graph.NodeUpdate) error {
 	ensureBumped(b.ctx, b.eng, b.current())
 	recordNodeUpsertIdentity(b.current(), update)
-	return b.Batch.UpdateNodeBy(update)
+	return noteWriteOutcome(b.current(), b.Batch.UpdateNodeBy(update))
 }
 
 // recordNodeUpsertIdentity records update's ChangeSet entry: RecordNodeObjectID
@@ -1290,7 +1328,7 @@ func (b *observingBatch) UpdateNodes(nodes []*graph.Node) error {
 			b.current().Changes().RecordNodeID(node.ID)
 		}
 	}
-	return b.Batch.UpdateNodes(nodes)
+	return noteWriteOutcome(b.current(), b.Batch.UpdateNodes(nodes))
 }
 
 // CreateRelationship records a ChangeSet edge triple, then delegates.
@@ -1299,7 +1337,7 @@ func (b *observingBatch) CreateRelationship(relationship *graph.Relationship) er
 	if relationship != nil {
 		b.current().Changes().RecordEdgeTriple(relationship.StartID, relationship.EndID, relationship.Kind)
 	}
-	return b.Batch.CreateRelationship(relationship)
+	return noteWriteOutcome(b.current(), b.Batch.CreateRelationship(relationship))
 }
 
 // CreateRelationshipByIDs records a ChangeSet edge triple, then delegates.
@@ -1318,7 +1356,7 @@ func (b *observingBatch) CreateRelationship(relationship *graph.Relationship) er
 func (b *observingBatch) CreateRelationshipByIDs(startNodeID, endNodeID graph.ID, kind graph.Kind, properties *graph.Properties) error {
 	ensureBumped(b.ctx, b.eng, b.current())
 	b.current().Changes().RecordEdgeTriple(startNodeID, endNodeID, kind)
-	return b.Batch.CreateRelationshipByIDs(startNodeID, endNodeID, kind, properties)
+	return noteWriteOutcome(b.current(), b.Batch.CreateRelationshipByIDs(startNodeID, endNodeID, kind, properties))
 }
 
 // DeleteRelationship records id onto the ChangeSet as a read-back key
@@ -1326,7 +1364,7 @@ func (b *observingBatch) CreateRelationshipByIDs(startNodeID, endNodeID graph.ID
 func (b *observingBatch) DeleteRelationship(id graph.ID) error {
 	ensureBumped(b.ctx, b.eng, b.current())
 	b.current().Changes().RecordEdgeID(id)
-	return b.Batch.DeleteRelationship(id)
+	return noteWriteOutcome(b.current(), b.Batch.DeleteRelationship(id))
 }
 
 // UpdateRelationshipBy records update's ChangeSet entry via
@@ -1334,7 +1372,7 @@ func (b *observingBatch) DeleteRelationship(id graph.ID) error {
 func (b *observingBatch) UpdateRelationshipBy(update graph.RelationshipUpdate) error {
 	ensureBumped(b.ctx, b.eng, b.current())
 	recordRelationshipUpsertIdentity(b.current(), update)
-	return b.Batch.UpdateRelationshipBy(update)
+	return noteWriteOutcome(b.current(), b.Batch.UpdateRelationshipBy(update))
 }
 
 // recordRelationshipUpsertIdentity records update's ChangeSet entry.
@@ -1461,7 +1499,9 @@ func (b *observingBatch) WithGraph(graphSchema graph.Graph) graph.Batch {
 // method's own on a later successful Commit, or Driver.BatchOperation's
 // after the delegate returns, which runs whatever the delegate returned.
 // Applying now as well would apply scope twice, and Apply retires a
-// scope's watermark bump each time it runs.
+// scope's watermark bump each time it runs. An error that leaves the failed
+// flush's outcome open marks scope for whichever Apply that is
+// (noteWriteOutcome).
 //
 // Driver.BatchOperation still calls Apply once more after the delegate
 // returns (driver.go), reporting whatever scope accumulated since this
@@ -1471,7 +1511,7 @@ func (b *observingBatch) WithGraph(graphSchema graph.Graph) graph.Batch {
 // intended.
 func (b *observingBatch) Commit() error {
 	if err := b.Batch.Commit(); err != nil {
-		return err
+		return noteWriteOutcome(b.current(), err)
 	}
 	b.eng.Apply(applyContext(b.ctx), b.current())
 	*b.slotRef() = engine.NewWriteScope()
@@ -1602,10 +1642,12 @@ func hasUpdatingClause(criteria []graph.Criteria) bool {
 // clause (hasUpdatingClause) the call is a write whose rows nothing here can
 // name, so it bumps the watermark (the bump precedes every write's effect)
 // and records a fallback on scope. op names the call in the fallback reason.
-func recordUpdatingFinalCriteria(ctx context.Context, eng *engine.Engine, scope *engine.WriteScope, op string, finalCriteria []graph.Criteria) {
+// It reports whether the call is such a write.
+func recordUpdatingFinalCriteria(ctx context.Context, eng *engine.Engine, scope *engine.WriteScope, op string, finalCriteria []graph.Criteria) bool {
 	if !hasUpdatingClause(finalCriteria) {
-		return
+		return false
 	}
 	ensureBumped(ctx, eng, scope)
 	scope.Changes().RecordFallback(op + ": updating clause escapes changelog tracking")
+	return true
 }
