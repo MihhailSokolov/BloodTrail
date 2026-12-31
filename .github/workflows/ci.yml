@@ -12,23 +12,19 @@ permissions:
 jobs:
   # Without timeout-minutes a hung step runs for GitHub's default 360 minutes,
   # and ci-ok, which waits for every other job, cannot report until it ends.
-  # The long jobs are bounded at about three times their normal run: `test`
-  # takes about 7 minutes; each `dawgs` matrix leg (one dawgs version, both
-  # suites) takes about 7 to 10, so 30. `dawgs-versions`, which resolves every
-  # supported release, takes about 2 to 5 (bound 15). The legs run in parallel,
-  # so adding a dawgs version adds a leg, not wall-clock time.
+  # The long jobs are bounded at about twice their longest normal run, as the
+  # same job can take half as long again on a slower runner: `test` takes about
+  # 5 minutes (bound 20), `integration` about 12 to 17 (40), and each `dawgs`
+  # matrix leg (one dawgs version, both suites) about 14 to 24 (45).
+  # `dawgs-versions`, which resolves every supported release, takes about 2 to 5
+  # (bound 15). The legs run in parallel, so adding a dawgs version adds a leg,
+  # not wall-clock time.
   # The short ones -- a release list, a shallow clone per release, ci-ok's own
   # check -- get a bound of minutes, so a hung clone fails instead of holding
   # ci-ok.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:18
-        env: { POSTGRES_USER: bloodtrail, POSTGRES_PASSWORD: bloodtrail, POSTGRES_DB: bloodtrail }
-        ports: ["55432:5432"]
-        options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -40,9 +36,6 @@ jobs:
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with: { version: v2.13.2, args: --build-tags integration }
       - run: go test -race ./...
-      - run: go test -race -tags integration -count=1 -p 1 ./...
-        env:
-          BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
       # bench/csrbench is its own module, invisible to the ./... patterns above.
       - name: csrbench module
         working-directory: bench/csrbench
@@ -56,6 +49,25 @@ jobs:
       # and these workflows' key shell steps and action pins (build/test-workflows.sh).
       - name: build script tests
         run: make test-build-scripts
+  # Beside `test` rather than in it: this suite takes longer than everything
+  # there together.
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18
+        env: { POSTGRES_USER: bloodtrail, POSTGRES_PASSWORD: bloodtrail, POSTGRES_DB: bloodtrail }
+        ports: ["55432:5432"]
+        options: --health-cmd "pg_isready -U bloodtrail" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with: { go-version-file: go.mod }
+      # -timeout as in build/dawgs-suites.sh, which says why.
+      - run: go test -race -tags integration -count=1 -p 1 -timeout 20m ./...
+        env:
+          BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
   upstreams:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -93,8 +105,9 @@ jobs:
           git -C /tmp/upstream apply --check "$GITHUB_WORKSPACE/patches/bloodhound-driver.patch"
   # The images ship whatever dawgs build/build-image.sh resolves for each
   # supported upstream release: upstream's own pin, or the driver's when that is
-  # higher. `test` runs the suites against the version go.mod names; v9.7.1 pins
-  # a newer one, and its image shipped a dawgs no suite had ever run against.
+  # higher. `test` and `integration` run the suites against the version go.mod
+  # names; v9.7.1 pins a newer one, and its image shipped a dawgs no suite had
+  # ever run against.
   # dawgs-versions lists every OTHER version the supported releases resolve to,
   # and `dawgs` runs the suites against each, one matrix leg per version. A
   # release that resolves a dawgs that is neither go.mod's nor in
@@ -128,7 +141,7 @@ jobs:
     needs: dawgs-versions
     if: needs.dawgs-versions.outputs.versions != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +168,7 @@ jobs:
   # its value). Add every new job to needs below.
   ci-ok:
     if: always()
-    needs: [test, upstreams, patch-guard, dawgs-versions, dawgs]
+    needs: [test, integration, upstreams, patch-guard, dawgs-versions, dawgs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

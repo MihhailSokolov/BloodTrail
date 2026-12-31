@@ -296,6 +296,16 @@ expect "names what was added, removed and changed" \
   test "$(sort <<< "$changed" | tr '\n' ',')" = "added /new.go,added sub/new.go,changed edited.go,removed /gone.go,removed sub/gone.go,"
 expect "the whole report is kept with the run" bash -c 'grep -A3 "uses: actions/upload-artifact" "$1" | grep -F "dawgs-diff-\${{ needs.find.outputs.dawgs }}" | grep -qF "path: report.md"' _ "$WORKFLOWS/vet-dawgs.yml"
 
+# The branch ruleset requires the gates, so a job that is missing from its gate's
+# needs can fail without holding up a merge.
+echo "ci.yml and e2e.yml, the merge gates"
+for gate in "ci.yml:ci-ok" "e2e.yml:e2e-ok"; do
+  file="${gate%%:*}"; name="${gate#*:}"
+  jobs="$(awk '/^jobs:/ { on = 1; next } on && /^  [a-z0-9-]+:$/ { sub(/:$/, "", $1); print $1 }' "$WORKFLOWS/$file" | grep -vx "$name" | sort)"
+  needs="$(awk -v job="  $name:" '$0 == job { on = 1; next } on && $1 == "needs:" { gsub(/^.*\[|\].*$|,/, " "); print; exit }' "$WORKFLOWS/$file" | xargs -n1 | sort)"
+  expect "$name needs every other job of $file" test -n "$jobs" -a "$jobs" = "$needs"
+done
+
 # A job that runs into its own bound is cancelled; a step that runs into its bound
 # fails, and the report is filed.
 echo "vet-dawgs.yml, a hang fails a step before it cancels the job"

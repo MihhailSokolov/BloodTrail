@@ -3,7 +3,7 @@
 #
 # Runs the unit and integration suites against every dawgs version the supported
 # upstream releases resolve to, other than the one this repository is built
-# against (which ci.yml's test job already covers).
+# against (which ci.yml's test and integration jobs already cover).
 #
 #   build/dawgs-suites.sh --list '["v9.6.0","v9.7.0","v9.7.1"]'   (build/upstream-tags.sh's output)
 #       prints the distinct resolved versions other than go.mod's as a compact JSON
@@ -76,10 +76,10 @@ run_suites() {
   echo "==> the unit and integration suites against dawgs $version"
   go get "$DAWGS@$version"
   go test -race ./...
-  # go test's default -timeout, 10 minutes per package, is too close: on a CI
-  # leg internal/engine's integration suite takes up to 9.5 minutes against
-  # dawgs v1.0.x. A hung test still trips 20 minutes before the leg's own
-  # 30-minute bound, so its goroutines are printed rather than lost to the
+  # go test's default -timeout, 10 minutes per package, is too short: on a CI
+  # leg internal/engine's integration suite takes up to 11 minutes against
+  # dawgs v1.0.x. A hung test there still trips 20 minutes before the leg's own
+  # 45-minute bound, so its goroutines are printed rather than lost to the
   # job being cancelled.
   go test -race -tags integration -count=1 -p 1 -timeout 20m ./...
   git checkout -- go.mod go.sum
