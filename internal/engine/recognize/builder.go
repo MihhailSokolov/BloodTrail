@@ -129,7 +129,8 @@ func (s RelSpec) NodeConstraintKinds() graph.Kinds {
 // FetchNodeIDsByKind builds with no wrapping query.And, or a bare
 // query.InIDs(...) -- or a *cypher.Conjunction of them; nested
 // conjunctions flatten (query.And(a, query.And(b, c)) is equivalent to
-// query.And(a, b, c)). Every conjunct must reference only the "n" symbol;
+// query.And(a, b, c)), and at most one of them all may be empty
+// (emptyConjunctions). Every conjunct must reference only the "n" symbol;
 // each is classified as one of:
 //
 //  1. A KindMatcher over "n" -- appended to Constraints as its own
@@ -183,8 +184,23 @@ func FromNodeCriteria(criteria graph.Criteria) (NodeSpec, bool) {
 // walkNodeConjunct walks criteria's conjuncts: the running id-intersection
 // (idAccumulator) and the independent list of kind constraints.
 type nodeAccumulator struct {
-	ids         idAccumulator
-	constraints []KindConstraint
+	ids               idAccumulator
+	constraints       []KindConstraint
+	emptyConjunctions emptyConjunctions
+}
+
+// emptyConjunctions counts the conjunctions without a child in one criteria
+// tree. Such a conjunction holds for every row, so one changes nothing, but
+// dawgs v0.x fails to translate a tree with two ("expected at least one
+// operand for constraint extraction") wherever they sit in it. A tree with
+// two is therefore rejected, under every dawgs version, since nothing here
+// knows which one is linked.
+type emptyConjunctions int
+
+// add counts one more, reporting false from the second on.
+func (n *emptyConjunctions) add() bool {
+	*n++
+	return *n < 2
 }
 
 // addKindMatcher validates and records a KindMatcher conjunct over "n",
@@ -236,7 +252,11 @@ func walkNodeConjunct(expr cypher.Expression, acc *nodeAccumulator) bool {
 		if typed == nil {
 			return false
 		}
-		for _, child := range typed.GetAll() {
+		children := typed.GetAll()
+		if len(children) == 0 {
+			return acc.emptyConjunctions.add()
+		}
+		for _, child := range children {
 			if !walkNodeConjunct(child, acc) {
 				return false
 			}
@@ -331,6 +351,7 @@ type relAccumulator struct {
 	startConstraints, endConstraints []KindConstraint
 	edgeKinds                        graph.Kinds
 	haveEdgeKinds                    bool
+	emptyConjunctions                emptyConjunctions
 }
 
 // addKindMatcher validates and records a KindMatcher conjunct over "s",
@@ -412,7 +433,11 @@ func walkRelConjunct(expr cypher.Expression, acc *relAccumulator) bool {
 		if typed == nil {
 			return false
 		}
-		for _, child := range typed.GetAll() {
+		children := typed.GetAll()
+		if len(children) == 0 {
+			return acc.emptyConjunctions.add()
+		}
+		for _, child := range children {
 			if !walkRelConjunct(child, acc) {
 				return false
 			}
