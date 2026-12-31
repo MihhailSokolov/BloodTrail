@@ -8,6 +8,7 @@ import http.server
 import importlib.util
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -100,6 +101,20 @@ class SweepSizeTest(unittest.TestCase):
             self.assertTrue(record.get("repeats_disagree"), record)
             self.assertEqual(record["repeat_sizes"], sizes, record)
             self.assertEqual((record["status"], record["result_size"]), (status, sizes[0]), record)
+
+
+class CorpusTest(unittest.TestCase):
+    def test_a_file_that_cannot_be_read_ends_the_sweep(self):
+        # Left out, its queries would only shrink the "whole corpus" total.
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "a.json"), "w") as fh:
+                json.dump([{"name": "one", "query": "MATCH (n) RETURN n"}], fh)
+            self.assertEqual(len(sweep.load_corpus(folder)), 1)
+            with open(os.path.join(folder, "b.json"), "w") as fh:
+                fh.write('[{"name": "two", "query": "MATCH (m')
+            with self.assertRaises(SystemExit) as ended:
+                sweep.load_corpus(folder)
+            self.assertIn("b.json", str(ended.exception))
 
 
 if __name__ == "__main__":

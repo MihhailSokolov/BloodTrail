@@ -62,7 +62,7 @@ Before any shape is measured, `builderbench` waits for the bloodtrail
 driver's boot-load goroutine (`internal/engine`'s `Start`, launched from
 `dawgs.Open`) to finish loading its first in-memory snapshot from
 PostgreSQL -- the one rebuild write-through still does, at process startup
-(see the root README's [Write-through](../../README.md#write-through)).
+(see the root [WHITEPAPER.md §12](../../WHITEPAPER.md#12-write-through)).
 There is no exported way to observe that load completing from outside the
 driver, so `builderbench` instead:
 

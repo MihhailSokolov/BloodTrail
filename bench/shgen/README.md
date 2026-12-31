@@ -32,7 +32,7 @@ anywhere.
 **No object ever references itself.** A self-referencing ACL or membership
 edge is a self-loop, and a self-loop of an admitted relationship kind makes
 BloodTrail's variable-length executor decline the whole pattern and delegate
-to PostgreSQL (see the top-level README's "What always delegates"). One stray
+to PostgreSQL ([WHITEPAPER.md §11.7](../../WHITEPAPER.md#117-executing-the-pattern)). One stray
 self-ACE would therefore push every `[*1..]` query in a benchmark onto the
 delegating path and understate the engine for a reason that has nothing to do
 with the engine. `TestNoSelfLoopEdges` pins this across several seeds and
@@ -139,8 +139,9 @@ measured on identical data:
    Running the arms sequentially rather than side by side keeps them from
    competing for the same CPU and disk -- which matters: at 500k scale one
    arm alone saturates several cores.
-4. Compare the reports. Expect write-side wall time to cost roughly a quarter
-   more (write-through's documented price) and the read side -- pathfinding
+4. Compare the reports. Expect the write side to take longer, up to about 1.8
+   times stock's wall time at a million nodes (the top-level README's "Expect
+   ingest to take longer"), and the read side -- pathfinding
    and Cypher especially -- to be where the improvement shows.
 
 Uploading by hand instead: drag the `-zip` archive into the UI's File Ingest

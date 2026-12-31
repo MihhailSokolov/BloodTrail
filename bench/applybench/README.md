@@ -452,7 +452,7 @@ sharing the machine at that moment. Folding this graph's ~4.9M nodes /
 parse** -- the two dominant costs `internal/engine/boot.go`'s own doc
 attributes the ~46-52s full rebuild (below) to -- costs roughly half that,
 consistently: this is the write-through design's central bet (see the root
-README's [Write-through](../../README.md#write-through) section) paying
+WHITEPAPER's [Write-through](../../WHITEPAPER.md#12-write-through) section) paying
 off as measured, not merely as argued.
 
 **(d) snapshot file save/load/boot** -- three repeats per run (`-repeats`,

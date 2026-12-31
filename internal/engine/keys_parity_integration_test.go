@@ -67,6 +67,13 @@ func TestTryCypherKeysMatchOracle(t *testing.T) {
 		return append(trace, append([]string(nil), result.Keys()...))
 	}
 
+	// What a v0.x build declines. Everything else has to be served, or a
+	// decline would pass for parity.
+	legacyDeclines := map[string]bool{
+		`MATCH (n:KeysNode) RETURN id(n)`:                 true,
+		`MATCH (n:KeysNode) RETURN toLower(n.name)`:       true,
+		"MATCH (n:KeysNode) RETURN n.name AS `object id`": true,
+	}
 	for _, query := range []string{
 		`MATCH (n:KeysNode) RETURN n`,
 		`MATCH (n:KeysNode)-[r:KeysEdge]->(m:KeysNode) RETURN n, r, m`,
@@ -127,7 +134,10 @@ func TestTryCypherKeysMatchOracle(t *testing.T) {
 				t.Fatalf("ReadTransaction (engine): %v", err)
 			}
 			if !served {
-				t.Skipf("TryCypher declined this shape: %s", query)
+				if graphtest.TestDialect() == dialect.V1 || !legacyDeclines[query] {
+					t.Fatalf("declined, so nothing was compared: %s", query)
+				}
+				t.Skipf("the Legacy planner cannot name this column: %s", query)
 			}
 
 			var oracleTrace [][]string
@@ -160,8 +170,8 @@ const keysV1LongProperty = "averyveryveryveryveryveryveryveryveryveryveryverylon
 //
 // Under a dawgs v1.0 build every query marked served must be served, so a
 // decline cannot pass for parity. Under a v0.x build a query may decline
-// (the Legacy planner cannot name most of these), and whatever it serves
-// must match too.
+// (the Legacy planner cannot name many of these), and whatever it serves
+// must match too; legacyFloor is how many it serves.
 func TestTryCypherColumnNamesAndTypesMatchOracle(t *testing.T) {
 	dsn := graphtest.PGAvailable(t)
 	ctx := context.Background()
@@ -232,6 +242,8 @@ func TestTryCypherColumnNamesAndTypesMatchOracle(t *testing.T) {
 	}
 
 	const n = `MATCH (n:KeysV1Node) `
+	const legacyFloor = 32
+	compared := 0
 	for _, tc := range []struct {
 		query  string
 		served bool // under a dawgs v1.0 build
@@ -332,6 +344,7 @@ func TestTryCypherColumnNamesAndTypesMatchOracle(t *testing.T) {
 				}
 				t.Skipf("declined: %s", tc.query)
 			}
+			compared++
 			if pgErr != nil {
 				t.Fatalf("engine served keys %q rows %#v where PostgreSQL fails: %v", engKeys, engRows, pgErr)
 			}
@@ -342,5 +355,8 @@ func TestTryCypherColumnNamesAndTypesMatchOracle(t *testing.T) {
 				t.Fatalf("rows: engine %#v, oracle %#v", engRows, pgRows)
 			}
 		})
+	}
+	if compared < legacyFloor {
+		t.Fatalf("only %d of these queries were served and compared, want at least %d", compared, legacyFloor)
 	}
 }

@@ -26,8 +26,8 @@ def load_corpus(path):
             continue
         try:
             entries = json.load(open(f))
-        except Exception:
-            continue
+        except (OSError, ValueError) as e:
+            sys.exit(f"sweep: cannot read the corpus file {f}: {e}")
         if not isinstance(entries, list):
             continue
         for e in entries:

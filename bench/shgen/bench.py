@@ -129,7 +129,11 @@ def ingest(api, datadir, poll=5):
         time.sleep(poll)
     settle_s = time.time() - t2
 
+    # Files BloodHound took only in part, for example because a relationship's
+    # end does not exist. Reported, since it can be the data's doing, so that
+    # two arms which kept different amounts of it are not taken for equals.
     return {"files": len(files), "bytes": total_bytes,
+            "partial_failed_files": job_row.get("partial_failed_files", 0),
             "upload_s": round(upload_s, 1),
             "job_total_s": round(job_s, 1),
             "settle_s": round(settle_s, 1),

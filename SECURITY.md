@@ -18,7 +18,7 @@ detail to reproduce.
 
 Only the latest release receives fixes. The installer's own attack surface --
 what it changes on an operator's host, what it backs up, and how rollback works
--- is documented in the [README](README.md#installing-on-an-existing-bloodhound-ce-deployment).
+-- is documented in the [README](README.md#installing).
 
 ## Scope notes
 

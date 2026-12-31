@@ -42,8 +42,8 @@ business inside the served image and stays out.
 
 Images are tagged `ghcr.io/mihhailsokolov/bloodtrail:<tag>-bt<driver version>`
 and `:<tag>`. The second is a moving alias for the newest driver build against that
-upstream release -- including the weekly builds from `main`, so it can hold an unreleased
-driver. A released installer therefore never falls back to it: when the tag for its own
+upstream release -- including the builds from `main` that a new upstream release or a newly
+listed DAWGS version sets off, so it can hold an unreleased driver. A released installer therefore never falls back to it: when the tag for its own
 version is missing it stops and names both, and `--image <alias>` is the explicit way to
 accept the alias anyway. Only a source-built (`dev`) installer targets the alias by
 default, since it has no version of its own to pin. A leading `v` is stripped from the
@@ -259,7 +259,8 @@ regardless.
 The installer derives its image tag from the running upstream tag plus its own version
 (`<upstream>-bt<version>`), so the version-suffixed images have to exist before a
 released CLI can install anything. `release.yml` builds them itself, from the release
-tag's own ref (`git describe` on it is what stamps the driver version), for every
+tag's own ref and stamped with that tag's name (not with what `git describe` says, which
+can be a release candidate's tag on the same commit), for every
 supported upstream tag -- `build/upstream-tags.sh`, the same list `ci.yml`'s patch
 guard checks: every stable upstream release from the v9.6.0 floor on -- and refuses
 to publish the CLI until each of those exact tags is anonymously pullable. In order:
@@ -272,7 +273,8 @@ to publish the CLI until each of those exact tags is anonymously pullable. In or
    the CLI archives, `checksums.txt` and `install.sh`.
 4. For an upstream release published AFTER the release tag -- which the release could
    not have known about -- dispatch the `image` workflow from the release tag
-   (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0`), once the patch
+   (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0 -f driver_version=vX.Y.Z`),
+   once the patch
    guard shows the patch applies to it; until then the released CLI refuses to install
    on that upstream version rather than take the alias. This works only if the release tag's
    own `versions.txt` lists the dawgs that upstream release ships, since the build runs from

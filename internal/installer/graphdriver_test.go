@@ -199,7 +199,12 @@ func TestInstallOverBloodTrailWithoutAManifest(t *testing.T) {
 			dir, composeFile := setupProject(t)
 			api := okAPI(t)
 			d := &simDeployment{t: t, row: "pg", rowPresent: true, nodes: 10, edges: 20, watermark: true, config: composeConfigJSON(upstreamImage, "neo4j"),
-				overrideConfig: composeConfigJSON("ghcr.io/x/bt:v9.6.0-bt0.1.0", "bloodtrail")}
+				// Compose reads back the grace period the first install wrote.
+				overrideConfig: bytes.Replace(composeConfigJSON("ghcr.io/x/bt:v9.6.0-bt0.1.0", "bloodtrail"),
+					[]byte(`"image":"ghcr.io/x/bt:v9.6.0-bt0.1.0"`), []byte(`"image":"ghcr.io/x/bt:v9.6.0-bt0.1.0","stop_grace_period":"2m0s"`), 1)}
+			if !bytes.Contains(d.overrideConfig, []byte("stop_grace_period")) {
+				t.Fatal("the simulated override has no stop_grace_period to lose")
+			}
 			if err := Install(context.Background(), simDeps(d, api, &bytes.Buffer{}), simOptions(composeFile, api.URL)); err != nil {
 				t.Fatal(err)
 			}

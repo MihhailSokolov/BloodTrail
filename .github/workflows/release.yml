@@ -8,8 +8,8 @@ permissions:
 # belongs to noted beside it; build/test-workflows.sh checks every one.
 jobs:
   # A released CLI installs exactly <upstream>-bt<its own version> and never
-  # falls back to the moving <upstream> alias (which the weekly image builds
-  # republish from main), so those exact images have to exist before the CLI
+  # falls back to the moving <upstream> alias (which an image build from main
+  # can have published), so those exact images have to exist before the CLI
   # does. Built here, from this tag's own ref, which is what stamps the
   # version. The upstream list is build/upstream-tags.sh's, the same one
   # ci.yml's patch guard checks.
@@ -88,3 +88,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The tag this run is for. Without it goreleaser takes the first of
+          # the commit's tags by version, which puts a release candidate before
+          # the release made from the same commit.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}

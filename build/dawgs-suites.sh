@@ -68,6 +68,10 @@ resolve_list() {
 run_suites() {
   local version="$1"
   : "${BLOODTRAIL_TEST_PG:?set it to the DSN of a scratch PostgreSQL; the integration suite skips every test without one}"
+  if ! git diff --quiet -- go.mod go.sum; then
+    echo "error: go.mod or go.sum has uncommitted changes, which restoring them afterwards would lose; commit or stash them first" >&2
+    exit 1
+  fi
   trap 'git checkout -- go.mod go.sum' EXIT
   echo "==> the unit and integration suites against dawgs $version"
   go get "$DAWGS@$version"
@@ -97,7 +101,6 @@ case "${1:-}" in
     list="$(resolve_list "${1:?$USAGE}" 3)"
     versions="$(printf '%s' "$list" | jq -r '.[]')"
     if [[ -z "$versions" ]]; then exit 0; fi
-    trap 'git checkout -- go.mod go.sum' EXIT
     for version in $versions; do
       run_suites "$version"
     done

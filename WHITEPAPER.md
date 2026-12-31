@@ -5105,7 +5105,7 @@ but is left out of the suites, the end-to-end test and the image builds, with a 
 workflow, [`vet-dawgs.yml`](.github/workflows/vet-dawgs.yml), vets such a version instead, one
 version at a time: it runs the suites and the end-to-end test against it, and compares the SQL it
 generates with that of the nearest older listed version for every Cypher query the two repositories
-hold (`build/dawgs-diff.sh`, about 6,500 queries), setting apart the ones the engine answers itself.
+hold (`build/dawgs-diff.sh`, about 7,000 queries), setting apart the ones the engine answers itself.
 That comparison is there because the suites cannot see a changed answer to a query they do not hold.
 The workflow files the outcome as an issue, keeps the whole comparison as an artifact of the run
 and, when everything passed, pushes a branch that lists the version. A person reads the comparison

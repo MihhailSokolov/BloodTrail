@@ -66,7 +66,7 @@ wait "$new_pid" || failed="$failed $NEW"
 [[ -z "$failed" ]] || { echo "error: could not translate the queries under $failed" >&2; exit 1; }
 
 changed="$({ diff -rq "$old_dir" "$new_dir" || true; } |
-  sed -E -e "s|^Files $old_dir/(.*) and .* differ\$|changed \1|" -e "s|^Only in $old_dir/?(.*): |removed \1/|" -e "s|^Only in $new_dir/?(.*): |added \1/|" |
+  sed -E -e "s|^Files $old_dir/(.*) and .* differ\$|changed \1|" -e "s|^Only in $old_dir(/(.*))?: |removed \2/|" -e "s|^Only in $new_dir(/(.*))?: |added \2/|" |
   grep -Ev '_test\.go$|testdata|/test/|\.md$|\.feature$' || true)"
 {
   echo "#### Files that changed ([on GitHub](https://github.com/SpecterOps/DAWGS/compare/$OLD...$NEW)), tests aside"
