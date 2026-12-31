@@ -227,8 +227,8 @@ type trailFrame struct {
 // costs as much more work and holds as many live rows (workMeter.holdTrail),
 // since it copies its trail; and each frame on the stack past that depth
 // holds one live row until it is popped. Those live rows and the row set
-// being built share the one MaxLiveRows bound (workMeter.checkLive). A trail
-// dawgs v0.x's cap allows costs exactly what it always did.
+// being built share the one MaxLiveRows bound (workMeter.checkLive). A row
+// whose trails are shorter than that together costs nothing extra.
 type trailWalk struct {
 	nodes []snapshot.NodeID
 	edges []EdgeRef
@@ -249,7 +249,7 @@ func (w *trailWalk) enter(f trailFrame) {
 
 // deepTrailHops is the trail length from which a walk pays for the length
 // itself (see trailWalk's doc). It is one more than dawgs v0.x's 15-hop cap,
-// so a pattern with no written upper bound costs nothing extra under Legacy.
+// so one range with no written upper bound costs nothing extra under Legacy.
 const deepTrailHops = 16
 
 // trailDepthUnits is what one candidate edge or emitted row at depth hops
@@ -274,11 +274,12 @@ func releaseTrailFrame(meter *workMeter, depth int) {
 	}
 }
 
-// chargeTrailRow is the cost of emitting a row at depth hops: the one work
-// unit every row costs, and for a deep trail the units of its copied trail,
-// in work and in live rows.
-func chargeTrailRow(meter *workMeter, depth int) error {
-	units := trailDepthUnits(depth)
+// chargeTrailRow is the cost of emitting r: the one work unit every row costs,
+// and for a deep trail the units of its copied trail, in work and in live
+// rows. The trail is all of r's, an earlier step's included, since the walk
+// copied that too.
+func chargeTrailRow(meter *workMeter, r *Row) error {
+	units := trailDepthUnits(len(r.trailEdges))
 	if err := meter.spend(1 + units); err != nil {
 		return err
 	}
@@ -440,19 +441,41 @@ func expandVarLengthComponentFrom(env *Env, meter *workMeter, part *Part, step *
 		return nil, err
 	}
 
+	return growTrails(env, meter, step, toNC, anchorRows, step.PathSym, contIDs)
+}
+
+// growTrails grows every row of rows across step
+// (expandVarLengthTrailsForSeed). The rows of the seeds already walked stay
+// alive while the next seed's own set grows, so the two are bounded together.
+// It consumes rows: each is let go once it has been walked from.
+func growTrails(env *Env, meter *workMeter, step *Step, toNC *NodeConstraint, rows []*Row, pathArcKey string, contIDs []snapshot.NodeID) ([]*Row, error) {
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
+	done := heldRows{meter: meter}
+	defer done.release()
 	var out []*Row
-	for _, seed := range anchorRows {
-		rows, err := expandVarLengthTrailsForSeed(env, meter, step, toNC, seed, step.PathSym, contIDs)
+	for i, seed := range rows {
+		in.drop(seed)
+		rows[i] = nil
+		if err := meter.pass(0); err != nil {
+			return nil, err
+		}
+		grown, err := expandVarLengthTrailsForSeed(env, meter, step, toNC, seed, pathArcKey, contIDs)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, rows...)
-		if err := meter.observeRows(len(out)); err != nil {
+		if len(grown) == 0 {
+			continue
+		}
+		out = append(out, grown...)
+		if err := done.take(grown); err != nil {
 			return nil, err
 		}
 	}
-
-	return out, nil
+	return out, done.finish()
 }
 
 // expandVarLengthTrailsForSeed grows exactly one seed row across step (a
@@ -499,6 +522,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 	}
 
 	var out []*Row
+	var size rowSize
 
 	if minDepth == 0 && nodeSatisfiesConstraint(env, toNC, root) {
 		nr := cloneRow(seed)
@@ -513,7 +537,7 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 			return nil, err
 		}
 		out = append(out, nr)
-		if err := meter.observeRows(len(out)); err != nil {
+		if err := meter.grow(&size, nr); err != nil {
 			return nil, err
 		}
 	}
@@ -565,11 +589,11 @@ func expandVarLengthTrailsForSeed(env *Env, meter *workMeter, step *Step, toNC *
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := chargeTrailRow(meter, depth); err != nil {
+			if err := chargeTrailRow(meter, nr); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -925,6 +949,10 @@ func expandVarLengthComponentReverse(env *Env, meter *workMeter, part *Part, ste
 	// when it has an admissible INCOMING edge.
 	contIDs := trailContinuationSet(env, step, false)
 
+	// As in growTrails, the rows of the seeds already walked are bounded
+	// together with the next seed's own set.
+	done := heldRows{meter: meter}
+	defer done.release()
 	var out []*Row
 	for _, id := range seedIDs {
 		if cap > 0 && len(out) >= cap {
@@ -940,13 +968,16 @@ func expandVarLengthComponentReverse(env *Env, meter *workMeter, part *Part, ste
 		if err != nil {
 			return nil, err
 		}
+		if len(rows) == 0 {
+			continue
+		}
 		out = append(out, rows...)
-		if err := meter.observeRows(len(out)); err != nil {
+		if err := done.take(rows); err != nil {
 			return nil, err
 		}
 	}
 
-	return out, nil
+	return out, done.finish()
 }
 
 // reverseTrailRowCap is how many rows the reverse walk may stop after, or 0
@@ -1144,6 +1175,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 	}
 
 	var out []*Row
+	var size rowSize
 
 	admitZero := false
 	if minDepth == 0 {
@@ -1166,7 +1198,7 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 			return nil, err
 		}
 		out = append(out, nr)
-		if err := meter.observeRows(len(out)); err != nil {
+		if err := meter.grow(&size, nr); err != nil {
 			return nil, err
 		}
 	}
@@ -1236,11 +1268,11 @@ func expandVarLengthTrailsToSeed(env *Env, meter *workMeter, step *Step, fromNC 
 				}
 				nr.SetPathVar(pathArcKey, pv)
 			}
-			if err := chargeTrailRow(meter, depth); err != nil {
+			if err := chargeTrailRow(meter, nr); err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -1467,7 +1499,9 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 		// No LIMIT of the query's own was pushed in: reaching rowCap+1 paths
 		// declines below, so a strategy may decline as soon as it knows.
 		q.LimitIsCap = int64(q.Limit) == rowCapPlusOne(rowCap)
-		q.MemoryLimit = memLimit
+		// Sized by the deepest path the query can return, memLimit alone is
+		// more than the query may hold at once for a long hop bound.
+		q.MemoryLimit = min(memLimit, meter.liveBytesLeft())
 		q.ScratchLimit = shortestPathScratchLimit(env.Dialect, rowCap, maxDepth)
 	}
 
@@ -1508,7 +1542,17 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			return nil, err
 		}
 	}
-	out := make([]*Row, 0, len(dense))
+	// The dense paths stay alive until every one is converted.
+	var denseBytes int64
+	for _, p := range dense {
+		denseBytes += densePathBytes(p)
+	}
+	defer meter.releaseBytes(denseBytes)
+	if err := meter.holdBytes(denseBytes); err != nil {
+		return nil, err
+	}
+	var out []*Row
+	var size rowSize
 	for _, p := range dense {
 		nr := NewRow()
 		nr.SetNode(step.FromSym, p.Nodes[0])
@@ -1538,7 +1582,7 @@ func expandShortestPathComponent(env *Env, meter *workMeter, part *Part, step *S
 			return nil, err
 		}
 		out = append(out, nr)
-		if err := meter.observeRows(len(out)); err != nil {
+		if err := meter.grow(&size, nr); err != nil {
 			return nil, err
 		}
 	}

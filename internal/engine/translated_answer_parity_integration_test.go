@@ -299,3 +299,30 @@ func TestAllShortestPathsPatternPredicateMatchesOracle(t *testing.T) {
 		{`MATCH allShortestPaths((s:User)-[:E*1..]->(t:Group)) WHERE s.on = true AND s <> t RETURN s, t`, true, true},
 	})
 }
+
+// TestWideTargetListsMatchOracle: PostgreSQL refuses a SELECT list of more
+// than 1,664 entries, and counts the GROUP BY and ORDER BY expressions that
+// are not in the list along with it. It does so in a WITH as in a RETURN, and
+// whether or not a later clause reads the columns.
+func TestWideTargetListsMatchOracle(t *testing.T) {
+	g := seedPathParityGraph(t, pathParityFixture{
+		nodes: []pathParityNode{
+			{name: "u1", kinds: []string{"User"}, props: map[string]any{"v": 1}},
+			{name: "u2", kinds: []string{"User"}, props: map[string]any{"v": 2}},
+			{name: "g", kinds: []string{"Group"}},
+		},
+		edges: []pathParityEdge{{"u1", "g", "MemberOf"}, {"u2", "g", "MemberOf"}},
+	})
+	for name, query := range wideTargetListQueries(1700) {
+		t.Run(name+" too wide", func(t *testing.T) {
+			if _, err := g.oracleRows(t, query); err == nil {
+				t.Fatal("PostgreSQL answers it; the fixture no longer shows this case")
+			}
+			g.assertNeverWrong(t, query)
+		})
+	}
+	narrow := wideTargetListQueries(50)
+	for _, name := range []string{"RETURN", "WITH"} {
+		t.Run(name, func(t *testing.T) { g.assertServesOracle(t, narrow[name]) })
+	}
+}

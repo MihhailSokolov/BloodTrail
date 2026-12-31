@@ -31,7 +31,8 @@ import (
 //     (predicatesHoldOwnConditions);
 //   - a path assembled from another graph (pathsNameGraph, dialect.V1);
 //   - a whole relationship in an array of ids (idArraysHoldIDs);
-//   - a join on a table that is only joined later (joinsNameJoinedTables).
+//   - a join on a table that is only joined later (joinsNameJoinedTables);
+//   - a SELECT list wider than PostgreSQL takes (targetListFits).
 //
 // Every rule was checked against PostgreSQL's answers under dawgs v0.8.0,
 // v0.9.3 and v1.0.2 (translated_answer_parity_integration_test.go).
@@ -48,10 +49,12 @@ func translatesAsWritten(stmt pgsql.Statement, graphID int32, d dialect.Dialect)
 		ok := true
 		switch node.Type() {
 		case queryType:
-			ok = seedConditionsHold(node.Interface().(pgsql.Query), frames)
+			query := node.Interface().(pgsql.Query)
+			sel, _ := asSelect(query.Body)
+			ok = seedConditionsHold(query, frames) && targetListFits(sel, query.OrderBy)
 		case selectType:
 			sel := node.Interface().(pgsql.Select)
-			ok = reboundNodesHold(sel, frames) && predicatesHoldOwnConditions(sel) && joinsNameJoinedTables(sel)
+			ok = reboundNodesHold(sel, frames) && predicatesHoldOwnConditions(sel) && joinsNameJoinedTables(sel) && targetListFits(sel, nil)
 		case arrayLiteralType:
 			ok = idArraysHoldIDs(node.Interface().(pgsql.ArrayLiteral), frames)
 		case functionCallType, pathEdgesType:
@@ -62,6 +65,22 @@ func translatesAsWritten(stmt pgsql.Statement, graphID int32, d dialect.Dialect)
 		}
 	}
 	return true
+}
+
+// maxTargetList is the widest SELECT list the engine answers for. PostgreSQL
+// refuses more than 1,664 entries (MaxTupleAttributeNumber) in a list, and as
+// many columns in a row one step of a plan hands to the next. dawgs carries
+// every node and relationship of a pattern from CTE to CTE as one entry, which
+// PostgreSQL may take apart into its columns when it merges the CTEs, five for
+// a relationship. 256 stays below the limit either way. No query BloodHound
+// ships comes near it.
+const maxTargetList = 256
+
+// targetListFits reports whether the SELECT list of sel, ordered by orderBy,
+// is one PostgreSQL surely takes. The GROUP BY and ORDER BY expressions that
+// are not in the list count towards its limit too; here all of them do.
+func targetListFits(sel pgsql.Select, orderBy []*pgsql.OrderBy) bool {
+	return len(sel.Projection)+len(sel.GroupBy)+len(orderBy) <= maxTargetList
 }
 
 var (

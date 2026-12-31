@@ -1564,7 +1564,12 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 
 	var edgeProps map[uint64]*graph.Properties
-	if edgeIDs := collectEdgeIDs(snap, rs); len(edgeIDs) > 0 {
+	edgeIDs, err := collectEdgeIDs(ctx, snap, rs)
+	if err != nil {
+		e.decline(ctx, cypherExecReason(err), err)
+		return nil, false
+	}
+	if len(edgeIDs) > 0 {
 		// Edge properties are the one part of an edge the replica does not
 		// hold, so they are read from PostgreSQL directly. The rest of the
 		// row comes from snap, so the two must describe one state of the

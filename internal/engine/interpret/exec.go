@@ -34,7 +34,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
@@ -74,7 +76,9 @@ var errUnboundSymbol = errors.New("interpret: pattern symbol not bound")
 // exceed it); MaxWork caps a generic work-unit counter accumulated across
 // the whole materialization (+1 per node visited in a scan, +1 per
 // adjacency slot inspected during expansion, +1 per row produced anywhere
-// -- component rows, cartesian-joined rows, and final rows alike),
+// -- component rows, cartesian-joined rows, and final rows alike -- and more
+// for a row wide enough that copying it costs more, and for a condition or
+// projection evaluated on it: grow and evalUnits, row_size.go),
 // rechecked every 1024 units for efficiency plus once, unconditionally,
 // before Execute returns a successful ResultSet (so a query whose total
 // work never crosses a 1024-unit boundary is still correctly bounded). A
@@ -83,16 +87,23 @@ type Budgets struct {
 	MaxRows int
 	MaxWork int64
 
-	// MaxLiveRows caps the size of any single MATERIALIZED intermediate row
-	// set, which is what actually bounds this executor's memory. MaxWork
-	// cannot: it is a CUMULATIVE counter over the whole query, charged +1
-	// per row produced among much cheaper events (adjacency slots, node
-	// visits), so a budget loose enough to let a legitimate deep traversal
-	// inspect a hundred million adjacency slots also lets a pathological
-	// one accumulate a hundred million live rows -- tens of gigabytes, and
-	// an OOM-killed container rather than a decline. Exceeding this is
-	// ErrBudget like any other overrun, so the query delegates to
-	// PostgreSQL, which spills to disk instead of dying.
+	// MaxLiveRows caps what the query holds at once, which is what actually
+	// bounds this executor's memory. MaxWork cannot: it is a CUMULATIVE
+	// counter over the whole query, charged +1 per row produced among much
+	// cheaper events (adjacency slots, node visits), so a budget loose
+	// enough to let a legitimate deep traversal inspect a hundred million
+	// adjacency slots also lets a pathological one accumulate a hundred
+	// million live rows -- tens of gigabytes, and an OOM-killed container
+	// rather than a decline. Exceeding this is ErrBudget like any other
+	// overrun, so the query delegates to PostgreSQL, which spills to disk
+	// instead of dying.
+	//
+	// It caps two things: the rows held, at MaxLiveRows, and their bytes, at
+	// MaxLiveRows * LiveRowBytes (row_size.go). Rows of a one- or two-step
+	// pattern reach the first, whose rows are smaller than LiveRowBytes;
+	// rows a query's text makes wider (more steps, columns, aggregates or
+	// WITH items) reach the second sooner. Grouping keys, id sets, DISTINCT
+	// and join keys and projected columns count among the bytes.
 	//
 	// Zero or negative means "unlimited", matching the other two fields.
 	MaxLiveRows int
@@ -210,20 +221,17 @@ type workMeter struct {
 	finalRows      int
 	peakRows       int
 
-	// trailRows is the live rows' worth of deep trail state a trail walk
-	// holds (holdTrail): frames on its stack, and rows it copied a long
-	// trail into. Zero for every trail shorter than deepTrailHops.
-	// liveRows is the size observeRows last reported. The two are bounded
-	// together: trailRows + liveRows may not exceed MaxLiveRows.
+	// live is the size of the row set last observed (observeRows), the one
+	// being built. held is what the query keeps alive beside it: the input
+	// rows of the operator building it, rows matched for other parts of the
+	// query, and the keys, id sets and projected columns kept with them
+	// (hold, holdBytes). trailRows is the live rows' worth of deep trail
+	// state a trail walk holds (holdTrail): frames on its stack, and rows it
+	// copied a long trail into; zero for every trail shorter than
+	// deepTrailHops. The three are bounded together (checkLive).
+	live      rowSize
+	held      rowSize
 	trailRows int64
-	liveRows  int
-
-	// heldRows is the rows an operator keeps alive while another row set
-	// is built: matchPart's merged rows while it runs the next component
-	// (holdRows). Bounded with the others: liveRows + trailRows + heldRows
-	// may not exceed MaxLiveRows. Held rows are never also in liveRows:
-	// holdRows moves them out of it.
-	heldRows int64
 
 	// shortestStrategy is the strategy the query's shortest-path search ran
 	// (expandShortestPathComponent), handed to ResultSet by Execute.
@@ -245,51 +253,47 @@ func (m *workMeter) ShortestPathStrategy() traverse.Strategy {
 // outstanding balance below the 1024 threshold is immaterial, a single
 // oversized row set IS the failure being prevented.
 //
-// The bound is on n plus the deep trail state the query holds (trailRows,
-// see holdTrail): one live-row budget for both. trailRows is zero unless a
-// trail has reached deepTrailHops, so for every trail dawgs v0.x's cap allows
-// this is n against MaxLiveRows exactly as before.
-func (m *workMeter) observeRows(n int) error {
-	if n > m.peakRows {
-		m.peakRows = n
+// size replaces what was last observed. A caller whose input rows are still
+// alive holds them first (hold); grow adds one row to a set being built.
+func (m *workMeter) observeRows(size rowSize) error {
+	if size.rows > m.peakRows {
+		m.peakRows = size.rows
 	}
-	m.liveRows = n
+	m.live = size
 	return m.checkLive()
 }
 
-// checkLive fails with ErrBudget once the row set last observed, the deep
-// trail state and the rows held around them together exceed MaxLiveRows.
+// checkLive fails with ErrBudget once the row set last observed, what is held
+// beside it and the deep trail state together exceed MaxLiveRows, in rows or
+// in bytes (LiveRowBytes). A row of deep trail state counts as a whole live
+// row on both sides.
 func (m *workMeter) checkLive() error {
-	if m.budget.MaxLiveRows > 0 && int64(m.liveRows)+m.trailRows+m.heldRows > int64(m.budget.MaxLiveRows) {
+	if m.budget.MaxLiveRows <= 0 {
+		return nil
+	}
+	left := int64(m.budget.MaxLiveRows) - m.trailRows
+	if int64(m.live.rows+m.held.rows) > left || m.live.bytes+m.held.bytes > left*LiveRowBytes {
 		return ErrBudget
 	}
 	return nil
 }
 
-// holdRows sets aside the n rows of the set last observed, which a caller
-// keeps alive while it builds another row set, so that set's observeRows is
-// bounded together with them. They move from liveRows to heldRows rather
-// than being counted twice: the set about to be built starts empty. It fails
-// with ErrBudget once the rows held already exceed MaxLiveRows. The returned
-// release gives them back, and must be called whether or not holdRows
-// failed; the caller observes what it holds afterwards.
-func (m *workMeter) holdRows(n int) (release func(), err error) {
-	m.heldRows += int64(n)
-	m.liveRows -= n
-	if m.liveRows < 0 {
-		m.liveRows = 0
+// liveBytesLeft is how many bytes the query may still hold, math.MaxUint64
+// without a live-row budget.
+func (m *workMeter) liveBytesLeft() uint64 {
+	if m.budget.MaxLiveRows <= 0 {
+		return math.MaxUint64
 	}
-	return func() { m.heldRows -= int64(n) }, m.checkLive()
+	left := (int64(m.budget.MaxLiveRows)-m.trailRows)*LiveRowBytes - m.live.bytes - m.held.bytes
+	return uint64(max(left, 1))
 }
 
 // holdTrail accounts units more live rows of deep trail state (see expand.go's
 // trailWalk) and fails with ErrBudget once that state and the row set last
-// observed together exceed MaxLiveRows (checkLive). observeRows alone
-// bounds how MANY rows a set holds; it cannot see that a row or frame of a
-// long trail is many times the size the budget was sized for, nor the frames
-// of a trail walk's stack at all, which under dawgs v1.0 -- no cap on an
-// unbounded pattern -- grow with the depth. releaseTrail returns units when a
-// frame is popped.
+// observed together exceed MaxLiveRows (checkLive). observeRows cannot see
+// the frames of a trail walk's stack, which under dawgs v1.0 -- no cap on an
+// unbounded pattern -- grow with the depth, and rowBytes leaves the edges of a
+// row's long trail to it. releaseTrail returns units when a frame is popped.
 func (m *workMeter) holdTrail(units int64) error {
 	m.trailRows += units
 	return m.checkLive()
@@ -310,6 +314,15 @@ func (m *workMeter) spend(units int64) error {
 	}
 	m.unchecked = 0
 	return m.check()
+}
+
+// pass is spend for a loop over rows that were charged when they were
+// produced: units is what this pass costs beyond that, often nothing, and the
+// row counts towards the next check all the same, so a request cancelled
+// inside the loop stops it.
+func (m *workMeter) pass(units int64) error {
+	m.unchecked++
+	return m.spend(units)
 }
 
 // spendProduct charges the whole size of a row product up front, so a join
@@ -471,12 +484,8 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 		// The rows merged so far stay alive while the next component is
 		// matched, and both are held at once going into the join, so the
 		// component's own row sets are bounded together with them.
-		held := len(merged)
-		rows, err := runComponentHolding(env, meter, part, comp, held)
+		rows, err := runComponentHolding(env, meter, part, comp, merged)
 		if err != nil {
-			return nil, err
-		}
-		if err := meter.observeRows(held + len(rows)); err != nil {
 			return nil, err
 		}
 		if first {
@@ -510,16 +519,30 @@ func matchPart(env *Env, part *Part, meter *workMeter) ([]*Row, error) {
 	return merged, nil
 }
 
-// runComponentHolding runs one component of matchPart while the held rows
-// merged so far are charged beside the component's own row sets
-// (workMeter.holdRows), and returns them to the meter however it ends.
-func runComponentHolding(env *Env, meter *workMeter, part *Part, comp component, held int) ([]*Row, error) {
-	release, err := meter.holdRows(held)
-	defer release()
+// runComponentHolding runs one component of matchPart while the rows merged
+// so far are charged beside the component's own row sets (workMeter.hold),
+// and observes the two together once it is done.
+func runComponentHolding(env *Env, meter *workMeter, part *Part, comp component, merged []*Row) ([]*Row, error) {
+	held, err := meter.hold(merged)
+	defer held.release()
 	if err != nil {
 		return nil, err
 	}
-	return runComponent(env, meter, part, comp.syms, comp.stepIdxs)
+	rows, err := runComponent(env, meter, part, comp.syms, comp.stepIdxs)
+	if err != nil {
+		return nil, err
+	}
+	return rows, held.finishWith(rows)
+}
+
+// holdJoinSides holds both inputs of a join. The join drops each left row as
+// it takes it up, and the right side stays alive to its end.
+func holdJoinSides(meter *workMeter, left, right []*Row) (l, r heldRows, err error) {
+	if l, err = meter.hold(left); err != nil {
+		return l, r, err
+	}
+	r, err = meter.hold(right)
+	return l, r, err
 }
 
 // addStepScopes adds the EdgeScope of every step in stepIdxs to scopes,
@@ -639,7 +662,17 @@ func propertyLookupSymbol(expr cypher.Expression) (string, bool) {
 // bucket shares would otherwise walk the whole bucket uncharged --
 // |left| x |bucket| comparisons, where the buckets and probes cost only
 // |left| + |right|.
+//
+// Like cartesianJoin it consumes left.
 func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExpr cypher.Expression, distinctEdges bool) ([]*Row, error) {
+	leftHeld, rightHeld, err := holdJoinSides(meter, left, right)
+	defer leftHeld.release()
+	defer rightHeld.release()
+	if err != nil {
+		return nil, err
+	}
+	var keyBytes int64
+	defer func() { meter.releaseBytes(keyBytes) }()
 	buckets := make(map[string][]*Row, len(right))
 	for _, r := range right {
 		v, present, err := EvalValue(env, r, rightExpr)
@@ -653,14 +686,26 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 			continue
 		}
 		key := string(appendScalarKey(nil, v))
-		buckets[key] = append(buckets[key], r)
+		bucket, known := buckets[key]
+		buckets[key] = append(bucket, r)
+		held := int64(8)
+		if !known {
+			held += mapEntryBytes + sliceBytes + int64(len(key))
+		}
+		keyBytes += held
+		if err := meter.holdBytes(held); err != nil {
+			return nil, err
+		}
 		if err := meter.spend(1); err != nil {
 			return nil, err
 		}
 	}
 
 	var out []*Row
-	for _, l := range left {
+	var size rowSize
+	for i, l := range left {
+		leftHeld.drop(l)
+		left[i] = nil
 		v, present, err := EvalValue(env, l, leftExpr)
 		if err != nil {
 			return nil, err
@@ -685,16 +730,12 @@ func hashJoin(env *Env, meter *workMeter, left, right []*Row, leftExpr, rightExp
 					continue
 				}
 			}
-			nr := cloneRow(l)
-			mergeRowInto(nr, r)
-			if err := meter.spend(1); err != nil {
-				return nil, err
-			}
-			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+			nr, err := joinRows(meter, l, r)
+			if err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -827,14 +868,24 @@ func groupComponents(part *Part) []component {
 // EdgeScope (sharesScopedEdge): dawgs v1.0 keeps every relationship of a
 // MATCH clause distinct, its disjoint comma-separated patterns included, so
 // `MATCH (a:A)-[:E]->(b), (c:C)-[:E]->(d)` never pairs an edge with itself.
-// Under dialect.V1 every merged row that copies a deep trail also holds it
-// (holdMergedTrail).
+// Every merged row that copies a deep trail also holds it (holdMergedTrail).
+//
+// A join consumes left: each of its rows is let go once it has been paired.
 func cartesianJoin(env *Env, meter *workMeter, left, right []*Row, distinctEdges bool) ([]*Row, error) {
 	if err := meter.spendProduct(len(left), len(right)); err != nil {
 		return nil, err
 	}
+	leftHeld, rightHeld, err := holdJoinSides(meter, left, right)
+	defer leftHeld.release()
+	defer rightHeld.release()
+	if err != nil {
+		return nil, err
+	}
 	var out []*Row
-	for _, l := range left {
+	var size rowSize
+	for i, l := range left {
+		leftHeld.drop(l)
+		left[i] = nil
 		for _, r := range right {
 			if distinctEdges {
 				if shared, err := sharesScopedEdge(meter, l, r); err != nil {
@@ -843,21 +894,29 @@ func cartesianJoin(env *Env, meter *workMeter, left, right []*Row, distinctEdges
 					continue
 				}
 			}
-			nr := cloneRow(l)
-			mergeRowInto(nr, r)
-			if err := meter.spend(1); err != nil {
-				return nil, err
-			}
-			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+			nr, err := joinRows(meter, l, r)
+			if err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return out, nil
+}
+
+// joinRows merges left and right, which bind different symbols, into a fresh
+// row, and charges it: one unit, and more for what merging wide rows costs
+// (mergeUnits, holdMergedTrail). The caller accounts its size (grow).
+func joinRows(meter *workMeter, left, right *Row) (*Row, error) {
+	if err := meter.spend(1 + mergeUnits(left, right)); err != nil {
+		return nil, err
+	}
+	nr := cloneRow(left)
+	mergeRowInto(nr, right)
+	return nr, holdMergedTrail(meter, nr, right)
 }
 
 // cloneRow returns a shallow copy of r's bindings on a fresh Row. Reaches
@@ -868,14 +927,15 @@ func cartesianJoin(env *Env, meter *workMeter, left, right []*Row, distinctEdges
 // slices copy wholesale -- no per-binding "is this symbol already bound"
 // scan, which is what mergeRowInto has to do and what this used to pay for
 // by routing through it. cloneRow runs once per emitted row on the hot
-// expansion paths, so the difference is worth the duplication.
+// expansion paths, so the difference is worth the duplication. The node, edge
+// and used-edge slices get room for the one entry an expansion step adds.
 func cloneRow(r *Row) *Row {
 	nr := NewRow()
 	if len(r.nodes) > 0 {
-		nr.nodes = append(make([]nodeBinding, 0, len(r.nodes)), r.nodes...)
+		nr.nodes = append(make([]nodeBinding, 0, len(r.nodes)+1), r.nodes...)
 	}
 	if len(r.edges) > 0 {
-		nr.edges = append(make([]edgeBinding, 0, len(r.edges)), r.edges...)
+		nr.edges = append(make([]edgeBinding, 0, len(r.edges)+1), r.edges...)
 	}
 	if len(r.scalars) > 0 {
 		nr.scalars = append(make([]anyBinding, 0, len(r.scalars)), r.scalars...)
@@ -884,7 +944,7 @@ func cloneRow(r *Row) *Row {
 		nr.paths = append(make([]anyBinding, 0, len(r.paths)), r.paths...)
 	}
 	if len(r.usedEdges) > 0 {
-		nr.usedEdges = append(make([]patternEdge, 0, len(r.usedEdges)), r.usedEdges...)
+		nr.usedEdges = append(make([]patternEdge, 0, len(r.usedEdges)+1), r.usedEdges...)
 	}
 	// trailEdges is as long as the trails the row walked, which under dawgs
 	// v1.0 -- no cap on an unbounded pattern -- is not short, and a fixed
@@ -930,12 +990,9 @@ func mergeRowInto(dst, src *Row) {
 // as a trail row the walk emits is (chargeTrailRow, less the unit the merged
 // row already cost), so the one live-row bound covers it: nothing below
 // deepTrailHops entries. A src without trail edges copies nothing -- merged
-// still shares its clone source's entries (cloneRow). Only under
-// dialect.V1, where trails have no length cap; under Legacy a merged row
-// carries trails of at most 15 hops each unless the query writes longer
-// bounds, and stays unheld as it always was.
-func holdMergedTrail(env *Env, meter *workMeter, merged, src *Row) error {
-	if env.Dialect != dialect.V1 || len(src.trailEdges) == 0 {
+// still shares its clone source's entries (cloneRow).
+func holdMergedTrail(meter *workMeter, merged, src *Row) error {
+	if len(src.trailEdges) == 0 {
 		return nil
 	}
 	units := trailDepthUnits(len(merged.trailEdges))
@@ -1054,8 +1111,11 @@ func runComponent(env *Env, meter *workMeter, part *Part, syms []string, stepIdx
 		if err != nil {
 			return nil, err
 		}
-		if est, ok := treeRowEstimate(env, part, stepIdxs, anchor, rows); ok &&
-			meter.budget.MaxRows > 0 && est > int64(meter.budget.MaxRows) {
+		est, ok, err := treeRowEstimate(env, meter, part, stepIdxs, anchor, rows)
+		if err != nil {
+			return nil, err
+		}
+		if ok && meter.budget.MaxRows > 0 && est > int64(meter.budget.MaxRows) {
 			// Provably past the row budget: say so now rather than expanding
 			// forty billion paths to find out. See treeRowEstimate.
 			return nil, ErrBudget
@@ -1064,7 +1124,7 @@ func runComponent(env *Env, meter *workMeter, part *Part, syms []string, stepIdx
 		if err != nil {
 			return nil, err
 		}
-		return bindPatternPathVal(rows, part, stepIdxs, seq, pathSym)
+		return rows, bindPatternPathVal(meter, rows, part, stepIdxs, seq, pathSym)
 	}
 
 	anchor := chooseAnchorHinted(env, part.Nodes, syms, hintFor)
@@ -1213,8 +1273,11 @@ func runComponentFrom(env *Env, meter *workMeter, part *Part, comp component, an
 			return nil, errUnsupportedStep
 		}
 		anchor := componentAnchorSym(env, part, comp)
-		if est, ok := treeRowEstimate(env, part, stepIdxs, anchor, anchorRows); ok &&
-			meter.budget.MaxRows > 0 && est > int64(meter.budget.MaxRows) {
+		est, ok, err := treeRowEstimate(env, meter, part, stepIdxs, anchor, anchorRows)
+		if err != nil {
+			return nil, err
+		}
+		if ok && meter.budget.MaxRows > 0 && est > int64(meter.budget.MaxRows) {
 			// See treeRowEstimate: the degrees already settle it. Declining
 			// here also stops the chunked driver from asking again per chunk.
 			return nil, ErrBudget
@@ -1223,7 +1286,7 @@ func runComponentFrom(env *Env, meter *workMeter, part *Part, comp component, an
 		if err != nil {
 			return nil, err
 		}
-		return bindPatternPathVal(rows, part, stepIdxs, seq, pathSym)
+		return rows, bindPatternPathVal(meter, rows, part, stepIdxs, seq, pathSym)
 	}
 
 	anchor := componentAnchorSym(env, part, comp)
@@ -1335,8 +1398,10 @@ func isStrictLinearChain(part *Part, stepIdxs []int) bool {
 // real Cypher identifier -- see partBuilder.symbolFor's identical reasoning
 // at plan time.
 func pathStepArcKey(stepIdx int) string {
-	return "$patharc" + itoa(stepIdx)
+	return pathStepArcPrefix + itoa(stepIdx)
 }
+
+const pathStepArcPrefix = "$patharc"
 
 // expandChainComponent executes a component of one or more Steps -- none
 // shortestPath -- that isStrictLinearChain has already confirmed forms a
@@ -1459,16 +1524,7 @@ func expandChainComponentFrom(env *Env, meter *workMeter, part *Part, stepIdxs [
 				return nil, err
 			}
 		}
-		if pathSym != "" {
-			for _, r := range rows {
-				pv, err := assembleChainPathVal(r, part, stepIdxs)
-				if err != nil {
-					return nil, err
-				}
-				r.SetPathVar(pathSym, pv)
-			}
-		}
-		return rows, nil
+		return rows, bindChainPaths(meter, rows, part, stepIdxs, pathSym)
 	}
 
 	rows := anchorRows
@@ -1502,31 +1558,39 @@ func expandChainComponentFrom(env *Env, meter *workMeter, part *Part, stepIdxs [
 			return nil, err
 		}
 
-		next := make([]*Row, 0, len(rows))
-		for _, r := range rows {
-			grown, err := expandVarLengthTrailsForSeed(env, meter, step, toNC, r, arcKey, contIDs)
-			if err != nil {
-				return nil, err
-			}
-			next = append(next, grown...)
-			if err := meter.observeRows(len(next)); err != nil {
-				return nil, err
-			}
-		}
-		rows = next
-	}
-
-	if pathSym != "" {
-		for _, r := range rows {
-			pv, err := assembleChainPathVal(r, part, stepIdxs)
-			if err != nil {
-				return nil, err
-			}
-			r.SetPathVar(pathSym, pv)
+		if rows, err = growTrails(env, meter, step, toNC, rows, arcKey, contIDs); err != nil {
+			return nil, err
 		}
 	}
 
-	return rows, nil
+	return rows, bindChainPaths(meter, rows, part, stepIdxs, pathSym)
+}
+
+// bindChainPaths assembles and binds each row's named path once its chain is
+// fully walked (assembleChainPathVal), a no-op for an unnamed one. The
+// per-step trails the path was assembled from have no other reader, so they
+// are dropped: a row then holds its path's hops once.
+func bindChainPaths(meter *workMeter, rows []*Row, part *Part, stepIdxs []int, pathSym string) error {
+	if pathSym == "" {
+		return nil
+	}
+	return meter.editRows(rows, pathAssemblyUnits(stepIdxs), func(r *Row) error {
+		pv, err := assembleChainPathVal(r, part, stepIdxs)
+		if err != nil {
+			return err
+		}
+		r.paths = slices.DeleteFunc(r.paths, func(b anyBinding) bool {
+			return strings.HasPrefix(b.sym, pathStepArcPrefix)
+		})
+		r.SetPathVar(pathSym, pv)
+		return nil
+	})
+}
+
+// pathAssemblyUnits is the work of assembling a row's path: two of the row's
+// bindings searched for per step, nothing extra for a short pattern.
+func pathAssemblyUnits(stepIdxs []int) func(r *Row) int64 {
+	return func(r *Row) int64 { return scanUnits(2*len(stepIdxs), r.bindings()) }
 }
 
 // assembleChainPathVal builds one fully matched row's whole named-path
@@ -1590,7 +1654,20 @@ func assembleChainPathVal(r *Row, part *Part, stepIdxs []int) (*PathVal, error) 
 	if !ok {
 		return nil, fmt.Errorf("interpret: assembleChainPathVal: symbol %q not bound", startSym)
 	}
-	pv := &PathVal{Nodes: []snapshot.NodeID{startID}}
+	hops := 0
+	for _, idx := range stepIdxs {
+		if part.Chains[idx].Range == nil {
+			hops++
+		} else if seg, ok := r.PathVar(pathStepArcKey(idx)); ok {
+			if segPV, ok := seg.(*PathVal); ok && segPV != nil {
+				hops += len(segPV.Edges)
+			}
+		}
+	}
+	pv := &PathVal{
+		Nodes: append(make([]snapshot.NodeID, 0, hops+1), startID),
+		Edges: make([]EdgeRef, 0, hops),
+	}
 
 	for _, idx := range stepIdxs {
 		step := &part.Chains[idx]
@@ -2148,9 +2225,10 @@ func scanAnchorVisitReusing(env *Env, meter *workMeter, sym string, nc *NodeCons
 // LIMIT driver its batches).
 func scanAnchorHinted(env *Env, meter *workMeter, sym string, nc *NodeConstraint, hint *edgeHint) ([]*Row, error) {
 	var rows []*Row
+	var size rowSize
 	if err := scanAnchorVisit(env, meter, sym, nc, hint, func(r *Row) error {
 		rows = append(rows, r)
-		return meter.observeRows(len(rows))
+		return meter.grow(&size, r)
 	}); err != nil {
 		return nil, err
 	}
@@ -2566,16 +2644,11 @@ func edgeKindOK(want []snapshot.KindID, have snapshot.KindID) bool {
 }
 
 // chargeFixedStepTrailScan charges a fixed step for checking n candidate
-// edges against r's trail edges (trailEdgeUsed scans all of them), at the
-// rate a trail walk pays for its own scan (chargeTrailCandidates): nothing
-// below deepTrailHops entries. Only under dialect.V1, where a trail has no
-// length cap; under Legacy a trail is at most 15 hops unless the query writes
-// a longer bound, and the scan stays uncharged as it always was.
-func chargeFixedStepTrailScan(env *Env, meter *workMeter, r *Row, n int) error {
-	if env.Dialect != dialect.V1 {
-		return nil
-	}
-	return chargeTrailCandidates(meter, len(r.trailEdges), n)
+// edges against r's used and trail edges (edgeUsed and trailEdgeUsed scan all
+// of them), at the rate a trail walk pays for its own scan
+// (chargeTrailCandidates): nothing below deepTrailHops entries.
+func chargeFixedStepTrailScan(meter *workMeter, r *Row, n int) error {
+	return chargeTrailCandidates(meter, len(r.usedEdges)+len(r.trailEdges), n)
 }
 
 // expandStep grows rows across a "tree" Step (see runComponent's doc): for
@@ -2591,10 +2664,22 @@ func chargeFixedStepTrailScan(env *Env, meter *workMeter, r *Row, n int) error {
 // chain has been walked; "" (every call site outside expandChainComponent)
 // skips this entirely, matching a caller with no path to assemble.
 //
-// A row that does not bind boundSym fails with errUnboundSymbol.
+// A row that does not bind boundSym fails with errUnboundSymbol. It consumes
+// rows: each is let go once it has been expanded.
 func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, unboundSym string, boundIsFrom bool, unboundNC *NodeConstraint, pathArcKey string) ([]*Row, error) {
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
 	var out []*Row
-	for _, r := range rows {
+	var size rowSize
+	for i, r := range rows {
+		in.drop(r)
+		rows[i] = nil
+		if err := meter.pass(0); err != nil {
+			return nil, err
+		}
 		boundID, err := boundNode(r, boundSym)
 		if err != nil {
 			return nil, err
@@ -2603,7 +2688,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 		if err != nil {
 			return nil, err
 		}
-		if err := chargeFixedStepTrailScan(env, meter, r, len(cands)); err != nil {
+		if err := chargeFixedStepTrailScan(meter, r, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {
@@ -2651,6 +2736,9 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 			if ok, err := predicatesAdmit(env, nr, unboundNC); err != nil {
 				return nil, err
 			} else if !ok {
+				if err := meter.spend(copyUnits(rowBytes(nr))); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			if step.EdgeSym != "" {
@@ -2669,7 +2757,7 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -2704,10 +2792,22 @@ func expandStep(env *Env, meter *workMeter, rows []*Row, step *Step, boundSym, u
 // differently named) relationship patterns that just happen, for this one
 // row, to resolve to the same physical edge.
 //
-// A row that does not bind both endpoints fails with errUnboundSymbol.
+// A row that does not bind both endpoints fails with errUnboundSymbol. Like
+// expandStep, it consumes rows.
 func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*Row, error) {
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
 	var out []*Row
-	for _, r := range rows {
+	var size rowSize
+	for i, r := range rows {
+		in.drop(r)
+		rows[i] = nil
+		if err := meter.pass(0); err != nil {
+			return nil, err
+		}
 		fromID, err := boundNode(r, step.FromSym)
 		if err != nil {
 			return nil, err
@@ -2721,7 +2821,7 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 		if err != nil {
 			return nil, err
 		}
-		if err := chargeFixedStepTrailScan(env, meter, r, len(cands)); err != nil {
+		if err := chargeFixedStepTrailScan(meter, r, len(cands)); err != nil {
 			return nil, err
 		}
 		for _, c := range cands {
@@ -2754,7 +2854,7 @@ func verifyClosingStep(env *Env, meter *workMeter, rows []*Row, step *Step) ([]*
 			// Parallel qualifying edges (one per kind between the pair) fan a
 			// row out here exactly as a tree step's adjacency does, so the
 			// rows are charged the same way.
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -2935,13 +3035,13 @@ func patternLinearChain(part *Part, stepIdxs []int) ([]string, bool) {
 // step i's endpoints in WRITTEN order, whichever way the executor happened to
 // traverse it -- so the path reads the way the query wrote it, which is the
 // order PostgreSQL returns too.
-func bindPatternPathVal(rows []*Row, part *Part, stepIdxs []int, seq []string, pathSym string) ([]*Row, error) {
-	for _, r := range rows {
-		pv := &PathVal{Nodes: make([]snapshot.NodeID, 0, len(seq))}
+func bindPatternPathVal(meter *workMeter, rows []*Row, part *Part, stepIdxs []int, seq []string, pathSym string) error {
+	return meter.editRows(rows, pathAssemblyUnits(stepIdxs), func(r *Row) error {
+		pv := &PathVal{Nodes: make([]snapshot.NodeID, 0, len(seq)), Edges: make([]EdgeRef, 0, len(stepIdxs))}
 		for _, sym := range seq {
 			id, ok := r.Node(sym)
 			if !ok {
-				return nil, fmt.Errorf("interpret: bindPatternPathVal: symbol %q not bound", sym)
+				return fmt.Errorf("interpret: bindPatternPathVal: symbol %q not bound", sym)
 			}
 			pv.Nodes = append(pv.Nodes, id)
 		}
@@ -2952,13 +3052,13 @@ func bindPatternPathVal(rows []*Row, part *Part, stepIdxs []int, seq []string, p
 			}
 			edge, ok := r.Edge(edgeKey)
 			if !ok {
-				return nil, fmt.Errorf("interpret: bindPatternPathVal: step %d edge %q not bound", idx, edgeKey)
+				return fmt.Errorf("interpret: bindPatternPathVal: step %d edge %q not bound", idx, edgeKey)
 			}
 			pv.Edges = append(pv.Edges, edge)
 		}
 		r.SetPathVar(pathSym, pv)
-	}
-	return rows, nil
+		return nil
+	})
 }
 
 // treeRowEstimate bounds how many rows a component anchored at `anchor` will
@@ -2986,18 +3086,21 @@ func bindPatternPathVal(rows []*Row, part *Part, stepIdxs []int, seq []string, p
 // added are not counted, and a node it added has degree 0. So a component
 // this clears is not proved small, and one it misjudges is expanded until the
 // row budget itself declines it, at the cost this check exists to avoid.
-func treeRowEstimate(env *Env, part *Part, stepIdxs []int, anchor string, rows []*Row) (int64, bool) {
+func treeRowEstimate(env *Env, meter *workMeter, part *Part, stepIdxs []int, anchor string, rows []*Row) (int64, bool, error) {
 	for _, idx := range stepIdxs {
 		st := &part.Chains[idx]
 		if st.FromSym != anchor && st.ToSym != anchor {
-			return 0, false
+			return 0, false, nil
 		}
 	}
 	var total int64
 	for _, r := range rows {
+		if err := meter.pass(int64(len(stepIdxs)) / 8); err != nil {
+			return 0, false, err
+		}
 		id, ok := r.Node(anchor)
 		if !ok {
-			return 0, false
+			return 0, false, nil
 		}
 		product := int64(1)
 		for _, idx := range stepIdxs {
@@ -3011,13 +3114,13 @@ func treeRowEstimate(env *Env, part *Part, stepIdxs []int, anchor string, rows [
 			}
 			product *= d
 			if product > math.MaxInt32 {
-				return math.MaxInt32, true
+				return math.MaxInt32, true, nil
 			}
 		}
 		total += product
 		if total > math.MaxInt32 {
-			return math.MaxInt32, true
+			return math.MaxInt32, true, nil
 		}
 	}
-	return total, true
+	return total, true, nil
 }

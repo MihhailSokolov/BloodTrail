@@ -4,6 +4,8 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/cypher/frontend"
@@ -77,6 +79,64 @@ func TestTranslatesAsWritten(t *testing.T) {
 				t.Errorf("translatesAsWritten = %v, want %v\nquery: %s", got, want, tc.query)
 			}
 		})
+	}
+}
+
+// wideTargetListQueries returns queries whose translation has a SELECT list,
+// or one with its GROUP BY or ORDER BY expressions, of about n entries.
+func wideTargetListQueries(n int) map[string]string {
+	items := func(format string) string {
+		var out []string
+		for i := range n {
+			out = append(out, fmt.Sprintf(format, i))
+		}
+		return strings.Join(out, ", ")
+	}
+	return map[string]string{
+		"RETURN":                `MATCH (u:User) RETURN ` + items(`u.v AS c%d`),
+		"RETURN with aggregate": `MATCH (u:User) RETURN count(u), ` + items(`u.v%d`),
+		"WITH":                  `MATCH (u:User)-[:MemberOf]->(g:Group) WITH u, ` + items(`count(g) AS c%d`) + ` RETURN u`,
+		"ORDER BY":              `MATCH (u:User) RETURN u.v ORDER BY ` + items(`u.v%d`),
+	}
+}
+
+// TestTargetListsFit pins how wide a SELECT list the gate accepts, over the
+// clauses that make one: PostgreSQL refuses more than 1,664 entries, and a
+// path's nodes and relationships are carried through every later step, two
+// entries to a step.
+func TestTargetListsFit(t *testing.T) {
+	d := graphtest.TestDialect()
+	accepts := func(query string) bool {
+		t.Helper()
+		rq, err := frontend.ParseCypher(frontend.NewContext(), query)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		view := corpusKindView(t, []string{query}, 1, "")
+		translation, err := translateWithOptions(context.Background(), rq, snapshotKindMapper{kinds: view.Kinds()}, 7, textTranslationOptions(d))
+		if err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		return translatesAsWritten(translation.Statement, 7, d)
+	}
+	path := func(steps int) string {
+		return `MATCH p = (u:User)` + strings.Repeat(`-[:MemberOf]->()`, steps) + ` RETURN p`
+	}
+	for name, query := range wideTargetListQueries(100) {
+		if !accepts(query) {
+			t.Errorf("%s: 100 entries are refused", name)
+		}
+	}
+	for name, query := range wideTargetListQueries(1700) {
+		if accepts(query) {
+			t.Errorf("%s: 1,700 entries are accepted", name)
+		}
+	}
+	if !accepts(path(100)) {
+		t.Error("a path of 100 steps is refused")
+	}
+	if accepts(path(300)) {
+		t.Error("a path of 300 steps is accepted")
 	}
 }
 

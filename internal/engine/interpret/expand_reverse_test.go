@@ -96,7 +96,7 @@ func runVarLengthBothWays(t *testing.T, snap *snapshot.View, query string) (forw
 	if err != nil {
 		t.Fatalf("query %q: forward expansion: %v", query, err)
 	}
-	fwdRows, err = filterRows(env, fwdRows, part.Where, nil)
+	fwdRows, err = filterRows(env, fwdMeter, fwdRows, part.Where, nil)
 	if err != nil {
 		t.Fatalf("query %q: forward filterRows: %v", query, err)
 	}
@@ -106,7 +106,7 @@ func runVarLengthBothWays(t *testing.T, snap *snapshot.View, query string) (forw
 	if err != nil {
 		t.Fatalf("query %q: reverse expansion: %v", query, err)
 	}
-	revRows, err = filterRows(env, revRows, part.Where, nil)
+	revRows, err = filterRows(env, revMeter, revRows, part.Where, nil)
 	if err != nil {
 		t.Fatalf("query %q: reverse filterRows: %v", query, err)
 	}
@@ -877,7 +877,7 @@ func TestVarLengthReverseUsedEvenWithALimit(t *testing.T) {
 		}
 		rows = append(rows, grown...)
 	}
-	rows, err = filterRows(env, rows, part.Where, nil)
+	rows, err = filterRows(env, rev, rows, part.Where, nil)
 	if err != nil {
 		t.Fatalf("filterRows: %v", err)
 	}

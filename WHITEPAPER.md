@@ -3079,8 +3079,8 @@ them. From the 16th step on, the walk also pays for the length: checking a candi
 trail of *d* steps costs *d*/16 more work units (the check scans the trail), a row emitted at that
 depth costs as many more work units and holds as many more live rows (it copies the trail), and each
 frame that deep holds one live row while it is on the stack. Those live rows count together with
-the rows of the set being built against the one live-row budget. A trail DAWGS v0.x's cap allows
-costs exactly what it always did. Over a 2,000-node clique, `*1..` from one node is refused at the
+the rows of the set being built against the one live-row budget. A row whose trails are shorter than
+that together costs nothing extra. Over a 2,000-node clique, `*1..` from one node is refused at the
 live-row budget ([§11.9](#119-budgets)) after about 73 million work units, with the heap about 200
 MiB above where it started; with per-frame copies and no such charge, the same walk had passed 1 GiB
 a third of a second in, after half a million work units, and was still growing.
@@ -3119,14 +3119,13 @@ sets, and joining two components of one clause drops each pair of rows that used
 skips the check. The checks are paid for: a walk's candidate charge also counts the earlier trails
 it scans, every pair the join examines costs a work unit whether it is kept or dropped (a hash join
 finds its pairs bucket by bucket, so a dropped pair would otherwise be free), and comparing two
-rows' edges costs one more unit per 16 comparisons. Since a v1.0 trail has no cap, two more costs
-grow with it and are charged under the `v1` dialect only: a fixed step after a variable-length one
-checks each candidate edge against the row's trail, at the same rate as a walk's check
-(`chargeFixedStepTrailScan`), and a join that copies a deep trail into a merged row (one row of a
-node-only component paired with each trail row, say) holds the copy as live rows, as a trail row
-the walk emits does (`holdMergedTrail`). So under v1.0 the first query above no longer pairs a user
-with itself through one membership edge, and over edges a→b, b→c and c→b,
-`MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
+rows' edges costs one more unit per 16 comparisons. Two more costs grow with the edges a row
+carries, and are charged from the 16th on: a fixed step checks each candidate edge against all of
+them, at the same rate as a walk's check (`chargeFixedStepTrailScan`), and a join that copies a deep
+trail into a merged row (one row of a node-only component paired with each trail row, say) holds the
+copy as live rows, as a trail row the walk emits does (`holdMergedTrail`). So under v1.0 the first
+query above no longer pairs a user with itself through one membership edge, and over edges a→b, b→c
+and c→b, `MATCH (a:User)-[:E*1..2]->(y)-[:E*1..2]->(z)` from `a` has 3 answers where v0.x has 4.
 
 **Self-loops.** PostgreSQL's recursive query applies a cycle rule to whichever edge of the pattern
 DAWGS's planner chose to start the recursion from, and that choice depends on internal heuristics
@@ -3260,17 +3259,17 @@ have accepted. The byte cap still scales with the query's own resolved depth, so
 an explicit deep range keeps its proportional room — a flat ceiling tight enough to matter at depth
 15 would have refused one that works today. The depth is reckoned at no more than 127 steps
 (`MaxRepresentableDepth`), the longest path the search returns. That is also what an unbounded
-pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`: about
-2.9 GiB for the same 2 million paths, a ceiling only paths that long can approach. Strategy B's
-search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room under DAWGS
-v1.0, because they cost the same whatever the paths' length: their reservation is also capped
-(`Query.ScratchLimit`, `shortestPathScratchLimit`) at the byte limit for paths of 15 steps, the
-room an unbounded pattern has under DAWGS v0.x, or of the pattern's own bound when that is
-shallower. Neither the clamp nor an explicit deep bound buys the buffers more; at the production
-budgets either used to admit up to about 1.3 GB of them. Under v0.x the cap is the byte limit
-itself, so nothing changed there. Before, the same budgets on the same sparse graph declined 25 MB
-of buffers under v0.x and allocated them under v1.0, where the clamp's room meant the reservation
-refused nothing.
+pattern under DAWGS v1.0 is reckoned at, which gives it the room of an explicit `*1..127`, up to all
+the bytes the live-row budget leaves the query (`liveBytesLeft`): 1.9 GiB, a ceiling only paths far
+longer than usual can approach. The paths found stay counted while they are converted into rows.
+Strategy B's search buffers ([§9.4](#94-limits-and-engineering-details)) do not get that room under
+DAWGS v1.0, because they cost the same whatever the paths' length: their reservation is also capped
+(`Query.ScratchLimit`, `shortestPathScratchLimit`) at the byte limit for paths of 15 steps, the room
+an unbounded pattern has under DAWGS v0.x, or of the pattern's own bound when that is shallower.
+Neither the clamp nor an explicit deep bound buys the buffers more; at the production budgets either
+used to admit up to about 1.3 GB of them. Under v0.x the cap is the byte limit itself, so nothing
+changed there. Before, the same budgets on the same sparse graph declined 25 MB of buffers under
+v0.x and allocated them under v1.0, where the clamp's room meant the reservation refused nothing.
 
 None of the pre-built queries in BloodHound v9.10.1 uses `allShortestPaths` (the shortest-path
 entries all use `shortestPath`), and the pathfinding page always asks about one pair, so the two
@@ -3344,8 +3343,30 @@ held. Then come `RETURN` grouping, projection, `DISTINCT`, `ORDER BY`, and `SKIP
 | Budget | Value | What it bounds |
 |---|---|---|
 | Result rows (`maxCypherRows`) | 100,000 | Rows in the final answer |
-| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced, inside the shortest-path search too ([§9.4](#94-limits-and-engineering-details)); checked every 1,024 units, a check that also stops a request whose context was cancelled |
-| Live rows (`maxCypherLiveRows`) | 2,000,000 | The largest intermediate row set held at once; this is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
+| Work (`maxCypherWork`) | 2²⁸ (about 268 million) units | One unit per candidate node looked at, per edge inspected, per row produced, inside the shortest-path search too ([§9.4](#94-limits-and-engineering-details)), and more for wide rows and long conditions (below); checked every 1,024 units, a check that also stops a request whose context was cancelled |
+| Live rows (`maxCypherLiveRows`) | 2,000,000 rows of up to 1 KiB | Everything the query holds at once: at most that many rows, and at most that many KiB (1.9 GiB) of rows and what is kept with them. This is what bounds memory. It was added after one benchmark query under an aggregate grew to 6.7 GiB and was killed for lack of memory |
+
+**What a live row costs.** A query's text decides how wide its rows are: every pattern step,
+`RETURN` column, aggregate and `WITH` item adds something to each. So the live-row budget counts
+bytes as well as rows (`rowBytes`, in [`row_size.go`](internal/engine/interpret/row_size.go)). A row
+of a one- or two-step pattern takes 170 bytes to 1 KiB, its named path and a 15-step trail included,
+and costs one live row and no more. A query with wider rows reaches the 1.9 GiB with fewer of them:
+100 aggregates over a million groups decline. Counted with the rows are the values projected from
+them, grouping, `DISTINCT` and join keys, and the id sets `collect()` builds. An operator's input is
+counted together with its output (`hold`) and given back row by row as it is used up, so a step that
+turns each row into one other counts one set of rows, not two. A join counts both of its sides and
+its result, an `OPTIONAL MATCH` included: the rows it extends stay counted while its own pattern is
+matched. An answer returns a node or relationship once for each column and path it appears in, so
+the finished answer is held to the same number of bytes, together with the rows it is built from
+(`maxCypherAnswerBytes`).
+
+**What else costs work.** Copying a row past its first KiB costs a unit per 128 bytes. Evaluating a
+condition that the scan could not apply (one over two variables, say) or a `RETURN` item costs a
+unit per eight parts of the expression, on every row (`evalUnits`), and looking symbols up in a row
+that binds many costs a unit per 64 comparisons. An ordinary query pays little or none of this.
+Every loop over rows also counts them towards the next 1,024-unit check, whatever they cost
+(`pass`): filtering, joining, grouping, projecting, sorting, removing duplicates and building the
+answer all stop when the request is cancelled.
 
 A variable-length walk past 15 steps charges its length to the work and live-row budgets as well
 ([§11.7](#117-executing-the-pattern)); the live rows its long trails hold are added to the size of
@@ -3360,12 +3381,15 @@ one hub cost one pass over its edges.
 Exceeding any budget declines the query; the interpreter never returns a partial answer. Where
 possible the check happens before the work: the size of a cartesian product is charged before it is
 built, a named "V-shaped" path's fan-out is estimated from the anchor's degree, and a large
-kind-only scan with `ORDER BY` whose kind exceeds the row budget declines before scanning. A second
+kind-only scan with `ORDER BY` whose kind exceeds the row budget declines before scanning. A shape
+the executor cannot run (a node carried through `WITH` and matched again, a named list of
+relationships) declines before anything is matched, whichever stage it belongs to
+(`shapeUnsupported`). A second
 `MATCH` after a `WITH` that shares no variable with the first stage is the same kind of product:
 it is refused as soon as its first carried row shows the product cannot fit the work budget, and
-the rows it holds while it runs are charged to the live-row budget — the carried row's match
-first, before it is cloned into one merged row per match, since the two are the same size and one
-seed holds both. So are the rows the early-termination driver keeps across its batches, the
+the rows it holds while it runs are charged to the live-row budget: the carried rows still to come,
+one carried row's match, whose rows the merged ones replace one by one (`mergeSeed`), and the rows
+kept so far. So are the rows the early-termination driver keeps across its batches, the
 extra rows a step between two already bound nodes fans out into, and the rows an anchor scan
 collects (`scanAnchorHinted`), together with the rows already matched while the next pattern of the
 same stage is matched: `MATCH (a:User), (b:Group) WHERE a.name = b.name` holds both scans before it
@@ -3431,6 +3455,7 @@ a change here:
 | A path is assembled from graph 0, which has no relationships, so every path is `NULL`. DAWGS loses the graph's id once it has translated a pattern predicate as a subquery, in the same `MATCH` or an earlier one; one undirected step between two bound nodes is tested without a subquery and is served | `MATCH p = (a)-->(b) WHERE (a)-[:R]->() RETURN p` | v1.0 |
 | A whole relationship is cast to a relationship id (42846) | `(a)-[r]->(b)-[*1..2]->(c) WHERE c.d = 5 RETURN r` | v1.0 |
 | A join names a table that is joined only after it (42P01) | `MATCH (a) MATCH (b)-->(b)`; under v0.x also `MATCH (b)-->(b) WITH b …` | v0.x, v1.0 |
+| A `SELECT` list, its `GROUP BY` and `ORDER BY` expressions counted along, has more than 256 entries. PostgreSQL refuses more than 1,664 in one list (54011), and as many columns in a row its plan passes on; a node or relationship is one entry and up to five such columns, so 256 stays clear of both. The widest list of a query BloodHound ships has six | A `RETURN` or `WITH` of 1,700 columns; a pattern of 300 steps, whose nodes and relationships are carried from step to step | v0.x, v1.0 |
 
 Under `legacy`, the ranges the translation wrote as fixed steps must also be as many as the plan
 counted (`Query.UnrolledRanges`), because the plan's edge rule depends on them
@@ -3508,6 +3533,8 @@ comparisons (`cypherCompare`, `typedOrderingServed`).
 `Execute`, `Budgets`, `workMeter`, `rankOf`, `chooseAnchorHinted`, `scanAnchorVisitReusing`,
 `predicatesAdmit`, `chainWalkReversed`, `boundNode`, `adjacency`, `sharesScopedEdge`,
 `chargeFixedStepTrailScan`, `holdMergedTrail`.
+[`row_size.go`](internal/engine/interpret/row_size.go): `LiveRowBytes`, `rowBytes`, `hold`, `grow`,
+`evalUnits`.
 [`expand.go`](internal/engine/interpret/expand.go):
 `varLengthReverseEligible`, `kindOnlyPredicate`, `expandVarLengthTrailsForSeed`,
 `expandVarLengthTrailsToSeed`, `trailWalk`, `deepTrailHops`, `expandShortestPathComponent`,
@@ -4849,8 +4876,11 @@ of only a few tens of megabytes, allow for the value indexes' 64 MiB on top
 ([§15.2](#152-what-the-estimate-leaves-out)). `GOMEMLIMIT` is a soft limit; raising `GOGC` instead
 does the opposite of what is wanted (`GOGC=400` got the container killed for lack of memory).
 
-Within a single Cypher query, the live-rows budget (2,000,000 intermediate rows,
-[§11.9](#119-budgets)) is what bounds working memory.
+Within a single Cypher query, the live-row budget ([§11.9](#119-budgets)) is what bounds working
+memory: 2,000,000 rows, and 1.9 GiB of rows and everything kept with them, whatever the query's
+text. 2,000,000 rows of a one- or two-step pattern without long trails take 0.3 to 0.9 GiB of that.
+The bound is on what a query holds; what it has let go of and the collector has not yet freed comes
+on top. Queries that run at the same time each have a budget of their own.
 
 ---
 
@@ -5723,6 +5753,10 @@ in the [README](README.md).
   running — the interpreter's 1,024-unit work check, the path search's per-pair or per-BFS check, or
   a cursor's own. So a cancellation arriving with less than one batch of work left is not reported,
   which is also when PostgreSQL has already delivered that work ([§5.4](#54-the-read-side)).
+- **Very wide queries decline sooner.** The live-row budget counts bytes as well as rows, so a query
+  with dozens of columns, aggregates or pattern steps over hundreds of thousands of rows goes to
+  PostgreSQL ([§11.9](#119-budgets)), and so does one with a list of more than 256 columns whatever
+  its rows ([§11.10](#1110-the-translate-gate)).
 - **A clock difference** from PostgreSQL ([§11.2](#112-matching-dawgss-semantics)): inside a
   condition, `datetime()`'s epoch accessors use the BloodHound server's clock, in whole seconds or
   milliseconds (returned as a column, they are declined).

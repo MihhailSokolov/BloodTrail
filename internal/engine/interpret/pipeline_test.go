@@ -181,6 +181,7 @@ func TestPipelineSortRowsStringErrCollation(t *testing.T) {
 
 	err := sortRows(
 		nil,
+		&workMeter{},
 		[]*Row{rowA, rowB},
 		[][]OutVal{outA, outB},
 		[]OrderKey{{Symbol: "name"}},
