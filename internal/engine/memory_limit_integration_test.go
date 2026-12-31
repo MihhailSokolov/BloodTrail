@@ -211,13 +211,23 @@ func TestWritesThatTripTheMemoryLimitDoNotEachCostALoad(t *testing.T) {
 		scope.Changes().RecordNodeID(id)
 		eng.Apply(ctx, scope)
 
-		// Give a load that this write started the time to be adopted.
-		for deadline := time.Now().Add(300 * time.Millisecond); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		// Until the load that this write started has been adopted, or waits. A
+		// write that came during a load would have it repeated, which is not
+		// what is counted here.
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(5 * time.Millisecond) {
 			if _, serving := eng.Fresh(); serving {
 				break
 			}
+			if left, _ := eng.limitPause.remaining(); left > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("a minute after write %d the engine neither serves nor waits; log:\n%s", i+1, buf.String())
+			}
 		}
 	}
+	// The time for a load that did not wait to begin and be counted.
+	time.Sleep(300 * time.Millisecond)
 
 	log := buf.String()
 	if trips := strings.Count(log, "applied view exceeds memory limit"); trips == 0 {

@@ -1072,9 +1072,7 @@ func TestWriteThroughDifferential(t *testing.T) {
 		if delta := markerCount(buf, fallbackExitedMarker) - exitedBefore; delta != 1 {
 			t.Fatalf("%q log count changed by %d, want exactly 1", fallbackExitedMarker, delta)
 		}
-		if got := bloodtrail.TestingEngine(d).RebuildCount(); got != rebuilds+1 {
-			t.Fatalf("RebuildCount = %d, want %d -- recovering from a fallback must cost exactly one rebuild", got, rebuilds+1)
-		}
+		requireRebuildCount(t, d, rebuilds+1, "recovering from a fallback must cost exactly one rebuild")
 
 		// Literal anchor alongside the oracle comparison: the raw
 		// statement's own text sets the property to exactly "after", so

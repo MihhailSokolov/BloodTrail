@@ -125,7 +125,7 @@ func TestRowRecreatedWhileItsDeletingBatchIsOpenIsServedOnce(t *testing.T) {
 				}
 			}
 			compare("before the deleting batch")
-			rebuilds := d.engine.RebuildCount()
+			base := servedBase(t, d)
 			if err := d.BatchOperation(ctx, func(batch graph.Batch) error {
 				// The two ids of no row make the batch flush the first.
 				for _, offset := range []graph.ID{0, 1_000_000, 1_000_001} {
@@ -151,8 +151,8 @@ func TestRowRecreatedWhileItsDeletingBatchIsOpenIsServedOnce(t *testing.T) {
 				t.Fatalf("the deleting batch: %v", err)
 			}
 			compare("after the deleting batch")
-			if got := d.engine.RebuildCount(); got != rebuilds {
-				t.Errorf("RebuildCount went from %d to %d, want no rebuild", rebuilds, got)
+			if servedBase(t, d) != base {
+				t.Error("the batch cost a load of the graph, want none")
 			}
 		})
 	}

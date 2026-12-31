@@ -51,9 +51,7 @@ func TestLosingTheWatermarkCostsOneRebuild(t *testing.T) {
 					time.Sleep(5 * time.Millisecond)
 				}
 			}
-			if got := eng.RebuildCount() - rebuilds; got != 1 {
-				t.Errorf("%d writes after the loss cost %d rebuilds, want 1", writes, got)
-			}
+			requireRebuildCount(t, d, rebuilds+1, fmt.Sprintf("%d writes after the loss must cost one rebuild", writes))
 			if got := strings.Count(buf.String(), "watermark bump failed"); got != 1 {
 				t.Errorf("%d bumps failed, want only the first", got)
 			}

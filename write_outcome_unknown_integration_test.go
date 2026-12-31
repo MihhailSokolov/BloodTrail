@@ -24,6 +24,7 @@ import (
 	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -204,6 +205,19 @@ func tableCounts(t *testing.T, pool *pgxpool.Pool) (nodes, edges int64) {
 		t.Fatalf("count the tables: %v", err)
 	}
 	return nodes, edges
+}
+
+// servedBase is the base of the view the engine serves from. Only a load of the
+// graph replaces it here, as these tests write far too little for a
+// compaction. RebuildCount would not do: it is raised just after a load is
+// served from, so one that is over can still be counted a moment later.
+func servedBase(t *testing.T, d *Driver) *snapshot.Snapshot {
+	t.Helper()
+	view, serving := d.engine.Fresh()
+	if !serving {
+		t.Fatal("the engine is not serving")
+	}
+	return view.Base()
 }
 
 // servedCounts waits for the engine to serve and returns the node and edge
@@ -410,7 +424,7 @@ func TestWriteThatCommitsAfterItsCallFailedReachesTheReplica(t *testing.T) {
 			if nodes, edges := servedCounts(t, d); nodes != nodesBefore || edges != edgesBefore {
 				t.Fatalf("before the write the replica serves %d nodes and %d edges, PostgreSQL holds %d and %d", nodes, edges, nodesBefore, edgesBefore)
 			}
-			rebuilds := d.engine.RebuildCount()
+			base := servedBase(t, d)
 
 			gate := closeCommitGate(t, direct)
 			outcome := make(chan error, 1)
@@ -432,8 +446,8 @@ func TestWriteThatCommitsAfterItsCallFailedReachesTheReplica(t *testing.T) {
 			if nodes, edges := servedCounts(t, d); nodes != nodesAfter || edges != edgesAfter {
 				t.Errorf("the replica serves %d nodes and %d edges, PostgreSQL holds %d and %d", nodes, edges, nodesAfter, edgesAfter)
 			}
-			if !tc.rebuilds && d.engine.RebuildCount() != rebuilds {
-				t.Errorf("the failed batch cost %d rebuilds, want none", d.engine.RebuildCount()-rebuilds)
+			if !tc.rebuilds && servedBase(t, d) != base {
+				t.Error("the failed batch cost a load of the graph, want none")
 			}
 		})
 	}
@@ -531,6 +545,10 @@ func TestCloseRightAfterALostWriteKeepsItForTheNextStart(t *testing.T) {
 			}
 			if nodes, edges := servedCounts(t, next); nodes != wantNodes || edges != wantEdges {
 				t.Errorf("the next start serves %d nodes and %d edges, PostgreSQL holds %d and %d", nodes, edges, wantNodes, wantEdges)
+			}
+			// A load is counted just after it is served from.
+			for deadline := time.Now().Add(5 * time.Second); tc.outlives && next.engine.RebuildCount() == 0 && time.Now().Before(deadline); {
+				time.Sleep(10 * time.Millisecond)
 			}
 			if loads := next.engine.RebuildCount(); (loads == 0) == tc.outlives {
 				t.Errorf("the next start loaded the graph %d times from PostgreSQL", loads)
