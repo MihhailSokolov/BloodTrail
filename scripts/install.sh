@@ -39,6 +39,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/bloodtrail.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 # A shell that a signal ends does not always run its EXIT trap: dash, which is
 # sh on Debian and Ubuntu, does not. Exiting from a trap of its own does run it.
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

@@ -7,8 +7,10 @@ package compose
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -21,6 +23,10 @@ type Config struct {
 	Name     string             `json:"name"`
 	Services map[string]Service `json:"services"`
 	Networks map[string]Network `json:"networks"`
+	// Configs and Secrets are the project's own, which a service mounts by
+	// their keys here (Config.FileAt).
+	Configs map[string]FileObject `json:"configs"`
+	Secrets map[string]FileObject `json:"secrets"`
 }
 
 type Service struct {
@@ -39,6 +45,175 @@ type Service struct {
 	StopGracePeriod json.RawMessage `json:"stop_grace_period"`
 	Ports           []Port          `json:"ports"`
 	Volumes         []Volume        `json:"volumes"`
+	Configs         []FileMount     `json:"configs"`
+	Secrets         []FileMount     `json:"secrets"`
+	// ContainerName and Hostname are the service's container_name and
+	// hostname, "" when it sets none; Links are its links, <service>:<alias>
+	// or a service alone.
+	ContainerName string   `json:"container_name"`
+	Hostname      string   `json:"hostname"`
+	Links         []string `json:"links"`
+	// Platform is the service's platform (linux/amd64), "" when it sets none.
+	Platform string `json:"platform"`
+
+	// These are kept undecoded, since they are looked at in passing and come in
+	// more than one shape: a value of another one must not make the whole
+	// configuration unreadable (Overrides, Builds, Label, ExtraHost).
+	Command    json.RawMessage `json:"command"`
+	Entrypoint json.RawMessage `json:"entrypoint"`
+	Build      json.RawMessage `json:"build"`
+	Labels     json.RawMessage `json:"labels"`
+	ExtraHosts json.RawMessage `json:"extra_hosts"`
+
+	// NetworkAliases are the further names the service has on its networks,
+	// all networks together, sorted.
+	NetworkAliases []string `json:"-"`
+}
+
+func (s *Service) UnmarshalJSON(data []byte) error {
+	type plain Service
+	if err := json.Unmarshal(data, (*plain)(s)); err != nil {
+		return err
+	}
+	// The aliases sit inside the networks map, which ServiceNetworks reads the
+	// keys of; in the list form there are none.
+	var attached struct {
+		Networks map[string]struct {
+			Aliases []string `json:"aliases"`
+		} `json:"networks"`
+	}
+	s.NetworkAliases = nil
+	if json.Unmarshal(data, &attached) == nil {
+		for _, network := range attached.Networks {
+			s.NetworkAliases = append(s.NetworkAliases, network.Aliases...)
+		}
+	}
+	slices.Sort(s.NetworkAliases)
+	s.NetworkAliases = slices.Compact(s.NetworkAliases)
+	return nil
+}
+
+// isSet reports whether raw holds anything: compose prints null for a key that
+// is not set, and an empty list for a command that is there but empty.
+func isSet(raw json.RawMessage) bool {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", "[]", `""`:
+		return false
+	}
+	return true
+}
+
+// Overrides names the key with which the service replaces what its image runs,
+// "entrypoint" or "command", or "" when it leaves that to the image.
+func (s Service) Overrides() string {
+	switch {
+	case isSet(s.Entrypoint):
+		return "entrypoint"
+	case isSet(s.Command):
+		return "command"
+	}
+	return ""
+}
+
+// Builds reports whether compose builds the service's image itself, so that an
+// image that is not there yet is not missing.
+func (s Service) Builds() bool { return isSet(s.Build) }
+
+// Label is the value of the service's label name, "" when it has none.
+func (s Service) Label(name string) string {
+	var labels map[string]string
+	if json.Unmarshal(s.Labels, &labels) != nil {
+		return ""
+	}
+	return labels[name]
+}
+
+// ExtraHost reports whether the service's extra_hosts give host an address of
+// their own. Compose prints them as a list of host=address entries (host:address
+// in earlier releases), or as a map.
+func (s Service) ExtraHost(host string) bool {
+	var listed []string
+	if json.Unmarshal(s.ExtraHosts, &listed) != nil {
+		var mapped map[string]json.RawMessage
+		_ = json.Unmarshal(s.ExtraHosts, &mapped)
+		for name := range mapped {
+			listed = append(listed, name)
+		}
+	}
+	return slices.ContainsFunc(listed, func(entry string) bool {
+		if at := strings.IndexAny(entry, "=:"); at >= 0 {
+			entry = entry[:at]
+		}
+		return strings.EqualFold(strings.TrimSpace(entry), host)
+	})
+}
+
+// FileObject is one of the project's configs or secrets: a file of the host,
+// or, for a config, the contents themselves. It has neither when compose takes
+// the value from an environment variable, or Docker holds it (external).
+type FileObject struct {
+	File    string  `json:"file"`
+	Content *string `json:"content"`
+}
+
+// FileMount is where a service gets one of the project's configs or secrets
+// (Source, its key there). Compose prints Target as the path in the container.
+type FileMount struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// MountedFile is a file a service finds in its container in place of the one
+// its image has there.
+type MountedFile struct {
+	// From says where it comes from, for a message: a path on the host, or
+	// the config, secret or volume it is taken from.
+	From    string
+	path    string
+	content *string
+}
+
+// Read returns the file's contents. It fails when they are somewhere the
+// configuration does not show.
+func (f MountedFile) Read() ([]byte, error) {
+	switch {
+	case f.content != nil:
+		return []byte(*f.content), nil
+	case f.path != "":
+		return os.ReadFile(f.path)
+	}
+	return nil, errors.New("its contents are not in the project's files")
+}
+
+// FileAt is the file svc, a service of the project, has at target, a path in
+// its container: from a mount there, or from one of the project's configs or
+// secrets; ok is false when it has none, and the image's own is used.
+func (c Config) FileAt(svc Service, target string) (file MountedFile, ok bool) {
+	for _, v := range svc.Volumes {
+		if path.Clean(v.Target) == target {
+			file, ok = MountedFile{From: "the " + v.Type + " " + v.Source}, true
+		}
+	}
+	if source, bound := svc.BindSource(target); bound {
+		file, ok = MountedFile{From: source, path: source}, true
+	}
+	for _, kind := range []struct {
+		name    string
+		mounts  []FileMount
+		objects map[string]FileObject
+	}{{"config", svc.Configs, c.Configs}, {"secret", svc.Secrets, c.Secrets}} {
+		for _, m := range kind.mounts {
+			if path.Clean(m.Target) != target {
+				continue
+			}
+			object := kind.objects[m.Source]
+			file, ok = MountedFile{From: "the " + kind.name + " " + m.Source, path: object.File, content: object.Content}, true
+			if object.File != "" {
+				file.From = object.File
+			}
+		}
+	}
+	return file, ok
 }
 
 // Port is one of a service's published ports. Published, the port on the host,
@@ -145,7 +320,14 @@ func (n *ServiceNetworks) UnmarshalJSON(data []byte) error {
 
 type Network struct {
 	Name string `json:"name"`
+	// External is the network's external setting: true for one the project
+	// uses but did not make (IsExternal).
+	External json.RawMessage `json:"external"`
 }
+
+// IsExternal reports whether the network is one the project did not make, on
+// which other containers than the project's may be.
+func (n Network) IsExternal() bool { return isSet(n.External) && string(n.External) != "false" }
 
 // ParseConfig decodes the JSON printed by `docker compose config --format json`.
 func ParseConfig(data []byte) (Config, error) {

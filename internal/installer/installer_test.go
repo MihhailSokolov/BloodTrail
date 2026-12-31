@@ -20,7 +20,9 @@ import (
 	"github.com/MihhailSokolov/BloodTrail/internal/toolapi"
 )
 
-const upstreamImage = "docker.io/specterops/bloodhound:v9.6.0"
+// upstreamImage is stock BloodHound's image as Docker Hub tags it: without the v
+// that its releases, and BloodTrail's images, carry.
+const upstreamImage = "docker.io/specterops/bloodhound:9.6.0"
 
 // TestMain keeps the environment the tests run in out of Install's check on
 // the variables that change how docker compose reads the project (see
@@ -160,13 +162,14 @@ func TestInstallOnNeo4jDeployment(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte(""),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			// Read once for migrator failures, before the override exists.
-			base + "logs --no-color bloodhound":    []byte("boot\n"),
-			"docker image inspect " + image:        []byte(""),
-			psql + setRowEndingMigrationSQL:        []byte("DELETE 1\n"),
-			psql + markMigrationSQL:                []byte("INSERT 0 1\n"),
-			base + "-f " + overridePath + " up -d": nil,
-			base + neo4jNodeCount:                  []byte("count\n10\n"),
-			base + neo4jEdgeCount:                  []byte("count\n20\n"),
+			base + "logs --no-color bloodhound":     []byte("boot\n"),
+			"docker image inspect " + image:         []byte(""),
+			"docker image inspect " + upstreamImage: []byte(""),
+			psql + setRowEndingMigrationSQL:         []byte("DELETE 1\n"),
+			psql + markMigrationSQL:                 []byte("INSERT 0 1\n"),
+			base + "-f " + overridePath + " up -d":  nil,
+			base + neo4jNodeCount:                   []byte("count\n10\n"),
+			base + neo4jEdgeCount:                   []byte("count\n20\n"),
 			// The migration reaches the tool API through a curl container,
 			// which is fetched before anything is changed.
 			"docker pull " + toolapi.CurlImage: nil,
@@ -296,6 +299,7 @@ func migrationFake(dir, composeFile, image, neo4jNodes, neo4jEdges, pg, preLogs,
 			psql + "select driver from database_switch limit 1":             []byte(""),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 			base + neo4jNodeCount:                                           []byte("count\n" + neo4jNodes + "\n"),
 			base + neo4jEdgeCount:                                           []byte("count\n" + neo4jEdges + "\n"),
@@ -486,6 +490,7 @@ func TestInstallSucceedsWhenPostgresMatchesFreshNeo4jCountsButNotStaleInventory(
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			base + "logs --no-color bloodhound":                             []byte(""),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
 			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
@@ -605,6 +610,7 @@ func TestInstallIgnoresAPreExistingMigratorFailureLog(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte(""),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 			psql + setRowEndingMigrationSQL:                                 []byte("DELETE 1\n"),
 			psql + markMigrationSQL:                                         []byte("INSERT 0 1\n"),
@@ -668,6 +674,7 @@ func TestInstallRefusesMigrationIntoPopulatedPostgres(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte(""),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			"docker image inspect " + toolapi.CurlImage:                     []byte(""),
 		},
 		Prefixes: map[string][]byte{
@@ -720,6 +727,7 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 			base + "logs --no-color bloodhound":         []byte("boot\n"),
 			psql + clearGraphSQL:                        []byte("TRUNCATE TABLE\nDO\n"),
 			"docker image inspect " + image:             []byte(""),
+			"docker image inspect " + upstreamImage:     []byte(""),
 			"docker image inspect " + toolapi.CurlImage: []byte(""),
 			psql + setRowEndingMigrationSQL:             []byte("DELETE 1\n"),
 			psql + markMigrationSQL:                     []byte("INSERT 0 1\n"),
@@ -787,8 +795,8 @@ func TestInstallReplacesPostgresGraphWhenAsked(t *testing.T) {
 // install's fail-closed half of the watermark lineage: BloodTrail's first
 // boot is exactly when a snapshot file from before the stock image's writes
 // could be adopted, so an install that could not end the lineage must stop
-// short of starting it -- with the rollback hint, since the driver row and
-// the override are already in place.
+// short of starting it -- with the rollback hint, since the manifest is saved
+// and a migration may have run.
 func TestInstallDoesNotStartBloodTrailWhenTheLineageCannotBeEnded(t *testing.T) {
 	dir, composeFile := setupProject(t)
 	image := "ghcr.io/x/bt:v9.6.0-bt0.1.0"
@@ -801,6 +809,7 @@ func TestInstallDoesNotStartBloodTrailWhenTheLineageCannotBeEnded(t *testing.T) 
 			psql + "select driver from database_switch limit 1":             []byte("pg\n"),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			psql + setRowSQL:                                                []byte("INSERT 0 1\n"),
 		},
 		Errors: map[string]error{
@@ -848,6 +857,7 @@ func TestInstallKeepsTheOperatorsComposeFiles(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte("pg\n"),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			psql + setRowSQL:                                                []byte("INSERT 0 1\n"),
 			withOverride + "up -d":                                          nil,
 		},
@@ -885,6 +895,7 @@ func TestInstallRefusesUnknownImage(t *testing.T) {
 		Outputs: map[string][]byte{
 			base + "config --format json":                       composeConfigJSON(upstreamImage, "neo4j"),
 			psql + "select driver from database_switch limit 1": []byte(""),
+			"docker image inspect " + upstreamImage:             []byte(""),
 		},
 		Errors: map[string]error{
 			"docker image inspect " + image:    errors.New("no such image"),
@@ -926,6 +937,7 @@ func TestInstallRefusesToSubstituteTheImageAlias(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte("pg\n"),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker manifest inspect " + alias:                              []byte("{}"),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			psql + setRowSQL:                                                []byte("INSERT 0 1\n"),
 			base + "-f " + overridePath + " up -d":                          nil,
 		},
@@ -1435,6 +1447,7 @@ func TestInstallKeepsTheComposeFileDiscoveryWouldHaveLoaded(t *testing.T) {
 			psql + "select driver from database_switch limit 1":             []byte("pg\n"),
 			base + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 			"docker image inspect " + image:                                 []byte(""),
+			"docker image inspect " + upstreamImage:                         []byte(""),
 			psql + setRowSQL:                                                []byte("INSERT 0 1\n"),
 			withOverride + "up -d":                                          nil,
 		},
@@ -2022,6 +2035,7 @@ func scriptPGInstall(fake *dockerx.FakeRunner, project, overridePath, image stri
 		psql + "select driver from database_switch limit 1":                []byte("pg\n"),
 		project + "exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound": []byte("PGDMP"),
 		"docker image inspect " + image:                                    []byte(""),
+		"docker image inspect " + upstreamImage:                            []byte(""),
 		psql + setRowSQL:                                                   []byte("INSERT 0 1\n"),
 		withOverride + "up -d":                                             nil,
 	} {
@@ -2167,9 +2181,7 @@ func TestRollbackAsksBeforeChangingAnything(t *testing.T) {
 		if !asked {
 			t.Fatal("rollback did not ask for confirmation")
 		}
-		if len(fake.Calls) != 0 {
-			t.Fatalf("a declined rollback ran commands:\n%s", strings.Join(fake.Calls, "\n"))
-		}
+		requireOnlyReads(t, fake.Calls)
 		if _, err := os.Stat(filepath.Join(dir, "docker-compose.bloodtrail.yml")); err != nil {
 			t.Fatalf("a declined rollback removed the override: %v", err)
 		}

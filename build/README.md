@@ -268,10 +268,14 @@ to publish the CLI until each of those exact tags is anonymously pullable. In or
 1. Set the GHCR package `bloodtrail` to public in its package settings.
 2. Confirm an unauthenticated client can see it:
    `docker logout ghcr.io && docker manifest inspect ghcr.io/mihhailsokolov/bloodtrail:v9.6.0`.
-3. Push the `vX.Y.Z` tag to trigger `release.yml`: it publishes the
+3. Add every BloodHound release that is new since the last tag to `newestMigration`
+   (`internal/installer/schema.go`), with the number of the newest file in its
+   `cmd/api/src/database/migration/migrations`. The installer uses it to refuse a release
+   older than the database; one that is not listed is installed without that check.
+4. Push the `vX.Y.Z` tag to trigger `release.yml`: it publishes the
    `<upstream>-btX.Y.Z` images, verifies an anonymous pull of each, and only then builds
    the CLI archives, `checksums.txt` and `install.sh`.
-4. For an upstream release published AFTER the release tag -- which the release could
+5. For an upstream release published AFTER the release tag -- which the release could
    not have known about -- dispatch the `image` workflow from the release tag
    (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0 -f driver_version=vX.Y.Z`),
    once the patch
@@ -280,7 +284,7 @@ to publish the CLI until each of those exact tags is anonymously pullable. In or
    own `versions.txt` lists the dawgs that upstream release ships, since the build runs from
    the tag. If the version was listed later, the build refuses it, and the way to support that
    upstream release is a new BloodTrail release.
-5. On a clean host with a BloodHound CE deployment, run the documented one-liner
+6. On a clean host with a BloodHound CE deployment, run the documented one-liner
    (`curl -fsSL …/install.sh | sh -s -- install`) end to end, including
    `bloodtrail rollback`.
 

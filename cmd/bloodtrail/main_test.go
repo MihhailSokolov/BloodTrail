@@ -4,10 +4,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestParseFlagsRejectsLeftoverArguments pins that nothing after the flags
@@ -99,5 +101,24 @@ func TestConfirmFrom(t *testing.T) {
 				t.Fatalf("prompt = %q", out.String())
 			}
 		})
+	}
+}
+
+// TestConfirmEndsWithTheContext pins that an interrupt at the prompt is
+// answered: the read of the terminal cannot be, so it is no longer waited for.
+func TestConfirmEndsWithTheContext(t *testing.T) {
+	in, typed := io.Pipe() // nobody types anything
+	defer func() { _ = typed.Close() }()
+	ctx, interrupt := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, interrupt)
+	answered := make(chan bool, 1)
+	go func() { answered <- confirmUntilDone(ctx, in, io.Discard, "Proceed?") }()
+	select {
+	case yes := <-answered:
+		if yes {
+			t.Error("an interrupted prompt was taken for a yes")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the prompt still waits for an answer after the interrupt")
 	}
 }

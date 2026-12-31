@@ -13,9 +13,9 @@ import (
 	"testing"
 )
 
-// TestInstallScriptCleansUpWhenInterrupted pins that Ctrl-C, or a SIGTERM to
-// the script's process group, during a download leaves nothing behind in
-// TMPDIR and ends the script with the status a shell gives that signal. Not
+// TestInstallScriptCleansUpWhenInterrupted pins that Ctrl-C, or a SIGTERM or
+// SIGHUP (a dropped SSH session) to the script's process group, during a
+// download leaves nothing behind in TMPDIR and ends the script with the status a shell gives that signal. Not
 // every shell runs an EXIT trap when a signal ends it: dash, which is sh on
 // Debian and Ubuntu, does not, so each shell this host has is tried.
 func TestInstallScriptCleansUpWhenInterrupted(t *testing.T) {
@@ -25,14 +25,14 @@ func TestInstallScriptCleansUpWhenInterrupted(t *testing.T) {
 	// ignored, which the script would inherit and could not trap; a signal
 	// this process handles reaches its children with the default action.
 	handled := make(chan os.Signal, 1)
-	signal.Notify(handled, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(handled, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(handled)
 
 	for _, shell := range []string{"sh", "dash", "bash"} {
 		if _, err := exec.LookPath(shell); err != nil {
 			continue
 		}
-		for name, status := range map[string]int{"INT": 130, "TERM": 143} {
+		for name, status := range map[string]int{"INT": 130, "TERM": 143, "HUP": 129} {
 			t.Run(shell+" "+name, func(t *testing.T) {
 				// The fake curl signals the whole group, as a terminal does,
 				// from inside the first download. The script has a group of

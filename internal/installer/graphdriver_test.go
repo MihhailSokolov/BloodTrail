@@ -139,6 +139,84 @@ func TestActiveDriverFollowsBloodHoundsConfiguration(t *testing.T) {
 	}
 }
 
+// TestActiveDriverWhereverTheConfigurationComesFrom covers the other ways to
+// give BloodHound its configuration file -- one of the project's configs or
+// secrets, inline contents, a volume -- and to make it read another one, with a
+// command or entrypoint of the service's own. A deployment on PostgreSQL that
+// says so there must not pass for a Neo4j one: what the installer can read it
+// goes by, and for the rest it asks for bhe_graph_driver.
+func TestActiveDriverWhereverTheConfigurationComesFrom(t *testing.T) {
+	const target = "/bloodhound.config.json"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bh.json")
+	writeFile(t, path, `{"version": 1, "graph_driver": "pg"}`)
+	objects := map[string]any{
+		"file":     map[string]any{"name": "p_file", "file": path},
+		"inline":   map[string]any{"name": "p_inline", "content": `{"version": 1, "graph_driver": "pg"}`},
+		"variable": map[string]any{"name": "p_variable", "environment": "BH_CONFIG"},
+		"external": map[string]any{"name": "bh", "external": true},
+	}
+	at := func(source string) []map[string]any { return []map[string]any{{"source": source, "target": target}} }
+	for _, c := range []struct {
+		name    string
+		svc     map[string]any
+		row     string
+		want    string   // the driver; "unknown" when it cannot be told
+		wantErr []string // what the refusal of an unknown one says
+	}{
+		{name: "a config from a file", svc: map[string]any{"configs": at("file")}, want: "pg"},
+		{name: "a config given inline", svc: map[string]any{"configs": at("inline")}, want: "pg"},
+		{name: "a secret from a file", svc: map[string]any{"secrets": at("file")}, want: "pg"},
+		{name: "a config for another path", svc: map[string]any{"configs": []map[string]any{{"source": "file", "target": "/file"}}}, want: "neo4j"},
+		{name: "a config from a variable", svc: map[string]any{"configs": at("variable")}, want: "unknown", wantErr: []string{"config variable"}},
+		{name: "a config Docker holds", svc: map[string]any{"configs": at("external")}, want: "unknown", wantErr: []string{"config external"}},
+		{name: "a volume over the file", svc: map[string]any{"volumes": []map[string]any{{"type": "volume", "source": "bh", "target": target}}}, want: "unknown", wantErr: []string{"volume bh"}},
+		{name: "a command", svc: map[string]any{"command": []string{"-configfile", "/etc/bh.json"}}, want: "unknown", wantErr: []string{"command"}},
+		{name: "an entrypoint", svc: map[string]any{"entrypoint": []string{"/start.sh"}}, want: "unknown", wantErr: []string{"entrypoint"}},
+		{name: "a command and the file", svc: map[string]any{"command": []string{"-configfile", "/etc/bh.json"}, "configs": at("file")}, want: "unknown", wantErr: []string{"command"}},
+		{name: "a command and the variable", svc: map[string]any{"command": []string{"-x"}, "environment": map[string]string{"bhe_graph_driver": "pg"}}, want: "pg"},
+		{name: "an external config and a row", svc: map[string]any{"configs": at("external")}, row: "neo4j", want: "neo4j"},
+		{name: "a command and a row", svc: map[string]any{"command": []string{"-x"}}, row: "pg", want: "pg"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var cfg map[string]any
+			if err := json.Unmarshal(serviceConfigJSON(c.svc), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg["configs"], cfg["secrets"] = objects, objects
+			printed, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, composeFile := setupProject(t)
+			d := &simDeployment{t: t, config: printed, row: c.row, rowPresent: c.row != "", nodes: 5, edges: 5}
+			api := okAPI(t)
+			var out bytes.Buffer
+			if err := Status(context.Background(), simDeps(d, api, &out), simOptions(composeFile, api.URL)); err != nil {
+				t.Fatalf("status: %v", err)
+			}
+			if want := "active driver: " + c.want; !strings.Contains(out.String(), want) {
+				t.Errorf("status does not say %q:\n%s", want, out.String())
+			}
+			if c.want != "unknown" {
+				return
+			}
+			err = Install(context.Background(), simDeps(d, api, &out), simOptions(composeFile, api.URL))
+			if err == nil {
+				t.Fatal("install went ahead without knowing the driver")
+			}
+			for _, want := range append(c.wantErr, "bhe_graph_driver", "nothing has been changed") {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not say %q: %v", want, err)
+				}
+			}
+			if d.called("pg_dump -Fc -U bloodhound -d bloodhound") {
+				t.Error("install took a backup before it refused")
+			}
+		})
+	}
+}
+
 // TestInstallLeavesAPostgresGraphAloneWhenNeo4jIsEmpty covers a deployment
 // that runs on PostgreSQL under a setting the installer does not see, beside
 // the Neo4j service upstream's compose file still starts. BloodHound writes a
@@ -272,6 +350,32 @@ func TestNeo4jCountsUseThePasswordAsItIs(t *testing.T) {
 	}
 }
 
+// TestNeo4jAuthIsReadAsNeo4jReadsIt pins the forms of NEO4J_AUTH: Neo4j's own
+// entrypoint takes a third part, which asks for the password to be changed at
+// the first login and is no part of it.
+func TestNeo4jAuthIsReadAsNeo4jReadsIt(t *testing.T) {
+	for auth, want := range map[string]string{
+		"neo4j/" + testNeo4jPassword:            testNeo4jPassword,
+		"neo4j/" + testNeo4jPassword + "/true":  testNeo4jPassword,
+		"neo4j/" + testNeo4jPassword + "/TRUE":  testNeo4jPassword,
+		"neo4j/" + testNeo4jPassword + "/":      testNeo4jPassword,
+		"neo4j/" + testNeo4jPassword + "true":   testNeo4jPassword + "true",
+		"neo4j/" + testNeo4jPassword + "/other": testNeo4jPassword + "/other", // Neo4j refuses it; taken as before
+	} {
+		cfg := compose.Config{Services: map[string]compose.Service{graphDBService: {Environment: map[string]string{"NEO4J_AUTH": auth}}}}
+		d := &envRecorder{simDeployment: &simDeployment{t: t}}
+		if _, _, err := neo4jCounts(context.Background(), dockerx.Compose{Runner: d}, cfg); err != nil {
+			t.Errorf("%s: %v", auth, err)
+			continue
+		}
+		for _, env := range d.envs {
+			if env != "NEO4J_PASSWORD="+want {
+				t.Errorf("NEO4J_AUTH=%s gives cypher-shell %q, want the password %q", auth, env, want)
+			}
+		}
+	}
+}
+
 // TestPostgresCredentialsDefaultAsThePostgresImageDoes pins the user and
 // database the installer reaches app-db with against the postgres image's own
 // defaults: POSTGRES_USER is postgres, and POSTGRES_DB is the user.
@@ -325,11 +429,11 @@ func TestInstallSaysWhenAReleaseHasNoImageAtAll(t *testing.T) {
 }
 
 // noImages is the simulated deployment on a host, and with a registry, that
-// has no image under any name asked for.
+// has no image but the one the deployment runs.
 type noImages struct{ *simDeployment }
 
 func (r noImages) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
-	if len(args) > 1 && args[1] == "inspect" {
+	if len(args) > 1 && args[1] == "inspect" && args[len(args)-1] != upstreamImage {
 		return nil, errors.New("no such image")
 	}
 	return r.simDeployment.Run(ctx, stdin, name, args...)
@@ -345,4 +449,51 @@ type envRecorder struct {
 func (r *envRecorder) RunEnv(ctx context.Context, env []string, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	r.envs = append(r.envs, env...)
 	return r.simDeployment.RunEnv(ctx, env, stdin, name, args...)
+}
+
+// failingPull is a deployment whose registry has every image asked for, on a
+// host that can pull none.
+type failingPull struct{ noImages }
+
+func (r failingPull) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	switch {
+	case args[0] == "manifest", strings.Contains(strings.Join(args, " "), upstreamImage):
+		return nil, nil
+	case args[0] == "pull":
+		return nil, errors.New("no space left on device")
+	}
+	return r.noImages.Run(ctx, stdin, name, args...)
+}
+
+// failingLineage is the simulated deployment with a database that refuses to
+// end the watermark lineage.
+type failingLineage struct{ *simDeployment }
+
+func (r failingLineage) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	if strings.HasPrefix(args[len(args)-1], "do $$ begin") {
+		return nil, errors.New("canceling statement due to lock timeout")
+	}
+	return r.simDeployment.Run(ctx, stdin, name, args...)
+}
+
+// unreadableConfig is the simulated deployment with a project docker compose
+// cannot resolve once the override is out of it.
+type unreadableConfig struct{ *simDeployment }
+
+func (r unreadableConfig) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	if line := strings.Join(args, " "); strings.HasSuffix(line, " config --format json") && !strings.Contains(line, "docker-compose.bloodtrail.yml") {
+		return nil, errors.New("invalid compose project")
+	}
+	return r.simDeployment.Run(ctx, stdin, name, args...)
+}
+
+// noContainers is the simulated deployment addressed under a name none of its
+// containers has.
+type noContainers struct{ *simDeployment }
+
+func (r noContainers) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
+	if strings.Contains(strings.Join(args, " "), " exec -T app-db ") {
+		return nil, errors.New(`service "app-db" is not running`)
+	}
+	return r.simDeployment.Run(ctx, stdin, name, args...)
 }

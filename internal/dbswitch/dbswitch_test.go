@@ -51,6 +51,40 @@ func TestReadAbsentRowAndMissingTable(t *testing.T) {
 	}
 }
 
+// TestLookupTellsAMissingTableFromAMissingRow pins the difference Read does not
+// make: BloodHound creates the table whenever it starts, so without one it has
+// never started on this database, while a table with no row is an ordinary
+// deployment that goes by its configured driver.
+func TestLookupTellsAMissingTableFromAMissingRow(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		out     string
+		err     error
+		driver  string
+		present bool
+		table   bool
+		fails   bool
+	}{
+		{name: "a row", out: "pg\n", driver: "pg", present: true, table: true},
+		{name: "no row", out: "\n", table: true},
+		{name: "no table", err: errors.New(`ERROR:  relation "database_switch" does not exist`)},
+		{name: "no answer", err: errors.New("connection refused"), fails: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fake := &dockerx.FakeRunner{Outputs: map[string][]byte{}, Errors: map[string]error{}}
+			if c.err != nil {
+				fake.Errors[prefix+readSQL] = c.err
+			} else {
+				fake.Outputs[prefix+readSQL] = []byte(c.out)
+			}
+			driver, present, table, err := newStore(fake).Lookup(context.Background())
+			if driver != c.driver || present != c.present || table != c.table || (err != nil) != c.fails {
+				t.Errorf("driver %q, row %v, table %v, error %v; want %+v", driver, present, table, err, c)
+			}
+		})
+	}
+}
+
 func TestSetUpserts(t *testing.T) {
 	fake := &dockerx.FakeRunner{Outputs: map[string][]byte{
 		prefix + setSQL("bloodtrail"): []byte("INSERT 0 1\n"),
@@ -239,5 +273,19 @@ func TestSetEndingMigrationIsOneStatement(t *testing.T) {
 	}
 	if err := newStore(fake).SetEndingMigration(context.Background(), "x'; drop table node; --"); err == nil {
 		t.Fatal("an unsafe driver name must be refused")
+	}
+}
+
+func TestSchemaVersion(t *testing.T) {
+	for out, want := range map[string]int64{"20261123153001\n": 20261123153001, "\n": 0, "none\n": 0} {
+		fake := &dockerx.FakeRunner{Outputs: map[string][]byte{prefix + schemaVersionSQL: []byte(out)}}
+		got, err := newStore(fake).SchemaVersion(context.Background())
+		if got != want || (err == nil) != (want != 0) {
+			t.Errorf("%q gives %d, %v; want %d", out, got, err, want)
+		}
+	}
+	fake := &dockerx.FakeRunner{Errors: map[string]error{prefix + schemaVersionSQL: errors.New(`ERROR:  relation "goose_db_version" does not exist`)}}
+	if got, err := newStore(fake).SchemaVersion(context.Background()); err == nil {
+		t.Errorf("no record gives %d; want an error", got)
 	}
 }

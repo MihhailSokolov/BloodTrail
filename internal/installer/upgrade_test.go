@@ -185,11 +185,7 @@ func TestRollbackKeepPostgresRefusesAGraphThatMayBePartial(t *testing.T) {
 				!strings.Contains(err.Error(), "nothing has been changed") {
 				t.Fatalf("expected a refusal naming the plain rollback, got %v", err)
 			}
-			for _, call := range fake.Calls {
-				if !strings.HasSuffix(call, readRowSQL) {
-					t.Fatalf("a refused --keep-postgres rollback ran %q:\n%s", call, strings.Join(fake.Calls, "\n"))
-				}
-			}
+			requireOnlyReads(t, fake.Calls)
 			if !manifest.Exists(dir) {
 				t.Fatal("a refused rollback removed the manifest")
 			}

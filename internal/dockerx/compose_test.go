@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestComposeArgsIncludeFileAndProjectDir(t *testing.T) {
@@ -105,6 +106,45 @@ func TestExecRunnerSetsTheEnvironmentAndRedactsErrors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "NEO4J_PASSWORD=<redacted>") {
 		t.Fatalf("error text should still name the variable: %v", err)
+	}
+}
+
+// TestExecRunnerDoesNotWaitForACancelledCommandsChildren pins that a command
+// ends soon after its context does, although a process it started still holds
+// its output: docker's compose plugin is such a process, and outlives the
+// docker that is killed. A command that ends by itself is still waited for,
+// to the last byte.
+func TestExecRunnerDoesNotWaitForACancelledCommandsChildren(t *testing.T) {
+	old := cancelledWaitDelay
+	cancelledWaitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { cancelledWaitDelay = old })
+	r := ExecRunner{Stderr: io.Discard}
+	runs := map[string]func(ctx context.Context, script string) (string, error){
+		"Run": func(ctx context.Context, script string) (string, error) {
+			out, err := r.Run(ctx, nil, "sh", "-c", script)
+			return string(out), err
+		},
+		"RunTo": func(ctx context.Context, script string) (string, error) {
+			var out strings.Builder
+			err := r.RunTo(ctx, &out, nil, "sh", "-c", script)
+			return out.String(), err
+		},
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer stop()
+			from := time.Now()
+			_, err := run(ctx, "sleep 20 & wait")
+			if took := time.Since(from); err == nil || took > 10*time.Second {
+				t.Errorf("a cancelled command returned after %s with error %v; want an error at once", took, err)
+			}
+
+			out, err := run(context.Background(), "(sleep 1; echo late) &")
+			if err != nil || out != "late\n" {
+				t.Errorf("a command whose child writes after it ended gave %q, %v; want its child's output", out, err)
+			}
+		})
 	}
 }
 

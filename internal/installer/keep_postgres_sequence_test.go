@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/compose"
 	"github.com/MihhailSokolov/BloodTrail/internal/manifest"
 	"github.com/MihhailSokolov/BloodTrail/internal/toolapi"
 )
@@ -37,11 +38,14 @@ type simDeployment struct {
 
 	// The rest describes a deployment that differs from the usual one, a
 	// Neo4j graph of 10|20 behind composeConfigJSON's services.
-	config         []byte  // what `docker compose config` prints; nil for the usual services
-	overrideConfig []byte  // the same once the installer's override is one of the files; nil for config
-	neo4j          *[2]int // the Neo4j graph; nil for 10|20
-	image          string  // the image the bloodhound container runs, as `docker compose ps` names it
-	quiet          bool    // whether the container's log shows no Info line, the driver's own included
+	config         []byte            // what `docker compose config` prints; nil for the usual services
+	overrideConfig []byte            // the same once the installer's override is one of the files; nil for config
+	neo4j          *[2]int           // the Neo4j graph; nil for 10|20
+	image          string            // the image the bloodhound container runs, as `docker compose ps` names it
+	images         map[string]string // where an image is found: "host", "registry", or not listed for nowhere; nil for all on the host
+	schema         int64             // the newest migration in BloodHound's goose_db_version; 0 for no such table
+	neverStarted   bool              // whether app-db has no database_switch table
+	quiet          bool              // whether the container's log shows no Info line, the driver's own included
 	calls          []string
 }
 
@@ -107,15 +111,46 @@ func (s *simDeployment) RunEnv(_ context.Context, _ []string, _ io.Reader, name 
 		return s.neo4jCount(1), nil
 	case strings.HasSuffix(line, " exec -T app-db pg_dump -Fc -U bloodhound -d bloodhound"):
 		return []byte("PGDMP"), nil
-	case strings.HasPrefix(line, "docker image inspect "), strings.HasSuffix(line, " up -d"), strings.HasSuffix(line, " restart bloodhound"):
+	case strings.HasPrefix(line, "docker image inspect "), strings.HasPrefix(line, "docker manifest inspect "), strings.HasPrefix(line, "docker pull "):
+		return nil, s.findImage(args)
+	case strings.HasSuffix(line, " up -d"):
+		return nil, s.up(line)
+	case strings.HasSuffix(line, " restart bloodhound"):
 		return nil, nil
 	}
 	s.t.Errorf("unscripted command %q", line)
 	return nil, fmt.Errorf("unscripted command %q", line)
 }
 
+// findImage answers docker's image commands from s.images; a pull puts an image
+// the registry has on the host.
+func (s *simDeployment) findImage(args []string) error {
+	image := args[len(args)-1]
+	where, listed := s.images[image]
+	switch {
+	case s.images == nil, where == "host", listed && args[0] == "manifest":
+		return nil
+	case args[0] == "pull" && listed:
+		s.images[image] = "host"
+		return nil
+	}
+	return fmt.Errorf("Error response from daemon: manifest for %s not found: manifest unknown", image)
+}
+
+// up is `docker compose up -d` of the files line names, which pulls an image
+// that is not on the host and fails when it cannot.
+func (s *simDeployment) up(line string) error {
+	cfg, err := compose.ParseConfig(s.configFor(line))
+	if err != nil {
+		return err
+	}
+	return s.findImage([]string{"pull", cfg.Services["bloodhound"].Image})
+}
+
 func (s *simDeployment) sql(stmt string) ([]byte, error) {
 	switch {
+	case stmt == readRowSQL && s.neverStarted:
+		return nil, fmt.Errorf(`ERROR:  relation "database_switch" does not exist`)
 	case stmt == readRowSQL:
 		if !s.rowPresent {
 			return nil, nil
@@ -146,6 +181,11 @@ func (s *simDeployment) sql(stmt string) ([]byte, error) {
 			return []byte("1\n"), nil
 		}
 		return []byte("0\n"), nil
+	case strings.Contains(stmt, "goose_db_version"):
+		if s.schema == 0 {
+			return nil, fmt.Errorf(`ERROR:  relation "goose_db_version" does not exist`)
+		}
+		return []byte(fmt.Sprintf("%d\n", s.schema)), nil
 	case stmt == watermarkSQL:
 		if s.watermark {
 			return []byte("t\n"), nil

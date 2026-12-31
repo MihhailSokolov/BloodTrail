@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Runner executes a command and returns its standard output.
@@ -52,6 +53,27 @@ type ExecRunner struct {
 	Stderr io.Writer
 }
 
+// cancelledWaitDelay is how long the output of a command that was killed
+// because its context ended is still waited for; a variable so that a test does
+// not have to sit through it.
+var cancelledWaitDelay = 5 * time.Second
+
+// command is exec.CommandContext for a command whose own children can outlive
+// it. Killing docker leaves the compose plugin it started running, with
+// docker's output still open, and waiting for that to be closed would hold an
+// interrupted install up for as long as the plugin runs (a pg_dump of hours,
+// say). The wait is bounded only once the command has been killed: one that
+// ends by itself is waited for as long as its output is open, since docker's
+// connection to a remote host over ssh may hold it open for minutes.
+func command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error {
+		cmd.WaitDelay = cancelledWaitDelay
+		return cmd.Process.Kill()
+	}
+	return cmd
+}
+
 func (s ExecRunner) Run(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	return s.RunEnv(ctx, nil, stdin, name, args...)
 }
@@ -60,7 +82,7 @@ func (s ExecRunner) Run(ctx context.Context, stdin io.Reader, name string, args 
 // command inherits from this process. The values appear nowhere in the error
 // it returns.
 func (s ExecRunner) RunEnv(ctx context.Context, env []string, stdin io.Reader, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := command(ctx, name, args...)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
@@ -82,7 +104,7 @@ func (s ExecRunner) RunEnv(ctx context.Context, env []string, stdin io.Reader, n
 // it, so output larger than memory is fine. Stderr is still captured for the
 // error message, exactly as Run does: it is a message, not a payload.
 func (s ExecRunner) RunTo(ctx context.Context, stdout io.Writer, stdin io.Reader, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := command(ctx, name, args...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	var stderr bytes.Buffer

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/installer"
@@ -37,8 +38,7 @@ Run "bloodtrail <command> -h" for the flags of a command.
 var errUsage = errors.New("usage error")
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+	ctx := untilSignalled(context.Background())
 
 	if len(os.Args) < 2 {
 		fmt.Fprintf(os.Stderr, usage, version)
@@ -75,6 +75,36 @@ func main() {
 	}
 }
 
+// untilSignalled returns a context that ends with the first signal asking the
+// program to stop: Ctrl-C, SIGTERM, or the SIGHUP of a terminal that went away
+// (a dropped SSH session), unless the program was started with that ignored, as
+// nohup does. A command then ends by itself, which can take it a while: an
+// install cancels the migration it started on the server, and leaves no
+// truncated dump behind.
+//
+// A second Ctrl-C or SIGTERM ends the program at once. Further SIGHUPs are
+// ignored instead, since one dropped session delivers several, and so is
+// SIGPIPE, since what the output was piped to usually ends with the same
+// signal; the commands still to be run inherit both.
+func untilSignalled(parent context.Context) context.Context {
+	ctx, cancel := context.WithCancel(parent)
+	stop := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	signals := stop
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	received := make(chan os.Signal, 1)
+	signal.Notify(received, signals...)
+	go func() {
+		sig := <-received
+		signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+		signal.Reset(stop...)
+		cancel()
+		_, _ = fmt.Fprintf(os.Stderr, "stopping (%s): cleaning up first; Ctrl-C or SIGTERM from here on ends the program at once and may leave things half done\n", sig)
+	}()
+	return ctx
+}
+
 func run(ctx context.Context, command string, args []string, cmd func(context.Context, installer.Deps, installer.Options) error) error {
 	opts, err := parseFlags(command, args, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -93,7 +123,7 @@ func run(ctx context.Context, command string, args []string, cmd func(context.Co
 	deps := installer.Deps{
 		Out:              os.Stdout,
 		InstallerVersion: version,
-		Confirm:          confirm,
+		Confirm:          func(prompt string) bool { return confirm(ctx, prompt) },
 	}
 	return cmd(ctx, deps, opts)
 }
@@ -149,14 +179,27 @@ func parseFlags(command string, args []string, errOut io.Writer) (installer.Opti
 // whatever stdin happens to be, and stderr keeps the prompt out of anything
 // that pipes the installer's output. Both fall back when they are not there,
 // so a truly non-interactive run still gets a "no" rather than a hang; --yes
-// is the way to say yes without a terminal.
-func confirm(prompt string) bool {
+// is the way to say yes without a terminal. The end of ctx is a "no" too.
+func confirm(ctx context.Context, prompt string) bool {
 	in := io.Reader(os.Stdin)
 	if tty, err := os.Open("/dev/tty"); err == nil {
-		defer func() { _ = tty.Close() }()
 		in = tty
 	}
-	return confirmFrom(in, os.Stderr, prompt)
+	return confirmUntilDone(ctx, in, os.Stderr, prompt)
+}
+
+// confirmUntilDone is confirmFrom, and a "no" as soon as ctx ends. A read of a
+// terminal cannot be interrupted, so it is left behind then; the program is
+// about to end.
+func confirmUntilDone(ctx context.Context, in io.Reader, out io.Writer, prompt string) bool {
+	answer := make(chan bool, 1)
+	go func() { answer <- confirmFrom(in, out, prompt) }()
+	select {
+	case yes := <-answer:
+		return yes && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func confirmFrom(in io.Reader, out io.Writer, prompt string) bool {

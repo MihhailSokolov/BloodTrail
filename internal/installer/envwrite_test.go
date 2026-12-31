@@ -154,7 +154,7 @@ func TestWriteEnvFileKeepsTheModeOfTheFileItReplaces(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			path := writeEnvFixture(t, "OLD=1\n", mode)
 			before, _ := os.Stat(path)
-			if err := writeEnvFile(path, []byte("NEW=2\n")); err != nil {
+			if _, err := writeEnvFile(path, "", []byte("NEW=2\n")); err != nil {
 				t.Fatal(err)
 			}
 			requireEnvSwapped(t, filepath.Dir(path), before, "NEW=2\n")
@@ -162,31 +162,44 @@ func TestWriteEnvFileKeepsTheModeOfTheFileItReplaces(t *testing.T) {
 	}
 }
 
-func TestWriteEnvFileCreatesAMissingFileTheWayWriteFileWould(t *testing.T) {
-	dir := t.TempDir()
-	// What the umask leaves of 0644: a file created here says.
-	probe := filepath.Join(dir, "probe")
-	f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = f.Close()
-	want, _ := os.Stat(probe)
-	_ = os.Remove(probe)
-
-	path := filepath.Join(dir, ".env")
-	if err := writeEnvFile(path, []byte("COMPOSE_FILE=a.yml\n")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Mode().Perm() != want.Mode().Perm() {
-		t.Errorf("a new .env has mode %v, want %v", got.Mode().Perm(), want.Mode().Perm())
-	}
-	if names := dirNames(t, dir); len(names) != 1 || names[0] != ".env" {
-		t.Errorf("directory holds %v, want just .env", names)
+// TestWriteEnvFileCreatesAMissingFile covers a new .env in a project of the
+// user's own: it takes the compose file's mode, and with no compose file to go
+// by it is private, with a word on who may be left out.
+func TestWriteEnvFileCreatesAMissingFile(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		want os.FileMode
+	}{{"docker-compose.yml", 0o644}, {"gone.yml", 0o600}} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, compose := filepath.Join(dir, ".env"), filepath.Join(dir, c.name)
+			if c.want == 0o644 {
+				writeFile(t, compose, "services: {}\n")
+				if err := os.Chmod(compose, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			note, err := writeEnvFile(path, compose, []byte("COMPOSE_FILE=a.yml\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Mode().Perm() != c.want {
+				t.Errorf("a new .env has mode %v, want %v", got.Mode().Perm(), c.want)
+			}
+			if c.want == 0o644 && note != "" {
+				t.Errorf("a .env everyone can read has a note: %s", note)
+			}
+			if c.want == 0o600 && (!strings.Contains(note, path) || !strings.Contains(note, "chown")) {
+				t.Errorf("the note on a private .env does not name the file and what to run: %q", note)
+			}
+			if names := dirNames(t, dir); len(names) > 2 {
+				t.Errorf("directory holds %v, want nothing but .env and the compose file", names)
+			}
+		})
 	}
 }
 
@@ -210,7 +223,7 @@ func TestWriteEnvFileFollowsALinkAndKeepsIt(t *testing.T) {
 		t.Skipf("no symbolic links here: %v", err)
 	}
 
-	if err := writeEnvFile(link, []byte("NEW=2\n")); err != nil {
+	if _, err := writeEnvFile(link, "", []byte("NEW=2\n")); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
@@ -239,7 +252,7 @@ func TestWriteEnvFileLeavesAHardLinkWithTheOldContents(t *testing.T) {
 		t.Skipf("no hard links here: %v", err)
 	}
 
-	if err := writeEnvFile(path, []byte("NEW=2\n")); err != nil {
+	if _, err := writeEnvFile(path, "", []byte("NEW=2\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -260,7 +273,7 @@ func TestWriteEnvFileRefusesWhatItCannotReplaceSafely(t *testing.T) {
 	skipAsRoot(t)
 	t.Run("a file this user cannot write", func(t *testing.T) {
 		path := writeEnvFixture(t, "OLD=1\n", 0o444)
-		err := writeEnvFile(path, []byte("NEW=2\n"))
+		_, err := writeEnvFile(path, "", []byte("NEW=2\n"))
 		if err == nil || !strings.Contains(err.Error(), "cannot be written by this user") {
 			t.Fatalf("err = %v, want a refusal to swap out a file this user could not write in place", err)
 		}
@@ -278,7 +291,7 @@ func TestWriteEnvFileRefusesWhatItCannotReplaceSafely(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = os.Chmod(dir, 0o700) }()
-		err := writeEnvFile(path, []byte("NEW=2\n"))
+		_, err := writeEnvFile(path, "", []byte("NEW=2\n"))
 		if err == nil || !strings.Contains(err.Error(), "cannot create a file in "+dir) {
 			t.Fatalf("err = %v, want the directory named", err)
 		}
@@ -292,7 +305,7 @@ func TestWriteEnvFileRefusesWhatItCannotReplaceSafely(t *testing.T) {
 		if err := os.Symlink("missing.env", link); err != nil {
 			t.Skipf("no symbolic links here: %v", err)
 		}
-		if err := writeEnvFile(link, []byte("NEW=2\n")); err == nil || !strings.Contains(err.Error(), "does not lead to a file") {
+		if _, err := writeEnvFile(link, "", []byte("NEW=2\n")); err == nil || !strings.Contains(err.Error(), "does not lead to a file") {
 			t.Fatalf("err = %v, want a refusal naming the dangling link", err)
 		}
 	})
@@ -302,7 +315,7 @@ func TestWriteEnvFileRefusesWhatItCannotReplaceSafely(t *testing.T) {
 		if err := os.Mkdir(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeEnvFile(path, []byte("NEW=2\n")); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		if _, err := writeEnvFile(path, "", []byte("NEW=2\n")); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("err = %v, want a refusal", err)
 		}
 	})
@@ -386,7 +399,7 @@ func TestWriteEnvFileNeverShowsAReaderAHalfWrittenFile(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 25; i++ {
-		if err := writeEnvFile(path, []byte(versions[(i+1)%2])); err != nil {
+		if _, err := writeEnvFile(path, "", []byte(versions[(i+1)%2])); err != nil {
 			close(done)
 			t.Fatal(err)
 		}
@@ -530,9 +543,7 @@ func TestRollbackStopsBeforeChangingAnythingWhenEnvCannotBeRewritten(t *testing.
 		!strings.Contains(err.Error(), "nothing has been changed") {
 		t.Fatalf("want a refusal naming .env, why, and that nothing changed, got %v", err)
 	}
-	if len(fake.Calls) != 0 {
-		t.Fatalf("rollback changed the deployment before refusing:\n%s", strings.Join(fake.Calls, "\n"))
-	}
+	requireOnlyReads(t, fake.Calls)
 	if _, statErr := os.Stat(filepath.Join(dir, "docker-compose.bloodtrail.yml")); statErr != nil {
 		t.Fatalf("the override file is gone after a refused rollback: %v", statErr)
 	}
