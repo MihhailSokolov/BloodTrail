@@ -5,6 +5,7 @@
 package engine
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -34,15 +35,26 @@ func TestTryCypherTranslationGapsAreDeclined(t *testing.T) {
 		`MATCH shortestPath((s:User)-[:MemberOf*1..]->(t:Group)) WHERE s <> t WITH collect(s) AS k MATCH (u) WHERE u IN k RETURN u`,
 		`MATCH (s:User) WHERE s.v = 99 OR (s)-[:MemberOf]->() WITH collect(s) AS k MATCH (u) WHERE u IN k RETURN u`,
 		`MATCH (s)-[:MemberOf*1..2]->(t:Group) WHERE null RETURN s`,
+		// The label on a is a condition that clause's walk cannot place.
+		`MATCH (a) MATCH (b {v: 99}) MATCH (b)-[:EndpointR*1..2]->(c {v: 2}), (a:User)-[:MemberOf]->(d) RETURN c, d`,
+		// No edge has the kind User, so the engine would have no row to fail on.
+		`MATCH (a)-[r:User*1..]->(b) RETURN type(r)`,
+		`MATCH (a)-[r:User*1..]->(b) WHERE r <> r OR id(a) = 1 RETURN b`,
+		`MATCH (a)-[r:User*1..]->(b)-[s:MemberOf]->(c) WHERE s <> r RETURN b`,
 	}
 	// dawgs v1.0's jsonb comparison only.
 	const idAfterItsStep = `MATCH (a:User) MATCH (b) WHERE b.v > id(a) RETURN b`
 	// dawgs v0.x only, which does not split the AND after a top-level OR.
 	const andAfterOr = `MATCH (x:User) WHERE x.name = 'u1' OR x.name = 'none' MATCH (a)-[:EndpointR]->(b)-[:EndpointR*1..2]->(c) WHERE a.v = 5 AND b.v = 99 AND c.v = 2 RETURN c`
+	// dawgs v1.0 only, which carries a as its bare id into the second clause.
+	const emptyIDList = `MATCH ()-[:MemberOf]->(a) MATCH (b:User) WHERE id(a) IN [] RETURN b`
+	// dawgs v0.x only, which translates the selective clause first, and its OR
+	// with it.
+	const castBeforeOr = `MATCH (u:User) WHERE u.enabled AND u.owned MATCH (x {objectid: 'source'}) WHERE x.v = 5 OR x.v = 99 RETURN u`
 	if v1 {
-		refused = append(refused, idAfterItsStep)
+		refused = append(refused, idAfterItsStep, emptyIDList)
 	} else {
-		refused = append(refused, andAfterOr)
+		refused = append(refused, andAfterOr, castBeforeOr)
 	}
 	for _, query := range refused {
 		t.Run(query, func(t *testing.T) {
@@ -66,10 +78,18 @@ func TestTryCypherTranslationGapsAreDeclined(t *testing.T) {
 	// PostgreSQL answers with other rows. row is one that differs:
 	// the Cypher asks for it and PostgreSQL leaves it out, or (extra) the
 	// reverse.
-	for _, tc := range []struct {
+	type otherRows struct {
 		query, row string
 		extra      bool
-	}{
+	}
+	idInList := fmt.Sprintf(`MATCH ()-[:MemberOf]->(a) MATCH (b:User) WHERE id(a) IN [%d] RETURN b`, g.ids["g1"])
+	const suffixBeforeOr = `MATCH (a)-[:EndpointR*1..2]->(b)-[:EndpointT]->(c) WHERE a.v = 99 AND b.v = 2 MATCH (x {objectid: 'source'}) WHERE x.v = 5 OR x.v = 99 RETURN c`
+	perDialect := otherRows{suffixBeforeOr, "node:d2", true}
+	if v1 {
+		perDialect = otherRows{idInList, "node:u1", false}
+	}
+	for _, tc := range []otherRows{
+		perDialect,
 		// p0 has an EndpointR edge, so the NOT rules it out.
 		{`MATCH (n) WHERE (n.v = 99 OR (n)-[:EndpointT]->()) AND NOT (n)-[:EndpointR]->() RETURN n`, "node:p0", true},
 		// u1 has no incoming edge, which is what the search tests.
@@ -102,10 +122,24 @@ func TestTryCypherTranslationGapsAreDeclined(t *testing.T) {
 		`MATCH shortestPath((s)-[:MemberOf*1..]->(t)) WHERE s <> t AND s:User AND t:Group RETURN s, t`,
 		`MATCH shortestPath((s:User)-[:MemberOf*1..]->(t:Group)) WHERE s.name = 'u1' AND t.name = 'g1' RETURN s, t`,
 	}
+	served = append(served,
+		fmt.Sprintf(`MATCH ()-[:MemberOf]->(a) WHERE id(a) IN [%d] MATCH (b:User) RETURN b`, g.ids["g1"]),
+		fmt.Sprintf(`MATCH ()-[:MemberOf]->(a) MATCH (b:User) WHERE id(a) = %d RETURN b`, g.ids["g1"]),
+		fmt.Sprintf(`MATCH ()-[:MemberOf]->(a) MATCH (b:User) WHERE id(a) IN [%d] RETURN a, b`, g.ids["g1"]),
+		`MATCH (a) MATCH (b {v: 99}) MATCH (b)-[:EndpointR*1..2]->(c {v: 2}), (a)-[:MemberOf]->(d) RETURN c, d`,
+		`MATCH (a:User) MATCH (b {v: 99}) MATCH (b)-[:EndpointR*1..2]->(c {v: 2}), (a)-[:MemberOf]->(d:Group) RETURN c, d`,
+		`MATCH p = (a)-[r:User*1..]->(b) RETURN p`,
+		`MATCH (a)-[r:User*1..]->(b) RETURN r`,
+		`MATCH (a)-[r:User*1..]->(b) RETURN count(r)`,
+		// A second clause that is no more selective than the first stays
+		// second, and a selective one goes ahead of the OR.
+		`MATCH (a)-[:EndpointR*1..2]->(b)-[:EndpointT]->(c) WHERE a.v = 99 AND b.v = 2 MATCH (x:User) WHERE x.name = 'u1' OR x.name = 'u2' RETURN c, x`,
+		`MATCH (x:User) WHERE x.name = 'u1' OR x.name = 'u2' MATCH (a {objectid: 'source'})-[:EndpointR*1..2]->(b)-[:EndpointT]->(c) WHERE a.v = 99 AND b.v = 2 RETURN c, x`,
+	)
 	if v1 {
-		served = append(served, andAfterOr)
+		served = append(served, andAfterOr, castBeforeOr, suffixBeforeOr)
 	} else {
-		served = append(served, idAfterItsStep)
+		served = append(served, idAfterItsStep, emptyIDList, idInList)
 	}
 	for _, query := range served {
 		t.Run(query, func(t *testing.T) { g.assertServesOracle(t, query) })

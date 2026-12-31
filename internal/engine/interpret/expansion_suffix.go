@@ -3,6 +3,7 @@
 package interpret
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -65,11 +66,12 @@ func expansionSuffixDiverges(stages []queryStage, d dialect.Dialect) bool {
 			if d == dialect.Legacy {
 				conjuncts = read.conjuncts
 			}
+			before := maps.Clone(known) // what mayReverse means by bound
 			for i, part := range clause.Pattern {
 				if patternSuffixDiverges(part, clause.Optional, known, read.bound, conjuncts, refs, d) {
 					return true
 				}
-				if read.mayReverse(read.parts[i], known) {
+				if read.mayReverse(read.parts[i], before) {
 					turned := *part
 					turned.PatternElements = slices.Clone(part.PatternElements)
 					slices.Reverse(turned.PatternElements)
@@ -233,19 +235,27 @@ func boundSuffixFails(part *cypher.PatternPart, i int, refs map[string]bool, d d
 // reference the walk cannot read leaves the set empty: nothing observed.
 func stageReferences(st queryStage) map[string]bool {
 	refs := map[string]bool{}
-	add := func(expr cypher.Expression) bool {
+	for _, expr := range stageExpressions(st) {
 		deps, ok := variableReferences(expr)
+		if !ok {
+			return map[string]bool{}
+		}
 		for sym := range deps {
 			refs[sym] = true
 		}
-		return ok
 	}
-	ok := true
+	delete(refs, "")
+	return refs
+}
+
+// stageExpressions returns the expressions of a query part outside its
+// patterns: each MATCH clause's WHERE, the WITH or RETURN items without their
+// aliases, their ORDER BY and the WITH's WHERE.
+func stageExpressions(st queryStage) []cypher.Expression {
+	var exprs []cypher.Expression
 	for _, rc := range st.reading {
 		if rc != nil && rc.Match != nil && rc.Match.Where != nil {
-			for _, expr := range rc.Match.Where.GetAll() {
-				ok = add(expr) && ok
-			}
+			exprs = append(exprs, rc.Match.Where.GetAll()...)
 		}
 	}
 	var proj *cypher.Projection
@@ -253,9 +263,7 @@ func stageReferences(st queryStage) map[string]bool {
 	case st.with != nil:
 		proj = st.with.Projection
 		if st.with.Where != nil {
-			for _, expr := range st.with.Where.GetAll() {
-				ok = add(expr) && ok
-			}
+			exprs = append(exprs, st.with.Where.GetAll()...)
 		}
 	case st.ret != nil:
 		proj = st.ret.Projection
@@ -264,24 +272,20 @@ func stageReferences(st queryStage) map[string]bool {
 		for _, raw := range proj.Items {
 			if item, isItem := raw.(*cypher.ProjectionItem); isItem && item != nil {
 				// The alias is a name the projection gives, not a reference.
-				ok = add(item.Expression) && ok
+				exprs = append(exprs, item.Expression)
 			} else {
-				ok = add(raw) && ok
+				exprs = append(exprs, raw)
 			}
 		}
 		if proj.Order != nil {
 			for _, sortItem := range proj.Order.Items {
 				if sortItem != nil {
-					ok = add(sortItem.Expression) && ok
+					exprs = append(exprs, sortItem.Expression)
 				}
 			}
 		}
 	}
-	if !ok {
-		return map[string]bool{}
-	}
-	delete(refs, "")
-	return refs
+	return exprs
 }
 
 // droppedAfterExpansion reports whether a conjunct over deps is one dawgs
