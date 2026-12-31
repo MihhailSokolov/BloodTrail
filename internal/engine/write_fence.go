@@ -263,6 +263,11 @@ func (e *Engine) awaitOrphanedWrites(ctx context.Context) error {
 	if e.pool == nil || e.fences.orphansGone.Load() {
 		return nil
 	}
+	// The wait has no bound, so a longer one says why nothing is served yet.
+	defer time.AfterFunc(writeFenceSettle, func() {
+		e.cfg.Log.InfoContext(ctx, "bloodtrail: the first load waits for a write PostgreSQL is still running",
+			slog.String("consequence", "PostgreSQL answers every query until that write has ended and the graph is loaded"))
+	}).Stop()
 	if err := e.awaitWriters(ctx, nil); err != nil {
 		var refused *pgconn.PgError
 		if !errors.As(err, &refused) {

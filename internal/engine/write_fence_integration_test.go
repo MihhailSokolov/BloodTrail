@@ -485,6 +485,9 @@ func TestFirstLoadWaitsForAnOrphanedWrite(t *testing.T) {
 	if _, serving := next.serveState(); serving {
 		t.Fatalf("the first load did not wait for the statement that was still writing:\n%s", logged.String())
 	}
+	if want := "the first load waits for a write PostgreSQL is still running"; !strings.Contains(logged.String(), want) {
+		t.Fatalf("the log does not say why nothing is served yet, want %q:\n%s", want, logged.String())
+	}
 	writer.commit(t)
 	waitForServing(t, next)
 	if _, held := servesObjectID(next, "late"); !held {
