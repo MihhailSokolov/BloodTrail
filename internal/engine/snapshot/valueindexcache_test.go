@@ -76,7 +76,10 @@ func TestValueIndexCostsItsPostings(t *testing.T) {
 			t.Errorf("the index of %q keeps %d bytes, want at most %d", tc.name, kept, limit)
 		}
 	}
-	if used, want := s.valueIdx.used, int64((12+12+3*12+4)*n); used < want || used > want+want/20 {
+	// Values that share a 32-bit hash share its eight bytes. A process's seed
+	// decides how many do: ten of these on average, 411 for the worst of
+	// 16,000 seeds.
+	if used, want := s.valueIdx.used, int64((12+12+3*12+4)*n); used < want-want/100 || used > want+want/20 {
 		t.Errorf("the memo charges %d bytes for indexes of %d", used, want)
 	}
 	runtime.KeepAlive(v)
