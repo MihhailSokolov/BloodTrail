@@ -4408,7 +4408,9 @@ row always gets a lineage of its own ([§13.5](#135-the-lineage)), because nothi
 written while it was missing: no file saved before is accepted again. Its counter starts 2³² above
 the highest value this process has seen, so that no value is given out twice even if another server
 had counted on. Two servers that do this at once end with one row, since the primary key admits only
-one; the second finds a lineage it does not know and leaves the row as it is. If somebody puts the
+one; the second finds a lineage it does not know and leaves the row as it is. If both create the
+table at the same moment, PostgreSQL can refuse the slower one in spite of `IF NOT EXISTS`; that one
+tries again and finds the table, here and at start (`createWatermarkTable`). If somebody puts the
 old row back instead, from a dump say, its lineage is one that old files name, so it is replaced. An
 engine that is off, or whose DAWGS version is not confirmed, runs no load and makes nothing here.
 
@@ -4987,7 +4989,7 @@ every observer and apply branch. CI runs them with Go's race detector.
 
 ### 16.2 Differential tests against PostgreSQL
 
-The integration suite (420 tests in 149 files, behind the `integration` build tag) runs against a
+The integration suite (421 tests in 149 files, behind the `integration` build tag) runs against a
 disposable PostgreSQL. Its central technique is **differential testing**: ask BloodTrail and the
 plain PostgreSQL driver the same question on the same database, and compare the answers. The suites
 in [`integration/`](integration) open BloodTrail exactly as BloodHound does,

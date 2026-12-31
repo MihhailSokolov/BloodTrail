@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -388,7 +389,7 @@ func (e *Engine) ensureWatermarkTable(ctx context.Context) {
 	if e.pool == nil {
 		return
 	}
-	if _, err := e.pool.Exec(ctx, watermarkDDL); err != nil {
+	if err := e.createWatermarkTable(ctx, watermarkDDL); err != nil {
 		e.cfg.Log.WarnContext(ctx, "bloodtrail: watermark table DDL failed", slog.Any("error", err))
 		e.noteSelfSettlingWatermarkFailure()
 		return
@@ -396,6 +397,24 @@ func (e *Engine) ensureWatermarkTable(ctx context.Context) {
 	if _, err := e.pool.Exec(ctx, watermarkLineageDDL); err != nil {
 		e.cfg.Log.WarnContext(ctx, "bloodtrail: watermark lineage DDL failed; no snapshot file will be written or adopted",
 			slog.Any("error", err))
+	}
+}
+
+// createWatermarkTable runs ddl, which is watermarkDDL or the table's part of
+// it, again if it failed because another server was creating the table too.
+//
+// Two sessions that run CREATE TABLE IF NOT EXISTS at once can both find no
+// table, and the slower one then fails instead of being told that it exists:
+// on the finished table (42P07), on the row type that is created with it
+// (42710), or on the catalog's own unique index (23505), by how far it had got
+// when the other one committed. The next attempt finds the table.
+func (e *Engine) createWatermarkTable(ctx context.Context, ddl string) error {
+	for attempt := 0; ; attempt++ {
+		_, err := e.pool.Exec(ctx, ddl)
+		var pgErr *pgconn.PgError
+		if attempt >= 3 || !errors.As(err, &pgErr) || !slices.Contains([]string{"42P07", "42710", "23505"}, pgErr.Code) {
+			return err
+		}
 	}
 }
 
@@ -490,20 +509,8 @@ const recreateWatermarkTimeout = 10 * time.Second
 // the lineage. known is the lineage the engine knew before the loss, zero if it
 // knew none, and seen the highest counter value it has met. changed is false
 // when the row was found just as another server had made it.
-//
-// Two sessions that run CREATE TABLE IF NOT EXISTS at once can both find no
-// table, and the slower one then fails on the catalog's own unique index
-// (23505) or on the finished table (42P07) instead of being told that it
-// exists. Running it again settles that.
 func (e *Engine) recreateWatermarkRow(ctx context.Context, known snapshot.Lineage, seen uint64) (changed bool, err error) {
-	for attempt := 0; ; attempt++ {
-		_, err = e.pool.Exec(ctx, watermarkTableDDL)
-		var pgErr *pgconn.PgError
-		if attempt >= 3 || !errors.As(err, &pgErr) || pgErr.Code != "23505" && pgErr.Code != "42P07" {
-			break
-		}
-	}
-	if err != nil {
+	if err := e.createWatermarkTable(ctx, watermarkTableDDL); err != nil {
 		return false, fmt.Errorf("create the table: %w", err)
 	}
 	inserted, err := e.pool.Exec(ctx, recreateWatermarkRowSQL, int64(seen+recreatedCounterGap))

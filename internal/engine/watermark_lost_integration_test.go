@@ -6,11 +6,14 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
@@ -239,6 +242,89 @@ func TestTwoServersRecreateOneLostWatermark(t *testing.T) {
 						t.Fatalf("round %d: server %d loaded lineage %s, but the row is in %s", round, i, got, lineage)
 					}
 				}
+			}
+		})
+	}
+}
+
+// creationRace makes the first statement that creates bloodtrail_watermark fail
+// as it can when another server creates the table at the same moment. The row
+// type of a table is created with it, and PostgreSQL looks for the table first
+// and for the type after that. If the other server commits in between, the
+// error is that the type exists. An enum of that name does the same without the
+// timing, and is gone by the second attempt.
+type creationRace struct {
+	pool *pgxpool.Pool // not the traced one
+	errs []error       // what each attempt ended in
+}
+
+type creationAttempt struct{}
+
+func (r *creationRace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if !strings.Contains(data.SQL, "create table if not exists bloodtrail_watermark") {
+		return ctx
+	}
+	return context.WithValue(ctx, creationAttempt{}, true)
+}
+
+func (r *creationRace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	if ctx.Value(creationAttempt{}) == nil {
+		return
+	}
+	if r.errs = append(r.errs, data.Err); len(r.errs) == 1 {
+		_, _ = r.pool.Exec(ctx, "drop type bloodtrail_watermark")
+	}
+}
+
+// TestCreatingTheWatermarkTableBesideAnotherServer: a server that loses the
+// race for the table tries again, at start and when the table is lost while it
+// runs. Giving up would leave a row nobody has checked, and a base in no
+// lineage, which is never saved.
+func TestCreatingTheWatermarkTableBesideAnotherServer(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+	giveWatermarkBack(t, pool)
+
+	for name, create := range map[string]func(*Engine){
+		"at start": func(eng *Engine) { eng.ensureWatermarkTable(ctx) },
+		"while it runs": func(eng *Engine) {
+			failBumpAndSettle(t, ctx, eng)
+			if err := eng.RebuildNow(ctx, "manual"); err != nil {
+				t.Fatalf("RebuildNow: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, sql := range []string{"drop table if exists bloodtrail_watermark", "create type bloodtrail_watermark as enum ()"} {
+				if _, err := pool.Exec(ctx, sql); err != nil {
+					t.Fatalf("%s: %v", sql, err)
+				}
+			}
+			race := &creationRace{pool: pool}
+			cfg := pool.Config()
+			cfg.ConnConfig.Tracer = race
+			traced, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatalf("NewWithConfig: %v", err)
+			}
+			defer traced.Close()
+			eng, buf := newLogCapturingEngine(pgDriver, traced, t.TempDir())
+			defer stopEngineAndCloseWritePool(eng)
+			parkRebuildLoop(eng)
+
+			create(eng)
+
+			var pgErr *pgconn.PgError
+			if len(race.errs) == 0 || !errors.As(race.errs[0], &pgErr) || pgErr.Code != "42710" {
+				t.Fatalf("setup: the attempts ended in %v, want the first in 42710", race.errs)
+			}
+			if len(race.errs) != 2 || race.errs[1] != nil {
+				t.Fatalf("the attempts ended in %v, want a second that succeeds; log:\n%s", race.errs, buf.String())
+			}
+			if rows, _, lineage := watermarkRows(t, ctx, pool); rows != 1 || lineage.IsZero() {
+				t.Errorf("%d watermark rows, the last in lineage %s; want one, in a lineage", rows, lineage)
 			}
 		})
 	}
