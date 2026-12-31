@@ -291,13 +291,14 @@ echo "==> Querying the Cypher interpreter directly"
 #     edge kinds. It starts from the 64-kind text the corpus held before it
 #     was refreshed at v9.10.1 (agt.json has 67 there), and
 #     build/e2e-known-kinds.sh leaves out the kinds the release under test
-#     does not register. Every kind a query names must be in the `kind`
-#     table for the engine to answer it (bench/cypherbench's shape4Text,
-#     which holds the 67-kind text, explains why), and releases do retire
-#     kinds: v9.11.0 dropped SQLAdmin, ContainsIdentity, PropagatesACEsTo,
-#     GPOAppliesTo and CanApplyGPO. BloodHound's own startup SQL fills the
-#     table with the AD kinds of its release, unlike bench/adgen's synthetic
-#     graph, which only defines the handful of kinds it writes edges for.
+#     does not register. Under dawgs v0.x PostgreSQL fails a query naming a
+#     kind that is not in the `kind` table (bench/cypherbench's shape4Text,
+#     which holds the 67-kind text, explains why), so the engine leaves it
+#     such a query, and releases do retire kinds: v9.11.0 dropped SQLAdmin,
+#     ContainsIdentity, PropagatesACEsTo, GPOAppliesTo and CanApplyGPO.
+#     BloodHound's own startup SQL fills the table with the AD kinds of its
+#     release, unlike bench/adgen's synthetic graph, which only defines the
+#     handful of kinds it writes edges for.
 #
 # The fixture's built-in Administrator (RID 500) is a direct MemberOf member
 # of Domain Admins (RID 512, see the path phase's own comment above), so the

@@ -647,9 +647,10 @@ data does, so BloodTrail needs nothing OpenGraph-specific:
   extension's traversable kinds.
 - **Deletes replay incrementally**: "Clear database" by source kind, of sourceless data,
   and by edge kind.
-- **Still answered by PostgreSQL**: a query naming a kind no row carries yet (such as a
-  failed upload's source kind) until the replica learns the kind, and the shapes that
-  delegate for any other data.
+- **Still answered by PostgreSQL**: a query naming a kind PostgreSQL has registered but the
+  replica has not learned yet (such as a failed upload's source kind), and the shapes that
+  delegate for any other data. An edge kind PostgreSQL does not know at all is no obstacle
+  from BloodHound v9.10 on: it matches nothing, as it does there.
 
 The evidence is `integration/opengraph_integration_test.go`, which replays upstream's
 OpenGraph call shapes against the plain pg driver step by step;

@@ -537,9 +537,10 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 // same rules: the current View's kind table first (a name the View holds
 // has that id in PostgreSQL, by the same argument), then one kind-table
 // query on the serving path's own pool, never the pg driver's kind mapper.
-// A name the kind table holds no row for is an error, as a failed query is,
-// and every caller declines on either: the PostgreSQL answer for a kind
-// that does not exist is not one the engine reproduces.
+// A name the kind table holds no row for is an error, errKindUnregistered,
+// as a failed query is, and every caller declines on either except
+// buildKindMask, which under dialect.V1 knows what PostgreSQL makes of a
+// relationship kind that does not exist.
 func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, error) {
 	name := kindName(kind)
 	if view := e.snap.Load(); view != nil {
@@ -558,9 +559,40 @@ func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, erro
 	}
 	id, ok := ids[name]
 	if !ok {
-		return 0, fmt.Errorf("engine: kindIDByName: no kind row holds %q", name)
+		return 0, fmt.Errorf("engine: kindIDByName: %q: %w", name, errKindUnregistered)
 	}
 	return id, nil
+}
+
+// errKindUnregistered reports that PostgreSQL's kind table was read and holds
+// no row for a name.
+var errKindUnregistered = errors.New("no kind row holds this name")
+
+// kindsUnregistered returns nil when PostgreSQL's kind table holds none of
+// names, and an error when it holds one or could not be read.
+//
+// A View learns a kind with the first row carrying it or at a load, so it
+// lags the kind table without missing an edge, and a kind it does not name
+// has no edge in it. What it cannot rule out is a name PostgreSQL holds after
+// all, most of all a kind it knows by the name it had before a rename. One
+// query, on the serving path's own pool, once per query naming such a kind;
+// nothing is kept, since the kind can be registered at any time.
+func (e *Engine) kindsUnregistered(ctx context.Context, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	db := e.servePool()
+	if db.pool == nil {
+		return fmt.Errorf("engine: kindsUnregistered: kinds %q are not in the view, and there is no pool to read the kind table on", names)
+	}
+	_, ids, err := readKindTable(ctx, db, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", names)
+	if err != nil {
+		return fmt.Errorf("engine: kindsUnregistered: %w", err)
+	}
+	if len(ids) > 0 {
+		return fmt.Errorf("engine: kindsUnregistered: the kind table holds %d of the kinds %q, which the view does not", len(ids), names)
+	}
+	return nil
 }
 
 // ApplyCount returns how many times Apply (apply.go) has been called,
@@ -1178,6 +1210,11 @@ const (
 	// or its expression (interpret.Query.OrderAliasesV1,
 	// translatedOrderFollowsAliases in keys_v1.go).
 	reasonSortKey = "sort_key"
+	// reasonUnknownKind is TryCypher-only, under dialect.V1: a relationship
+	// pattern names a kind the View does not hold, and PostgreSQL's kind
+	// table holds it, or could not be read (interpret.Query.
+	// UnregisteredEdgeKinds, kindsUnregistered).
+	reasonUnknownKind = "unknown_kind"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -1312,6 +1349,9 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     publishes a NEW View for the next query rather than making this one
 //     wrong. The one re-check is step 10's, for the part of the answer read
 //     from PostgreSQL rather than from snap.
+//     Then, under dialect.V1, a relationship kind the plan found missing from
+//     snap must be missing from PostgreSQL's kind table too
+//     (kindsUnregistered) -- decline reasonUnknownKind.
 //
 //  9. interpret.Execute, run via safeExecuteCypher (serve_cypher.go) rather
 //     than called directly -- its sentinel errors map to specific reasons
@@ -1407,6 +1447,8 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		columns:        len(q.Returning.Items),
 		sortItems:      len(q.Order),
 		orderChecks:    q.OrderAliasesV1,
+
+		unregisteredEdgeKinds: q.UnregisteredEdgeKinds,
 	})
 	if !verdict.translated || !verdict.asWritten {
 		e.decline(ctx, reasonTranslateGate, nil)
@@ -1449,6 +1491,13 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 
 	if !serving {
 		e.decline(ctx, reasonFallback, nil)
+		return nil, false
+	}
+
+	// Asked after snap was captured, and nothing more is needed: a kind with
+	// an edge in snap is one snap names, whatever became of its row since.
+	if err := e.kindsUnregistered(ctx, q.UnregisteredEdgeKinds); err != nil {
+		e.decline(ctx, reasonUnknownKind, err)
 		return nil, false
 	}
 
@@ -1706,7 +1755,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		}
 	}
 
-	edgeKinds, err := buildKindMask(ctx, e.mapKind, snap.MaxKindID(), pq.EdgeKinds)
+	edgeKinds, err := buildKindMask(ctx, e.mapKind, snap.MaxKindID(), pq.EdgeKinds, e.cfg.Dialect)
 	if err != nil {
 		e.decline(ctx, reasonError, err)
 		return nil, false
@@ -1961,7 +2010,12 @@ func intersectBitmaps(n int, bitmaps []*snapshot.Bitset) *snapshot.Bitset {
 // the kind unset on any error risked quietly serving an incomplete edge-kind
 // filter (fewer kinds allowed than the query asked for) instead of falling
 // back to PostgreSQL. See resolveKindsEndpoint's doc for the full reasoning.
-func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
+//
+// The one failure that is an answer is errKindUnregistered under dialect.V1:
+// PostgreSQL holds no such kind, and dawgs v1.0 filters a builder query on
+// the kinds that remain (`kind_id = any(...)`), so the kind stays unset. A
+// mask with none set admits no edge, as `any('{}')` does.
+func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds, d dialect.Dialect) (*snapshot.KindMask, error) {
 	mask := snapshot.NewKindMask(maxKindID)
 
 	if len(edgeKinds) == 0 {
@@ -1971,6 +2025,9 @@ func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind
 
 	for _, kind := range edgeKinds {
 		kindID, err := mapKind(ctx, kind)
+		if d == dialect.V1 && errors.Is(err, errKindUnregistered) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("engine: buildKindMask: map kind %s: %w", kind, err)
 		}

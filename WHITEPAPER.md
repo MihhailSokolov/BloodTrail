@@ -1167,9 +1167,11 @@ against the plain PostgreSQL driver ([§16.2](#162-differential-tests-against-po
   merges in, [§14.3](#143-boot)) and from the rows it reads back, so it may not know that name;
   read-back resolves it out of PostgreSQL's kind table ([§12.3](#123-reading-back)), and the
   sourceless delete that excludes it replays without a fallback.
-- **What still goes to PostgreSQL**: a query naming a kind no row carries yet, such as that failed
-  upload's source kind, until the replica learns the kind (declined as `unsupported`); and the same
-  shapes that delegate for any other data.
+- **What still goes to PostgreSQL**: a query naming a kind PostgreSQL has registered but the replica
+  has not learned, such as that failed upload's source kind (declined as `unsupported`, or as
+  `unknown_kind` for an edge kind under DAWGS v1.0,
+  [§11.11](#1111-edge-kinds-postgresql-does-not-know)); and the same shapes that delegate for any
+  other data.
 
 **Code.** [`driver.go`](driver.go): `Open`, `Driver`, `ReadTransaction`, `WriteTransaction`,
 `settleWriteTransactionPanic`, `resolveWriteTransactionFailure`, `BatchOperation`, `Run`,
@@ -1763,6 +1765,7 @@ A decline is logged at Debug level with a `reason`:
 | `number_spelling` | Under DAWGS v1.0, the answer returns a node holding a number stored in a spelling the replica cannot give back ([§11.2](#112-matching-dawgss-semantics)) |
 | `column_names` | Under DAWGS v1.0, the column names cannot be read off the query's translation ([§11.2](#112-matching-dawgss-semantics)) |
 | `sort_key` | Under DAWGS v1.0, an `ORDER BY` name the engine sorts by a `RETURN` alias is not what the query's translation sorts by ([§11.2](#112-matching-dawgss-semantics)) |
+| `unknown_kind` | Under DAWGS v1.0, a relationship pattern names a kind the view does not hold, and PostgreSQL holds it or could not be asked ([§11.11](#1111-edge-kinds-postgresql-does-not-know)) |
 | `error` | Anything else (for example, a kind name that could not be mapped, or a request whose context was cancelled) |
 
 The query-builder path adds `no_kind_constraint`, `unsupported_order` and `projection_mismatch`, and
@@ -1792,10 +1795,12 @@ boot, not only those the file held: the boot merges PostgreSQL's table into the 
 ([§14.3](#143-boot)). Kind names a query asks for are turned into ids the same way (`kindIDByName`).
 Only a name or id the view does not hold goes to PostgreSQL, as one query on the `kind` table itself
 (`readKindTable`), the same two statements read-back uses ([§12.3](#123-reading-back)), and a name
-or id no row holds declines the query. DAWGS's kind mapper is not asked: its cache belongs to one
-driver instance, so it misses a kind another instance created, or one this process only met in a row
-it read back, and on a miss it reads PostgreSQL through a connection of BloodHound's pool (DAWGS
-v1.0 then fails an id lookup outright, so an answer named only through it would decline).
+or id no row holds declines the query, except for the edge kinds of
+[§11.11](#1111-edge-kinds-postgresql-does-not-know). DAWGS's kind mapper is not asked: its cache
+belongs to one driver instance, so it misses a kind another instance created, or one this process
+only met in a row it read back, and on a miss it reads PostgreSQL through a connection of
+BloodHound's pool (DAWGS v1.0 then fails an id lookup outright, so an answer named only through it
+would decline).
 
 If any requested row has disappeared in the meantime (deleted since the view was captured), the
 whole query is declined and PostgreSQL answers it. These round trips run under the caller's context,
@@ -2391,7 +2396,9 @@ of them can decline:
    otherwise `shortest_semantics` ([§11.7](#117-executing-the-pattern)). Under DAWGS v1.0, a query
    whose text names a shortest path, in a read transaction PostgreSQL refuses shortest paths in, is
    `shortest_semantics` too ([§5.4](#54-the-read-side)).
-8. The engine is in FALLBACK → `fallback`.
+8. The engine is in FALLBACK → `fallback`. Then, for a query naming an edge kind the view does not
+   hold, PostgreSQL must confirm that no such kind exists → otherwise `unknown_kind`
+   ([§11.11](#1111-edge-kinds-postgresql-does-not-know)).
 9. **Execute** under budgets and the request's context (`interpret.Execute`,
    [§11.9](#119-budgets)); an execution error maps to a decline reason (`budget`, `collation`,
    `self_endpoint`, `unsupported`, `panic`, `error`; a cancelled request is `error`).
@@ -3335,14 +3342,15 @@ optimizer is always on, because DAWGS v1.0 translates Cypher text with it on wha
 says; the setting reaches only its builder queries, which never reach the gate. For a query with an
 `allShortestPaths` pattern, `TryCypher` then reads which all-shortest-paths functions the SQL calls
 ([§11.7](#117-executing-the-pattern)), and under `v1` it reads the column names off the SQL
-(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)) and, where the plan asks, what
-an `ORDER BY` name sorts by (`translatedOrderFollowsAliases`). For every query it checks the SQL for
-the mistakes listed below. Then the SQL is discarded.
-The copy matters because the translator can modify its input, and the plan still points into the
-original. Kind names are resolved from the view's kind table by a mapper that fails outright on an
-unknown kind, rather than returning an empty kind list, which DAWGS's "has all of these kinds" test
-would treat as matching every node. If translation fails, the query goes to PostgreSQL, which then
-reports the same error it always would.
+(`translatedColumnNames`, [§11.2](#112-matching-dawgss-semantics)) and, where the plan asks, what an
+`ORDER BY` name sorts by (`translatedOrderFollowsAliases`). For every query it checks the SQL for
+the mistakes listed below. Then the SQL is discarded. The copy matters because the translator can
+modify its input, and the plan still points into the original. Kind names are resolved from the
+view's kind table by a mapper that fails outright on an unknown kind, rather than returning an empty
+kind list, which DAWGS's "has all of these kinds" test would treat as matching every node. The one
+exception is an edge kind the plan itself reported as unknown
+([§11.11](#1111-edge-kinds-postgresql-does-not-know)). If translation fails, the query goes to
+PostgreSQL, which then reports the same error it always would.
 
 Translating costs tens to hundreds of microseconds a query, more under DAWGS v1.0, and BloodHound
 sends the same texts again and again, so what `TryCypher` reads off a translation is kept, per
@@ -3387,6 +3395,45 @@ a number), which is why the planner refuses those shapes itself
 16](#16-correctness-strategy)); the parity rules in [§11.2](#112-matching-dawgss-semantics) record
 where the two were found to disagree, whether by those tests, by reading DAWGS's generated SQL, or
 in review.
+
+### 11.11 Edge kinds PostgreSQL does not know
+
+A query can name an edge kind that is not in PostgreSQL's kind table at all. BloodHound retires
+kinds between releases, so a saved or custom query that names one of those alongside many others is
+an ordinary case, and so is a typing mistake. The two DAWGS generations answer it differently:
+
+- **DAWGS v0.x** fails the whole query. BloodTrail declines (`unsupported`), and PostgreSQL reports
+  the error.
+- **DAWGS v1.0** leaves the unknown kind out of the pattern's list, so `[:MemberOf|NoSuchKind]`
+  means `[:MemberOf]`, and `[:NoSuchKind]` alone matches no edge. Under `v1` BloodTrail does the
+  same: the plan resolves the kinds the view holds, and gives a pattern with none left a kind id no
+  edge carries (`resolveEdgeKinds`), never an empty list, which would mean "any kind".
+
+The view names the kind of every edge it holds, so a kind it does not name has no edge in it. That
+does not prove PostgreSQL knows no such kind: one can be registered before any row carries it, and
+BloodHound renames kinds, so the view may hold the same kind under its old name until the rename is
+noticed. So the plan lists every such name (`Query.UnregisteredEdgeKinds`), and before executing,
+`TryCypher` asks PostgreSQL's kind table for them in one query (`kindsUnregistered`). If it holds
+one after all, or cannot be read, the query declines with `unknown_kind`. The answer is not cached,
+because the kind can be registered at any moment; a query whose edge kinds the view holds asks
+nothing.
+
+The translate gate ([§11.10](#1110-the-translate-gate)) must see the same query PostgreSQL would.
+For the names the plan listed, and no others, its mapper returns the error the linked DAWGS's own
+mapper returns for a missing kind, and DAWGS then decides what the query becomes.
+
+Three cases still go to PostgreSQL under `v1`:
+
+- A `shortestPath` or `allShortestPaths` none of whose kinds exists. DAWGS's
+  `all_shortest_paths_dag` reads an empty kind list as every kind, and v1.0.0 passes it one: there
+  `allShortestPaths((a)-[:NoSuchKind*1..3]->(b))` between two node ids returns paths over other
+  kinds, where v1.0.2 and v1.0.3 return none. With one existing kind in the list the query is
+  served.
+- An unknown name anywhere else: a node label (`(n:NoSuchKind)`), or a kind test on a relationship
+  variable.
+- An unknown kind in a query-builder read's node conditions. Its edge kinds follow the rule above
+  (`buildKindMask`), with the kind looked up by name in PostgreSQL as every builder kind is
+  ([§8.4](#84-completing-the-answer)).
 
 **Code.** [`plan.go`](internal/engine/interpret/plan.go): `Plan`, `Query`, `Part`, `Step`,
 `NodeConstraint`, `HasAllShortestPaths`, the extractors (`extractStringAnchor`,
@@ -3434,7 +3481,9 @@ budgets, `safeExecuteCypher`, `cypherExecReason`, `projectionValueKinds`,
 `translatedOrderFollowsAliases`. [`gate_cache.go`](internal/engine/gate_cache.go): `gateCache`,
 `translateForVerdict`.
 [`gate.go`](internal/engine/gate.go): `translateGate`, `textTranslationOptions`, `harnessSemantics`,
-`walkStatement`, `snapshotKindMapper`. [`gate_answer.go`](internal/engine/gate_answer.go):
+`walkStatement`, `snapshotKindMapper`. [`eval.go`](internal/engine/interpret/eval.go):
+`resolveEdgeKinds`. [`engine.go`](internal/engine/engine.go): `kindsUnregistered`,
+`buildKindMask`. [`gate_answer.go`](internal/engine/gate_answer.go):
 `translatesAsWritten` and its rules.
 
 ---
@@ -4730,6 +4779,7 @@ corpus runs on.
 | Aggregates and text semantics | Added with v0.1.2: `RETURN` aggregates compared row for row **including Go value types**; and 20 text predicates over mixed-type values (numbers and lists where text is expected), each of which must either decline or match PostgreSQL exactly, with "PostgreSQL fails but BloodTrail answered" counted as a failure. Column names are compared by a separate keys-parity suite |
 | Parity fixes | Differential tests added after v0.1.2, each over data chosen to expose one class of difference found then: `=`/`<>` operand pairings, `WITH` constants and the `LIKE` operators; typed comparisons (`coalesce` without a literal, property casts, returned number columns); a `LIMIT` passed into a walk or a shortest-path search, whose answer must have exactly as many rows as PostgreSQL's; the regular-expression anchor over an overlay; the `allShortestPaths` shapes of [§9.3](#93-the-search-strategies); and strategy D on the three pre-built texts it exists for, under a `LIMIT` at every level boundary, on a graph with unique shortest paths (compared path for path) and one full of ties, where under DAWGS v0.x the engine must also return PostgreSQL's count of pairs at every depth, and under v1.0 stock PostgreSQL refuses the query on a low traversal budget; on a text with a property condition on both ends, which v0.x searches pair by pair, under the `LIMIT` contract only (in both, every run through strategy D must name it on its served line, and every reference run strategy B); and on 80 random `shortestPath` texts over random graphs with self-loops and parallel edges, each run under five `LIMIT` settings, no `LIMIT` among them, under the `LIMIT` contract, where every served line must name a strategy and at least 80% of them strategy D, since a side with a single node goes to strategy A or B. Shapes that must be answered from memory are marked so; any other may decline, but whatever the engine serves must match PostgreSQL, and serving a query PostgreSQL rejects fails the test |
 | Later parity fixes | One differential per class of difference a later review of the whole codebase found, each written to fail before its fix: number semantics (integer widths and overflow, float literals, the cast a property gets from its partner, float underflow, integers beyond 2⁵³ and non-canonical spellings), the regular-expression dialect, `IN` lists with non-literal elements, `split` with a `null` separator, node variables compared with scalars, `ORDER BY` name resolution, `OPTIONAL MATCH` shapes, re-mentioned nodes, pattern predicates (by clause, and over self-loops), parenthesised `LIKE` anchors, zero-length paths and zero upper bounds, shortest-path endpoint and binding rules, named branching chains under `LIMIT`, text and object-valued columns, the shapes DAWGS translates into SQL that says something else ([§11.10](#1110-the-translate-gate)), and cancelled requests; plus one catalogue check that reads the server's reserved key words and fails if the `ORDER BY` name guard (`pgReservedWords`) lacks any of them |
+| Edge kinds PostgreSQL does not know | Some thirty queries naming one, in every place a pattern can: under v1.0 each must be served and match PostgreSQL, under v0.x each must decline and PostgreSQL must fail it; shortest paths over nothing but such kinds must decline; the same for builder counts, id fetches and all-shortest-paths reads; and a kind registered after the view was built must decline as `unknown_kind`, then be served once the replica holds it ([§11.11](#1111-edge-kinds-postgresql-does-not-know)) |
 | Random conditions over no rows | 2,000 generated conditions that mix operand types freely, over an empty graph. No row reaches them, so an error from PostgreSQL is one it raises whatever the data holds, and the engine must have declined the query |
 | Random paths | 200 shortest-path questions on random graphs with self-loops and parallel edges |
 | Builder matrix | Every builder shape BloodTrail recognizes, on hand-made and random graphs |
@@ -5385,11 +5435,11 @@ in the [README](README.md).
   property that holds a number the replica cannot spell back (and under DAWGS v1.0 queries returning
   a node that holds one), an `allShortestPaths` over a range bounded above 1 with both endpoints bound
   under DAWGS v1.0.0 (BloodHound v9.10.0), and under v1.0.2 those whose endpoints DAWGS does not
-  send to `all_shortest_paths_dag_v2` ([§11.7](#117-executing-the-pattern)), every query
-  (Cypher, builder or pathfinding) on a database holding several
-  graphs, and a query naming a kind that no row carries yet and the replica has not learned (a
-  failed OpenGraph upload's source kind, say) go to PostgreSQL: correct, but not faster. Several of
-  these rules decline more than strictly necessary, by design.
+  send to `all_shortest_paths_dag_v2` ([§11.7](#117-executing-the-pattern)), every query (Cypher,
+  builder or pathfinding) on a database holding several graphs, and a query naming a kind that
+  PostgreSQL has registered and the replica has not learned (a failed OpenGraph upload's source
+  kind, say), or a node label PostgreSQL does not know either, go to PostgreSQL: correct, but not
+  faster. Several of these rules decline more than strictly necessary, by design.
 - **Plan-dependent PostgreSQL errors.** For a `shortestPath` without `s <> t`, DAWGS v0.x (v0.8.0
   through v0.9.3) checks for a start that is also an end with a test that reads only the edge of its
   first step: when it searches from the start side, whether an end node has an outgoing edge of the

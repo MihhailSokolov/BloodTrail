@@ -25,12 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/cypher/models/pgsql"
 	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
 	"github.com/specterops/dawgs/drivers/pg"
+	"github.com/specterops/dawgs/drivers/pg/pgutil"
 	"github.com/specterops/dawgs/graph"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
@@ -46,6 +48,12 @@ import (
 // global kind table (see KindTable's own doc comment in snapshot/kinds.go).
 type snapshotKindMapper struct {
 	kinds *snapshot.KindTable
+
+	// unregisteredEdgeKinds are the names MapKinds reports as dawgs' own
+	// kind mappers report a kind PostgreSQL does not hold, for dawgs to
+	// decide what the query makes of it: the relationship kinds the plan
+	// reads as matching no edge (interpret.Query.UnregisteredEdgeKinds).
+	unregisteredEdgeKinds []string
 }
 
 // MapKinds resolves every name in kinds via kinds.ID, all-or-nothing: if any
@@ -66,20 +74,34 @@ type snapshotKindMapper struct {
 // error and returns its own wrapped failure before newPGKindIDMatcher is
 // ever reached, so an unknown kind can never degenerate into an unbounded
 // match.
-func (m snapshotKindMapper) MapKinds(_ context.Context, kinds graph.Kinds) ([]int16, error) {
+//
+// A call whose every missing name is in unregisteredEdgeKinds instead fails
+// with the linked dawgs' own error for a missing kind, taken from its
+// in-memory mapper because v0.x has no type for it: v0.x rejects the query on
+// it as on any other, while v1.0 (pgsql.MissingKindsError) translates the
+// query with the kinds that remain.
+func (m snapshotKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds) ([]int16, error) {
 	ids := make([]int16, 0, len(kinds))
+	linked := pgutil.NewInMemoryKindMapper()
 	var missing []string
+	planned := true
 	for _, kind := range kinds {
 		if id, ok := m.kinds.ID(kind.String()); ok {
 			ids = append(ids, int16(id))
+			linked.KindToID[kind] = int16(id)
 		} else {
 			missing = append(missing, kind.String())
+			planned = planned && slices.Contains(m.unregisteredEdgeKinds, kind.String())
 		}
 	}
-	if len(missing) > 0 {
+	switch {
+	case len(missing) == 0:
+		return ids, nil
+	case planned:
+		return linked.MapKinds(ctx, kinds)
+	default:
 		return nil, fmt.Errorf("bloodtrail: unknown kinds: %s", strings.Join(missing, ", "))
 	}
-	return ids, nil
 }
 
 // AssertKinds always fails. dawgs' translator only calls a KindMapper's

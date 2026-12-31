@@ -601,7 +601,9 @@ type relPlan struct {
 //     via resolveConstraintBitmaps (shared with resolveNodeSpec). Any
 //     mapKind failure along the way declines reasonError, exactly like
 //     resolveNodeSpec's step 3 -- an unmappable kind is never silently
-//     treated as "matches nothing" (see matchConstraint's doc).
+//     treated as "matches nothing" (see matchConstraint's doc). Only an edge
+//     kind PostgreSQL confirmed it does not hold is, under dialect.V1
+//     (buildKindMask).
 //  3. spec.StartIDs/EndIDs Dense-mapped into startAnchor/endAnchor via
 //     denseIDBitmap, preserving the nil ("unconstrained")-vs-non-nil
 //     ("anchored, possibly to zero ids") distinction (relPlan's own doc).
@@ -614,7 +616,7 @@ func (e *Engine) resolveRelSpec(ctx context.Context, op string, spec recognize.R
 		return nil, false
 	}
 
-	kindMask, err := buildKindMaskSeam(ctx, e.mapKind, snap.MaxKindID(), spec.EdgeKinds)
+	kindMask, err := buildKindMaskSeam(ctx, e.mapKind, snap.MaxKindID(), spec.EdgeKinds, e.cfg.Dialect)
 	if err != nil {
 		e.declineOp(ctx, op, reasonError, err)
 		return nil, false
@@ -652,9 +654,10 @@ func (e *Engine) resolveRelSpec(ctx context.Context, op string, spec recognize.R
 // buildKindMaskSeam is the builder path's name for buildKindMask (engine.go),
 // which servePathQuery calls with the same e.mapKind seam: an empty
 // edgeKinds means "every kind allowed" (SetAll); otherwise every kind must
-// map successfully via mapKind, or the whole call fails.
-func buildKindMaskSeam(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
-	return buildKindMask(ctx, mapKind, maxKindID, edgeKinds)
+// map successfully via mapKind, or the whole call fails, except a kind
+// PostgreSQL does not hold under dialect.V1 (buildKindMask's doc).
+func buildKindMaskSeam(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds, d dialect.Dialect) (*snapshot.KindMask, error) {
+	return buildKindMask(ctx, mapKind, maxKindID, edgeKinds, d)
 }
 
 // relScanIter is the one live-scan relIterator every TryRel* entry point's

@@ -29,6 +29,7 @@ package interpret
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -544,6 +545,16 @@ type Query struct {
 	// PostgreSQL does too (orderByNamesV1). A caller must decline unless the
 	// translation agrees for every one; Execute does not consult it.
 	OrderAliasesV1 []OrderAliasCheck
+
+	// UnregisteredEdgeKinds lists, under dialect.V1, the relationship kinds
+	// the query's patterns name that the View's kind table does not hold,
+	// each once, in the order the plan met them. The plan reads each as
+	// matching no edge, which is dawgs v1.0's answer for a kind PostgreSQL
+	// does not hold either; the View cannot show that it does not (it learns
+	// a kind with the first row carrying it, or at a load), so a caller must
+	// confirm every one against PostgreSQL's kind table, or decline. Execute
+	// does not consult it.
+	UnregisteredEdgeKinds []string
 }
 
 // --- Plan entry point ---------------------------------------------------
@@ -596,10 +607,11 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	constants := map[string]any{}
 	patternSeq := 0
 	legacyOrOpen := false
+	var unregistered []string
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, constants, st.reading, d.ExpansionDepthCap(), d)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, &unregistered, known, numericScalars, constants, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
@@ -697,6 +709,8 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				ReturnGroup:    returnGroup,
 				CaseMapped:     caseMappedQuery(q, regexes),
 				OrderAliasesV1: orderChecks,
+
+				UnregisteredEdgeKinds: unregistered,
 			}, true
 		}
 	}
@@ -956,6 +970,11 @@ type partBuilder struct {
 	// (legacyWhereOpensOr). Shared like patternSeq.
 	legacyOrOpen *bool
 
+	// unregistered collects Query.UnregisteredEdgeKinds (edgeKindIDs),
+	// shared like patternSeq. It is nil for the builder of a RETURN, which
+	// plans no pattern of its own.
+	unregistered *[]string
+
 	// depthCap is the hop bound a variable-length pattern with no upper
 	// bound resolves to: the plan's dialect.Dialect.ExpansionDepthCap. See
 	// buildStep.
@@ -1014,7 +1033,7 @@ type partBuilder struct {
 // symbol table (carried forward as-is unless the caller applies a WITH on
 // top of it). d is the plan's dialect, for the relationship-uniqueness scope
 // (Step.EdgeScope).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars map[string]bool, constants map[string]any, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, unregistered *[]string, carried map[string]symKind, numericScalars map[string]bool, constants map[string]any, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -1024,6 +1043,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		constants:      constants,
 		patternSeq:     patternSeq,
 		legacyOrOpen:   legacyOrOpen,
+		unregistered:   unregistered,
 		depthCap:       depthCap,
 		dialect:        d,
 	}
@@ -1161,6 +1181,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		constants:      constants,
 		patternSeq:     outer.patternSeq,
 		legacyOrOpen:   outer.legacyOrOpen,
+		unregistered:   outer.unregistered,
 		depthCap:       outer.depthCap,
 		dialect:        outer.dialect,
 		multiClause:    true,
@@ -1900,13 +1921,17 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		}
 	}
 
-	var kinds []snapshot.KindID
-	for _, k := range rel.Kinds {
-		id, ok := pb.snap.Kinds().ID(k.String())
-		if !ok {
-			return Step{}, false
-		}
-		kinds = append(kinds, id)
+	kinds, ok := pb.edgeKindIDs(rel.Kinds)
+	if !ok {
+		return Step{}, false
+	}
+	// dawgs v1.0's all_shortest_paths_dag reads an empty kind list as every
+	// kind, and v1.0.0 calls it with one: there an allShortestPaths((a)-
+	// [:Missing*1..3]->(b)) between two ids answers with paths over other
+	// kinds, where v1.0.2 answers with none. So a shortest path none of whose
+	// kinds is registered goes to PostgreSQL.
+	if shortest != ShortestNone && slices.Contains(kinds, kindIDNoMatch) {
+		return Step{}, false
 	}
 
 	var rng *Range
@@ -4823,10 +4848,8 @@ func (pb *partBuilder) checkPatternPredicate(pp *cypher.PatternPredicate) bool {
 	default:
 		return false
 	}
-	for _, k := range rel.Kinds {
-		if _, ok := pb.snap.Kinds().ID(k.String()); !ok {
-			return false
-		}
+	if _, ok := pb.edgeKindIDs(rel.Kinds); !ok {
+		return false
 	}
 
 	// A two-symbol predicate never pushes into either symbol's own
@@ -4852,6 +4875,32 @@ func (pb *partBuilder) checkPatternPredicate(pp *cypher.PatternPredicate) bool {
 		pb.touched[to] = true
 	}
 	return true
+}
+
+// edgeKindIDs resolves the kinds a relationship pattern names
+// (resolveEdgeKinds). A name the View's kind table does not hold declines
+// under dialect.Legacy, where dawgs v0.x fails the whole query over it. Under
+// dialect.V1 it is noted in Query.UnregisteredEdgeKinds instead: dawgs v1.0
+// leaves such a kind out of the pattern's list (MapMatchKinds).
+//
+// That holds for a pattern's own kinds alone. dawgs v1.0 answers an unknown
+// name elsewhere in its own way -- a node label is false, a comparison with
+// type(r) stays a comparison of text -- so every other checker still declines
+// one.
+func (pb *partBuilder) edgeKindIDs(kinds graph.Kinds) ([]snapshot.KindID, bool) {
+	ids, unregistered := resolveEdgeKinds(pb.snap, kinds)
+	if len(unregistered) == 0 {
+		return ids, true
+	}
+	if pb.dialect != dialect.V1 || pb.unregistered == nil {
+		return nil, false
+	}
+	for _, name := range unregistered {
+		if !slices.Contains(*pb.unregistered, name) {
+			*pb.unregistered = append(*pb.unregistered, name)
+		}
+	}
+	return ids, true
 }
 
 // checkPatternPredicateAnonEndpoint validates one endpoint as a fully

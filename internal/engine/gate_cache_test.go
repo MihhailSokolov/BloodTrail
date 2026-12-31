@@ -184,6 +184,46 @@ func TestGateVerdictCacheChecksTheQuestion(t *testing.T) {
 	}
 }
 
+// TestGateVerdictCacheKeepsUnregisteredEdgeKinds: a verdict reached with a
+// relationship kind the View does not hold is reused for that question alone,
+// whatever its caller does with the names afterwards, and not once the View
+// holds the kind.
+func TestGateVerdictCacheKeepsUnregisteredEdgeKinds(t *testing.T) {
+	viewOf := func(kinds map[snapshot.KindID]string) *snapshot.View {
+		t.Helper()
+		b := snapshot.NewBuilder(1)
+		b.SetKinds(kinds)
+		snap, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return snapshot.NewView(snap)
+	}
+	before := viewOf(map[snapshot.KindID]string{1: "R"})
+	after := viewOf(map[snapshot.KindID]string{1: "R", 2: "Missing"})
+	const text = `MATCH ()-[r:R|Missing]->() RETURN r`
+	rq, err := frontend.ParseCypher(frontend.NewContext(), text)
+	if err != nil {
+		t.Fatalf("ParseCypher: %v", err)
+	}
+	var cache gateCache
+	ctx := context.Background()
+	key := gateKey{text: text, dialect: dialect.V1, graphID: int32(before.Base().GraphID), optimizerMode: textTranslationOptions(dialect.V1).OptimizerMode}
+	question := func() gateQuestion {
+		return gateQuestion{columns: 1, unregisteredEdgeKinds: []string{"Missing"}}
+	}
+
+	asked := question()
+	cache.gateVerdictFor(ctx, text, rq, before, dialect.V1, asked)
+	asked.unregisteredEdgeKinds[0] = "Changed"
+	if _, hit := cache.lookup(key, question(), before.Kinds()); !hit {
+		t.Error("the verdict is not reused after its caller changed the names it passed")
+	}
+	if _, hit := cache.lookup(key, question(), after.Kinds()); hit {
+		t.Error("the verdict is reused on a View that holds the kind")
+	}
+}
+
 // TestGateVerdictCacheIsBounded: the cache never holds more than
 // maxGateCacheEntries verdicts, nor one for a text longer than
 // maxGateCacheTextBytes, and a caller changing the column names it got does
