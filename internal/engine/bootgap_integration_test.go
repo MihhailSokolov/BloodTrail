@@ -6,12 +6,14 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -218,10 +220,78 @@ func TestFileBootReplaysAbandonedWriteCounter(t *testing.T) {
 	}
 }
 
+// TestFileBootRefusesAtOnceWritesFromBeforeThisProcess: a process that
+// crashed left counter values between the file's stamp and where the counter
+// stood when this process started. No write of this process can ever cover
+// them, so the boot must go straight to PostgreSQL instead of reading the file
+// and sitting out the settle window first. Writes this process made before
+// the attempt ran change nothing about that.
+func TestFileBootRefusesAtOnceWritesFromBeforeThisProcess(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	const settle = 20 * time.Second
+	oldTimeout := bootGapSettleTimeout
+	bootGapSettleTimeout = settle
+	t.Cleanup(func() { bootGapSettleTimeout = oldTimeout })
+
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	for _, tc := range []struct {
+		name       string
+		bootWrites int
+	}{
+		{"no write of this process yet", 0},
+		{"two writes of this process on top", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			graphtest.WipeGraph(t, pgDriver)
+			dir := t.TempDir()
+			seedFileBootSnapshot(t, ctx, pgDriver, pool, dir)
+			// The crashed process's last write: counted, never saved.
+			if _, err := pool.Exec(ctx, "update bloodtrail_watermark set counter = counter + 1"); err != nil {
+				t.Fatalf("bump watermark out of band: %v", err)
+			}
+
+			engB, buf := newLogCapturingEngine(pgDriver, pool, dir)
+			engB.captureStartState(ctx) // what Start does, in its order
+			engB.bootGap.activate()
+			for i := range tc.bootWrites {
+				bootGapWrite(t, ctx, engB, fmt.Sprintf("boot-write-%d", i))
+			}
+
+			fileRead := false
+			previousRead := readSnapshotFile
+			readSnapshotFile = func(path string) (*snapshot.Snapshot, snapshot.Stamp, error) {
+				fileRead = true
+				return previousRead(path)
+			}
+			t.Cleanup(func() { readSnapshotFile = previousRead })
+
+			start := time.Now()
+			adopted := engB.tryLoadSnapshotFile(ctx)
+			elapsed := time.Since(start)
+			logged := buf.String()
+			if adopted {
+				t.Fatalf("adopted a file that is missing an earlier process's write:\n%s", logged)
+			}
+			if elapsed >= settle/2 {
+				t.Errorf("the attempt took %v to refuse a gap no write of this process can cover; want an immediate refusal:\n%s", elapsed, logged)
+			}
+			if fileRead {
+				t.Errorf("the whole file was read although its header already ruled it out:\n%s", logged)
+			}
+			if !strings.Contains(logged, reasonWritesBeforeStart) || !strings.Contains(logged, "pg_watermark=") {
+				t.Errorf("the refusal did not say why, with both counters:\n%s", logged)
+			}
+		})
+	}
+}
+
 // TestFileBootRejectsUncoveredGap pins the conservative half: a counter
-// advance nothing in this process will EVER account for (an out-of-band
-// bump here; in production a previous process's crash-window write or
-// another writer) must still reject the file with the gap-specific reason,
+// advance from after this process started that nothing in it will EVER
+// account for (an out-of-band bump here; in production another writer, or
+// one of this process's own bumps whose response was lost) must still reject
+// the file with the gap-specific reason,
 // and the engine must still come up correctly via the pg rebuild. Since
 // the settle-wait, "still" means after waiting out bootGapSettleTimeout --
 // an in-flight write's Apply could yet fill such a hole, and only the
@@ -242,13 +312,13 @@ func TestFileBootRejectsUncoveredGap(t *testing.T) {
 	dir := t.TempDir()
 	seedFileBootSnapshot(t, ctx, pgDriver, pool, dir)
 
-	if _, err := pool.Exec(ctx, "update bloodtrail_watermark set counter = counter + 1"); err != nil {
-		t.Fatalf("bump watermark out of band: %v", err)
-	}
-
 	engB, buf := newLogCapturingEngine(pgDriver, pool, dir)
 	engB.captureStartState(ctx)
 	engB.bootGap.activate()
+
+	if _, err := pool.Exec(ctx, "update bloodtrail_watermark set counter = counter + 1"); err != nil {
+		t.Fatalf("bump watermark out of band: %v", err)
+	}
 
 	start := time.Now()
 	if engB.tryLoadSnapshotFile(ctx) {
@@ -467,5 +537,40 @@ func TestFileBootRejectsAfterFallbackWrite(t *testing.T) {
 	logged := buf.String()
 	if !strings.Contains(logged, "the engine entered fallback while the file was loading") {
 		t.Fatalf("rejection did not name the fallback:\n%s", logged)
+	}
+}
+
+// TestFileBootReplayOfAnUnholdableNodeIsRejected: a write made while the file
+// loads touched a node no replica can hold (snapshot.PropertyError). The
+// replay reads the node back, so the file must be refused, in a short line,
+// and the load that follows meets the node too and backs off for long.
+func TestFileBootReplayOfAnUnholdableNodeIsRejected(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	dir := t.TempDir()
+	seedFileBootSnapshot(t, ctx, pgDriver, pool, dir)
+
+	engB, buf := newLogCapturingEngine(pgDriver, pool, dir)
+	defer stopEngineAndCloseWritePool(engB)
+	engB.captureStartState(ctx) // what Start does, in its order
+	engB.bootGap.activate()
+	id := bootGapWrite(t, ctx, engB, "boot-write")
+	if _, err := pool.Exec(ctx, `update node set properties = '{"objectid":"boot-write","x":1e400}' where id = $1`, id.Int64()); err != nil {
+		t.Fatalf("store the number: %v", err)
+	}
+
+	if engB.tryLoadSnapshotFile(ctx) {
+		t.Fatalf("adopted a file whose replay cannot hold node %d:\n%s", id, buf.String())
+	}
+	if logged := buf.String(); !strings.Contains(logged, "a float64 cannot hold") || strings.Contains(logged, strings.Repeat("0", 200)) {
+		t.Errorf("the refusal must say what the replay met, without the whole number:\n%.3000s", logged)
+	}
+	_, err := engB.rebuildOnce(ctx, "startup")
+	if wait, _ := engB.loadRetryDelayAfter(err, fallbackRetryInterval); wait != fallbackBudgetRetryInterval {
+		t.Errorf("the load after it waits %v on %v, want %v", wait, err, fallbackBudgetRetryInterval)
 	}
 }

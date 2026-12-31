@@ -543,9 +543,10 @@ a large graph. Setting `BLOODTRAIL_SNAPSHOT_DIR` lets it reuse a saved copy inst
   As a backstop, each file also records where the `node` and `edge` id sequences stood,
   and a boot that finds the counter unchanged but either sequence moved refuses the
   file. That catches inserts made behind BloodTrail's back, not updates or deletes. A
-  boot also refuses a file stamped ahead of the counter, which is how a restored backup
-  usually leaves it; a restore that leaves the counter at or above the stamp is not
-  caught, so end the lineage after every restore.
+  boot also refuses a file whose stamp is not the counter it finds: ahead of it, which is
+  how a restored backup usually leaves it, or behind it, after a crash. A restore that
+  leaves the counter exactly at the stamp is not caught, so end the lineage after every
+  restore.
 
 ## Configuration
 
@@ -558,7 +559,7 @@ malformed value stops startup with an error naming the variable.
 | `BLOODTRAIL_SNAPSHOT_DIR` | unset | Directory for the snapshot file ([fast restarts](#fast-restarts-the-snapshot-directory)). Unset disables it: no file is read or written |
 | `BLOODTRAIL_COMPACT_ENTRIES` | `65536` | How many changed entries the write-through delta may hold before a background compaction folds it into a new base. `0` means no bound on this dimension |
 | `BLOODTRAIL_COMPACT_BYTES` | `512MiB` | The same bound in approximate bytes, including what earlier writes of the same nodes still hold in memory. `0` means no bound; `0` on both disables compaction |
-| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback. Each write's estimate includes the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge above the replica logged at load, and the write-through delta, so leave at least that margin plus room for the delta. Uploads that keep rewriting the same nodes can grow the delta to `BLOODTRAIL_COMPACT_BYTES`; lower that if the room is smaller |
+| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. It does not cap the memory of the process: while a load runs, the rows it has read, the new replica and the one it replaces are in memory together, which came to about twice the estimate at startup and four times during a later reload where it was measured. A graph that would not fit is refused as soon as that is certain, and tried again every 10 minutes; the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL). To fit, it must leave room for at least one write, about 8 bytes per node. An applied write that goes past the limit switches the engine to fallback and reloads the graph, at once the first time and then at most once every 10 minutes, with every read going to PostgreSQL while it waits. So leave more than the minimum above the `bytes` of the `snapshot rebuilt` line: the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge, and room for the write-through delta. Uploads that keep rewriting the same nodes can grow the delta to `BLOODTRAIL_COMPACT_BYTES`; lower that if the room is smaller |
 | `BLOODTRAIL_LOG_LEVEL` | unset | `debug`, `info`, `warn` or `error`. Only ever *widens* which BloodTrail lines are visible, on top of BloodHound's own logging; unset or empty is a no-op |
 
 ## Log markers
@@ -585,10 +586,12 @@ set or BloodHound's own log level is debug.
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted (`trigger`: `startup` or `fallback`) |
 | `snapshot rebuild not adopted: a write was applied while it loaded` | Debug | A load was discarded and will be retried |
 | `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A rebuild loop's load, or the loop itself, was no longer needed: another rebuild had already been adopted |
-| `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited |
+| `snapshot rebuild refused: exceeds memory limit` | Warn | The graph does not fit `BLOODTRAIL_MEMORY_LIMIT`: raise it above `needed`, or remove it. `read_all=false` means the load was ended early and `needed` is only what it had come to by then. At most once every 10 minutes |
+| `the memory limit leaves too little room for writes; ...` | Warn | Writes keep going past `BLOODTRAIL_MEMORY_LIMIT` (`needed`, `limit`): raise it well above `needed`, or remove it. Every query goes to PostgreSQL until the next load (`next_load_in`). At most once every 10 minutes |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
-| `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried |
+| `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried. An error that names a node and a property (`databaseID ...`) means the replica cannot hold that value, such as a number past what a 64-bit float can represent; every query stays with PostgreSQL until it is changed, which is looked for every 10 minutes |
 | `watermark bump failed` / `watermark table DDL failed` | Warn | The write counter could not be advanced / its table created |
+| `the watermark row was missing and has been recreated ...` / `the watermark row is missing and could not be recreated; ...` | Warn | Something dropped or emptied the `bloodtrail_watermark` table while BloodTrail ran. The next rebuild made it again, and snapshot files saved before are not used / tried to and failed (`error`), so every write costs a rebuild until it works |
 | `watermark lineage DDL failed; ...` | Warn | The lineage column could not be added; no snapshot file is written or adopted until a later start adds it |
 | `could not read the watermark lineage; ...` | Warn | No snapshot file will be written from that rebuild |
 | `could not read the watermark counter during the load; ...` | Warn | That rebuild did not account for the counter, so a later save may be refused as if another server were writing |

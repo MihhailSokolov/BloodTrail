@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/recognize"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
@@ -196,5 +197,20 @@ func TestShouldLogRefusal(t *testing.T) {
 	e.refusalLastLoggedNano.Store(0)
 	if !e.shouldLogRefusal() {
 		t.Fatalf("shouldLogRefusal() = false immediately after refusalLastLoggedNano is reset to zero, want true (0 always means \"never logged\")")
+	}
+}
+
+// TestShouldLogRefusalAfterTheClockStepsBack: a warning stamped before the
+// clock was set back is no reason to stay silent until the clock has caught up
+// with the stamp again.
+func TestShouldLogRefusalAfterTheClockStepsBack(t *testing.T) {
+	e := New(nil, nil, Config{})
+	e.refusalLastLoggedNano.Store(time.Now().Add(3 * time.Hour).UnixNano())
+
+	if !e.shouldLogRefusal() {
+		t.Errorf("shouldLogRefusal() = false with a stamp 3h ahead of the clock, want true")
+	}
+	if e.shouldLogRefusal() {
+		t.Errorf("shouldLogRefusal() = true right after that, want false (rate-limited from the time the clock now shows)")
 	}
 }

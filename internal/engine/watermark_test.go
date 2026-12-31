@@ -757,9 +757,9 @@ func TestCounterBehindFile(t *testing.T) {
 // TestFileRefusal pins the order and the reasons of the refusals that come
 // before any counter is weighed: a file from another lineage is refused for
 // that whatever its stamp says, and one from PostgreSQL's own lineage when
-// the counter at start was behind its stamp, when rows were inserted behind
-// the counter since it was written, or when nothing was captured at start at
-// all -- the checks the capture feeds cannot be made then, and a file is
+// the counter at start was behind its stamp or already past it, when rows were
+// inserted behind the counter since it was written, or when nothing was
+// captured at start at all -- the checks the capture feeds cannot be made then, and a file is
 // refused rather than adopted unchecked.
 func TestFileRefusal(t *testing.T) {
 	lineage := snapshot.Lineage{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
@@ -768,6 +768,7 @@ func TestFileRefusal(t *testing.T) {
 	quiet := &startState{counter: 7, nodeSeq: 100, edgeSeq: 50}
 	inserted := &startState{counter: 7, nodeSeq: 101, edgeSeq: 50}
 	restored := &startState{counter: 5, nodeSeq: 90, edgeSeq: 50}
+	crashed := &startState{counter: 8, nodeSeq: 101, edgeSeq: 50}
 
 	cases := []struct {
 		name        string
@@ -779,10 +780,12 @@ func TestFileRefusal(t *testing.T) {
 		{"same lineage, nothing captured", lineage, nil, reasonStartStateUnknown},
 		{"same lineage, rows inserted", lineage, inserted, reasonInsertedBehindCounter},
 		{"same lineage, counter behind the stamp", lineage, restored, reasonCounterBehindFile},
+		{"same lineage, counter past the stamp", lineage, crashed, reasonWritesBeforeStart},
 		{"another lineage", other, quiet, reasonLineageChanged},
 		{"another lineage and nothing captured", other, nil, reasonLineageChanged},
 		{"another lineage and rows inserted", other, inserted, reasonLineageChanged},
 		{"another lineage and counter behind the stamp", other, restored, reasonLineageChanged},
+		{"another lineage and counter past the stamp", other, crashed, reasonLineageChanged},
 		{"no lineage at all", snapshot.Lineage{}, quiet, reasonLineageChanged},
 	}
 	for _, tc := range cases {

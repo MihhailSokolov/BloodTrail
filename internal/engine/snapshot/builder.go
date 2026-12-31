@@ -491,11 +491,9 @@ func finalizePropStore(p *PropStore, n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		v, ok := p.Value(NodeID(i), objID)
-		if !ok {
-			continue
-		}
-		s, ok := v.(string)
+		// Not Value, which decodes a list or an object and panics on a number
+		// in it that no float64 holds.
+		s, ok := p.stringValue(NodeID(i), objID)
 		if !ok {
 			continue
 		}

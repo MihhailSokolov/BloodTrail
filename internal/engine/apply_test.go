@@ -777,6 +777,32 @@ func TestTrustRebuildDelay(t *testing.T) {
 	}
 }
 
+// TestTrustRebuildAfterTheClockStepsBack: the stamp is wall-clock time, so a
+// clock set back leaves it ahead of now. That is no reason to hold trust
+// rebuilds until the clock has caught up with it: the interval counts as over,
+// and the launch stamps the time the clock now shows.
+func TestTrustRebuildAfterTheClockStepsBack(t *testing.T) {
+	now := int64(100 * time.Hour)
+	if launchNow, wait := trustRebuildDelay(now, now+int64(3*time.Hour)); !launchNow || wait != 0 {
+		t.Errorf("trustRebuildDelay with a stamp 3h ahead = (%v, %v), want (true, 0)", launchNow, wait)
+	}
+
+	e := New(nil, nil, Config{Enabled: true, Dialect: graphtest.TestDialect()})
+	e.bgCancel()
+	e.settledDirtyGen.Store(1)
+	ahead := time.Now().Add(3 * time.Hour).UnixNano()
+	e.lastTrustRebuildNano.Store(ahead)
+
+	startsBefore := e.rebuildLoopStarts.Load()
+	e.requestTrustRebuild()
+	if got := e.rebuildLoopStarts.Load(); got != startsBefore+1 {
+		t.Errorf("rebuildLoopStarts = %d after a request with a stamp 3h ahead, want %d (should launch immediately)", got, startsBefore+1)
+	}
+	if got := e.lastTrustRebuildNano.Load(); got >= ahead {
+		t.Errorf("the launch left the stamp at %v, ahead of the clock", time.Unix(0, got))
+	}
+}
+
 // TestRequestTrustRebuildLaunchesImmediatelyWhenQuiet pins the common case:
 // nothing has launched within the interval (the zero stamp of a fresh
 // engine), so the request launches recovery right away -- asserted through

@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -19,7 +22,8 @@ import (
 // its one row -- both idempotently: CREATE TABLE IF NOT EXISTS and INSERT
 // ... ON CONFLICT DO NOTHING both tolerate running against a database that
 // already has the table/row from a previous run. ensureWatermarkTable
-// (below) execs this once, at engine start, before boot load.
+// (below) execs this once, at engine start, before boot load; a table or row
+// lost while the engine runs is made again by recreateLostWatermark.
 //
 // This table, and the protocol built on it (BumpWatermark, ReadWatermark,
 // AdvanceWatermark, watermarkConverged, below), exists for a future
@@ -32,13 +36,17 @@ import (
 // pg's current one and refuse a file that is behind. The counter alone
 // cannot see a writer that does not bump it; watermarkLineageDDL is what
 // covers those.
-const watermarkDDL = `
+const watermarkDDL = watermarkTableDDL + `
+insert into bloodtrail_watermark (id) values (1) on conflict do nothing;
+`
+
+// watermarkTableDDL is watermarkDDL without the row.
+const watermarkTableDDL = `
 create table if not exists bloodtrail_watermark (
 	id smallint primary key default 1 check (id = 1),
 	counter bigint not null default 0,
 	updated_at timestamptz not null default now()
 );
-insert into bloodtrail_watermark (id) values (1) on conflict do nothing;
 `
 
 // watermarkLineageDDL gives bloodtrail_watermark its lineage column: a
@@ -163,10 +171,10 @@ const startStateTimeout = 5 * time.Second
 // caller a driver to write through: every write this process makes lands
 // after the capture, every write before it was someone else's.
 //
-// A failed read leaves nothing captured, and both checks it feeds -- a file
-// stamped ahead of the counter (counterBehindFile) and rows inserted behind
-// the counter's back (insertedSinceFile) -- then have nothing to compare
-// against, so no snapshot file is adopted this start at all
+// A failed read leaves nothing captured, and the checks it feeds -- a file
+// stamped ahead of the counter (counterBehindFile) or behind it
+// (writesBeforeStart), and rows inserted behind the counter's back
+// (insertedSinceFile) -- then have nothing to compare against, so no snapshot file is adopted this start at all
 // (reasonStartStateUnknown, fileRefusal): the boot rebuilds from PostgreSQL
 // instead, which costs a load and risks nothing. Logged at Warn, saying
 // exactly that, so the consequence is visible rather than inferred.
@@ -250,12 +258,31 @@ func counterBehindFile(stamp snapshot.Stamp, at *startState) bool {
 	return at != nil && at.counter < stamp.Watermark
 }
 
+// writesBeforeStart reports whether PostgreSQL's watermark counter had already
+// passed the value a snapshot file is stamped with when this process started.
+// The counter values in between were drawn by an earlier process that ended
+// without saving -- a crash -- or by another server. This process never saw
+// those writes, so its boot gap buffer can never cover them (bootGapCoveredAt)
+// and no wait can help.
+//
+// A gap this process's own writes opened never reads like that: the counter is
+// captured before this process can write at all (captureStartState), so a write
+// made since -- before the file's header is read, between the two, or while it
+// loads -- moves PostgreSQL's counter and not the captured one. Those are
+// waited for and replayed as before.
+//
+// A nil at -- nothing captured -- reports false, like the two checks above.
+func writesBeforeStart(stamp snapshot.Stamp, at *startState) bool {
+	return at != nil && at.counter > stamp.Watermark
+}
+
 // Snapshot-file refusals fileRefusal can name, each a "reason" on the
 // "bloodtrail: snapshot file rejected" line.
 const (
 	reasonLineageChanged        = "watermark lineage changed since the file was written"
 	reasonStartStateUnknown     = "where PostgreSQL stood when this process started could not be read"
 	reasonCounterBehindFile     = "the watermark counter was behind the file's stamp when this process started"
+	reasonWritesBeforeStart     = "writes were counted after the file was written and before this process started"
 	reasonInsertedBehindCounter = "rows were inserted since the file was written by a writer that did not advance the watermark"
 )
 
@@ -265,13 +292,14 @@ const (
 // watermarkLineageDDL); one this process cannot check at all, because the
 // start-state capture failed (reasonStartStateUnknown, below); one stamped
 // ahead of where the counter stood when this process started
-// (counterBehindFile); or one whose stamp shows rows inserted behind the
+// (counterBehindFile); one the counter had already passed by then
+// (writesBeforeStart); or one whose stamp shows rows inserted behind the
 // counter's back (insertedSinceFile). The boot asks it twice: of the file's
 // unverified header, to spare the read of a file it would refuse anyway, and
 // of what ReadSnapshotFile verified, which is the answer adoption rests on.
 //
-// Nothing captured refuses every file, rather than letting the two checks
-// that read the capture pass vacuously. Both of them are the only thing
+// Nothing captured refuses every file, rather than letting the checks that
+// read the capture pass vacuously. The first and the last are the only thing
 // standing between an adoption and a PostgreSQL that went back in time or
 // was written behind the counter's back, and with nothing to compare
 // against neither can tell a sound file from either of those. Refusing
@@ -293,6 +321,12 @@ func (e *Engine) fileRefusal(lineage snapshot.Lineage, stamp snapshot.Stamp, pgL
 	}
 	if counterBehindFile(stamp, at) {
 		return reasonCounterBehindFile, []any{
+			slog.Uint64("file_watermark", stamp.Watermark),
+			slog.Uint64("start_watermark", at.counter),
+		}
+	}
+	if writesBeforeStart(stamp, at) {
+		return reasonWritesBeforeStart, []any{
 			slog.Uint64("file_watermark", stamp.Watermark),
 			slog.Uint64("start_watermark", at.counter),
 		}
@@ -365,6 +399,139 @@ func (e *Engine) ensureWatermarkTable(ctx context.Context) {
 	}
 }
 
+// watermarkGone reports whether err is what a statement over
+// bloodtrail_watermark gets when its row is not there: no row, or no table
+// (SQLSTATE 42P01, undefined_table).
+func watermarkGone(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pgErr) && pgErr.Code == "42P01"
+}
+
+// recreatedCounterGap is how far past the highest counter value this engine
+// has seen recreateLostWatermark starts a new row. Any gap this process could
+// not count across would do: no value handed out before the loss -- one still
+// in flight here, or one another server of the same database drew -- may be
+// handed out again, or a watermarkLedger that already accounts for the old
+// value would vouch for the new one's write unseen. The column is a bigint, so
+// the row can be lost two thousand million times before it runs out.
+const recreatedCounterGap = 1 << 32
+
+// recreateWatermarkRowSQL inserts the row at a given counter unless there is
+// one. A row it inserts is in a new lineage by the column's own default
+// (watermarkLineageDDL).
+const recreateWatermarkRowSQL = `insert into bloodtrail_watermark (id, counter) values (1, $1) on conflict do nothing`
+
+// endRestoredLineageSQL deals with a row somebody else put back after this
+// engine found it gone. One in the lineage this engine knew before the loss
+// ($1; null when it knew none) may be the old row from a dump, which old
+// snapshot files still name: that lineage ends. One in another lineage is a new
+// row another server made, and its lineage stays, or that server's own base
+// could no longer be saved. Either way the counter must not fall behind the
+// values this engine has seen ($2), and is moved past them ($3) if it did.
+const endRestoredLineageSQL = `
+update bloodtrail_watermark
+set lineage = case when coalesce($1::uuid, lineage) = lineage then gen_random_uuid() else lineage end,
+	counter = case when counter < $2 then $3 else counter end
+where id = 1 and (coalesce($1::uuid, lineage) = lineage or counter < $2)`
+
+// watermarkRecreatedMessage is recreateLostWatermark's log line.
+const watermarkRecreatedMessage = "bloodtrail: the watermark row was missing and has been recreated in a new lineage; snapshot files saved before this are no longer accepted"
+
+// recreateLostWatermark makes bloodtrail_watermark and its row again if a bump
+// has found them gone (watermarkGone, BumpWatermark): somebody dropped or
+// emptied the table under the running engine. Without it nothing would until
+// the next start, and every write until then would fail its bump, enter
+// fallback and cost a full load, whose adoption could not restore anything.
+//
+// rebuildOnce calls it before it reads anything the load is judged by, so the
+// load finds the row: its counter for the ledger to be rebased to, and its
+// lineage for a snapshot file to be saved under. Only there, behind the dialect
+// check, and only with the engine on: an engine that loads nothing has no use
+// for the row.
+//
+// The new row is always in a new lineage. No snapshot file saved before the
+// loss may be accepted again, since nothing counted the writes made while the
+// row was missing. Two servers may do this at once: the primary key leaves one
+// row, and the server that comes second finds it in a lineage it does not know
+// and leaves it alone (endRestoredLineageSQL).
+//
+// A failure is logged and leaves the loss noted, so the next rebuild tries
+// again; the load goes ahead as it does without a counter
+// (loadedWatermark.counterErr).
+func (e *Engine) recreateLostWatermark(ctx context.Context) {
+	if !e.cfg.Enabled || e.pool == nil {
+		return
+	}
+	lost := e.watermarkLost.Swap(nil)
+	if lost == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, recreateWatermarkTimeout)
+	defer cancel()
+
+	changed, err := e.recreateWatermarkRow(ctx, *lost, e.appliedWatermark.seen())
+	if err != nil {
+		e.watermarkLost.CompareAndSwap(nil, lost)
+		e.cfg.Log.WarnContext(ctx, "bloodtrail: the watermark row is missing and could not be recreated; every write costs a full rebuild until it is",
+			slog.Any("error", err))
+		return
+	}
+	if changed {
+		e.cfg.Log.WarnContext(ctx, watermarkRecreatedMessage)
+	}
+}
+
+// recreateWatermarkTimeout bounds recreateLostWatermark's statements together,
+// which a lock on the table could otherwise hold up, and the recovery with
+// them.
+const recreateWatermarkTimeout = 10 * time.Second
+
+// recreateWatermarkRow is recreateLostWatermark's work: the table, the row, and
+// the lineage. known is the lineage the engine knew before the loss, zero if it
+// knew none, and seen the highest counter value it has met. changed is false
+// when the row was found just as another server had made it.
+//
+// Two sessions that run CREATE TABLE IF NOT EXISTS at once can both find no
+// table, and the slower one then fails on the catalog's own unique index
+// (23505) or on the finished table (42P07) instead of being told that it
+// exists. Running it again settles that.
+func (e *Engine) recreateWatermarkRow(ctx context.Context, known snapshot.Lineage, seen uint64) (changed bool, err error) {
+	for attempt := 0; ; attempt++ {
+		_, err = e.pool.Exec(ctx, watermarkTableDDL)
+		var pgErr *pgconn.PgError
+		if attempt >= 3 || !errors.As(err, &pgErr) || pgErr.Code != "23505" && pgErr.Code != "42P07" {
+			break
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("create the table: %w", err)
+	}
+	inserted, err := e.pool.Exec(ctx, recreateWatermarkRowSQL, int64(seen+recreatedCounterGap))
+	if err != nil {
+		return false, fmt.Errorf("insert the row: %w", err)
+	}
+	if _, err := e.pool.Exec(ctx, watermarkLineageDDL); err != nil {
+		// Without the column no file is ever saved or adopted, as at start
+		// (ensureWatermarkTable), so there is no lineage left to end.
+		e.cfg.Log.WarnContext(ctx, "bloodtrail: watermark lineage DDL failed; no snapshot file will be written or adopted",
+			slog.Any("error", err))
+		return inserted.RowsAffected() == 1, nil
+	}
+	if inserted.RowsAffected() == 1 {
+		return true, nil
+	}
+
+	var old *[16]byte
+	if !known.IsZero() {
+		old = (*[16]byte)(&known)
+	}
+	updated, err := e.pool.Exec(ctx, endRestoredLineageSQL, old, int64(seen), int64(seen+recreatedCounterGap))
+	if err != nil {
+		return false, fmt.Errorf("end the restored row's lineage: %w", err)
+	}
+	return updated.RowsAffected() == 1, nil
+}
+
 // bumpWatermarkSQL atomically increments bloodtrail_watermark's one row and
 // returns the new value in the same round trip -- BumpWatermark's entire
 // pg-facing implementation.
@@ -429,10 +596,20 @@ func (e *Engine) BumpWatermark(ctx context.Context) (uint64, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bumpWatermarkTimeout)
 	defer cancel()
 
+	// Read before the UPDATE: should it find no row, this is the lineage the
+	// replica was loaded in before the row went (recreateLostWatermark).
+	var known snapshot.Lineage
+	if view := e.snap.Load(); view != nil {
+		known = view.Base().WatermarkLineage
+	}
+
 	e.inflightBumps.Add(1)
 	var counter uint64
 	if err := e.writePool.db(e.pool, e.cfg.Log).QueryRow(ctx, bumpWatermarkSQL).Scan(&counter); err != nil {
 		e.inflightBumps.Add(-1)
+		if watermarkGone(err) {
+			e.watermarkLost.Store(&known) // before the failure asks for a rebuild: recreateLostWatermark
+		}
 		return 0, fmt.Errorf("engine: BumpWatermark: %w", err)
 	}
 	return counter, nil
@@ -806,6 +983,14 @@ func (l *watermarkLedger) resolvedThrough() (through uint64, exact bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.through, !l.lost
+}
+
+// seen reports the highest counter value this ledger has met, resolved or
+// covered by a rebase.
+func (l *watermarkLedger) seen() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return max(l.through, l.highest)
 }
 
 // insertLocked adds counter, known to be above through and not lost, to

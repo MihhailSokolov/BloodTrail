@@ -1627,7 +1627,9 @@ instant of the database:
    at Warn under its own cause: a lineage that could not be read logs
    `could not read the watermark lineage`, and a counter that could not be read logs
    `could not read the watermark counter during the load`, which is what later refuses saves
-   ([§13.4](#134-one-writer)) since nothing rebased the ledger onto it.
+   ([§13.4](#134-one-writer)) since nothing rebased the ledger onto it. A table or row that a
+   write has already found missing is made again before the load begins, so that the load reads it
+   ([§13.3](#133-when-a-bump-fails)).
 
 **Lock order.** DAWGS v1.0's schema DDL (`AssertSchema`, its `schema_up.sql`) runs in one
 transaction that takes `ACCESS EXCLUSIVE` on `graph` and then on `node` and `edge`. Another driver
@@ -1680,18 +1682,39 @@ instead, and gets that same long interval rather than the seconds-scale one a tr
 gets. The boot's attempt to start from the snapshot file is covered the same way, and also deletes
 the file ([§14.3](#143-boot)).
 
-**Memory limit.** If `BLOODTRAIL_MEMORY_LIMIT` is set and the finished snapshot's estimated size
-exceeds it, the load is refused. Whatever the engine had before stays in place (at startup, that
-means no replica, so every query goes to PostgreSQL), and the load is retried every 10 minutes.
+**A property no replica can hold.** PostgreSQL's `jsonb` stores numbers of any size, and a `float64`
+ends near 1.8 × 10³⁰⁸. A number past that as the value of a property, or a `properties` column that
+holds no JSON object, fails the load (`snapshot.PropertyError`): stored as infinity or left out, it
+would make an answer wrong. Every load of the same graph fails the same way, so the next one comes
+after 10 minutes, and queries stay with PostgreSQL. The error names the node's database id and the
+property and quotes at most 64 bytes of the value, which can be megabytes long. A write through the
+driver that stores such a value ends in the same state: its read-back meets the same error, enters
+FALLBACK, and that fallback's load meets it again. A number that large inside a list or an object
+does not stop a load, since those are kept as text; a query that reads it declines.
+
+**Memory limit.** If `BLOODTRAIL_MEMORY_LIMIT` is set, a load is refused when its snapshot needs
+more than that: its estimated size plus room for one write
+([§15.2](#152-what-the-estimate-leaves-out)). Whatever the engine had before stays in place (at
+startup, that means no replica, so every query goes to PostgreSQL), and the load is retried every 10
+minutes. The refusal does not wait for the whole graph: `snapshot.Budget` adds up what the rows
+staged so far are certain to need, a few additions per node and one comparison per edge, and ends
+the load, and its query, once that passes the limit. The sum is a lower bound of what the finished
+snapshot is checked for, so it never ends a load that check would have accepted
+(`TestBudgetNeverEndsALoadThatFits`): it leaves out what depends on the finished graph, such as the
+kind sets and the objectid index, and counts an edge whose endpoint was never staged, which the
+build drops, only until that decides the matter, when it looks the endpoints up. On 300,000 nodes
+and as many edges, a load under a limit of 1 MiB ended after 18 ms and 2 MiB of heap, where reading
+everything first had taken 0.8 s and 129 MiB.
 
 **Code.** [`load.go`](internal/engine/load.go): `loadSnapshot` (and `LoadSnapshot`, the exported
 form the benchmarks use, which reads neither the counter nor the lineage), `loadedWatermark`,
 `loadKinds`, `loadNodes`, `goRecovered`, `parseLoadedProps`, `loadPanicError`, `loadEdges`,
-`probeMultiGraph`.
-[`engine.go`](internal/engine/engine.go):
-`rebuildOnce`, `adoptRebuiltView`. [`watermark.go`](internal/engine/watermark.go):
-`adoptRebuiltViewAndRebase`. [`background_panic.go`](internal/engine/background_panic.go):
-`backgroundPanicked`, `recoverRebuildPanic`, `bootFromSnapshotFile`, `recoverSnapshotFileBootPanic`.
+`probeMultiGraph`. [`budget.go`](internal/engine/snapshot/budget.go): `Budget`, `BudgetError`,
+`NeededBytes`, `MinOverlayBytes`. [`props.go`](internal/engine/snapshot/props.go): `PropertyError`.
+[`engine.go`](internal/engine/engine.go): `rebuildOnce`, `refuseOverBudget`, `adoptRebuiltView`.
+[`watermark.go`](internal/engine/watermark.go): `adoptRebuiltViewAndRebase`.
+[`background_panic.go`](internal/engine/background_panic.go): `backgroundPanicked`,
+`recoverRebuildPanic`, `bootFromSnapshotFile`, `recoverSnapshotFileBootPanic`.
 
 ---
 
@@ -3969,7 +3992,7 @@ the engine to FALLBACK.
 11. Create the new view, `current.WithSegment(seg)`, and **warm** it: build its helper structures
     now, on the write path, not in the next reader ([§6.5](#65-the-view-a-base-plus-deltas)).
 12. If `BLOODTRAIL_MEMORY_LIMIT` is set and the new view's estimated size exceeds it, enter
-    FALLBACK.
+    FALLBACK. The load that ends it may have to wait ([§12.5](#125-fallback)).
 13. **Publish** the view with one atomic pointer store, and log `bloodtrail: write-through applied`.
 14. **Maintenance**: merge the segment stack if it has more than 32 segments, and start a background
     compaction if the delta has grown large ([§14.1](#141-compaction)).
@@ -4062,6 +4085,17 @@ end-to-end test asserts exactly one full load, at startup, across an install, an
 analysis run ([§16.3](#163-the-blind-spot-and-the-end-to-end-test)). Deleting most of the collected
 data does, by the bound above.
 
+Recovery begins at once, with one exception. A write that takes the view over the memory limit is
+often cured by the load, which folds the delta into the base, so the first such load runs at once
+too. But a limit that leaves less room above the base than an ordinary write needs is passed by the
+next write again, and every write would cost a load of the whole graph. So there is at most one load
+for this reason per 10 minutes (`limitPause`): a write that passes the limit again sooner enters
+FALLBACK, and its load begins when 10 minutes have passed since the last one did. PostgreSQL answers
+meanwhile, and a Warn line, repeated at most every 10 minutes, gives the bytes the view needed, the
+limit and the time until the next load. A fallback for any other reason in that time ends the wait
+and loads at once. A write that merely finds the engine in FALLBACK does not, nor does a rebuild
+asked for to restore trust in the counter.
+
 Recovery retries after 100 ms, doubling up to 30 s between attempts; a load refused by the memory
 limit waits 10 minutes, and so does a load that panicked (`loadRetryDelayAfter`), because a panic
 that depends on the data recurs on every attempt and the engine serves correctly from PostgreSQL
@@ -4069,8 +4103,10 @@ meanwhile. Both shapes of such a panic count: one on the rebuild's own goroutine
 records, and one on a load goroutine, which is recovered there and returned as an error of its own
 type ([Section 7](#7-loading-the-replica-from-postgresql)) -- the likelier of the two, since
 parsing and staging are where the data is touched. A load that fails because the graph is past what
-a snapshot can index ([Section 19](#19-limitations)) waits as long, for the same reason. None of
-these advances the doubling schedule, so the fast retry is back for whatever outcome comes next. The startup load and fallback recovery
+a snapshot can index ([Section 19](#19-limitations)), or because a node has a property no snapshot
+can hold ([Section 7](#7-loading-the-replica-from-postgresql)), waits as long, for the same reason.
+None of these advances the doubling schedule, so the fast retry is back for whatever outcome comes
+next. The startup load and fallback recovery
 share one flag, so at most one retry-until-adopted loop runs at a time; when a loop finishes it
 re-checks the state, so a write that re-entered FALLBACK just as a load was adopted is not left
 stranded. A loop also ends once another adoption has done its job (`rebuildLoopNeeded`): a view is
@@ -4094,6 +4130,8 @@ benchmark call `RebuildNow`; in production the loops are the only adopters.
 `buildApplySegment`, `kindLookup`, `tombstoneNodeWithCascade`, `viewCandidates`,
 `collectViewCandidates`, `enterFallback`, `startFallbackRebuild`, `runFallbackRebuild`,
 `rebuildLoopNeeded`, `endSupersededLoop`.
+[`limit_pause.go`](internal/engine/limit_pause.go): `limitPause`, `enterFallbackOverLimit`,
+`waitOutLimitPause`.
 [`changes.go`](internal/engine/changes.go) (`ChangeSet`),
 [`changes_scope.go`](internal/engine/changes_scope.go) (`WriteScope`),
 [`readback.go`](internal/engine/readback.go) (`readBack`, `rereadByID`, `resolveCriteriaKinds`,
@@ -4246,6 +4284,19 @@ preconditions, and if one has, it removes its own file (`snapshot file not writt
 `a watermark bump failed while the file was being written`, followed by
 `snapshot file invalidated`). Whichever removal comes last, no such file survives.
 
+**A row that is gone.** A bump that finds no row to update, or no table, fails like any other, but
+no later one would succeed either: somebody dropped or emptied the table under the running server,
+and only the next start would have made it again. Until then every write would enter FALLBACK and
+cost a full load. So the load that follows such a failure first makes the table and the row again
+(`recreateLostWatermark`), which leaves the loss at the cost of one load, and logs that at Warn. The
+row always gets a lineage of its own ([§13.5](#135-the-lineage)), because nothing counted what was
+written while it was missing: no file saved before is accepted again. Its counter starts 2³² above
+the highest value this process has seen, so that no value is given out twice even if another server
+had counted on. Two servers that do this at once end with one row, since the primary key admits only
+one; the second finds a lineage it does not know and leaves the row as it is. If somebody puts the
+old row back instead, from a dump say, its lineage is one that old files name, so it is replaced. An
+engine that is off, or whose DAWGS version is not confirmed, runs no load and makes nothing here.
+
 The engine also keeps three generation counters for failures (occurred, settled, and resolved by a
 load that started after the settle). It trusts its own freshness only when the three agree, the
 watermark is converged, and it is SERVING; this trust is computed on demand, never stored. To clear
@@ -4305,7 +4356,8 @@ A lineage ends by being replaced with a fresh random UUID, never reused, so no c
 before can vouch for anything after:
 
 - a table created from scratch, in a new or reset database, gets a lineage of its own from the
-  column's default;
+  column's default, and so does a table or row that a running server makes again after losing it
+  ([§13.3](#133-when-a-bump-fails));
 - the installer ends it around every stretch in which the stock image owns the graph
   ([§18.3](#183-the-installer)): `bloodtrail rollback` once the original image is running again
   (also when that restart fails), `bloodtrail install` right before it writes its override and the
@@ -4337,9 +4389,9 @@ a database backup, even one that restores the very lineage a file names: the bum
 transaction of its own before the write it guards, so a dump taken while writes land can hold
 counter N without write N, and a file stamped N would vouch for a write the restored database never
 saw. A restore that leaves the counter *behind* a file's stamp is refused at the next boot as a
-backstop ([§13.6](#136-rows-inserted-behind-the-counter)), but one that leaves it at or above the
-stamp cannot be told apart from ordinary writes, so ending the lineage remains the operator's
-obligation.
+backstop ([§13.6](#136-rows-inserted-behind-the-counter)), and so is one that leaves it above the
+stamp, but one that leaves it exactly at the stamp cannot be told apart from a quiet restart, so
+ending the lineage remains the operator's obligation.
 
 ### 13.6 Rows inserted behind the counter
 
@@ -4363,22 +4415,29 @@ restored backup whose lineage nobody ended does. Without this check, a write mad
 bump the counter back up to the file's stamp and make the file look current, although PostgreSQL
 had lost rows the file holds (`counterBehindFile`).
 
+And a file is refused when the counter recorded at start is already *past* the file's counter
+(`writes were counted after the file was written and before this process started`, with the same two
+attributes; `writesBeforeStart`). The numbers in between belong to a process that ended without
+saving, after a crash for example, or to another server. This process never saw those writes and
+never will, so it goes to PostgreSQL at once instead of reading the file and then waiting for them.
+Its own writes cannot trip the check, since they all come after the start counter was recorded.
+
 The check is sound only as a refusal. It sees inserts, not updates or deletes, which leave the
 sequences where they were, and only inserts made after the save read the positions it stamps: one
 made earlier, while the saving process was still running, is already behind them. So it does not
 replace ending the lineage. A sequence that moved for any other reason (a reset, a crash that let
 PostgreSQL skip ahead, a second BloodTrail process writing while this one started) costs a rebuild,
-never a wrong adoption. If the start state cannot be read within 5 s, neither this check nor the
-counter one above has anything to compare against, so that boot adopts no snapshot file at all
+never a wrong adoption. If the start state cannot be read within 5 s, none of these checks
+has anything to compare against, so that boot adopts no snapshot file at all
 (`where PostgreSQL stood when this process started could not be read`) and rebuilds from
-PostgreSQL; the failed read says so at Warn. Refusing costs a load, where adopting a file neither
+PostgreSQL; the failed read says so at Warn. Refusing costs a load, where adopting a file no
 check could weigh risks serving rows PostgreSQL does not hold.
 
 **Code.** [`watermark.go`](internal/engine/watermark.go): `BumpWatermark`, `ReadWatermark`,
 `AdvanceWatermark`, `ResolveAbandonedWrite`, `NoteWatermarkBumpFailure`, `WatermarkTrusted`,
 `watermarkLedger`, `readWatermarkConvergence`, `watermarkConverged`, `adoptRebuiltViewAndRebase`,
-`watermarkLineageDDL`, `ensureWatermarkTable`, `readWatermarkAndLineage`, `captureStartState`,
-`counterBehindFile`, `insertedSinceFile`, `fileRefusal`.
+`watermarkLineageDDL`, `ensureWatermarkTable`, `recreateLostWatermark`, `readWatermarkAndLineage`,
+`captureStartState`, `counterBehindFile`, `writesBeforeStart`, `insertedSinceFile`, `fileRefusal`.
 [`writepool.go`](internal/engine/writepool.go): `writePathPool`.
 [`load.go`](internal/engine/load.go): `loadSnapshot`. [`write_observer.go`](write_observer.go):
 `ensureBumped`. [`dbswitch.go`](internal/dbswitch/dbswitch.go): `endLineageSQL`,
@@ -4577,8 +4636,9 @@ At startup the engine runs one boot goroutine ([`boot.go`](internal/engine/boot.
    [§13.6](#136-rows-inserted-behind-the-counter)). A file those rule out is refused without reading
    the rest, which can run to gigabytes; that is the ordinary outcome of the first boot after
    `bloodtrail install` or `bloodtrail rollback` ended the lineage. If the counter cannot be read at
-   this point, that is no verdict: the check is made again below. Only then is the whole file read
-   and verified.
+   this point, that is no verdict: the check is made again below. A file whose size and node
+   count alone prove that its replica will not fit the memory limit is refused here too
+   (`SnapshotFileFloor`). Only then is the whole file read and verified.
 4. **Otherwise, or if the file is rejected, load from PostgreSQL** (`snapshot rebuilt`,
    `trigger=startup`).
 
@@ -4596,9 +4656,12 @@ equals its stamp" would almost never succeed. Instead:
   unusable for this startup.
 - **A frozen target.** Once the file has been read, the attempt reads PostgreSQL's counter **P** and
   its lineage once, in one statement. A file from another lineage, one stamped ahead of the counter
-  recorded when this process started, or one with rows inserted behind the counter, is refused at
-  once (`fileRefusal`): no write this boot could observe would make it right, so there is nothing to
-  wait for.
+  recorded when this process started or behind it, or one with rows inserted behind the counter, is
+  refused at once (`fileRefusal`): no write this boot could observe would make it right, so there is
+  nothing to wait for. The same questions are asked of the file's header before the file is read, so
+  such a file usually costs no read either. A file that names another graph than the default one is
+  refused in both places too (`refuseOtherGraphsFile`): every graph of a database shares the one
+  counter and lineage, so nothing else would tell a renamed or copied file apart.
 - **The kind table.** Next, the attempt reads PostgreSQL's whole `kind` table and merges it into
   the file's (`mergeFileKinds`, `KindTable.MergeNames`). PostgreSQL's kind table can gain rows with
   no graph write: BloodHound v9.10's startup SQL inserts `ADCSESC16` and
@@ -4613,8 +4676,8 @@ equals its stamp" would almost never succeed. Instead:
   lock while it waits, so it cannot deadlock with DAWGS's schema statements, and it holds its
   connection for that statement only.
 - **Coverage.** With the file stamped **N**, the buffered numbers up to P, sorted, must be exactly
-  N+1, N+2, …, P, each once. A gap means a write this process never saw: another server, or a
-  previous process that crashed mid-write. Numbers above P are ignored; those writes reach the
+  N+1, N+2, …, P, each once. A gap means a write this process has not seen finish: one of its own
+  still in flight, or one of another server. Numbers above P are ignored; those writes reach the
   replica through the ordinary path whichever way the race goes.
 - **Settle-wait.** A write claims its number when it starts but reaches the buffer only when it
   finishes, so a busy startup always has a few numbers in flight. While the only problem is a gap,
@@ -4645,7 +4708,9 @@ from before version 3 among them), a file from another watermark lineage
 (`watermark lineage changed since the file was written`), any file at all when the start state
 could not be read (`where PostgreSQL stood when this process started could not be read`), a file
 stamped ahead of the counter recorded at start
-(`the watermark counter was behind the file's stamp when this process started`), a
+(`the watermark counter was behind the file's stamp when this process started`) or behind it
+(`writes were counted after the file was written and before this process started`), a file of
+another graph (`the file holds another graph than the default one`), a
 file whose id sequences moved while the counter did not
 (`rows were inserted since the file was written by a writer that did not advance the watermark`),
 buffered numbers that contradict the file (`boot write buffer contradicts the file: …`, naming which
@@ -4737,11 +4802,14 @@ merged adjacency, so on the 4.76-million-node graph a view with even a one-edge 
 about 40 MB above its base. The estimate once left those out, charging 36 bytes for a one-edge delta
 whose helpers held 8.7 MB on a million nodes. The delta's own property postings and edge-kind index,
 built per query, are still not counted. It is the figure `BLOODTRAIL_MEMORY_LIMIT` is compared
-against: for a full load, the new base; for each applied write, the warmed view. Because the view's
-figure includes those helpers, about 8 bytes per node plus a few bits per node and per base edge
-above the base's, a limit should leave at least that margin above the base estimate BloodTrail logs,
-or the first write after a load will switch the engine to fallback. The delta needs room on top of
-it: with user-sized nodes, about 40 MiB for a bulk ingest at the entries bound, 60 MiB for 12,000
+against: for a full load and a snapshot file, the new base and room for the smallest write there is
+(`MinOverlayBytes`); for each applied write, the warmed view. That room is about 8 bytes per node,
+the two row arrays every view with a delta carries, and a base that does not leave it is refused,
+since no write could be applied to it. A file that is certain to need more, by its size, is refused
+before it is read. An ordinary write needs more than the smallest: a few bits per node and per base
+edge for the bitsets, and the delta itself. A limit that leaves too little for that is passed again
+and again, at the cost of one load per 10 minutes ([§12.5](#125-fallback)). The room the delta
+needs: with user-sized nodes, about 40 MiB for a bulk ingest at the entries bound, 60 MiB for 12,000
 writes of one node and one edge each, and up to `BLOODTRAIL_COMPACT_BYTES` for uploads that keep
 rewriting the same nodes. A segment's estimate is held to within a factor of 1.6 of the heap it was
 measured to use, either way, by a test. Adopting a compaction and merging the segment stack are not
@@ -4749,6 +4817,12 @@ checked against the limit. An applied write is compared only after its segment i
 several times the memory the segment ends up holding, so the one write that can be arbitrarily
 large, a kind-scoped delete, is capped before anything is built: past the staging bound it is a
 fallback, whatever the limit ([§12.1](#121-record-the-keys-then-read-back-the-truth)).
+
+So the limit bounds the estimated size of the replica the engine keeps, not the memory of the
+process. A load needs more while it runs: the rows it has staged, the arrays it builds from them and
+the replica it is about to replace are all in memory together. With 300,000 nodes and as many edges,
+estimated at 62 MiB, the heap peaked at about 130 MiB during a first load and at about 260 MiB
+during a second one that replaced its replica, garbage not yet collected included.
 
 ### 15.3 Sizing a container
 
@@ -5476,6 +5550,9 @@ in the [README](README.md).
   of reach in practice: that many values would take about 103 GB. A graph past any cannot be loaded:
   every load fails with the reason in the log and is retried, and every query goes to PostgreSQL
   until the graph is back under it ([§14.1](#141-compaction)).
+- **One property value can keep every query on PostgreSQL.** A number past what a `float64` can hold,
+  as the value of a node's property, fails every load until it is changed
+  ([Section 7](#7-loading-the-replica-from-postgresql)). The log names the node and the property.
 - **Some writes cost a full reload**: free-form commands, updates or deletes by filters BloodTrail
   cannot list, writes with an unknown outcome, and writes through read transactions. A reload is
   adopted only once no write lands while it runs, so under writes that never pause for that long,
@@ -5664,7 +5741,7 @@ startup with an error naming the variable. The [README](README.md) is the operat
 | `BLOODTRAIL_SNAPSHOT_DIR` | unset | Directory for the snapshot file; unset means none is read or written. A file is used only while PostgreSQL is still in the lineage it names; anything that writes the graph outside BloodTrail must end the lineage or delete the file first ([§13.5](#135-the-lineage)) |
 | `BLOODTRAIL_COMPACT_ENTRIES` | `65536` | Delta entries that trigger compaction; `0` = no bound on this dimension |
 | `BLOODTRAIL_COMPACT_BYTES` | `512MiB` | Approximate delta bytes that trigger compaction; `0` = no bound; both `0` disables compaction |
-| `BLOODTRAIL_MEMORY_LIMIT` | unset | Upper bound on the replica's estimated size ([§7](#7-loading-the-replica-from-postgresql), [§12.4](#124-apply-step-by-step)) |
+| `BLOODTRAIL_MEMORY_LIMIT` | unset | Upper bound on the replica's estimated size, not on the memory of the process ([§7](#7-loading-the-replica-from-postgresql), [§12.5](#125-fallback), [§15.2](#152-what-the-estimate-leaves-out)) |
 | `BLOODTRAIL_LOG_LEVEL` | unset | `debug`, `info`, `warn` or `error`; can only show *more* of BloodTrail's messages than BloodHound's own setting |
 | `GOMEMLIMIT` | unset | Go's soft memory limit; recommended ([§15.3](#153-sizing-a-container)) |
 
@@ -5693,14 +5770,17 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `write-through apply panicked` | Error | `Apply` panicked after its write committed (with `panic` and `stack`); the engine enters FALLBACK with reason `apply panicked: …` and the write's caller sees success |
 | `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | A background load, the boot's attempt to start from the snapshot file, or a compaction panicked (with `panic` and `stack`); the engine enters FALLBACK with reason `snapshot rebuild panicked: …` / `snapshot file boot panicked: …` / `compaction panicked: …` and keeps retrying the load. The file whose boot panicked is deleted |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted; `trigger` is `startup`, `fallback` or `manual` |
-| `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited to once per 10 minutes |
+| `snapshot rebuild refused: exceeds memory limit` | Warn | The graph does not fit `BLOODTRAIL_MEMORY_LIMIT` together with room for one write: `needed` against `limit`. With `read_all=false` the load was ended early, and `nodes`, `edges` and `needed` are what it had come to by then. At most once per 10 minutes |
+| `the memory limit leaves too little room for writes; PostgreSQL answers every query until the next load` | Warn | A second write within 10 minutes took the view over `BLOODTRAIL_MEMORY_LIMIT` (`needed`, `limit`), so the next load waits (`next_load_in`). At most once per 10 minutes ([§12.5](#125-fallback)) |
 | `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A retry loop's load, or the loop itself, was no longer needed, because another rebuild had been adopted (`rebuildLoopNeeded`, [§12.5](#125-fallback)) |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
 | `snapshot file loaded` / `rejected` / `written` | Info | The file was used (with `replayed_writes` and `lineage`) / not used (with `reason`, or `error` for an unreadable or older-version file) / saved (with `watermark`, `lineage`, `node_id_seq`, `edge_id_seq`) |
 | `snapshot file rejected`, reason `watermark lineage changed since the file was written` | Info | The file names another lineage than PostgreSQL's. Expected on the first boot after `bloodtrail install`, and against a different or reset database |
 | `snapshot file rejected`, reason `rows were inserted since the file was written by a writer that did not advance the watermark` | Info | The counter still reads the file's stamp but an id sequence moved |
 | `snapshot file rejected`, reason `the watermark counter was behind the file's stamp when this process started` | Info | PostgreSQL went back since the file was written, as a restored backup does (with `file_watermark`, `start_watermark`) |
-| `snapshot file rejected`, reason `where PostgreSQL stood when this process started could not be read` | Info | The start-state read failed, so the two checks it feeds cannot be made; no file is adopted this start (with `file_watermark`) |
+| `snapshot file rejected`, reason `writes were counted after the file was written and before this process started` | Info | The process before this one ended without saving its last writes, as a crash does, or another server wrote (with `file_watermark`, `start_watermark`); rejected without waiting |
+| `snapshot file rejected`, reason `the file holds another graph than the default one` | Info | The file was renamed or copied from another graph's (with `file_graph`, `default_graph`) |
+| `snapshot file rejected`, reason `where PostgreSQL stood when this process started could not be read` | Info | The start-state read failed, so the checks it feeds cannot be made; no file is adopted this start (with `file_watermark`) |
 | `snapshot file rejected`, reason `boot write buffer contradicts the file: …` | Info | A buffered boot write's counter contradicts the file (counted twice, at or below the stamp, or the counter below the stamp); rejected without waiting |
 | `snapshot file rejected`, reason `boot write replay cannot be expressed as a delta: …` | Info | A buffered boot write's read-back met the one key it cannot resolve ([§12.3](#123-reading-back)); the view would otherwise be published missing a row |
 | `snapshot file rejected`, reason `read pg watermark failed` / `read pg kind table failed` | Info | The adoption could not read PostgreSQL's counter and lineage, or its kind table (with `error`); the boot rebuilds from PostgreSQL instead ([§14.3](#143-boot)) |
@@ -5721,6 +5801,8 @@ BloodTrail's messages start with `bloodtrail:`; debug messages appear with
 | `snapshot file invalidated` | Info | A write reached PostgreSQL uncounted, so the file was deleted; also logged when a save deletes the file it had just written for that reason, and when the boot deletes a file whose loading panicked (reason `booting from it panicked`) |
 | `snapshot file invalidation failed` / `snapshot file not invalidated` | Warn | That delete, or the directory sync that makes it durable, failed (with `removed`), or no file path could be worked out yet, so there was nothing to delete (reason `no snapshot file path resolved yet`); delete the file by hand before the next restart |
 | `watermark bump failed` | Warn | The counter could not be incremented for a write |
+| `the watermark row was missing and has been recreated in a new lineage; snapshot files saved before this are no longer accepted` | Warn | Somebody dropped or emptied `bloodtrail_watermark` under the running server; the next load made it again ([§13.3](#133-when-a-bump-fails)) |
+| `the watermark row is missing and could not be recreated; every write costs a full rebuild until it is` | Warn | That failed (with `error`), and is tried again before the next load |
 | `compaction failed` | Warn | The delta could not be folded into a new base (with `error`); the engine enters FALLBACK with reason `compaction failed: …` ([§14.1](#141-compaction)) |
 | `compaction started` / `finished` / `discarded` | Info | Background compaction (a panic logs `compaction panicked`, above). `finished` carries `carried_edges`: delta edges re-carried because their endpoint has not arrived, which is what leaves the post-compaction save with a non-empty delta and no file to write ([§14.2](#142-the-snapshot-file)) |
 

@@ -35,7 +35,7 @@ import (
 // asks for it (loadSnapshot), since only a snapshot that may end up in a
 // snapshot file needs one.
 func LoadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool) (*snapshot.Snapshot, error) {
-	snap, _, err := loadSnapshot(ctx, pgDriver, pool, false, false)
+	snap, _, err := loadSnapshot(ctx, pgDriver, pool, false, false, 0)
 	return snap, err
 }
 
@@ -88,7 +88,11 @@ type loadedWatermark struct {
 // file, and one with no counter never rebases the ledger -- and each failure
 // comes back as its own error (counterErr, lineageErr) for the caller to say
 // what it costs, rather than one standing in for the other.
-func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool) (snap *snapshot.Snapshot, loaded loadedWatermark, err error) {
+//
+// memoryLimit, when it is not 0, ends the load with a *snapshot.BudgetError as
+// soon as the rows read so far make a snapshot that is certain not to fit it
+// (snapshot.Budget). A load that finishes may still not fit: the caller checks.
+func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool, memoryLimit uint64) (snap *snapshot.Snapshot, loaded loadedWatermark, err error) {
 	graphModel, ok := pgDriver.DefaultGraph()
 	if !ok {
 		return nil, loaded, fmt.Errorf("engine: LoadSnapshot: no default graph is set")
@@ -114,14 +118,15 @@ func loadSnapshot(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, 
 	}
 
 	builder := snapshot.NewBuilder(graphModel.ID)
+	budget := snapshot.NewBudget(builder, memoryLimit)
 
 	if err := loadKinds(ctx, tx, builder); err != nil {
 		return nil, loaded, err
 	}
-	if err := loadNodes(ctx, tx, graphModel.ID, builder); err != nil {
+	if err := loadNodes(ctx, tx, graphModel.ID, builder, budget); err != nil {
 		return nil, loaded, err
 	}
-	if err := loadEdges(ctx, tx, graphModel.ID, builder); err != nil {
+	if err := loadEdges(ctx, tx, graphModel.ID, builder, budget); err != nil {
 		return nil, loaded, err
 	}
 
@@ -268,12 +273,21 @@ type nodePropsParseResult struct {
 // this function's error rather than the end of the process: errgroup does
 // not propagate panics, and rebuildOnce's own recover only covers its own
 // goroutine. See goRecovered for why that is safe here.
-func loadNodes(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.Builder) error {
-	rows, err := tx.Query(ctx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id", graphID)
+//
+// The query has a context of its own, ended before the rows are closed: closing
+// rows that were not read to the end reads the rest of them first, so a load
+// that gives up early (budget, a property no snapshot can hold) would still
+// fetch the whole table. Ending the context drops the connection instead, and
+// with it the load's transaction. After a complete read it has no effect.
+func loadNodes(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.Builder, budget *snapshot.Budget) error {
+	queryCtx, stop := context.WithCancel(ctx)
+	rows, err := tx.Query(queryCtx, "SELECT id, kind_ids, properties FROM node WHERE graph_id = $1 ORDER BY id", graphID)
 	if err != nil {
+		stop()
 		return fmt.Errorf("engine: LoadSnapshot: query nodes: %w", err)
 	}
 	defer rows.Close()
+	defer stop() // before rows.Close
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 1 {
@@ -340,6 +354,9 @@ func loadNodes(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.
 			}
 			if err := builder.AddParsedNode(p.databaseID, p.kindIDs, res.parsed); err != nil {
 				return fmt.Errorf("engine: LoadSnapshot: add node: %w", err)
+			}
+			if err := budget.NodeStaged(); err != nil {
+				return fmt.Errorf("engine: LoadSnapshot: %w", err)
 			}
 		}
 		return nil
@@ -437,13 +454,17 @@ func panicLoadError(what string, r any) error {
 // loadEdges streams every edge of graphID into builder. Edges may arrive in
 // any order; the Builder resolves and sorts them at Build time, dropping
 // (and counting in the resulting Snapshot's DroppedEdges) any edge whose
-// endpoint doesn't resolve to a node loadNodes staged.
-func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.Builder) error {
-	rows, err := tx.Query(ctx, "SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1", graphID)
+// endpoint doesn't resolve to a node loadNodes staged. It gives up early as
+// loadNodes does, and ends its query the same way.
+func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.Builder, budget *snapshot.Budget) error {
+	queryCtx, stop := context.WithCancel(ctx)
+	rows, err := tx.Query(queryCtx, "SELECT id, start_id, end_id, kind_id FROM edge WHERE graph_id = $1", graphID)
 	if err != nil {
+		stop()
 		return fmt.Errorf("engine: LoadSnapshot: query edges: %w", err)
 	}
 	defer rows.Close()
+	defer stop() // before rows.Close
 
 	for rows.Next() {
 		var (
@@ -454,6 +475,9 @@ func loadEdges(ctx context.Context, tx pgx.Tx, graphID int32, builder *snapshot.
 			return fmt.Errorf("engine: LoadSnapshot: scan edge: %w", err)
 		}
 		builder.AddEdge(uint64(id), uint64(start), uint64(end), kind)
+		if err := budget.EdgeStaged(); err != nil {
+			return fmt.Errorf("engine: LoadSnapshot: %w", err)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("engine: LoadSnapshot: edge rows: %w", err)

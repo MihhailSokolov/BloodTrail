@@ -19,6 +19,7 @@ import (
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -526,5 +527,67 @@ func TestFileBootQuietlyMissesWithNoSnapshotFileYet(t *testing.T) {
 	}
 	if strings.Contains(logged, "bloodtrail: snapshot file loaded") {
 		t.Fatalf("logged \"snapshot file loaded\" with no file ever present:\n%s", logged)
+	}
+}
+
+// TestFileBootRefusesAFileOfAnotherGraph: a snapshot file names the graph it
+// was saved from, and every graph id in a database shares one watermark row,
+// so neither the lineage nor the counter can tell two graphs' files apart.
+// Only the file's name does, and a file can be renamed or copied: one whose
+// content names another graph than the default one must be refused, on its
+// unverified header alone, and again on what the full read verified.
+func TestFileBootRefusesAFileOfAnotherGraph(t *testing.T) {
+	dsn := graphtest.PGAvailable(t)
+	ctx := context.Background()
+
+	pgDriver, pool := graphtest.OpenPG(t, dsn)
+	graphtest.WipeGraph(t, pgDriver)
+
+	dir := t.TempDir()
+	seedFileBootSnapshot(t, ctx, pgDriver, pool, dir)
+	path := snapshotFilePathFor(t, pgDriver, dir)
+
+	refuse := func(t *testing.T) (fileRead bool) {
+		t.Helper()
+		eng, buf := newLogCapturingEngine(pgDriver, pool, dir)
+		eng.captureStartState(ctx) // what Start does, in its order
+		eng.bootGap.activate()
+		previousRead := readSnapshotFile
+		readSnapshotFile = func(path string) (*snapshot.Snapshot, snapshot.Stamp, error) {
+			fileRead = true
+			snap, stamp, err := previousRead(path)
+			if err == nil {
+				snap.GraphID = -7
+			}
+			return snap, stamp, err
+		}
+		defer func() { readSnapshotFile = previousRead }()
+
+		if eng.tryLoadSnapshotFile(ctx) {
+			t.Fatalf("adopted a file that names another graph:\n%s", buf.String())
+		}
+		logged := buf.String()
+		if !strings.Contains(logged, "bloodtrail: snapshot file rejected") || !strings.Contains(logged, reasonOtherGraph) || !strings.Contains(logged, "file_graph=-7") {
+			t.Fatalf("the refusal did not say the file is another graph's:\n%s", logged)
+		}
+		return fileRead
+	}
+
+	// The header is this graph's, the verified content is not.
+	if !refuse(t) {
+		t.Fatalf("setup: the file was refused before it was read")
+	}
+
+	// The header already names the other graph.
+	snap, stamp, err := snapshot.ReadSnapshotFile(path)
+	if err != nil {
+		t.Fatalf("ReadSnapshotFile: %v", err)
+	}
+	snap.GraphID = -7
+	if err := snapshot.WriteSnapshotFile(path, snap, stamp); err != nil {
+		t.Fatalf("WriteSnapshotFile: %v", err)
+	}
+	if refuse(t) {
+		t.Fatalf("the whole file was read although its header already names another graph")
 	}
 }

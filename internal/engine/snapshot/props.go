@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -234,17 +235,18 @@ func (p *PropStore) decode(e propEntry) any {
 	case propKindArray:
 		var v []any
 		if err := json.Unmarshal(p.arena[e.ref:e.ref+e.len], &v); err != nil {
-			// The arena only ever holds bytes this package itself wrote from
-			// already-validated JSON (see parseNodeProps), so a decode
-			// failure here means PropStore's own invariant was violated,
-			// not bad input -- a programmer error worth failing loudly on.
-			panic(fmt.Sprintf("snapshot: PropStore: corrupt array bytes for prop %d: %v", e.prop, err))
+			// The arena only ever holds valid JSON (see parseNodeProps), so
+			// this is a number inside it that no float64 holds -- or, if not
+			// that, PropStore's own invariant violated. There is no value to
+			// return for either; the serving layer recovers the panic into a
+			// decline, and PostgreSQL answers.
+			panic(fmt.Sprintf("snapshot: PropStore: array of prop %d does not decode: %s", e.prop, shortText(err.Error())))
 		}
 		return v
 	case propKindObject:
 		var v map[string]any
 		if err := json.Unmarshal(p.arena[e.ref:e.ref+e.len], &v); err != nil {
-			panic(fmt.Sprintf("snapshot: PropStore: corrupt object bytes for prop %d: %v", e.prop, err))
+			panic(fmt.Sprintf("snapshot: PropStore: object of prop %d does not decode: %s", e.prop, shortText(err.Error())))
 		}
 		return v
 	default:
@@ -362,12 +364,14 @@ func ParseProps(propsJSON []byte) (ParsedProps, error) {
 }
 
 // parseNodeProps decodes a node's jsonb property bag into parsedProp
-// values. propsJSON may be nil or empty, meaning no properties. Malformed
-// JSON is impossible in practice (jsonb guarantees valid JSON on the way
-// out of PostgreSQL), but is still surfaced as an error rather than
-// panicking or silently dropping data: a decode failure here
-// can only mean programmer error (e.g. hand-written test JSON), and should
-// fail loudly.
+// values. propsJSON may be nil, empty or a JSON null, which all mean no
+// properties. Malformed JSON is impossible in practice (jsonb guarantees
+// valid JSON on the way out of PostgreSQL), but valid jsonb is not always
+// something a snapshot can hold: every failure here is a PropertyError.
+//
+// A number no float64 holds is found here only as a property's own value. One
+// inside a list or an object stays in that value's JSON text, and the queries
+// that read the value decline (PropStore.decode).
 func parseNodeProps(propsJSON []byte) ([]parsedProp, error) {
 	if len(propsJSON) == 0 {
 		return nil, nil
@@ -376,7 +380,7 @@ func parseNodeProps(propsJSON []byte) ([]parsedProp, error) {
 	var raw map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(propsJSON))
 	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode property bag: %w", err)
+		return nil, propertyBagError(propsJSON, err)
 	}
 
 	out := make([]parsedProp, 0, len(raw))
@@ -400,7 +404,7 @@ func parseNodeProps(propsJSON []byte) ([]parsedProp, error) {
 		case '"':
 			var s string
 			if err := json.Unmarshal(trimmed, &s); err != nil {
-				return nil, fmt.Errorf("decode property %q: %w", name, err)
+				return nil, &PropertyError{problem: fmt.Sprintf("property %q: decode string: %s", shortText(name), shortText(err.Error()))}
 			}
 			pp.kind = propKindString
 			pp.bytes = []byte(s)
@@ -413,7 +417,7 @@ func parseNodeProps(propsJSON []byte) ([]parsedProp, error) {
 		default:
 			var f float64
 			if err := json.Unmarshal(trimmed, &f); err != nil {
-				return nil, fmt.Errorf("decode property %q: %w", name, err)
+				return nil, numberPropertyError(name, trimmed)
 			}
 			pp.kind = propKindNumber
 			if !numberSpellingCanonical(trimmed, f) {
@@ -465,6 +469,65 @@ func allDecimalDigits(b []byte) bool {
 // maxPropArena's bytes, or maxRowOffset's property values or kind labels.
 // Building it again from the same graph fails the same way.
 var ErrLimit = errors.New("the graph is past a limit of the in-memory snapshot")
+
+// PropertyError is the error of a node whose properties PostgreSQL holds and a
+// snapshot cannot: a jsonb number is a numeric and can lie outside every
+// float64, and a jsonb column holds any JSON value, not only an object. Like
+// ErrLimit it is a fact about the graph, not about the attempt: loading the
+// same graph again fails the same way, until something rewrites the node.
+//
+// The number is not rounded to infinity and the property not left out, since
+// either would answer queries with something PostgreSQL does not hold.
+//
+// Its text goes into log lines, so it stays short whatever the row holds: of
+// a value only a number is quoted, and that, like the property's name, only
+// up to shortText's bound. encoding/json's own errors are not passed on for a
+// number, because they quote all of it.
+type PropertyError struct{ problem string }
+
+func (e *PropertyError) Error() string { return e.problem }
+
+// propertyBagError is the PropertyError of a property bag that did not decode
+// as a JSON object, with encoding/json's reason err.
+func propertyBagError(propsJSON []byte, err error) error {
+	holds := ""
+	if trimmed := bytes.TrimSpace(propsJSON); len(trimmed) > 0 {
+		switch c := trimmed[0]; {
+		case c == '[':
+			holds = "a JSON array"
+		case c == '"':
+			holds = "a JSON string"
+		case c == 't', c == 'f':
+			holds = "a JSON boolean"
+		case c == '-', c >= '0' && c <= '9':
+			holds = "a JSON number"
+		}
+	}
+	if holds == "" {
+		return &PropertyError{problem: "the property bag does not decode: " + shortText(err.Error())}
+	}
+	return &PropertyError{problem: "the property bag is " + holds + ", not an object"}
+}
+
+// numberPropertyError is the PropertyError of a property whose number text no
+// float64 holds.
+func numberPropertyError(name string, text []byte) error {
+	return &PropertyError{problem: fmt.Sprintf("property %q holds a number a float64 cannot hold: %s", shortText(name), shortText(string(text)))}
+}
+
+// shortText is s for a log line or a panic: whole up to 64 bytes, and past
+// that its beginning and its length.
+func shortText(s string) string {
+	const keep = 64
+	if len(s) <= keep {
+		return s
+	}
+	cut := keep
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s... (%d bytes)", s[:cut], len(s))
+}
 
 // maxPropID is the largest value PropID (a uint16) can hold, and therefore
 // the largest number of distinct property names minus one -- math.MaxUint16

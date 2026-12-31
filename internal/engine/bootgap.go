@@ -283,9 +283,10 @@ const (
 // by THIS process's own observers -- replayable from its ChangeSet, or
 // known to have committed nothing -- and file + replay reproduces
 // PostgreSQL's state at pgSnapshot. A hole means some write landed that
-// nothing accounted for (another process, or a crash-window write from the
-// previous one), and the file must be rejected exactly as the plain
-// equality check this generalizes rejected any advance at all. The
+// nothing accounted for (another process's; one from before this process
+// started refused the file already, writesBeforeStart), and the file must be
+// rejected exactly as the plain equality check this generalizes rejected
+// any advance at all. The
 // settle-wait design (adoptSnapshotFileView) exists because a hole can
 // also be transient -- an Apply still in flight -- which waiting, not
 // rejecting, resolves (bootGapHole); this predicate stays time-blind and

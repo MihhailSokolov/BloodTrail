@@ -45,7 +45,7 @@ func TestRebuildWarmsItsBaseOutsideApplyMu(t *testing.T) {
 
 	previousLoad := loadSnapshotFn
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
-	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool, uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		return loaded, loadedWatermark{}, nil
 	}
 	warmed := watchWarmNewBase(t, eng)
@@ -99,7 +99,7 @@ func TestRebuildSkipsTheWarmWhenAWriteLandedDuringItsLoad(t *testing.T) {
 
 	previousLoad := loadSnapshotFn
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
-	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool, uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		eng.applyEpoch.Add(1) // an Apply ran while this loaded
 		return loaded, loadedWatermark{}, nil
 	}

@@ -337,7 +337,7 @@ func (e *Engine) Apply(ctx context.Context, scope *WriteScope) {
 	// rather than computed and discarded.
 	if e.cfg.MemoryLimit > 0 {
 		if approxBytes := newView.ApproxBytes(); approxBytes > uint64(e.cfg.MemoryLimit) {
-			e.enterFallback(ctx, fmt.Sprintf("applied view exceeds memory limit (%d > %d bytes)", approxBytes, uint64(e.cfg.MemoryLimit)))
+			e.enterFallbackOverLimit(ctx, approxBytes)
 			return
 		}
 	}
@@ -907,9 +907,20 @@ func kindsIntersect(have, want []snapshot.KindID) bool {
 //     rebuild the snapshot from scratch and return the engine to
 //     stateServing (runFallbackRebuild).
 //
+// The rebuild begins at once, whatever the reason: a pause between loads that
+// writes over the memory limit have caused (limitPause) ends here.
+// enterFallbackOverLimit is the entry for that one reason.
+//
 // Callers hold applyMu; nothing here acquires it (the rebuild goroutine
 // acquires it later, on its own, when it publishes).
 func (e *Engine) enterFallback(ctx context.Context, reason string) {
+	e.limitPause.end()
+	e.fallBack(ctx, reason)
+}
+
+// fallBack is what enterFallback and enterFallbackOverLimit share: the state,
+// the log line and the recovery goroutine.
+func (e *Engine) fallBack(ctx context.Context, reason string) {
 	e.withdrawCleanPoints()
 	if e.state.CompareAndSwap(stateServing, stateFallback) {
 		e.cfg.Log.WarnContext(ctx, "bloodtrail: fallback entered", slog.String("reason", reason))
@@ -1014,6 +1025,9 @@ func (e *Engine) claimRebuildLoop() bool {
 // call) ends the fallback too rather than leaving the engine declining
 // behind an already-trustworthy replica.
 //
+// A fallback that a write over the memory limit caused may have to wait before
+// its load (waitOutLimitPause, limit_pause.go).
+//
 // The loop also ends once nothing needs it any more (rebuildLoopNeeded),
 // checked before each attempt and after one that was not adopted: another
 // adoption -- a manual RebuildNow -- can end the fallback and serve every
@@ -1040,6 +1054,9 @@ func (e *Engine) runFallbackRebuild() {
 		if !e.rebuildLoopNeeded() {
 			e.endSupersededLoop()
 			return
+		}
+		if e.waitOutLimitPause(e.bgCtx) {
+			continue
 		}
 
 		adopted, err := e.rebuildOnce(e.bgCtx, triggerFallback)
@@ -1093,9 +1110,15 @@ const trustRebuildMinInterval = fallbackRetryMax
 // given now and the last trust launch, both UnixNano, it returns whether a
 // launch may happen immediately, and otherwise how long a delayed launcher
 // must wait for the interval to elapse.
+//
+// The two are wall-clock times, so a clock set back leaves the last launch
+// ahead of now. The interval counts as over then: waiting for the clock to
+// catch up with the stamp could hold a trust rebuild, and with it every
+// snapshot-file save, for hours. Callers read the stamp before the clock, so
+// a launch stamped in between is never mistaken for that.
 func trustRebuildDelay(nowNano, lastNano int64) (launchNow bool, wait time.Duration) {
 	elapsed := nowNano - lastNano
-	if elapsed >= int64(trustRebuildMinInterval) {
+	if elapsed < 0 || elapsed >= int64(trustRebuildMinInterval) {
 		return true, 0
 	}
 	return false, time.Duration(int64(trustRebuildMinInterval) - elapsed)
@@ -1152,8 +1175,8 @@ func (e *Engine) requestTrustRebuild() {
 		return
 	}
 
+	last := e.lastTrustRebuildNano.Load() // before the clock: trustRebuildDelay
 	now := time.Now().UnixNano()
-	last := e.lastTrustRebuildNano.Load()
 	if launchNow, _ := trustRebuildDelay(now, last); launchNow {
 		if e.lastTrustRebuildNano.CompareAndSwap(last, now) {
 			e.startFallbackRebuild()
@@ -1173,7 +1196,8 @@ func (e *Engine) requestTrustRebuild() {
 		// Recompute against the stamp as it is NOW -- the winner of a lost
 		// CAS above has stored a fresher value than this goroutine's caller
 		// read -- so the wait always measures from the actual last launch.
-		_, wait := trustRebuildDelay(time.Now().UnixNano(), e.lastTrustRebuildNano.Load())
+		last := e.lastTrustRebuildNano.Load() // before the clock: trustRebuildDelay
+		_, wait := trustRebuildDelay(time.Now().UnixNano(), last)
 
 		select {
 		case <-e.bgCtx.Done():
