@@ -194,18 +194,15 @@ func (s *Segment) decode(e propEntry) any {
 	case propKindArray:
 		var v []any
 		if err := json.Unmarshal(s.arena[e.ref:e.ref+e.len], &v); err != nil {
-			// The arena only ever holds bytes this package itself wrote from
-			// already-validated JSON (see SegmentBuilder.commitProps), so a
-			// decode failure here means Segment's own invariant was
-			// violated, not bad input -- a programmer error worth failing
-			// loudly on, exactly as PropStore.decode does.
-			panic(fmt.Sprintf("snapshot: Segment: corrupt array bytes for prop %d: %v", e.prop, err))
+			// A number inside the list that no float64 holds, as in
+			// PropStore.decode, which says what becomes of the panic.
+			panic(fmt.Sprintf("snapshot: Segment: array of prop %d does not decode: %s", e.prop, shortText(err.Error())))
 		}
 		return v
 	case propKindObject:
 		var v map[string]any
 		if err := json.Unmarshal(s.arena[e.ref:e.ref+e.len], &v); err != nil {
-			panic(fmt.Sprintf("snapshot: Segment: corrupt object bytes for prop %d: %v", e.prop, err))
+			panic(fmt.Sprintf("snapshot: Segment: object of prop %d does not decode: %s", e.prop, shortText(err.Error())))
 		}
 		return v
 	default:

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // The project's .env holds the deployment's secrets, and install and rollback
@@ -29,6 +30,7 @@ import (
 type envReplacement struct {
 	target string      // the file to replace: the path, with a symbolic link followed to the file it names
 	info   os.FileInfo // what is there now; nil when there is no file yet
+	model  os.FileInfo // for a file that is not there yet: the project's compose file, whose readers it is for; nil when that is not there
 }
 
 // planEnvReplacement checks that the file at path can be replaced -- and that
@@ -77,21 +79,17 @@ func withoutPath(err error) error {
 // path: complete, flushed, with the target's mode and owner. It is left where
 // it is for the caller to rename or remove; on failure it is gone already.
 //
-// The scratch file starts out private (0600) when it is going to hold the
-// contents of an existing file, so its secrets are never readable by more
-// than they were, and takes the old mode only once written. A file that does
-// not exist yet gets what os.WriteFile gave it, 0644 less the umask.
+// The scratch file starts out private (0600), so an existing file's secrets are
+// never readable by more than they were, and takes its mode only once written.
+// For a file that does not exist yet that is newFileMode's, or 0600 when there
+// is no compose file to go by.
 func (r envReplacement) stage(data []byte) (string, error) {
-	perm := os.FileMode(0o600)
-	if r.info == nil {
-		perm = 0o644
-	}
-	f, err := createScratchFile(filepath.Dir(r.target), perm)
+	f, err := createScratchFile(filepath.Dir(r.target), 0o600)
 	if err != nil {
 		return "", fmt.Errorf("cannot create a file in %s to replace .env with: %w", filepath.Dir(r.target), withoutPath(err))
 	}
 	path := f.Name()
-	if err := fillScratchFile(f, data, r.info); err != nil {
+	if err := r.fillScratchFile(f, data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
 		return "", err
@@ -99,20 +97,102 @@ func (r envReplacement) stage(data []byte) (string, error) {
 	return path, nil
 }
 
-// fillScratchFile writes data into f, gives f the mode and owner of old (when
-// there is an old file), flushes it to disk and closes it.
-func fillScratchFile(f *os.File, data []byte, old os.FileInfo) error {
+// A new .env is for those who can read the project's compose file: docker
+// compose reads both as whoever runs it, and .env is where the project's
+// passwords are usually kept. handOver and newFileMode see to that; the umask,
+// which is a matter of whoever runs the installer, plays no part.
+
+// handOver gives the new file have, through its chown, the owner and group of
+// model, or at least the group: giving a file to another user takes root, but
+// its owner can hand it to any group they are in themselves. It reports what
+// the file then has of model's.
+func handOver(chown func(uid, gid int) error, have, model os.FileInfo) (owner, group bool) {
+	haveUID, haveGID, known := ownerOf(have)
+	uid, gid, modelKnown := ownerOf(model)
+	if !known || !modelKnown {
+		return false, false
+	}
+	owner, group = haveUID == uid, haveGID == gid
+	switch {
+	case owner && group:
+	case chown(int(uid), int(gid)) == nil:
+		return true, true
+	case !group && chown(-1, int(gid)) == nil:
+		group = true
+	}
+	return owner, group
+}
+
+// newFileMode is the mode of a new file that goes by model, the mode of the
+// compose file: never readable by anyone the compose file is not readable by.
+// group says whether the file has the compose file's group. Without it the
+// file's group bit is about another group, and its last one also about the
+// compose file's group, so the two are only set together, for a compose file
+// that everyone can read.
+func newFileMode(model os.FileMode, group bool) os.FileMode {
+	const readers = 0o044
+	mode := os.FileMode(0o600)
+	if group || model&readers == readers {
+		mode |= model & readers
+	}
+	return mode
+}
+
+// leftOut is what to tell the operator about the new file at path when it may
+// be closed to someone who can read composeFile, the compose file it goes by:
+// model describes that one (nil when it is not there) and have the new file.
+// It is "" when there is nothing to tell.
+func leftOut(path string, have os.FileInfo, composeFile string, model os.FileInfo) string {
+	uid, _, known := ownerOf(have)
+	if !known {
+		return ""
+	}
+	quoted := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	if model == nil {
+		return fmt.Sprintf("note: %s is new and only its owner, user %d, can read it, since the compose file %s is not there to take its readers from; if somebody else runs docker compose here, hand it to them, as root: chown <user>:<group> %s",
+			path, uid, composeFile, quoted)
+	}
+	modelUID, modelGID, known := ownerOf(model)
+	mode, wanted := have.Mode().Perm(), newFileMode(model.Mode().Perm(), true)
+	if !known || mode&0o004 != 0 || uid == modelUID && mode == wanted {
+		return ""
+	}
+	return fmt.Sprintf("note: %s is new, belongs to user %d and has mode %04o, while the compose file belongs to user %d and group %d with mode %04o, so somebody who runs docker compose here may not be able to read it; to give it the same readers, run as root: chown %d:%d %s && chmod %04o %s",
+		path, uid, mode, modelUID, modelGID, model.Mode().Perm(), modelUID, modelGID, quoted, wanted, quoted)
+}
+
+// fillScratchFile writes data into f, gives f the mode and owner of the file it
+// replaces, or a new file's, flushes it to disk and closes it.
+func (r envReplacement) fillScratchFile(f *os.File, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
-	if old != nil {
-		if err := f.Chmod(old.Mode().Perm()); err != nil {
+	if r.info != nil {
+		if err := f.Chmod(r.info.Mode().Perm()); err != nil {
 			return err
 		}
-		if err := copyOwner(f, old); err != nil {
+		if err := copyOwner(f, r.info); err != nil {
 			return err
 		}
+		return finishScratchFile(f)
 	}
+	mode := os.FileMode(0o600)
+	if r.model != nil {
+		have, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		_, group := handOver(f.Chown, have, r.model)
+		mode = newFileMode(r.model.Mode().Perm(), group)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	return finishScratchFile(f)
+}
+
+// finishScratchFile flushes f to disk and closes it.
+func finishScratchFile(f *os.File) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
@@ -155,24 +235,48 @@ func copyOwner(f *os.File, want os.FileInfo) error {
 
 // writeEnvFile replaces the contents of the file at path with data, keeping
 // its mode and owner, so that the file is at every moment the old one or the
-// new one, whole. A file that does not exist is created. A symbolic link is
-// followed: the file it leads to is replaced and the link stays.
-func writeEnvFile(path string, data []byte) error {
+// new one, whole. A symbolic link is followed: the file it leads to is
+// replaced and the link stays. A file that does not exist is created for those
+// who can read composeFile, the project's compose file, and note says so when
+// that may not have worked out (leftOut). The compose file has been read by
+// then, so it is missing only if someone has taken it away meanwhile, which a
+// migration of hours leaves time for; the new file is private then.
+func writeEnvFile(path, composeFile string, data []byte) (note string, err error) {
 	plan, err := planEnvReplacement(path)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if info, err := os.Stat(composeFile); err == nil {
+		plan.model = info
 	}
 	scratch, err := plan.stage(data)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := os.Rename(scratch, plan.target); err != nil {
 		_ = os.Remove(scratch)
-		return err
+		return "", err
+	}
+	if have, err := os.Stat(plan.target); err == nil && plan.info == nil {
+		note = leftOut(plan.target, have, composeFile, plan.model)
 	}
 	// The rename is what makes the new file the .env; flushing the directory
 	// makes that survive a crash as well.
-	return syncDir(filepath.Dir(plan.target))
+	return note, syncDir(filepath.Dir(plan.target))
+}
+
+// writeOverrideFile writes the installer's override. docker compose reads it as
+// whoever runs it, so a new one is readable by everyone whatever the umask,
+// and whatever the compose file's mode: it holds the image's name, the driver's
+// and a stop_grace_period, no secret among them. One that is there keeps its
+// mode.
+func writeOverrideFile(path string, data []byte) error {
+	_, err := os.Stat(path)
+	created := errors.Is(err, os.ErrNotExist)
+	if err := os.WriteFile(path, data, 0o644); err != nil || !created {
+		return err
+	}
+	return os.Chmod(path, 0o644)
 }
 
 // checkEnvWritable reports whether writeEnvFile would be able to replace the

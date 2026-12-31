@@ -8,6 +8,7 @@ import http.server
 import importlib.util
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -199,6 +200,54 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(bench.percentile(list(range(1, 21)), 95), 19)
         self.assertEqual(bench.percentile(list(range(1, 101)), 95), 95)
         self.assertEqual(bench.percentile(list(range(1, 101)), 50), 50)
+
+
+
+class UploadAPI:
+    """Stands in for BloodHound during one upload whose job ends as job."""
+
+    def __init__(self, **job):
+        self.job = dict(job, id=7)
+
+    def left(self):
+        return 60
+
+    def call(self, method, path, *args, **kwargs):
+        return 200, json.dumps(self.answer(path)).encode()
+
+    def json(self, method, path, *args, **kwargs):
+        return self.answer(path)
+
+    def answer(self, path):
+        if path.endswith("/start"):
+            return {"data": {"id": 7}}
+        if "datapipe/status" in path:
+            return {"data": {"status": "idle", "last_complete_analysis_at": "2026-12-31T00:00:00Z"}}
+        if path.startswith("/api/v2/file-upload?"):
+            return {"data": [self.job]}
+        return {}
+
+
+class UploadTest(unittest.TestCase):
+    """BloodHound ends a job "partially complete" (8) both when it rejected a
+    file and when it dropped some of a file's rows."""
+
+    def upload(self, **job):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "a.json")
+            with open(path, "w") as fh:
+                fh.write("{}")
+            return bench.upload(UploadAPI(**job), [path], poll=0)
+
+    def test_a_whole_upload_reports_nothing_dropped(self):
+        self.assertEqual(self.upload(status=2, failed_files=0, partial_failed_files=0)["partial_failed_files"], 0)
+
+    def test_a_rejected_file_ends_the_run(self):
+        with self.assertRaises(SystemExit):
+            self.upload(status=8, failed_files=1, partial_failed_files=0)
+
+    def test_dropped_rows_are_reported(self):
+        self.assertEqual(self.upload(status=8, failed_files=0, partial_failed_files=1)["partial_failed_files"], 1)
 
 
 if __name__ == "__main__":

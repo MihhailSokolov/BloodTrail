@@ -3,7 +3,9 @@ package snapshot
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -419,5 +421,33 @@ func TestAddParsedNodeOutOfOrder(t *testing.T) {
 	}
 	if err := b.AddParsedNode(200, []KindID{1}, empty); err != nil {
 		t.Fatalf("AddParsedNode(200) retry after failed adds: %v", err)
+	}
+}
+
+// TestRowOffsetsStopAtTheirLimit: the offsets that say where a node's property
+// values and kind labels end are 32 bits wide, and a graph with more of either
+// is refused as past a limit rather than wrapped around.
+func TestRowOffsetsStopAtTheirLimit(t *testing.T) {
+	const limit = math.MaxUint32
+	for _, tc := range []struct {
+		have, more int
+		want       uint32
+		ok         bool
+	}{
+		{0, 0, 0, true},
+		{7, 3, 10, true},
+		{limit - 1, 1, limit, true},
+		{limit, 0, limit, true},
+		{limit, 1, 0, false},
+		{limit - 1, 2, 0, false},
+		{limit + 1, 0, 0, false},
+	} {
+		got, err := nextRowOffset(tc.have, tc.more, "property values")
+		if got != tc.want || (err == nil) != tc.ok {
+			t.Errorf("%d entries and %d more: offset %d, %v; want %d, fits %v", tc.have, tc.more, got, err, tc.want, tc.ok)
+		}
+		if err != nil && !errors.Is(err, ErrLimit) {
+			t.Errorf("%d entries and %d more: %v does not say the graph is past a limit", tc.have, tc.more, err)
+		}
 	}
 }

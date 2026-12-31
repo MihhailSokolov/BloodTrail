@@ -327,3 +327,49 @@ func TestOverrideEntryLoadsFromAnyDirectoryComposeIsRunFrom(t *testing.T) {
 		t.Logf("this docker compose resolves the relative name against the project directory (override loaded: %v)", strings.Contains(out, "img:bt"))
 	}
 }
+
+// TestInstallRefusesComposeFileNamesTheEntryCannotHold covers a compose file
+// whose name means something else in .env than it does on disk: docker compose
+// cuts a value at " #", interpolates "$", unquotes, and splits COMPOSE_FILE at
+// ":". The entry the install would write then names other files, or none, and
+// neither compose nor a later rollback can read it. The install says so before
+// it changes anything; a name that merely has a space in it is fine.
+func TestInstallRefusesComposeFileNamesTheEntryCannotHold(t *testing.T) {
+	for name, ok := range map[string]bool{
+		"bh compose.yml": true,
+		"bh #1.yml":      false,
+		"bh$prod.yml":    false,
+		"bh's.yml":       false,
+		"bh:1.yml":       false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			composeFile := filepath.Join(dir, name)
+			writeFile(t, composeFile, "services: {}\n")
+			api := okAPI(t)
+			d := &simDeployment{t: t, row: "pg", rowPresent: true, nodes: 1}
+			var out bytes.Buffer
+			err := Install(context.Background(), simDeps(d, api, &out), simOptions(composeFile, api.URL))
+			if ok {
+				if err != nil {
+					t.Fatalf("install: %v", err)
+				}
+				if err := Rollback(context.Background(), simDeps(d, api, &out), simOptions(composeFile, api.URL)); err != nil {
+					t.Errorf("rollback: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("install wrote an entry that does not name the compose file")
+			}
+			for _, want := range []string{"COMPOSE_FILE", name, "rename", "nothing has been changed"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not say %q: %v", want, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".env")); err == nil || manifest.Exists(dir) {
+				t.Error("install changed the project before it refused")
+			}
+		})
+	}
+}

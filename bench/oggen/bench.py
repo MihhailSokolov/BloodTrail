@@ -103,8 +103,11 @@ def upload(api, files, poll=1.0):
     t1 = time.time()
     while True:
         rows = api.json("GET", "/api/v2/file-upload?sort_by=-id&limit=50")["data"]
-        status = next(j["status"] for j in rows if j["id"] == job)
+        row = next(j for j in rows if j["id"] == job)
+        status = row["status"]
         if status in (2, 8):  # complete, partially complete
+            if row.get("failed_files", 0):
+                sys.exit(f"bench: ingest finished with failed files: {row}")
             break
         if status in (-1, 3, 4, 5):
             sys.exit(f"bench: ingest job {job} ended in status {status}")
@@ -114,7 +117,11 @@ def upload(api, files, poll=1.0):
     t2 = time.time()
     wait_idle(api)
     settle_s = time.time() - t2
+    # Files BloodHound took only in part, for example because a relationship's
+    # end does not exist. Reported, since it can be the data's doing, so that
+    # two arms which kept different amounts of it are not taken for equals.
     return {"files": len(files), "bytes": sum(os.path.getsize(f) for f in files),
+            "partial_failed_files": row.get("partial_failed_files", 0),
             "upload_s": round(upload_s, 1), "job_total_s": round(job_s, 1),
             "settle_s": round(settle_s, 1), "end_to_end_s": round(upload_s + job_s + settle_s, 1)}
 

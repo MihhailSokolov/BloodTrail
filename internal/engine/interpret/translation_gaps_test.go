@@ -120,6 +120,12 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 				`MATCH (b:User) MATCH (b)-[:R*1..]->(c:Group) WHERE c.v = 2 AND (b.v = 1 OR c.v IN []) RETURN b, c`,
 				`MATCH (a)-[:R]->(b) MATCH (b)-[:R*1..]->(c:Group) WHERE c.v = 2 AND a.v = 1 RETURN b, c`,
 				`MATCH (b:User) MATCH (b)-[:R*1..]->(c:Group) WHERE b.v = 1 MATCH (e) WHERE c.v = 2 RETURN b, c`,
+				// A label or map on an earlier node is such a condition.
+				`MATCH (a) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (a:User)-[:T]->(d) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (d)-[:T]->(a:User) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (a {v: 1})-[:T]->(d) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a), (b) MATCH (b)-[:R*1..]->(c {v: 2}), (a:User)-[:T]->(d) RETURN a, d`,
+				`MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (d)-[:T]->(e)<-[:T]-(b:User) WHERE c.v = 2 RETURN b, d`,
 			},
 			kept: []string{
 				`MATCH (b:User) MATCH (b)-[:R*1..]->(c:Group) WHERE c.v = 2 RETURN b, c`,
@@ -134,6 +140,10 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 				`MATCH (b:User), (b)-[:R*1..]->(c:Group) WHERE c.v = 2 AND b.v = 1 RETURN b, c`,
 				`MATCH (b:User) OPTIONAL MATCH (b)-[:R*1..]->(c:Group) WHERE c.v = 2 AND b.v = 1 RETURN b, c`,
 				`MATCH (b) MATCH (b:User)-[:R*1..]->(c:Group) WHERE c.v = 2 AND b.v = 1 RETURN b, c`,
+				`MATCH (a) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (a)-[:T]->(d) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (a)-[:T]->(d:User) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a) MATCH (b) MATCH (a:User)-[:T]->(d), (b)-[:R*1..]->(c:Group) WHERE c.v = 2 RETURN a, d`,
+				`MATCH (a:User) MATCH (b) MATCH (b)-[:R*1..]->(c:Group), (a)-[:T]->(d) WHERE c.v = 2 RETURN a, d`,
 			},
 		},
 		{
@@ -227,6 +237,49 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 			},
 		},
 		{
+			name: "a list tested for the id() of a node an earlier clause carries as its id alone",
+			v1Declined: []string{
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE NOT id(a) IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE (id(a)) IN [1, 2] AND b.v = 1 RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE b.v = 1 OR id(a) IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN count(*)`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] WITH b RETURN b`,
+				`MATCH ()-[:R]->(a:User {v: 1}) WHERE id(a) > 0 MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH (a)-[:R]->() MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH (x)-[:R]->(a) MATCH (a)-[:T]->(y) WHERE id(x) IN [1] RETURN y`,
+				`MATCH (x)-[:R*1..]->(a) MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH (x)-[:R]->(m)-[:T]->(a) MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH p = (x)-[:R]->(a) MATCH q = (b)-[:T]->() WHERE id(a) IN [1] RETURN q`,
+				`MATCH ()-[:R]->(a) MATCH (b) MATCH (c) WHERE id(a) IN [1] RETURN c`,
+				`MATCH (z) WITH z MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				// The alias is another column, not a use of the node.
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN b AS a`,
+			},
+			kept: []string{
+				`MATCH ()-[:R]->(a) WHERE id(a) IN [1] RETURN a`,
+				`MATCH ()-[:R]->(a), (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) = 1 RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) = 1 OR id(a) = 2 RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) + 0 IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(b) IN [1] RETURN b`,
+				`MATCH ()-[r:R]->() MATCH (b) WHERE id(r) IN [1] RETURN b`,
+				`MATCH (a) MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				// Whatever else reads the node carries all of it.
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN a, b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN a.v, b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] AND a.v = 1 RETURN b`,
+				`MATCH ()-[:R]->(a) WHERE a.v = 1 MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] WITH b, count(a) AS n RETURN b, n`,
+				`MATCH p = ()-[:R]->(a) MATCH (b) WHERE id(a) IN [1] RETURN p, b`,
+				// So does a second pattern with the node.
+				`MATCH ()-[:R]->(a) MATCH (a)-[:T]->(b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH (a), (a)-[:R]->() MATCH (b) WHERE id(a) IN [1] RETURN b`,
+				`MATCH (a) WITH a MATCH (a)-[:R]->(b) MATCH (c) WHERE id(a) IN [1] RETURN c`,
+			},
+		},
+		{
 			// The rules above, on a pattern dawgs walks from its last node.
 			name: "a condition misplaced in a reversed pattern",
 			declined: []string{
@@ -238,12 +291,18 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 			v1Declined: []string{
 				`MATCH (a)-[:R*1..]->(b)-[:R]->(c {v: 2}) WHERE a.v > id(c) RETURN a, c`,
 			},
+			legacyDeclined: []string{
+				// Bound by the same clause, the first node does not keep the
+				// written order.
+				`MATCH (a), (a)-[:R*1..]->(b)-[:R]->(c)-[:T*1..]->(d {v: 1}) WHERE (c.v = 1 OR d.v = 2) RETURN a, d`,
+			},
 			kept: []string{
 				`MATCH (a)-[:R*1..]->(b)-[:R]->(c) WHERE a.v = 1 OR b.v = 2 OR c.v = 3 RETURN a, c`,
 				`MATCH (a)-[:R*1..]->(b)-[:R]->(c:User) WHERE a.v = 1 OR b.v = 2 OR c.v = 3 RETURN a, c`,
 				`MATCH (a)-[:R*1..]->(b)-[:R]->(c) WHERE a.v = 1 AND (a.v = 1 OR b.v = 2 OR c.v = 3) RETURN a, c`,
 				`MATCH (a)-[:R*1..3]->(b)-[:R]->(c {v: 2}) WHERE a.v = 1 OR b.v = 2 OR c.v = 3 RETURN a, c`,
 				`MATCH (a) MATCH (a)-[:R*1..]->(b)-[:R]->(c {v: 2}) WHERE a.v = 1 OR b.v = 2 OR c.v = 3 RETURN a, c`,
+				`MATCH (a) MATCH (a)-[:R*1..]->(b)-[:R]->(c)-[:T*1..]->(d {v: 1}) WHERE (c.v = 1 OR d.v = 2) RETURN a, d`,
 				`MATCH (a)-[:R*1..]->(x)-[:R]->(b)-[:T]->(c)-[:R*1..]->(d) WHERE x.v <> d.v RETURN a, d`,
 				`MATCH (a)-[:R*1..]->(b)-[:R]->(c) WHERE a.v > id(c) RETURN a, c`,
 			},
@@ -258,6 +317,12 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 				or + `MATCH (a)-[:R*1..]->(b)-[:R]->(c)-[:T]->(d) WHERE a.v = 1 AND d.v = 2 RETURN a, d`,
 				`MATCH (x) WHERE x.v = 1 AND x.v < 5 OR x.v = 2 MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 RETURN a, c`,
 				`MATCH (x) WHERE NOT x.v = 1 OR x:User MATCH (y) WHERE y.v = 1 MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 RETURN a, c`,
+				// dawgs translates the more selective clause first.
+				`MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 MATCH (x {objectid: 'S-1'}) WHERE x.v = 1 OR x.v = 2 RETURN a, c`,
+				`MATCH (y) MATCH (y)-[:R*1..2]->(b)-[:T]->(c) WHERE y.v = 1 AND b.v = 2 MATCH (x) WHERE x.v = 1 OR x.v = 2 RETURN y, c`,
+				`MATCH (y) WITH y MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 MATCH (x {objectid: 'S-1'}) WHERE x.v = 1 OR x.v = 2 RETURN a, c`,
+				`MATCH (n:User) WHERE n.v AND n.w MATCH (x {objectid: 'S-1'}) WHERE x.v = 5 OR x.v = 2 RETURN n, x`,
+				`MATCH (m) MATCH (n) WHERE m.v AND n.w MATCH (x) WHERE x.v = 5 OR x.v = 2 RETURN n, x`,
 			},
 			kept: []string{
 				`MATCH (x) WHERE (x.v = 1 OR x.v = 2) MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 RETURN a, c`,
@@ -265,6 +330,14 @@ func TestPlanDeclinesTranslationGaps(t *testing.T) {
 				or + `MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 RETURN a, c`,
 				or + `MATCH (a)-[:R*1..2]->(b) WHERE a.v = 1 AND b.v = 2 RETURN a, b`,
 				or + `MATCH (a)-[:R]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 AND c.v = 3 RETURN a, c`,
+				// A clause that is no more selective stays second, and one that
+				// is moves ahead of the OR.
+				`MATCH (a)-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 MATCH (x:User) WHERE x.v = 1 OR x.v = 2 RETURN a, c`,
+				`MATCH (a {objectid: 'S-1'})-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 MATCH (x {objectid: 'S-1'}) WHERE x.v = 1 OR x.v = 2 RETURN a, c`,
+				or + `MATCH (a {objectid: 'S-1'})-[:R*1..2]->(b)-[:T]->(c) WHERE a.v = 1 AND b.v = 2 RETURN a, c`,
+				`MATCH (n:User) WHERE n.v AND n.w MATCH (x) WHERE x.v = 5 OR x.v = 2 RETURN n, x`,
+				`MATCH (n:User) WHERE n.v AND n.w OPTIONAL MATCH (n)-[:R]->(x {objectid: 'S-1'}) WHERE x.v = 5 OR x.v = 2 RETURN n, x`,
+				or + `MATCH (n:User {objectid: 'S-1'}) WHERE n.v AND n.w RETURN n, x`,
 			},
 		},
 		{

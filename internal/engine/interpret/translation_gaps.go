@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
+	"github.com/specterops/dawgs/cypher/models/pgsql/optimize"
 	"github.com/specterops/dawgs/cypher/models/walk"
 	"github.com/specterops/dawgs/graph"
 
@@ -33,13 +34,16 @@ import (
 // be the reverse of the written one (gapClause.reversed). And after a WHERE
 // with a top-level OR, dawgs v0.x no longer splits (wholeWheres).
 //
-// A clause the rules cannot read is declined.
+// A clause the rules cannot read is declined. stages holds the clauses in the
+// order dawgs translates them (translationOrder).
 func translationGapDiverges(stages []queryStage, d dialect.Dialect) bool {
 	whole := wholeWheres(stages, d)
 	known := map[string]bool{}    // every binding made so far
 	entities := map[string]bool{} // the nodes and relationships among them
 	for _, st := range stages {
 		filtered := stageFilteredVariables(st)
+		idOnly := nodesReadByIDAlone(st)
+		carried := map[string]bool{} // the idOnly nodes an earlier clause bound
 		pending := false
 		for _, rc := range st.reading {
 			if rc == nil || rc.Match == nil {
@@ -61,6 +65,14 @@ func translationGapDiverges(stages []queryStage, d dialect.Dialect) bool {
 					return true
 				}
 			}
+			if d == dialect.V1 && carriedIDInList(clause, carried) {
+				return true
+			}
+			for name := range clause.bound {
+				if idOnly[name] && !known[name] {
+					carried[name] = true
+				}
+			}
 			pending = pending || clause.leavesConjunct()
 			for _, part := range rc.Match.Pattern {
 				declarePatternBindings(part, known)
@@ -77,6 +89,35 @@ func translationGapDiverges(stages []queryStage, d dialect.Dialect) bool {
 		}
 	}
 	return false
+}
+
+// translationOrder returns the query's stages with their MATCH clauses in the
+// order dawgs v0.x translates them. Its optimizer moves the most selective of
+// a run of MATCH clauses to the front, as far as the variables they share
+// allow (ConservativePatternReorderingRule, optimize/reordering.go), and two
+// of its habits depend on the order: a top-level OR changes how it splits the
+// WHEREs after it (wholeWheres) and where it casts a property in them
+// (legacyWheresCast). The rule itself is run, on a copy of the query, rather
+// than modelled. dawgs v1.0 has the same rule, but no such habit, and a clause
+// never moves ahead of one that binds a variable it names, so the written
+// order does there. ok is false when the rule fails.
+func translationOrder(q *cypher.RegularQuery, stages []queryStage, d dialect.Dialect) (_ []queryStage, ok bool) {
+	several := false
+	for _, st := range stages {
+		several = several || len(st.reading) > 1
+	}
+	if d != dialect.Legacy || !several {
+		return stages, true
+	}
+	plan := optimize.Plan{Query: q, Analysis: optimize.Analyze(q)}
+	moved, err := optimize.ConservativePatternReorderingRule{}.Apply(&plan)
+	if err != nil {
+		return nil, false
+	}
+	if !moved {
+		return stages, true
+	}
+	return planStages(plan.Query.SingleQuery)
 }
 
 // wholeWheres returns the MATCH clauses whose WHERE dawgs v0.x takes as one
@@ -418,8 +459,10 @@ func endFilterWaits(clause gapClause, d dialect.Dialect) bool {
 // s0 is not visible in there: "missing FROM-clause entry" (42P01). Only the
 // clause's first pattern takes such conjuncts, and an OPTIONAL MATCH is never
 // reversed. A path or relationship variable, or a label on the bound node,
-// keeps the written direction. Wider than it must be: dawgs also keeps it for
-// a bound node pinned by objectid.
+// keeps the written direction. A label or map on an earlier node in a later
+// pattern of the clause is such a condition too: `MATCH (a) MATCH (b) MATCH
+// (b)-[*]->(c:C), (a:A)-->(d) WHERE c.v = 2`. Wider than it must be: dawgs also
+// keeps the written direction for a bound node pinned by objectid.
 func boundRootReversed(clause gapClause, known, filtered map[string]bool) bool {
 	if clause.optional || len(clause.parts) == 0 {
 		return false
@@ -441,6 +484,17 @@ func boundRootReversed(clause gapClause, known, filtered map[string]bool) bool {
 	for _, conj := range clause.conjuncts {
 		if !conj.predicate && covers(known, conj.names) {
 			return true
+		}
+	}
+	for _, later := range clause.parts[1:] {
+		nodes := []*cypher.NodePattern{later.node}
+		for _, step := range later.steps {
+			nodes = append(nodes, step.right)
+		}
+		for _, node := range nodes {
+			if known[patternSymbol(node.Variable)] && (len(node.Kinds) > 0 || node.Properties != nil) {
+				return true
+			}
 		}
 	}
 	return false
@@ -669,6 +723,83 @@ func (c gapClause) leavesConjunct() bool {
 		}
 	}
 	return false
+}
+
+// carriedIDInList (dialect.V1): `MATCH ()-->(a) MATCH (b) WHERE id(a) IN [1]
+// RETURN b`. dawgs v1.0 carries a node that is read by its id alone as that
+// id, a bigint column of the earlier frame (applyIDOnlyNodeProjection,
+// translate/traversal.go), and id(a) after the clause is the column itself.
+// Left of an IN it takes the column for the node (rewriteEntityMembership,
+// translate/entity_membership.go), finds no list of nodes on the right and
+// writes the constant false, for an empty list an array without a type
+// (42P18). `=`, the ordered comparisons and `id(a) + 0 IN [1]` read the column
+// as the number it is. carried holds such nodes of the clauses before this one
+// (nodesReadByIDAlone).
+func carriedIDInList(clause gapClause, carried map[string]bool) bool {
+	found := false
+	for _, conj := range clause.conjuncts {
+		visit(conj.expr, func(cmp *cypher.Comparison) {
+			left := cmp.Left
+			for _, partial := range cmp.Partials {
+				if partial == nil {
+					continue
+				}
+				if call, ok := unwrapParens(left).(*cypher.FunctionInvocation); ok && partial.Operator == cypher.OperatorIn {
+					found = found || carried[idArgument(call)]
+				}
+				left = partial.Right
+			}
+		})
+	}
+	return found
+}
+
+// nodesReadByIDAlone returns the nodes of a query part that dawgs v1.0 may
+// carry as a bare id: those of a pattern with a relationship that no other
+// pattern repeats, that the part names nowhere but in id(), and whose path it
+// does not use. Wider than it must be: the first and the inner nodes of a
+// longer pattern are often carried whole.
+func nodesReadByIDAlone(st queryStage) map[string]bool {
+	uses := map[string]int{}
+	for _, expr := range stageExpressions(st) {
+		visit(expr, func(v *cypher.Variable) { uses[v.Symbol]++ })
+		visit(expr, func(call *cypher.FunctionInvocation) {
+			if sym := idArgument(call); sym != "" {
+				uses[sym]--
+			}
+		})
+	}
+	nodes, patterns := map[string]bool{}, map[string]int{}
+	for _, rc := range st.reading {
+		if rc == nil || rc.Match == nil {
+			continue
+		}
+		for _, part := range rc.Match.Pattern {
+			if part == nil {
+				continue
+			}
+			for _, el := range part.PatternElements {
+				node, ok := el.AsNodePattern()
+				if !ok || node == nil || patternSymbol(node.Variable) == "" {
+					continue
+				}
+				sym := patternSymbol(node.Variable)
+				patterns[sym]++
+				nodes[sym] = len(part.PatternElements) > 1 && patterns[sym] == 1 &&
+					uses[sym] <= 0 && uses[patternSymbol(part.Variable)] <= 0
+			}
+		}
+	}
+	return nodes
+}
+
+// idArgument returns the variable x of a call id(x), "" for any other call.
+func idArgument(call *cypher.FunctionInvocation) string {
+	if call == nil || !strings.EqualFold(call.Name, cypher.IdentityFunction) || len(call.Arguments) != 1 {
+		return ""
+	}
+	v, _ := unwrapParens(call.Arguments[0]).(*cypher.Variable)
+	return patternSymbol(v)
 }
 
 // collects reports whether a WITH calls collect(). After a clause that leaves

@@ -41,6 +41,10 @@ const (
 	logMarkerAttempts = 24 // x logMarkerPoll = 2 minutes
 )
 
+// hubTagForm is how a message says what to write in BLOODHOUND_TAG: Docker Hub
+// has no tag with the v that BloodHound's releases carry everywhere else.
+const hubTagForm = "as Docker Hub tags it: the full version, without the v (for example 9.11.2)"
+
 // logMarkerPoll is the wait between looks for the driver's log line; a variable
 // so that a test does not have to sit through it.
 var logMarkerPoll = 5 * time.Second
@@ -147,6 +151,26 @@ func (o Options) apiURL(cfg compose.Config) string {
 	return DefaultAPIURL
 }
 
+// apiClient is client as the API at apiURL is asked with it. The environment's
+// proxy (HTTP_PROXY) is for an address given with --api-url. One taken from
+// the compose project is this host's own, which a proxy elsewhere cannot
+// reach, and which the smoke test sends the admin password to.
+func (o Options) apiClient(client *http.Client) *http.Client {
+	if o.APIURL != "" {
+		return client
+	}
+	direct := *client
+	if direct.Transport == nil {
+		direct.Transport = http.DefaultTransport
+	}
+	if transport, ok := direct.Transport.(*http.Transport); ok {
+		transport = transport.Clone()
+		transport.Proxy = nil
+		direct.Transport = transport
+	}
+	return &direct
+}
+
 func (o Options) compose(runner dockerx.Runner) (dockerx.Compose, error) {
 	return composeHandle(runner, o.ComposeFile, o.ProjectDir)
 }
@@ -232,11 +256,17 @@ func projectFiles(composeFile, projectDir string, strict bool) ([]string, error)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("reading %s: %w", envPath, err)
 	}
+	return filesListedIn(string(envData), composeFile, projectDir, strict)
+}
+
+// filesListedIn is projectFiles for a project whose .env holds env.
+func filesListedIn(env, composeFile, projectDir string, strict bool) ([]string, error) {
+	envPath := filepath.Join(projectDir, ".env")
 	read := compose.ListedComposeFiles
 	if strict {
 		read = compose.ComposeFiles
 	}
-	listed, err := read(string(envData))
+	listed, err := read(env)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", envPath, err)
 	}
@@ -467,6 +497,39 @@ func resolveImage(ctx context.Context, deps Deps, target, alias string) (string,
 	return "", fmt.Errorf("target image %s is neither present locally nor in a registry; build or pull it first", target)
 }
 
+// checkStockImage refuses an install whose rollback could not start the image
+// it returns to, that of the bloodhound service stock: one that is neither on
+// this host nor in a registry. An image on the host is enough, and one compose
+// builds itself is not looked for.
+func checkStockImage(ctx context.Context, runner dockerx.Runner, stock compose.Service) error {
+	if stock.Image == "" || stock.Builds() || imageExists(ctx, runner, stock.Image) {
+		return nil
+	}
+	return fmt.Errorf("the BloodHound image %s, which the compose files name and a later rollback would return to, is neither on this host nor in a registry this host can reach, so a rollback could not start it; "+
+		"set BLOODHOUND_TAG in .env (or the image in your compose file) to the release that is running now, %s; if the image does exist, `docker pull %s` first; then rerun; nothing has been changed", stock.Image, hubTagForm, stock.Image)
+}
+
+// ensureImage puts image on the host if it is not there, for the platform the
+// service that runs it sets, if any.
+func ensureImage(ctx context.Context, runner dockerx.Runner, image, platform string, say func(string, ...any)) error {
+	if _, err := runner.Run(ctx, nil, "docker", "image", "inspect", image); err == nil {
+		return nil
+	}
+	say("    pulling %s", image)
+	args := []string{"pull"}
+	if platform != "" {
+		args = append(args, "--platform", platform)
+	}
+	_, err := runner.Run(ctx, nil, "docker", append(args, image)...)
+	return err
+}
+
+// sameImage reports whether two image references are the same one, which
+// Docker prints without its default registry.
+func sameImage(a, b string) bool {
+	return strings.TrimPrefix(a, "docker.io/") == strings.TrimPrefix(b, "docker.io/")
+}
+
 // untouchedGraph names the copy of the graph a rollback returns to. Only a
 // deployment that was on Neo4j has one to return to: an install that started
 // on PostgreSQL never migrated anything, so the graph it goes back to is the
@@ -482,15 +545,16 @@ func untouchedGraph(originalDriver string) string {
 // on the host before anything is changed. It is otherwise pulled in the middle
 // of the install, so a host without registry access finds out only once the
 // migration is due, with the backup already taken.
-func ensureCurlImage(ctx context.Context, runner dockerx.Runner) error {
-	if _, err := runner.Run(ctx, nil, "docker", "image", "inspect", toolapi.CurlImage); err == nil {
-		return nil
-	}
-	if _, err := runner.Run(ctx, nil, "docker", "pull", toolapi.CurlImage); err != nil {
+func ensureCurlImage(ctx context.Context, runner dockerx.Runner, say func(string, ...any)) error {
+	if err := ensureImage(ctx, runner, toolapi.CurlImage, "", say); err != nil {
 		return fmt.Errorf("the migration reaches BloodHound's tool API through %s, which is not on this host and could not be pulled: %w", toolapi.CurlImage, err)
 	}
 	return nil
 }
+
+// bloodhoundCLILabel is the label "name" of the bloodhound service in the
+// compose file bloodhound-cli writes.
+const bloodhoundCLILabel = "bhce_bloodhound"
 
 // Install performs inventory, backup, migration if needed, image swap, driver switch and verification.
 func Install(ctx context.Context, deps Deps, opts Options) error {
@@ -529,7 +593,7 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	envPath := filepath.Join(opts.ProjectDir, ".env")
 	entry := installOverrideEntry(opts.ProjectDir)
 	if current, updated, err := installEnv(envPath, baseFiles, entry); err != nil {
-		return err
+		return fmt.Errorf("%w; nothing has been changed", err)
 	} else if updated != current {
 		if err := checkEnvWritable(envPath); err != nil {
 			return fmt.Errorf("the install has to add its override to COMPOSE_FILE in .env, which it cannot rewrite: %w; fix that (let this user write .env, or run bloodtrail as its owner) and rerun; nothing has been changed", err)
@@ -539,6 +603,13 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	inv, store, err := takeInventory(ctx, c)
 	if err != nil {
 		return err
+	}
+	if err := checkConnections(inv.Config, store, inv.ActiveDriver); err != nil {
+		return err
+	}
+	if inv.NeverStarted {
+		return fmt.Errorf("BloodHound has never started on the database %q of the %s service: it creates a database_switch table there whenever it starts, and there is none. "+
+			"If the deployment is new, start it once (`docker compose up -d`), wait until it answers, and rerun; if BloodHound uses a database outside this project, an install onto it is not supported; nothing has been changed", store.Database, appDBService)
 	}
 	if inv.DriverErr != nil {
 		return fmt.Errorf("%w; nothing has been changed", inv.DriverErr)
@@ -592,7 +663,8 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	target, alias := opts.Image, ""
 	if target == "" {
 		if inv.UpstreamTag == "" {
-			return fmt.Errorf("the deployment runs an unpinned or unrecognised image tag %q; set BLOODHOUND_TAG in .env or pass --image", inv.Image)
+			return fmt.Errorf("the image %q does not name one BloodHound release, so which BloodTrail image goes with it cannot be told; set BLOODHOUND_TAG in .env (or the image in your compose file) "+
+				"to the release that is running now, which BloodHound shows in its navigation menu, %s; or pass --image; nothing has been changed", inv.Image, hubTagForm)
 		}
 		alias = opts.ImageRepo + ":" + inv.UpstreamTag
 		target = alias
@@ -600,8 +672,17 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 			target = alias + "-bt" + opts.DriverVersion
 		}
 	}
+	if err := checkSchema(ctx, store, stock.Image, target); err != nil {
+		return err
+	}
+	if err := checkStockImage(ctx, deps.Runner, stock); err != nil {
+		return err
+	}
 	say("    project:        %s", inv.Config.Name)
 	say("    current image:  %s", inv.Image)
+	if running := runningImage(ctx, c, bloodhoundService); running != noContainer && !sameImage(running, inv.Image) {
+		say("    running image:  %s (the compose files name the current image above, which the container does not run yet)", running)
+	}
 	say("    target image:   %s", target)
 	say("    active driver:  %s (row present: %v)", inv.ActiveDriver, inv.DriverRow != nil)
 	say("    graph size:     %d nodes, %d edges (from %s)", inv.Nodes, inv.Edges, inv.CountSource)
@@ -621,7 +702,7 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		return err
 	}
 	if inv.ActiveDriver == "neo4j" {
-		if err := ensureCurlImage(ctx, deps.Runner); err != nil {
+		if err := ensureCurlImage(ctx, deps.Runner, say); err != nil {
 			return err
 		}
 		// Asked before the backup: a tool API the curl container cannot
@@ -630,6 +711,12 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		if err := checkToolAPI(ctx, tool, toolNetwork); err != nil {
 			return err
 		}
+	}
+
+	// Pulled now rather than by the `up -d` at the end, which on a large graph
+	// is hours of migration away.
+	if err := ensureImage(ctx, deps.Runner, target, stock.Platform, say); err != nil {
+		return fmt.Errorf("the target image %s is not on this host and could not be pulled: %w; nothing has been changed", target, err)
 	}
 
 	say("==> Backup")
@@ -781,9 +868,22 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	}
 
 	say("==> Switching to the BloodTrail image and driver")
+	// BloodTrail's first boot may adopt a snapshot file an earlier install
+	// saved, and every writer the graph has had since -- the stock image
+	// after a rollback, this install's own migration -- wrote it without the
+	// watermark counter that file's proof rests on. Ending the lineage now,
+	// with no BloodTrail process running, leaves every such file naming a
+	// lineage PostgreSQL has left. It comes before the override and the driver
+	// row, with which the operator's own `docker compose up -d` would start
+	// BloodTrail too, should the install stop halfway. The stock image may keep
+	// writing until `up` replaces it; that is harmless, since it stops before
+	// BloodTrail loads.
+	if err := store.EndWatermarkLineage(ctx); err != nil {
+		return fmt.Errorf("ending the snapshot file watermark lineage: %w; %s", err, rollbackHint)
+	}
 	override := compose.Override{Service: bloodhoundService, Image: target, Environment: map[string]string{"bhe_graph_driver": driverName},
 		StopGracePeriod: overrideStopGracePeriod(stock)}
-	if err := os.WriteFile(overridePath, []byte(override.Render()), 0o644); err != nil {
+	if err := writeOverrideFile(overridePath, []byte(override.Render())); err != nil {
 		return fmt.Errorf("writing override: %w; %s", err, rollbackHint)
 	}
 	// Read again, not taken from the check at the start: the migration in
@@ -794,8 +894,12 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 		return fmt.Errorf("%w; %s", err, rollbackHint)
 	}
 	if updated != current {
-		if err := writeEnvFile(envPath, []byte(updated)); err != nil {
+		note, err := writeEnvFile(envPath, opts.ComposeFile, []byte(updated))
+		if err != nil {
 			return fmt.Errorf("writing .env: %w; %s", err, rollbackHint)
+		}
+		if note != "" {
+			say("    %s", note)
 		}
 	}
 	// An install that migrated ends the migration marker in the same
@@ -816,17 +920,6 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	if err := m.Save(opts.ProjectDir); err != nil {
 		return fmt.Errorf("saving manifest: %w; %s", err, rollbackHint)
 	}
-	// BloodTrail's first boot may adopt a snapshot file an earlier install
-	// saved, and every writer the graph has had since -- the stock image
-	// after a rollback, this install's own migration -- wrote it without the
-	// watermark counter that file's proof rests on. Ending the lineage now,
-	// with no BloodTrail process running and before the one `up` starts has
-	// loaded anything, leaves every such file naming a lineage PostgreSQL
-	// has left. The stock image may keep writing until `up` replaces it;
-	// that is harmless, since it stops before BloodTrail loads.
-	if err := store.EndWatermarkLineage(ctx); err != nil {
-		return fmt.Errorf("ending the snapshot file watermark lineage: %w; %s", err, rollbackHint)
-	}
 	c = c.WithExtraFile(overridePath)
 	if err := c.Up(ctx); err != nil {
 		return fmt.Errorf("docker compose up: %w; %s", err, rollbackHint)
@@ -835,6 +928,9 @@ func Install(ctx context.Context, deps Deps, opts Options) error {
 	say("==> Verifying")
 	if err := runVerification(ctx, deps, opts, c); err != nil {
 		return fmt.Errorf("the image and driver switch completed, but verification failed: %w; run `bloodtrail rollback` to revert if needed", err)
+	}
+	if stock.Label("name") == bloodhoundCLILabel {
+		say("    note: this deployment looks like one bloodhound-cli made. Its commands that start BloodHound (up, resetpwd) load its own compose file alone, without BloodTrail's override, and the stock image then stops with %q. Start it with `docker compose up -d` in %s instead, which also puts that right; no data is lost", "unknown graphdb driver name", opts.ProjectDir)
 	}
 	return nil
 }
@@ -989,6 +1085,10 @@ func overrideStopGracePeriod(svc compose.Service) string {
 // works out what it becomes once the override is in COMPOSE_FILE: baseFiles
 // is what a new entry names first (compose.AddOverrideEntry). It changes
 // nothing; the two texts are equal when there is nothing to write.
+//
+// The result is read back the way compose reads it, and has to list what it
+// was made to: a file name can hold characters that mean something else in
+// .env, and an entry that loses them there names other files.
 func installEnv(envPath string, baseFiles []string, entry compose.OverrideEntry) (current, updated string, err error) {
 	data, err := os.ReadFile(envPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -997,6 +1097,20 @@ func installEnv(envPath string, baseFiles []string, entry compose.OverrideEntry)
 	updated, err = compose.AddOverrideEntry(string(data), baseFiles, entry)
 	if err != nil {
 		return "", "", fmt.Errorf(".env: %w", err)
+	}
+	if updated == string(data) {
+		return updated, updated, nil
+	}
+	files, err := compose.ComposeFiles(string(data))
+	if err != nil {
+		return "", "", fmt.Errorf(".env: %w", err)
+	}
+	if len(files) == 0 {
+		files = baseFiles
+	}
+	if listed, err := compose.ComposeFiles(updated); err != nil || !slices.Equal(withoutOverride(listed, entry), files) || len(listed) != len(files)+1 {
+		return "", "", fmt.Errorf("docker compose could not read back the COMPOSE_FILE entry this install would write to .env, which has to name %q and %s: "+
+			"a \" #\", a $, a quote or a : in a file's name, or in that of its directory, means something else there; rename the file (or the directory) and rerun", files, compose.OverrideFileName)
 	}
 	return string(data), updated, nil
 }
@@ -1120,19 +1234,20 @@ func runVerification(ctx context.Context, deps Deps, opts Options, c dockerx.Com
 		return err
 	}
 	say("    driver setting: %s", driverName)
-	if svc := cfg.Services[bloodhoundService]; infoLinesHidden(svc) {
-		if err := waitForRunningImage(ctx, c, svc.Image); err != nil {
+	if infoLinesHidden(cfg) {
+		image := cfg.Services[bloodhoundService].Image
+		if err := waitForRunningImage(ctx, c, image); err != nil {
 			return err
 		}
-		say("    the log level hides the driver's log line, so the driver setting and the running image, %s, are taken for it", svc.Image)
+		say("    the log level hides the driver's log line, so the driver setting and the running image, %s, are taken for it", image)
 	} else {
 		if err := waitForDriverLogLine(ctx, c); err != nil {
 			return err
 		}
 		say("    driver log line present: %q", verify.DriverActiveMarker)
 	}
-	apiURL := opts.apiURL(cfg)
-	if err := verify.WaitForAPI(ctx, deps.HTTP, apiURL, opts.VerifyTimeout); err != nil {
+	apiURL, client := opts.apiURL(cfg), opts.apiClient(deps.HTTP)
+	if err := verify.WaitForAPI(ctx, client, apiURL, opts.VerifyTimeout); err != nil {
 		return err
 	}
 	say("    API answers at %s", apiURL)
@@ -1141,7 +1256,7 @@ func runVerification(ctx context.Context, deps Deps, opts Options, c dockerx.Com
 		say("    BLOODTRAIL_ENGINE=off, a dawgs version the engine has no rules for, or a failed startup self-check does that; the bloodhound logs say which (README: Log markers).")
 	}
 	if opts.AdminPassword != "" {
-		smoke := verify.Smoke{Client: deps.HTTP, BaseURL: apiURL, User: opts.AdminUser, Password: opts.AdminPassword}
+		smoke := verify.Smoke{Client: client, BaseURL: apiURL, User: opts.AdminUser, Password: opts.AdminPassword}
 		switch err := smoke.Run(ctx, opts.VerifyTimeout); {
 		case errors.Is(err, verify.ErrSmokeInconclusive):
 			// Not a failure of the deployment, and not a pass either: it
@@ -1168,15 +1283,14 @@ func checkDriverSetting(ctx context.Context, c dockerx.Compose) (compose.Config,
 	if err != nil {
 		return cfg, err
 	}
-	svc, ok := cfg.Services[bloodhoundService]
-	if !ok {
+	if _, ok := cfg.Services[bloodhoundService]; !ok {
 		return cfg, fmt.Errorf("compose project %q has no %q service", cfg.Name, bloodhoundService)
 	}
 	row, present, err := appDBStore(c, cfg).Read(ctx)
 	if err != nil {
 		return cfg, fmt.Errorf("reading database_switch: %w", err)
 	}
-	active, err := resolveDriver(row, present, svc)
+	active, err := resolveDriver(row, present, cfg)
 	if err != nil {
 		return cfg, err
 	}
@@ -1302,6 +1416,9 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	if err := checkRollbackEnvironment(); err != nil {
 		return err
 	}
+	if err := checkProjectName(m); err != nil {
+		return err
+	}
 	// The command that finishes this rollback once whatever stopped it is
 	// fixed. A --keep-postgres one finished without the flag would restore the
 	// driver setting from before the install after all.
@@ -1320,19 +1437,6 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	if m.ProjectDir != recordedDir && filepath.IsAbs(recordedDir) {
 		say("                    (installed in %s, which is gone; its files are looked for here)", recordedDir)
 	}
-	say("    restore image:  %s", m.OriginalImage)
-	switch {
-	case opts.KeepPostgres:
-		say("    restore driver: %s (--keep-postgres: the original image comes back on the PostgreSQL graph BloodTrail has kept)", pgDriverName)
-	case m.OriginalDriverRow != nil:
-		say("    restore driver: %s", *m.OriginalDriverRow)
-	default:
-		say("    restore driver: none (the row is deleted)")
-	}
-	if !opts.Yes && !deps.Confirm("Proceed with the rollback?") {
-		return errors.New("aborted by user")
-	}
-
 	c, err := composeHandle(deps.Runner, m.ComposeFile, m.ProjectDir)
 	if err != nil {
 		return err
@@ -1343,16 +1447,66 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	}
 	store := dbswitch.Store{Compose: c, Service: appDBService, User: m.PGUser, Database: m.PGDatabase}
 
-	// What rollback makes of .env, and whether it can write it, is settled
-	// before anything is changed: found out later, it would leave the driver
-	// row restored and the override file deleted while COMPOSE_FILE still
-	// names it -- a deployment docker compose cannot load -- and, for an .env
-	// that needs no change at all, fail every rerun the same way.
+	// What rollback makes of .env, and whether it can write it (further down),
+	// is settled before anything is changed: found out later, it would leave
+	// the driver row restored and the override file deleted while COMPOSE_FILE
+	// still names it -- a deployment docker compose cannot load -- and, for an
+	// .env that needs no change at all, fail every rerun the same way.
 	envPath := filepath.Join(m.ProjectDir, ".env")
 	before, planned, _, hasEnv, err := envRestore(envPath, m)
 	if err != nil {
 		return fmt.Errorf("%w; fix that and %s; nothing has been changed", err, rerun)
 	}
+	// So is whether the project it restores can start. One whose configuration
+	// cannot be read is not held back: the installation is older than this
+	// check, and what the restart makes of it is said there.
+	image, nameHint := m.OriginalImage, ""
+	var restoredCfg compose.Config
+	restoredProject, err := restoredHandle(deps.Runner, m, planned)
+	if err == nil {
+		restoredCfg, err = readConfig(ctx, restoredProject)
+	}
+	if err != nil {
+		say("    note: the project as this rollback restores it could not be read, so whether it can start is not checked: %v", err)
+	} else {
+		if err := checkHiddenProjectName(m, restoredCfg, planned); err != nil {
+			return err
+		}
+		if renamed(m, restoredCfg) {
+			nameHint = fmt.Sprintf(" (docker compose calls this project %q now, and BloodTrail was installed into it as %q, so containers started under that name are not found; if those are the ones running, run this with %s=%s)",
+				restoredCfg.Name, m.ProjectName, projectNameVariable, m.ProjectName)
+			say("    note: docker compose calls this project %q now; it was %q at the install", restoredCfg.Name, m.ProjectName)
+		}
+		if configured := restoredCfg.Services[bloodhoundService].Image; configured != "" {
+			image = configured
+		}
+	}
+	say("    restore image:  %s", image)
+	if !sameImage(image, m.OriginalImage) {
+		say("                    (what the compose files name now; it was %s at the install)", m.OriginalImage)
+	}
+	// Said, not refused: the release may be the one the install itself moved
+	// on from, and going back to it is what this command is for.
+	if older := olderThanDatabase(ctx, store, image); older != "" {
+		say("    note: %s; unless you mean to go back to that release, set BLOODHOUND_TAG in .env (or the image in your compose file) to the one that has been running, or a newer one, %s, first", older, hubTagForm)
+	}
+	switch {
+	case opts.KeepPostgres:
+		say("    restore driver: %s (--keep-postgres: the original image comes back on the PostgreSQL graph BloodTrail has kept)", pgDriverName)
+	case m.OriginalDriverRow != nil:
+		say("    restore driver: %s", *m.OriginalDriverRow)
+	default:
+		say("    restore driver: none (the row is deleted)")
+	}
+	if !opts.KeepPostgres {
+		if err := checkNeo4jIsThere(restoredCfg, m.OriginalDriverRow, rerun); err != nil {
+			return err
+		}
+	}
+	if !opts.Yes && !deps.Confirm("Proceed with the rollback?") {
+		return errors.New("aborted by user")
+	}
+
 	if hasEnv && planned != before {
 		if err := checkEnvWritable(envPath); err != nil {
 			return fmt.Errorf("rollback has to take its override out of COMPOSE_FILE in .env, which it cannot rewrite: %w; fix that (let this user write .env, or run bloodtrail as its owner) and %s; nothing has been changed", err, rerun)
@@ -1369,10 +1523,20 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 	// the restart to the operator.
 	first, restoreDir, elsewhere := restoredProjectDirectory(planned, m)
 
-	if opts.KeepPostgres && !m.KeepPostgres {
+	keeping := opts.KeepPostgres && !m.KeepPostgres
+	if keeping {
 		if err := checkKeepPostgres(ctx, store, m); err != nil {
-			return err
+			return fmt.Errorf("%w%s", err, nameHint)
 		}
+	}
+	if elsewhere {
+		if image != "" && !imageExists(ctx, deps.Runner, image) {
+			say("    note: the image %s is neither on this host nor in a registry this host can reach, so the restart this rollback leaves to you will fail until it is", image)
+		}
+	} else if err := ensureRestoredImages(ctx, deps.Runner, restoredCfg, !opts.KeepPostgres && restoresNeo4j(restoredCfg, m.OriginalDriverRow), rerun, say); err != nil {
+		return err
+	}
+	if keeping {
 		// Saved before the row is written: a rerun finds pg there, which
 		// is what the migrator leaves after a failed install too.
 		m.KeepPostgres = true
@@ -1392,7 +1556,7 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 		restoreErr = store.Delete(ctx)
 	}
 	if restoreErr != nil {
-		return fmt.Errorf("restoring database_switch: %w (the override file is still in place; fix the database and %s)", restoreErr, rerun)
+		return fmt.Errorf("restoring database_switch: %w (the override file is still in place; fix the database and %s)%s", restoreErr, rerun, nameHint)
 	}
 
 	say("==> Restoring compose configuration")
@@ -1410,8 +1574,12 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 			say("    %s", note)
 		}
 		if restoredEnv != current {
-			if err := writeEnvFile(envPath, []byte(restoredEnv)); err != nil {
+			note, err := writeEnvFile(envPath, m.ComposeFile, []byte(restoredEnv))
+			if err != nil {
 				return fmt.Errorf("writing .env: %w; fix that and %s", err, rerun)
+			}
+			if note != "" {
+				say("    %s", note)
 			}
 		}
 		// The restart below skips a listed file that is not there, so that a
@@ -1425,8 +1593,10 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 
 	if elsewhere {
 		say("==> Not restarting: the restored project loads from another directory")
+	} else if sameImage(image, m.OriginalImage) {
+		say("==> Restarting with the original image %s", image)
 	} else {
-		say("==> Restarting with the original image %s", m.OriginalImage)
+		say("==> Restarting with %s", image)
 	}
 	// Everything that makes the deployment BloodTrail is undone by this point,
 	// so a failure from here on is about the deployment coming back up, not
@@ -1489,7 +1659,7 @@ func Rollback(ctx context.Context, deps Deps, opts Options) error {
 		if opts.APIURL == "" {
 			cfg, _ = readConfig(ctx, restarted)
 		}
-		if err := verify.WaitForAPI(ctx, deps.HTTP, opts.apiURL(cfg), opts.VerifyTimeout); err != nil {
+		if err := verify.WaitForAPI(ctx, opts.apiClient(deps.HTTP), opts.apiURL(cfg), opts.VerifyTimeout); err != nil {
 			return fmt.Errorf("waiting for the API after the restart: %w (%s; check the %s logs)", err, restored, bloodhoundService)
 		}
 	}

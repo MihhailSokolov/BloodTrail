@@ -30,7 +30,8 @@
 // identity against a second, independently re-scanned NodeConstraint has no
 // support in this executor's row-merge model (mergeRowInto has no "these two
 // bindings must be the same node" concept); no required corpus query needs
-// this shape, so Execute declines it via errUnsupportedStep, exactly like
+// this shape, so Execute declines it via errUnsupportedStep before matching
+// anything (shapeUnsupported), exactly like
 // every other "unverified composition" this package declines elsewhere
 // (expand.go's mixed-Step-component decline is the direct precedent).
 //
@@ -99,6 +100,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/specterops/dawgs/cypher/models/cypher"
@@ -224,15 +226,8 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 		return nil, ErrBudget
 	}
 
-	// Only Part[0] runs through matchPartPlain, which is where the OPTIONAL
-	// MATCH left join lives. A Part after a WITH boundary is matched per
-	// carried seed by a different driver entirely, so an Optional hanging off
-	// one would be silently ignored -- a wrong answer, not a slow one.
-	// Decline instead; PostgreSQL serves it.
-	for i := 1; i < len(q.Parts); i++ {
-		if q.Parts[i].Optional != nil {
-			return nil, errUnsupportedStep
-		}
+	if shapeUnsupported(env, meter, q) {
+		return nil, errUnsupportedStep
 	}
 
 	var rows []*Row
@@ -251,29 +246,20 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 	}
 
 	if part0.With != nil {
-		if len(q.Parts) != 2 {
-			// Part's own doc: With is set on every Part but the last --
-			// structurally unreachable, declined defensively.
-			return nil, errUnsupportedStep
-		}
 		rows, err = runWithStage(env, meter, part0.With, rows)
 		if err != nil {
 			return nil, err
 		}
 
 		part1 := &q.Parts[1]
-		if groupKeysOverlapNodes(part0.With.GroupKeys, part1.Nodes) {
-			return nil, errUnsupportedStep
-		}
 		collectAliases := collectAliasNames(part0.With.Aggregates)
 
 		// Part[1] requiring an edge kind the snapshot does not have means no
 		// seed can produce a row. Dropping the carried rows here makes both
 		// driver loops below iterate zero seeds, instead of running the whole
 		// cross-join to discover the same emptiness one seed at a time --
-		// this is the two-part path's copy of matchPart's own short-circuit,
-		// placed after the structural declines above so that what this
-		// executor refuses to serve is unchanged. See partCannotMatch.
+		// this is the two-part path's copy of matchPart's own short-circuit.
+		// See partCannotMatch.
 		if partCannotMatch(env, part1) {
 			rows = nil
 		}
@@ -286,8 +272,17 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 		}
 
 		if limited {
-			merged := make([]*Row, 0, len(rows))
-			for _, seed := range rows {
+			// The carried rows still to come and the rows already secured
+			// stay alive while one seed's own match runs.
+			seeds, err := meter.hold(rows)
+			defer seeds.release()
+			if err != nil {
+				return nil, err
+			}
+			kept := heldRows{meter: meter}
+			defer kept.release()
+			var merged []*Row
+			for i, seed := range rows {
 				remaining := target - int64(len(merged))
 				if remaining <= 0 {
 					// Enough seeds already secured target rows -- every
@@ -296,14 +291,20 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 					// always runs every seed.
 					break
 				}
+				seeds.drop(seed)
+				rows[i] = nil
 				got, err := runComponentLimited(env, meter, part1, comp1, anchor1, seed, collectAliases, remaining)
 				if err != nil {
 					return nil, err
 				}
 				merged = append(merged, got...)
-				if err := meter.observeRows(len(merged)); err != nil {
+				if err := kept.take(got); err != nil {
 					return nil, err
 				}
+			}
+			seeds.release()
+			if err := kept.finish(); err != nil {
+				return nil, err
 			}
 			rows = merged
 		} else {
@@ -312,8 +313,6 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 				return nil, err
 			}
 		}
-	} else if len(q.Parts) == 2 {
-		return nil, errUnsupportedStep
 	}
 
 	// A RETURN carrying aggregates groups here, immediately before
@@ -338,22 +337,20 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 		}
 	}
 
-	absent := absentableAliases(q)
-	outRows := make([][]OutVal, len(rows))
-	for i, r := range rows {
-		outRow, err := projectRowAbsentable(env, q.Returning, r, absent)
-		if err != nil {
-			return nil, err
-		}
-		outRows[i] = outRow
+	outRows, err := projectRows(env, meter, q, rows)
+	if err != nil {
+		return nil, err
 	}
 
 	if q.Returning.Distinct {
-		rows, outRows = dedupProjected(env, rows, outRows)
+		rows, outRows, err = dedupProjected(env, meter, rows, outRows)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if len(q.Order) > 0 {
-		if err := sortRows(env, rows, outRows, q.Order, aliasIndexFor(q.Returning)); err != nil {
+		if err := sortRows(env, meter, rows, outRows, q.Order, aliasIndexFor(q.Returning)); err != nil {
 			return nil, err
 		}
 	}
@@ -365,6 +362,106 @@ func runQuery(env *Env, q *Query, meter *workMeter) (*ResultSet, error) {
 	}
 
 	return &ResultSet{Keys: projectionKeys(q.Returning, env.Dialect), Rows: outRows}, nil
+}
+
+// projectRows projects every row, holding what the columns take beside the
+// rows. Only an ORDER BY reads a row again, so without one each is let go as
+// soon as it has been projected.
+func projectRows(env *Env, meter *workMeter, q *Query, rows []*Row) ([][]OutVal, error) {
+	in, err := meter.hold(rows)
+	if err != nil {
+		return nil, err
+	}
+	size := projectionSize(q.Returning)
+	absent := absentableAliases(q)
+	outRows := make([][]OutVal, len(rows))
+	for i, r := range rows {
+		if err := meter.pass(evalUnits(size, r)); err != nil {
+			return nil, err
+		}
+		outRow, err := projectRowAbsentable(env, q.Returning, r, absent)
+		if err != nil {
+			return nil, err
+		}
+		outRows[i] = outRow
+		if len(q.Order) == 0 {
+			in.drop(r)
+			rows[i] = nil
+		}
+		bytes := outRowBytes(outRow)
+		if err := meter.spend(copyUnits(bytes)); err != nil {
+			return nil, err
+		}
+		if err := meter.holdBytes(bytes); err != nil {
+			return nil, err
+		}
+	}
+	return outRows, nil
+}
+
+// projectionSize is the size of every RETURN item together (exprSize).
+func projectionSize(proj Projection) int {
+	size := 0
+	for i := range proj.Items {
+		size += exprSize(proj.Items[i].Expr)
+	}
+	return size
+}
+
+// shapeUnsupported reports whether q has a shape some later stage would
+// decline whatever rows reach it. runQuery asks before it matches anything:
+// the stages find such a shape only when its turn comes, and by then
+// everything before it has been matched in full for a query that goes to
+// PostgreSQL anyway. A part that cannot match (partCannotMatch) is not run, so
+// its shape decides nothing, and neither does that of any part after it.
+func shapeUnsupported(env *Env, meter *workMeter, q *Query) bool {
+	// With is set on every Part but the last; Plan makes no other query.
+	if (q.Parts[0].With != nil) != (len(q.Parts) == 2) {
+		return true
+	}
+	if len(q.Parts) == 2 {
+		// Only Part[0] runs through matchPartPlain, which is where the
+		// OPTIONAL MATCH left join lives. A Part after a WITH boundary is
+		// matched per carried seed by a different driver entirely, so an
+		// Optional hanging off one would be silently ignored -- a wrong
+		// answer, not a slow one.
+		if q.Parts[1].Optional != nil {
+			return true
+		}
+		if groupKeysOverlapNodes(q.Parts[0].With.GroupKeys, q.Parts[1].Nodes) {
+			return true
+		}
+	}
+	for i := range q.Parts {
+		part := &q.Parts[i]
+		if partCannotMatch(env, part) {
+			return false
+		}
+		if patternUnsupported(env, meter, part) {
+			return true
+		}
+		if part.Optional != nil && !partCannotMatch(env, part.Optional) && patternUnsupported(env, meter, part.Optional) {
+			return true
+		}
+	}
+	return false
+}
+
+// patternUnsupported reports whether the executor declines a component of
+// part's pattern for its shape. Expanding no anchor rows makes the executor
+// run every check of its own and nothing else (see limitEligibleComponent).
+// runComponentFrom takes no shortest path; Plan makes one the only pattern of
+// its Part, and refuses every form expandShortestPathComponent would.
+func patternUnsupported(env *Env, meter *workMeter, part *Part) bool {
+	for _, comp := range groupComponents(part) {
+		if hasShortestStep(part, comp.stepIdxs) {
+			continue
+		}
+		if _, err := runComponentFrom(env, meter, part, comp, nil); errors.Is(err, errUnsupportedStep) {
+			return true
+		}
+	}
+	return false
 }
 
 // absentableAliases returns every computed alias of q's RETURN aggregate
@@ -420,16 +517,17 @@ func projectRowAbsentable(env *Env, proj Projection, r *Row, absent map[string]b
 // instead of eval.go's generic EvalPredicate -- see this file's package doc
 // comment.
 //
-// filterRows spends no work of its own: every row it is handed already paid
-// its "produced" charge wherever it was actually produced (matchPart's own
-// scanAnchor/expandStep/cartesianJoin, or runWithStage's grouping), and a row
-// surviving a boolean predicate test is not a new "row produced" event --
-// see runQuery's own doc comment on addFinalRow for the single canonical
-// point where a served row is charged.
-func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []string) ([]*Row, error) {
-	if expr == nil {
+// Every row it is handed already paid its "produced" charge wherever it was
+// produced, so filterRows charges only what evaluating expr on it costs: work
+// in proportion to the condition's size, nothing extra for a short one
+// (evalUnits). Each row also counts towards the meter's next check, so a
+// request cancelled while its rows are filtered stops here. The rows kept
+// become the set last observed.
+func filterRows(env *Env, meter *workMeter, rows []*Row, expr cypher.Expression, collectAliases []string) ([]*Row, error) {
+	if expr == nil || len(rows) == 0 {
 		return rows, nil
 	}
+	condSize := exprSize(expr)
 
 	var membership membershipTable
 	if len(collectAliases) > 0 {
@@ -437,7 +535,11 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 	}
 
 	out := make([]*Row, 0, len(rows))
+	var kept rowSize
 	for _, r := range rows {
+		if err := meter.pass(evalUnits(condSize, r)); err != nil {
+			return nil, err
+		}
 		var (
 			t   Tri
 			err error
@@ -461,8 +563,9 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 			continue
 		}
 		out = append(out, r)
+		kept.add(rowSize{rows: 1, bytes: rowBytes(r)})
 	}
-	return out, nil
+	return out, meter.observeRows(kept)
 }
 
 // runCarriedPart runs part's own pattern matching (if it has one at all) for
@@ -476,42 +579,46 @@ func filterRows(env *Env, rows []*Row, expr cypher.Expression, collectAliases []
 // an empty pattern passes every carried row through unchanged, exactly like
 // a cross join against a single-row, zero-column table.
 //
-// The merge step itself spends no separate work unit: part's own matchPart
-// call already charged for producing r (its own scanAnchor/expandStep/
-// cartesianJoin accounting), and cloneRow+mergeRowInto's O(bindings) copy is
-// not itself a "row produced" event under Budgets' documented model -- the
-// merged row is charged exactly once, if and when it survives to become a
-// final row (see runQuery's addFinalRow call). Charging it again here, for
-// every merged row regardless of whether WHERE or a later stage keeps it,
-// would double-count against that single canonical charge.
+// The merge step charges no unit per row: part's own matchPart call already
+// charged for producing r (its own scanAnchor/expandStep/cartesianJoin
+// accounting), and the merged row replaces it. Only what merging wide rows
+// costs beyond that is charged (mergeSeed).
 //
-// The match's own SIZE is observed before the clone loop runs, though. The
-// clone set is the same size as the match, so one seed holds both at once.
-// crossJoinCarried's own observeRows call, on the slice this function
-// returns, runs only after the match has been doubled in memory, and a match
-// already past the cap must be refused before that allocation -- what
-// MaxLiveRows exists to do while a set is still small enough to refuse (see
-// workMeter.observeRows). matchPart observes the sets it builds itself, the
-// anchor scan's included (scanAnchorHinted); this check keeps the guarantee
-// here rather than relying on that.
+// It consumes seed: an empty pattern hands the row itself on.
 func runCarriedPart(env *Env, part *Part, meter *workMeter, seed *Row) ([]*Row, error) {
 	if len(part.Nodes) == 0 {
-		return []*Row{cloneRow(seed)}, nil
+		return []*Row{seed}, nil
 	}
 	rows, err := matchPart(env, part, meter)
 	if err != nil {
 		return nil, err
 	}
-	if err := meter.observeRows(len(rows)); err != nil {
-		return nil, err
+	return rows, mergeSeed(meter, seed, rows)
+}
+
+// mergeSeed merges the carried row seed into every row of rows, in place. Each
+// merged row takes the place of the one it was made from, the trail a walk
+// held for that one included, so no more than one set of them is ever alive.
+func mergeSeed(meter *workMeter, seed *Row, rows []*Row) error {
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return err
 	}
-	out := make([]*Row, 0, len(rows))
-	for _, r := range rows {
+	var size rowSize
+	for i, r := range rows {
+		in.drop(r)
+		if err := meter.pass(mergeUnits(seed, r)); err != nil {
+			return err
+		}
 		nr := cloneRow(seed)
 		mergeRowInto(nr, r)
-		out = append(out, nr)
+		rows[i] = nr
+		if err := meter.grow(&size, nr); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	return meter.observeRows(size)
 }
 
 // crossJoinCarried is pg's cross join of the WITH stage's carried rows
@@ -526,16 +633,28 @@ func runCarriedPart(env *Env, part *Part, meter *workMeter, seed *Row) ([]*Row, 
 // users and 1,500 groups (about 1.4 GB) to keep 1,500, and an unfiltered
 // product was served at any size, where the same product written as one
 // MATCH is refused by cartesianJoin. Filtering each seed's rows first keeps
-// the live set at one seed's matches plus the answer so far, and both are
-// charged to MaxLiveRows as they are built.
+// the live set at one seed's matches, the answer so far and the seeds still
+// to come, which are charged to MaxLiveRows together.
 //
 // A product that cannot fit MaxWork is refused as soon as the first seed
 // shows its size: part's match does not depend on the seed, and every row of
 // the product costs its seed's match at least one work unit, so the budget
 // would run out part-way through anyway.
 func crossJoinCarried(env *Env, meter *workMeter, part *Part, seeds []*Row, collectAliases []string) ([]*Row, error) {
+	in, err := meter.hold(seeds)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
+	kept := heldRows{meter: meter}
+	defer kept.release()
 	var out []*Row
 	for i, seed := range seeds {
+		in.drop(seed)
+		seeds[i] = nil
+		if err := meter.pass(0); err != nil {
+			return nil, err
+		}
 		got, err := runCarriedPart(env, part, meter, seed)
 		if err != nil {
 			return nil, err
@@ -543,19 +662,16 @@ func crossJoinCarried(env *Env, meter *workMeter, part *Part, seeds []*Row, coll
 		if i == 0 && meter.budget.MaxWork > 0 && float64(len(seeds))*float64(len(got)) > float64(meter.budget.MaxWork) {
 			return nil, ErrBudget
 		}
-		if err := meter.observeRows(len(got)); err != nil {
-			return nil, err
-		}
-		got, err = filterRows(env, got, part.Where, collectAliases)
+		got, err = filterRows(env, meter, got, part.Where, collectAliases)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, got...)
-		if err := meter.observeRows(len(out)); err != nil {
+		if err := kept.take(got); err != nil {
 			return nil, err
 		}
 	}
-	return out, nil
+	return out, kept.finish()
 }
 
 // groupKeysOverlapNodes reports whether any of a WITH clause's plain
@@ -688,7 +804,7 @@ func matchPartPlain(env *Env, meter *workMeter, part *Part) ([]*Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err = filterRows(env, rows, part.Where, nil)
+	rows, err = filterRows(env, meter, rows, part.Where, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -709,16 +825,47 @@ func matchPartPlain(env *Env, meter *workMeter, part *Part) ([]*Row, error) {
 // It runs AFTER Part.Where, which is what Cypher requires: the WHERE belongs
 // to the mandatory MATCH, and filtering afterwards would drop rows the
 // optional clause is supposed to preserve.
+//
+// The rows, the optional side and the joined rows are alive together, and are
+// bounded together: the rows from before the optional side is matched, and the
+// optional side until the join is built. It consumes rows: each is let go once
+// it has been joined.
 func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*Row, error) {
 	if part.Optional == nil || len(rows) == 0 {
 		return rows, nil
 	}
 
-	optRows, err := matchPart(env, seedOptionalPart(part.Optional, part.OptionalShared, rows), meter)
+	left, err := meter.hold(rows)
+	defer left.release()
 	if err != nil {
 		return nil, err
 	}
-	optRows, err = filterRows(env, optRows, part.Optional.Where, nil)
+	// keyBytes is what the join keeps beside the rows: the node ids that seed
+	// the optional side, its hash keys, and the tuples already matched.
+	var keyBytes int64
+	defer func() { meter.releaseBytes(keyBytes) }()
+	holdKey := func(n int64) error {
+		keyBytes += n
+		return meter.holdBytes(n)
+	}
+
+	if err := holdKey(int64(len(part.OptionalShared)) * int64(len(rows)) * idEntryBytes); err != nil {
+		return nil, err
+	}
+	seeded, err := seedOptionalPart(meter, part.Optional, part.OptionalShared, rows)
+	if err != nil {
+		return nil, err
+	}
+	optRows, err := matchPart(env, seeded, meter)
+	if err != nil {
+		return nil, err
+	}
+	optRows, err = filterRows(env, meter, optRows, part.Optional.Where, nil)
+	if err != nil {
+		return nil, err
+	}
+	right, err := meter.hold(optRows)
+	defer right.release()
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +876,15 @@ func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*R
 		if !ok {
 			continue
 		}
-		buckets[key] = append(buckets[key], r)
+		bucket, known := buckets[key]
+		buckets[key] = append(bucket, r)
+		held := int64(8)
+		if !known {
+			held += mapEntryBytes + sliceBytes + int64(len(key))
+		}
+		if err := holdKey(held); err != nil {
+			return nil, err
+		}
 		if err := meter.spend(1); err != nil {
 			return nil, err
 		}
@@ -744,8 +899,11 @@ func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*R
 	sort.Strings(tupleSyms)
 	var matchedTuples map[string]struct{}
 
-	out := make([]*Row, 0, len(rows))
-	for _, l := range rows {
+	var out []*Row
+	var size rowSize
+	for i, l := range rows {
+		left.drop(l)
+		rows[i] = nil
 		if err := meter.spend(1); err != nil {
 			return nil, err
 		}
@@ -785,26 +943,28 @@ func leftJoinOptional(env *Env, meter *workMeter, part *Part, rows []*Row) ([]*R
 				return nil, errUnsupportedStep
 			}
 			matchedTuples[tuple] = struct{}{}
+			if err := holdKey(mapEntryBytes + int64(len(tuple))); err != nil {
+				return nil, err
+			}
+			if err := meter.spend(scanUnits(len(tupleSyms), l.bindings())); err != nil {
+				return nil, err
+			}
 		}
 		if !ok || len(matches) == 0 {
 			// No match: the row survives with the optional symbols unbound.
 			out = append(out, l)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, l); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		for _, r := range matches {
-			nr := cloneRow(l)
-			mergeRowInto(nr, r)
-			if err := meter.spend(1); err != nil {
-				return nil, err
-			}
-			if err := holdMergedTrail(env, meter, nr, r); err != nil {
+			nr, err := joinRows(meter, l, r)
+			if err != nil {
 				return nil, err
 			}
 			out = append(out, nr)
-			if err := meter.observeRows(len(out)); err != nil {
+			if err := meter.grow(&size, nr); err != nil {
 				return nil, err
 			}
 		}
@@ -1032,6 +1192,11 @@ func componentAnchorSym(env *Env, part *Part, comp component) string {
 // rows later, precisely as it already trims the unlimited path's own (much
 // larger) full row set today.
 func runComponentLimited(env *Env, meter *workMeter, part *Part, comp component, anchor string, seed *Row, collectAliases []string, target int64) ([]*Row, error) {
+	// What the chunks keep accumulates in acc, under a LIMIT larger than the
+	// answer the whole row set the unlimited path is refused for, and stays
+	// alive while the next chunk is expanded.
+	kept := heldRows{meter: meter}
+	defer kept.release()
 	var acc []*Row
 	chunk := make([]*Row, 0, limitChunk)
 
@@ -1053,21 +1218,16 @@ func runComponentLimited(env *Env, meter *workMeter, part *Part, comp component,
 			return err
 		}
 		if seed != nil {
-			for i, r := range rows {
-				nr := cloneRow(seed)
-				mergeRowInto(nr, r)
-				rows[i] = nr
+			if err := mergeSeed(meter, seed, rows); err != nil {
+				return err
 			}
 		}
-		rows, err = filterRows(env, rows, part.Where, collectAliases)
+		rows, err = filterRows(env, meter, rows, part.Where, collectAliases)
 		if err != nil {
 			return err
 		}
 		acc = append(acc, rows...)
-		// Each chunk's own expansion is charged where it is built, but what
-		// the chunks keep accumulates here: under a LIMIT larger than the
-		// answer this is the whole row set the unlimited path is refused for.
-		return meter.observeRows(len(acc))
+		return kept.take(rows)
 	}
 
 	// Same hint every other seeding path uses, so the chunked driver
@@ -1098,7 +1258,7 @@ func runComponentLimited(env *Env, meter *workMeter, part *Part, comp component,
 			return nil, err
 		}
 	}
-	return acc, nil
+	return acc, kept.finish()
 }
 
 // --- WITH stage: grouping, aggregation, plain pass-through ------------------
@@ -1131,16 +1291,26 @@ func runWithStage(env *Env, meter *workMeter, wc *WithClause, rows []*Row) ([]*R
 	// (absentableAliases, projectRowAbsentable); an explicit WITH's alias
 	// left unbound declines instead once projected, as absentableAliases
 	// explains.
-	for _, c := range wc.Computed {
-		for _, r := range rows {
-			v, ok, err := EvalValue(env, r, c.Expr)
-			if err != nil {
-				return nil, err
+	if len(wc.Computed) > 0 {
+		size := 0
+		for _, c := range wc.Computed {
+			size += exprSize(c.Expr)
+		}
+		units := func(r *Row) int64 { return evalUnits(size, r) + scanUnits(len(wc.Computed), len(wc.Computed)) }
+		if err := meter.editRows(rows, units, func(r *Row) error {
+			for _, c := range wc.Computed {
+				v, ok, err := EvalValue(env, r, c.Expr)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				r.SetScalar(c.Alias, v)
 			}
-			if !ok {
-				continue
-			}
-			r.SetScalar(c.Alias, v)
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 	if len(wc.Aggregates) == 0 {
@@ -1155,15 +1325,30 @@ func runWithStage(env *Env, meter *workMeter, wc *WithClause, rows []*Row) ([]*R
 // survive the boundary), in input order; wc.Distinct additionally dedupes by
 // that same tuple's encoding, keeping only the first occurrence of each
 // distinct key (a stable, deterministic policy -- see groupKeyBytes' own doc
-// comment on the encoding this shares with grouping).
+// comment on the encoding this shares with grouping). It consumes rows: each
+// is let go once it has been carried over.
 func runWithPassThrough(env *Env, meter *workMeter, wc *WithClause, rows []*Row) ([]*Row, error) {
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
 	var seen map[string]struct{}
+	var keyBytes int64
+	defer func() { meter.releaseBytes(keyBytes) }()
 	if wc.Distinct {
 		seen = make(map[string]struct{}, len(rows))
 	}
 
+	items := len(wc.GroupKeys) + len(wc.Constants)
 	out := make([]*Row, 0, len(rows))
-	for _, r := range rows {
+	var size rowSize
+	for i, r := range rows {
+		in.drop(r)
+		rows[i] = nil
+		if err := meter.pass(scanUnits(items, items+r.bindings())); err != nil {
+			return nil, err
+		}
 		nr := NewRow()
 		for _, sym := range wc.GroupKeys {
 			copySymbolBinding(nr, r, sym)
@@ -1178,14 +1363,22 @@ func runWithPassThrough(env *Env, meter *workMeter, wc *WithClause, rows []*Row)
 				continue
 			}
 			seen[key] = struct{}{}
+			held := mapEntryBytes + int64(len(key))
+			keyBytes += held
+			if err := meter.holdBytes(held); err != nil {
+				return nil, err
+			}
 		}
 
 		if err := meter.spend(1); err != nil {
 			return nil, err
 		}
 		out = append(out, nr)
+		if err := meter.grow(&size, nr); err != nil {
+			return nil, err
+		}
 	}
-	return out, nil
+	return out, meter.observeRows(size)
 }
 
 // withGroup accumulates one aggregation group: rep is the first input row
@@ -1208,36 +1401,51 @@ type withGroup struct {
 // exactly one output row even when rows is empty -- never zero, unlike the
 // non-empty-GroupKeys case, where zero input rows means zero groups and
 // therefore zero output rows.
+//
+// It consumes rows: a group's are let go once its aggregates are computed.
 func runWithAggregate(env *Env, meter *workMeter, wc *WithClause, rows []*Row) ([]*Row, error) {
-	var order []string
-	groups := map[string]*withGroup{}
+	in, err := meter.hold(rows)
+	defer in.release()
+	if err != nil {
+		return nil, err
+	}
+	var keyBytes int64
+	defer func() { meter.releaseBytes(keyBytes) }()
+	var order []*withGroup
 
 	if len(wc.GroupKeys) == 0 {
 		g := &withGroup{rows: rows}
 		if len(rows) > 0 {
 			g.rep = rows[0]
 		}
-		groups[""] = g
-		order = []string{""}
+		order = []*withGroup{g}
 	} else {
-		for _, r := range rows {
+		groups := map[string]*withGroup{}
+		for i, r := range rows {
+			rows[i] = nil
 			key := string(groupKeyBytes(env, r, wc.GroupKeys))
 			g, ok := groups[key]
 			if !ok {
 				g = &withGroup{rep: r}
 				groups[key] = g
-				order = append(order, key)
+				order = append(order, g)
+				held := mapEntryBytes + int64(len(key)) + 2*sliceBytes + 16
+				keyBytes += held
+				if err := meter.holdBytes(held); err != nil {
+					return nil, err
+				}
 			}
 			g.rows = append(g.rows, r)
-			if err := meter.spend(1); err != nil {
+			if err := meter.spend(1 + scanUnits(len(wc.GroupKeys), r.bindings())); err != nil {
 				return nil, err
 			}
 		}
 	}
 
+	items := len(wc.GroupKeys) + len(wc.Constants) + len(wc.Aggregates)
 	out := make([]*Row, 0, len(order))
-	for _, key := range order {
-		g := groups[key]
+	var size rowSize
+	for _, g := range order {
 		nr := NewRow()
 		if g.rep != nil {
 			for _, sym := range wc.GroupKeys {
@@ -1248,14 +1456,23 @@ func runWithAggregate(env *Env, meter *workMeter, wc *WithClause, rows []*Row) (
 			nr.SetScalar(c.Alias, c.Value)
 		}
 		for _, agg := range wc.Aggregates {
-			applyAggregate(env, nr, agg, g.rows)
+			if err := applyAggregate(env, meter, nr, agg, g.rows); err != nil {
+				return nil, err
+			}
 		}
-		if err := meter.spend(1); err != nil {
+		if err := meter.spend(1 + scanUnits(items, items)); err != nil {
 			return nil, err
 		}
+		for i, r := range g.rows {
+			in.drop(r)
+			g.rows[i] = nil
+		}
 		out = append(out, nr)
+		if err := meter.grow(&size, nr); err != nil {
+			return nil, err
+		}
 	}
-	return out, nil
+	return out, meter.observeRows(size)
 }
 
 // copySymbolBinding copies sym's binding from src to dst, preferring
@@ -1279,7 +1496,9 @@ func copySymbolBinding(dst, src *Row, sym string) {
 }
 
 // applyAggregate computes agg over groupRows and binds its alias onto out.
-func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
+// Reading a row costs what evaluating a variable on it does, and counts
+// towards the meter's next check.
+func applyAggregate(env *Env, meter *workMeter, out *Row, agg WithAggregate, groupRows []*Row) error {
 	switch {
 	case agg.Count != nil:
 		// Stored as float64, matching this package's uniform numeric
@@ -1287,10 +1506,19 @@ func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
 		// (ORDER BY, WHERE) -- see plan.go's CountAgg doc comment. A future
 		// projection layer converts a bare, top-level count alias to
 		// pg-parity int64 at the RETURN boundary only.
-		out.SetScalar(agg.Alias, float64(countAggregate(env, agg.Count, groupRows)))
+		n, err := countAggregate(env, meter, agg.Count, groupRows)
+		if err != nil {
+			return err
+		}
+		out.SetScalar(agg.Alias, float64(n))
 	case agg.Collect != nil:
-		out.SetScalar(agg.Alias, collectAggregate(env, agg.Collect, groupRows))
+		set, err := collectAggregate(env, meter, agg.Collect, groupRows)
+		if err != nil {
+			return err
+		}
+		out.SetScalar(agg.Alias, set)
 	}
+	return nil
 }
 
 // countAggregate implements COUNT(sym)/COUNT(DISTINCT sym) over one group.
@@ -1315,15 +1543,18 @@ func applyAggregate(env *Env, out *Row, agg WithAggregate, groupRows []*Row) {
 // stored-null/absent distinction must reach this function -- as
 // OutVal.ScalarAbsent keeps it for grouping -- and be counted the way pg
 // does.
-func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
+func countAggregate(env *Env, meter *workMeter, agg *CountAgg, rows []*Row) (int64, error) {
 	if agg.Star {
 		// COUNT(*) counts ROWS, with no value to test for null and no
 		// DISTINCT to apply -- pg's own semantics.
-		return int64(len(rows))
+		return int64(len(rows)), nil
 	}
 	if !agg.Distinct {
 		var n int64
 		for _, r := range rows {
+			if err := meter.pass(aggregateUnits(r)); err != nil {
+				return 0, err
+			}
 			if _, ok := r.Node(agg.Sym); ok {
 				n++
 			} else if _, ok := r.Edge(agg.Sym); ok {
@@ -1332,11 +1563,16 @@ func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
 				n++
 			}
 		}
-		return n
+		return n, nil
 	}
 
 	seen := map[string]struct{}{}
+	var seenBytes int64
+	defer func() { meter.releaseBytes(seenBytes) }()
 	for _, r := range rows {
+		if err := meter.pass(aggregateUnits(r)); err != nil {
+			return 0, err
+		}
 		var key []byte
 		if nodeID, ok := r.Node(agg.Sym); ok {
 			key = appendTaggedUint(nil, 'N', env.Snap.GraphID(nodeID))
@@ -1347,24 +1583,43 @@ func countAggregate(env *Env, agg *CountAgg, rows []*Row) int64 {
 		} else {
 			continue
 		}
+		if _, dup := seen[string(key)]; dup {
+			continue
+		}
 		seen[string(key)] = struct{}{}
+		held := mapEntryBytes + int64(len(key))
+		seenBytes += held
+		if err := meter.holdBytes(held); err != nil {
+			return 0, err
+		}
 	}
-	return int64(len(seen))
+	return int64(len(seen)), nil
 }
 
 // collectAggregate implements COLLECT(sym) over one group: sym is guaranteed
 // (classifyAggregate, at plan time) to be a node variable, so every row's own
 // database node id is added to the resulting idSet -- see this file's
 // package doc comment for why the alias is bound to this Go-native type via
-// plain Row.SetScalar rather than any []any/eval.go-visible shape.
-func collectAggregate(env *Env, agg *CollectMembershipAgg, rows []*Row) idSet {
-	set := make(idSet, len(rows))
+// plain Row.SetScalar rather than any []any/eval.go-visible shape. The set
+// lives as long as the rows it is carried into, so its bytes stay held.
+func collectAggregate(env *Env, meter *workMeter, agg *CollectMembershipAgg, rows []*Row) (idSet, error) {
+	if err := meter.holdBytes(idSetBytes); err != nil {
+		return nil, err
+	}
+	set := idSet{}
 	for _, r := range rows {
+		if err := meter.pass(aggregateUnits(r)); err != nil {
+			return nil, err
+		}
 		if nodeID, ok := r.Node(agg.Sym); ok {
+			before := len(set)
 			set[env.Snap.GraphID(nodeID)] = struct{}{}
+			if err := meter.holdBytes(int64(len(set)-before) * idEntryBytes); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return set
+	return set, nil
 }
 
 // --- group-key / DISTINCT-key encoding --------------------------------------
@@ -1496,21 +1751,32 @@ func appendScalarKey(buf []byte, v any) []byte {
 // byte-identical repeat (via outValKey) of an earlier row's, keeping
 // first-occurrence order -- the same policy runWithPassThrough's DISTINCT
 // uses, applied to the RETURN projection's own output instead of a WITH
-// clause's GroupKeys-bound Row.
-func dedupProjected(env *Env, rows []*Row, outRows [][]OutVal) ([]*Row, [][]OutVal) {
+// clause's GroupKeys-bound Row. What it drops stays counted among what the
+// query holds, and so do its keys until it is done.
+func dedupProjected(env *Env, meter *workMeter, rows []*Row, outRows [][]OutVal) ([]*Row, [][]OutVal, error) {
+	var keyBytes int64
+	defer func() { meter.releaseBytes(keyBytes) }()
 	seen := make(map[string]struct{}, len(outRows))
 	keptRows := make([]*Row, 0, len(rows))
 	keptOut := make([][]OutVal, 0, len(outRows))
 	for i, out := range outRows {
 		key := rowDistinctKey(env, out)
+		if err := meter.pass(int64(len(key)) / copyBytesPerUnit); err != nil {
+			return nil, nil, err
+		}
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
+		held := mapEntryBytes + int64(len(key))
+		keyBytes += held
+		if err := meter.holdBytes(held); err != nil {
+			return nil, nil, err
+		}
 		keptRows = append(keptRows, rows[i])
 		keptOut = append(keptOut, out)
 	}
-	return keptRows, keptOut
+	return keptRows, keptOut, nil
 }
 
 // rowDistinctKey encodes one projected row (every column, in projection
@@ -1684,7 +1950,14 @@ func compareRuntimeNumericOrder(av any, aAbsent bool, bv any, bAbsent bool) (int
 // no matter what". A naive DESC that special-cased null to stay last
 // independent of direction would silently disagree with pg here -- exactly
 // the corner this comparator is written to get right.
-func sortRows(env *Env, rows []*Row, outRows [][]OutVal, order []OrderKey, aliasIndex map[string]int) error {
+//
+// A comparison costs what evaluating the keys on both rows does, and counts
+// towards the meter's next check, whose error is latched the same way.
+func sortRows(env *Env, meter *workMeter, rows []*Row, outRows [][]OutVal, order []OrderKey, aliasIndex map[string]int) error {
+	keySize := 0
+	for _, ok := range order {
+		keySize += 2 * exprSize(ok.Expr)
+	}
 	idx := make([]int, len(rows))
 	for i := range idx {
 		idx[i] = i
@@ -1696,6 +1969,10 @@ func sortRows(env *Env, rows []*Row, outRows [][]OutVal, order []OrderKey, alias
 			return false
 		}
 		a, b := idx[i], idx[j]
+		if err := meter.pass(evalUnits(keySize, rows[a])); err != nil {
+			sortErr = err
+			return false
+		}
 		for _, ok := range order {
 			var (
 				c   int
@@ -2008,9 +2285,13 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 	// allocation-free). Only a genuinely NEW tuple is copied out and kept.
 	scratch := make([]OutVal, len(q.Returning.Items))
 	var keyBuf []byte
+	projSize := projectionSize(q.Returning)
 
 	emit := func(rows []*Row) error {
 		for _, r := range rows {
+			if err := meter.pass(evalUnits(projSize, r)); err != nil {
+				return err
+			}
 			if err := projectRowInto(env, q.Returning, r, scratch); err != nil {
 				return err
 			}
@@ -2030,6 +2311,9 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 				return err
 			}
 			outRows = append(outRows, out)
+			if err := meter.holdBytes(outRowBytes(out) + mapEntryBytes + int64(len(keyBuf))); err != nil {
+				return err
+			}
 			if target >= 0 && int64(len(outRows)) >= target {
 				done = true
 				return nil
@@ -2048,7 +2332,7 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 		if err != nil {
 			return err
 		}
-		rows, err = filterRows(env, rows, part.Where, nil)
+		rows, err = filterRows(env, meter, rows, part.Where, nil)
 		if err != nil {
 			return err
 		}
@@ -2065,8 +2349,10 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 	// call, not to the package: queries run concurrently, and a shared buffer
 	// here would be a data race between them.
 	var one [1]*Row
+	whereSize := 0
 	if len(comp.stepIdxs) == 0 {
 		reuse = NewRow()
+		whereSize = exprSize(part.Where)
 	}
 	scanErr := scanAnchorVisitReusing(env, meter, anchor, part.Nodes[anchor], hint, reuse, func(r *Row) error {
 		if reuse != nil {
@@ -2081,6 +2367,9 @@ func runDistinctStreaming(env *Env, q *Query, meter *workMeter) (*ResultSet, boo
 			// allocate a result slice per candidate on this allocation-free
 			// path.
 			if part.Where != nil {
+				if err := meter.pass(evalUnits(whereSize, r)); err != nil {
+					return err
+				}
 				t, err := EvalPredicate(env, r, part.Where)
 				if err != nil {
 					return err
@@ -2201,9 +2490,11 @@ func runKindCount(env *Env, q *Query) (*ResultSet, bool) {
 //
 // opt itself is never modified: NodeConstraints are read-only once planned,
 // and the same Part serves every later execution of the query.
-func seedOptionalPart(opt *Part, shared []string, rows []*Row) *Part {
+//
+// Its caller holds what the ids take.
+func seedOptionalPart(meter *workMeter, opt *Part, shared []string, rows []*Row) (*Part, error) {
 	if opt == nil || len(shared) == 0 || len(rows) == 0 {
-		return opt
+		return opt, nil
 	}
 	seeded := *opt
 	seeded.Nodes = make(map[string]*NodeConstraint, len(opt.Nodes))
@@ -2216,6 +2507,9 @@ func seedOptionalPart(opt *Part, shared []string, rows []*Row) *Part {
 		ids := make([]snapshot.NodeID, 0, len(rows))
 		bound := true
 		for _, r := range rows {
+			if err := meter.pass(scanUnits(1, r.bindings())); err != nil {
+				return nil, err
+			}
 			id, ok := r.Node(sym)
 			if !ok {
 				// A shared symbol some row leaves unbound: nothing safe to
@@ -2232,7 +2526,7 @@ func seedOptionalPart(opt *Part, shared []string, rows []*Row) *Part {
 		if !bound {
 			continue
 		}
-		sort.Slice(ids, func(a, b int) bool { return ids[a] < ids[b] })
+		slices.Sort(ids)
 
 		var nc NodeConstraint
 		if orig := opt.Nodes[sym]; orig != nil {
@@ -2248,9 +2542,9 @@ func seedOptionalPart(opt *Part, shared []string, rows []*Row) *Part {
 		changed = true
 	}
 	if !changed {
-		return opt
+		return opt, nil
 	}
-	return &seeded
+	return &seeded, nil
 }
 
 // intersectNodeIDs returns the ids present in both a and b, ascending. b must

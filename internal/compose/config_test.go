@@ -4,6 +4,9 @@ package compose
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -77,6 +80,9 @@ func TestParseConfigReadsServiceNetworks(t *testing.T) {
 	}
 	if got := cfg.NetworkName("zeta"); got != "corp" {
 		t.Errorf("NetworkName(zeta) = %q, want the name the config gives it", got)
+	}
+	if !cfg.Networks["zeta"].IsExternal() || cfg.Networks["backend"].IsExternal() {
+		t.Errorf("networks = %+v, want zeta alone external", cfg.Networks)
 	}
 	if got := cfg.NetworkName("other"); got != "bh_other" {
 		t.Errorf("NetworkName(other) = %q, want compose's <project>_<key>", got)
@@ -164,5 +170,91 @@ func TestServiceBindSource(t *testing.T) {
 		if got, ok := svc.BindSource(target); ok {
 			t.Errorf("BindSource(%s) = %q; it is no bind mount", target, got)
 		}
+	}
+}
+
+// TestConfigFileAt pins where a file of a service's container comes from: a
+// mount, or one of the project's configs or secrets, in the shapes `docker
+// compose config` prints them. Contents the project's files do not show cannot
+// be read, which is not the same as there being no such file.
+func TestConfigFileAt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bh.json")
+	if err := os.WriteFile(path, []byte("from the host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	objects := `"configs":{"bh":{"name":"p_bh","file":"` + path + `"},"inline":{"name":"p_inline","content":"given inline"},"empty":{"name":"p_empty","content":""},
+		"variable":{"name":"p_variable","environment":"BH_JSON"},"outside":{"name":"outside","external":true}},
+		"secrets":{"bh":{"name":"p_bh","file":"` + path + `"}}`
+	for _, c := range []struct {
+		name, service string
+		mounted       bool
+		want          string // the contents; "" with unreadable set
+		unreadable    bool
+	}{
+		{"nothing", `{}`, false, "", false},
+		{"a bind mount", `{"volumes":[{"type":"bind","source":"` + path + `","target":"/f.json"}]}`, true, "from the host", false},
+		{"a bind mount elsewhere", `{"volumes":[{"type":"bind","source":"` + path + `","target":"/g.json"}]}`, false, "", false},
+		{"a volume", `{"volumes":[{"type":"volume","source":"v","target":"/f.json"}]}`, true, "", true},
+		{"a config", `{"configs":[{"source":"bh","target":"/f.json"}]}`, true, "from the host", false},
+		{"a config elsewhere", `{"configs":[{"source":"bh","target":"/bh"}]}`, false, "", false},
+		{"an inline config", `{"configs":[{"source":"inline","target":"/f.json"}]}`, true, "given inline", false},
+		{"an empty inline config", `{"configs":[{"source":"empty","target":"/f.json"}]}`, true, "", false},
+		{"a config from a variable", `{"configs":[{"source":"variable","target":"/f.json"}]}`, true, "", true},
+		{"an external config", `{"configs":[{"source":"outside","target":"/f.json"}]}`, true, "", true},
+		{"a secret", `{"secrets":[{"source":"bh","target":"/f.json"}]}`, true, "from the host", false},
+		{"a config over a mount", `{"volumes":[{"type":"volume","source":"v","target":"/f.json"}],"configs":[{"source":"inline","target":"/f.json"}]}`, true, "given inline", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, err := ParseConfig([]byte(`{"name":"p","services":{"s":` + c.service + `},` + objects + `}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, mounted := cfg.FileAt(cfg.Services["s"], "/f.json")
+			if mounted != c.mounted {
+				t.Fatalf("mounted = %v, want %v", mounted, c.mounted)
+			}
+			if !mounted {
+				return
+			}
+			got, err := file.Read()
+			if (err != nil) != c.unreadable || string(got) != c.want {
+				t.Errorf("read %q, %v; want %q (unreadable: %v)", got, err, c.want, c.unreadable)
+			}
+			if file.From == "" {
+				t.Error("nothing says where the file comes from")
+			}
+		})
+	}
+}
+
+// TestServiceSettingsReadInPassing pins the keys the installer looks at only in
+// passing, set and not set, and that a value of a shape it does not know leaves
+// the rest of the configuration readable.
+func TestServiceSettingsReadInPassing(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"name":"p","services":{
+		"plain":{"command":null,"entrypoint":null,"image":"i"},
+		"set":{"command":["a"],"entrypoint":["b"],"build":{"context":"."},"labels":{"name":"x"},"platform":"linux/amd64","container_name":"c","hostname":"h",
+			"links":["db:linked"],"extra_hosts":["ext=10.0.0.1","older:10.0.0.2"],"networks":{"default":null,"back":{"aliases":["two","one"]},"front":{"aliases":["one"]}}},
+		"command":{"command":["a"],"extra_hosts":{"ext":"10.0.0.1"}},
+		"odd":{"image":"i","command":7,"labels":["name=x"],"extra_hosts":7,"networks":["default"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, set, command, odd := cfg.Services["plain"], cfg.Services["set"], cfg.Services["command"], cfg.Services["odd"]
+	if plain.Overrides() != "" || plain.Builds() || plain.Label("name") != "" || plain.ExtraHost("ext") || plain.NetworkAliases != nil {
+		t.Errorf("a service that sets nothing: %+v", plain)
+	}
+	if set.Overrides() != "entrypoint" || !set.Builds() || set.Label("name") != "x" || set.Label("other") != "" ||
+		!set.ExtraHost("EXT") || !set.ExtraHost("older") || set.ExtraHost("other") ||
+		set.Platform != "linux/amd64" || set.ContainerName != "c" || set.Hostname != "h" ||
+		!slices.Equal(set.Links, []string{"db:linked"}) || !slices.Equal(set.NetworkAliases, []string{"one", "two"}) {
+		t.Errorf("a service that sets everything: %+v", set)
+	}
+	if command.Overrides() != "command" || !command.ExtraHost("ext") {
+		t.Errorf("a service with a command: %+v", command)
+	}
+	if odd.Image != "i" || odd.Overrides() != "command" || odd.Label("name") != "" || odd.ExtraHost("ext") || odd.NetworkAliases != nil {
+		t.Errorf("a service with values of other shapes: %+v", odd)
 	}
 }

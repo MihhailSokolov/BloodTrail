@@ -65,9 +65,21 @@ func (c Client) put(ctx context.Context, path string) error {
 		return fmt.Errorf("PUT %s: %w", path, err)
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("PUT %s: HTTP %d: %s", path, status, strings.TrimSpace(string(body)))
+		return refusedError{path: path, status: status, body: strings.TrimSpace(string(body))}
 	}
 	return nil
+}
+
+// refusedError is a request the server answered with anything but success, as
+// opposed to one it may or may not have received.
+type refusedError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e refusedError) Error() string {
+	return fmt.Sprintf("PUT %s: HTTP %d: %s", e.path, e.status, e.body)
 }
 
 // StartNeoToPG asks BloodHound to migrate the graph from Neo4j to PostgreSQL.
@@ -122,7 +134,7 @@ func (c Client) WaitUntilIdle(ctx context.Context, poll, timeout time.Duration) 
 		case state == StateIdle:
 			return nil
 		case time.Now().After(deadline):
-			return stillMigratingError{state: state, timeout: timeout}
+			return fmt.Errorf("migration still %q after %s", state, timeout)
 		default:
 			failures = 0
 		}
@@ -134,17 +146,6 @@ func (c Client) WaitUntilIdle(ctx context.Context, poll, timeout time.Duration) 
 	}
 }
 
-// stillMigratingError is WaitUntilIdle's error for a migrator that did not
-// return to idle within the timeout.
-type stillMigratingError struct {
-	state   string
-	timeout time.Duration
-}
-
-func (e stillMigratingError) Error() string {
-	return fmt.Sprintf("migration still %q after %s", e.state, e.timeout)
-}
-
 // cancelTimeout bounds the cancel request MigrateNeoToPG sends once it has
 // stopped waiting; the tool API answers it at once.
 const cancelTimeout = time.Minute
@@ -153,29 +154,42 @@ const cancelTimeout = time.Minute
 // The migrator reports errors only through the server log, so after it returns
 // to idle the caller must verify the graph is populated (the installer counts nodes).
 //
-// A wait that ends without the migrator idle -- past the timeout, or with ctx
-// done (an interrupt) -- cancels the migration on the server
-// (PUT /pg-migration/cancel), which would otherwise go on inserting into
-// PostgreSQL behind an install that has already given up on it. The cancel
-// runs on a context detached from ctx, which is done in the second case,
-// with a bound of its own. When the wait ends because the status requests kept
-// failing (toleratedStatusFailures), their error is returned as it is: the
-// migrator's state is then unknown, and a cancel of one that is idle fails.
+// Whenever it stops without having seen the migrator idle again -- past the
+// timeout, with ctx done (an interrupt), after status requests that kept
+// failing, or on a start request that got no answer and may still have reached
+// the server -- it cancels the migration there (PUT /pg-migration/cancel),
+// which would otherwise go on inserting into PostgreSQL behind an install that
+// has already given up on it. Only a start the server refused is left alone:
+// what its migrator does then is not this migration. The cancel runs on a
+// context detached from ctx, which may be done, with a bound of its own.
 func (c Client) MigrateNeoToPG(ctx context.Context, poll, timeout time.Duration) error {
 	if err := c.StartNeoToPG(ctx); err != nil {
-		return err
-	}
-	if err := c.WaitUntilIdle(ctx, poll, timeout); err != nil {
-		var still stillMigratingError
-		if ctx.Err() == nil && !errors.As(err, &still) {
+		var refused refusedError
+		if errors.As(err, &refused) {
 			return err
 		}
-		cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
-		defer stop()
-		if cancelErr := c.put(cancelCtx, "/pg-migration/cancel"); cancelErr != nil {
-			return fmt.Errorf("%w (cancelling the migration on the server failed too, so it may still be running: %v)", err, cancelErr)
-		}
-		return fmt.Errorf("%w (the migration was cancelled on the server)", err)
+		return c.cancelAfter(ctx, err)
+	}
+	if err := c.WaitUntilIdle(ctx, poll, timeout); err != nil {
+		return c.cancelAfter(ctx, err)
 	}
 	return c.SwitchToPG(ctx)
+}
+
+// cancelAfter cancels the migration on the server after err, and returns err
+// with what came of that. BloodHound refuses to cancel when its migrator is
+// idle, which is then no failure of the cancel, but does not settle that
+// nothing runs either: a start request may still be on its way.
+func (c Client) cancelAfter(ctx context.Context, err error) error {
+	cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
+	defer stop()
+	cancelErr := c.put(cancelCtx, "/pg-migration/cancel")
+	var refused refusedError
+	switch {
+	case cancelErr == nil:
+		return fmt.Errorf("%w (the migration was cancelled on the server)", err)
+	case errors.As(cancelErr, &refused):
+		return fmt.Errorf("%w (asked to cancel the migration, the server answered that it has no migration to cancel: %v; if one started after that it may still be running, until the server restarts)", err, cancelErr)
+	}
+	return fmt.Errorf("%w (cancelling the migration on the server failed too, so it may still be running, until the server restarts: %v)", err, cancelErr)
 }

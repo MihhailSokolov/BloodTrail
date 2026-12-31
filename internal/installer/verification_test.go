@@ -5,6 +5,9 @@ package installer
 import (
 	"bytes"
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -114,4 +117,84 @@ func TestVerificationWhenTheLogLevelHidesTheDriverLine(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAPIRequestsUseTheProxyOnlyForAGivenAddress covers a host whose
+// environment names an HTTP proxy, as one that reaches the internet through a
+// proxy does. The address taken from the compose project is this host's own,
+// which a proxy elsewhere cannot reach, so the installer asks it directly --
+// and sends the smoke test's password to nobody else. An address given with
+// --api-url may well be on the other side of the proxy, and goes through it.
+func TestAPIRequestsUseTheProxyOnlyForAGivenAddress(t *testing.T) {
+	const adminPassword = "test-only-admin-password"
+	var direct int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		direct++
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer api.Close()
+	u, err := url.Parse(api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxied int
+	var sent strings.Builder
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied++
+		_, _ = io.Copy(&sent, r.Body)
+		http.Error(w, "the proxy cannot reach that address", http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := serviceConfigJSON(map[string]any{
+		"environment": map[string]string{"bhe_graph_driver": "pg"},
+		"ports":       []map[string]any{{"mode": "ingress", "host_ip": "127.0.0.1", "target": 8080, "published": u.Port(), "protocol": "tcp"}},
+	})
+	run := func(t *testing.T, apiURL string) (install, rollback, smoke error) {
+		_, composeFile := setupProject(t)
+		d := &simDeployment{t: t, row: "pg", rowPresent: true, nodes: 10, edges: 20, config: config}
+		deps := simDeps(d, api, &bytes.Buffer{})
+		deps.HTTP = &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+		opts := simOptions(composeFile, apiURL)
+		install = Install(context.Background(), deps, opts)
+		withPassword := opts
+		withPassword.AdminPassword = adminPassword
+		smoke = Verify(context.Background(), deps, withPassword)
+		rollback = Rollback(context.Background(), deps, opts)
+		return install, rollback, smoke
+	}
+
+	t.Run("derived", func(t *testing.T) {
+		direct, proxied = 0, 0
+		install, rollback, smoke := run(t, "")
+		if install != nil || rollback != nil {
+			t.Errorf("install: %v; rollback: %v", install, rollback)
+		}
+		if smoke == nil || !strings.Contains(smoke.Error(), "401") {
+			t.Errorf("the smoke test's login ended with %v; want BloodHound's own answer", smoke)
+		}
+		if direct == 0 || proxied != 0 {
+			t.Errorf("%d requests to BloodHound and %d to the proxy; want them all sent directly", direct, proxied)
+		}
+		if strings.Contains(sent.String(), adminPassword) {
+			t.Error("the admin password was sent to the proxy")
+		}
+	})
+	t.Run("given", func(t *testing.T) {
+		direct, proxied = 0, 0
+		install, _, _ := run(t, api.URL)
+		if install == nil || direct != 0 || proxied == 0 {
+			t.Errorf("install: %v; %d requests to BloodHound and %d to the proxy; want them all sent through it", install, direct, proxied)
+		}
+	})
+	t.Run("the client's defaults", func(t *testing.T) {
+		client := Options{}.apiClient(&http.Client{})
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok || transport.Proxy != nil {
+			t.Errorf("a client with no transport of its own still asks the environment's proxy: %+v", client.Transport)
+		}
+	})
 }

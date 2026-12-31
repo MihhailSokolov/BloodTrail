@@ -42,8 +42,8 @@ business inside the served image and stays out.
 
 Images are tagged `ghcr.io/mihhailsokolov/bloodtrail:<tag>-bt<driver version>`
 and `:<tag>`. The second is a moving alias for the newest driver build against that
-upstream release -- including the weekly builds from `main`, so it can hold an unreleased
-driver. A released installer therefore never falls back to it: when the tag for its own
+upstream release -- including the builds from `main` that a new upstream release or a newly
+listed DAWGS version sets off, so it can hold an unreleased driver. A released installer therefore never falls back to it: when the tag for its own
 version is missing it stops and names both, and `--image <alias>` is the explicit way to
 accept the alias anyway. Only a source-built (`dev`) installer targets the alias by
 default, since it has no version of its own to pin. A leading `v` is stripped from the
@@ -214,8 +214,10 @@ run against that same fixture, still installed, before rollback:
      start delay), and those writes are buffered during the file load and replayed onto it
      (the marker's `replayed_writes` attribute counts them).
    - **superseded** -- `snapshot file rejected` for a boot-time write the replay could not
-     account for (`reason` is `boot gap not covered by buffered writes` with PostgreSQL's
-     counter ahead of the file's, or
+     account for (`reason` is `boot gap not covered by buffered writes`, or
+     `writes were counted after the file was written and before this process started` for one
+     the old process counted after its save, both with PostgreSQL's counter ahead of the
+     file's, or
      `the engine entered fallback while the file was loading` for a fallback-shaped
      write), followed by a successful rebuild. Rare but correct -- the watermark protocol
      is refusing a file it cannot prove complete. See the snapshot-file section of the
@@ -248,7 +250,7 @@ regardless.
 | `snapshot rebuilt` | Info | A full PostgreSQL rebuild ran and was adopted -- `trigger` names why: `startup` (the one-shot boot load), `fallback` (recovery from the line above), or `manual`. |
 | `snapshot file written` | Info | The current replica was folded and written to `BLOODTRAIL_SNAPSHOT_DIR` -- by a clean shutdown, or by a background compaction once it had adopted its result. |
 | `snapshot file loaded` | Info | Boot trusted and loaded that file instead of rebuilding from PostgreSQL, after replaying `replayed_writes` boot-time writes onto it (0 on a quiet restart). |
-| `snapshot file rejected` | Info | Boot found a file but declined to trust it; it fell back to a rebuild instead. The causes sharing this marker -- unreadable/corrupt/wrong-version/structurally invalid, a failed PostgreSQL watermark read, a changed watermark lineage, rows inserted behind the watermark, a counter that was behind the file's stamp at start (`the watermark counter was behind the file's stamp when this process started`: PostgreSQL went back, as a restored backup does), a buffered boot write whose counter contradicts the file (`boot write buffer contradicts the file: …`), an over-`BLOODTRAIL_MEMORY_LIMIT` size, a watermark gap the boot's own buffered writes could not cover, a fallback-shaped boot-time write, a poisoned or overflowed boot-write buffer, and a replay failure -- are distinguished by a `reason` attribute on all but the first, which carries `error` instead. The gap, fallback and overflow shapes are the legitimate outcome of boot-time writes the replay cannot account for (or, for an overflow, cannot hold within its caps), not a fault: the file cannot be proven complete and the rebuild that follows is correct. So is `watermark lineage changed since the file was written` (with `file_lineage` and `pg_lineage`) on the first boot after `bloodtrail install`, or against a different or reset database: something that does not advance the counter may have written the graph since the file was saved (see the watermark lineage in the top-level [README](../README.md#fast-restarts-the-snapshot-directory)). A version mismatch on the first boot after an upgrade that changes the file's format is expected too. `rows were inserted since the file was written by a writer that did not advance the watermark` (with `file_node_id_seq`/`start_node_id_seq` and their edge counterparts: where the sequences stood when the file was saved, and when this boot started) is the same finding for a file whose lineage still matched: an id sequence moved while the counter did not, so something outside BloodTrail -- the stock image, `psql` -- inserted rows after the file was saved. |
+| `snapshot file rejected` | Info | Boot found a file but declined to trust it; it fell back to a rebuild instead. The causes sharing this marker -- unreadable/corrupt/wrong-version/structurally invalid, a failed PostgreSQL watermark read, a changed watermark lineage, rows inserted behind the watermark, a counter that was behind the file's stamp at start (`the watermark counter was behind the file's stamp when this process started`: PostgreSQL went back, as a restored backup does) or already past it (`writes were counted after the file was written and before this process started`: the process before this one ended without saving its last writes, as a crash does), a file of another graph, a buffered boot write whose counter contradicts the file (`boot write buffer contradicts the file: …`), an over-`BLOODTRAIL_MEMORY_LIMIT` size, a watermark gap the boot's own buffered writes could not cover, a fallback-shaped boot-time write, a poisoned or overflowed boot-write buffer, and a replay failure -- are distinguished by a `reason` attribute on all but the first, which carries `error` instead. The gap, fallback and overflow shapes are the legitimate outcome of boot-time writes the replay cannot account for (or, for an overflow, cannot hold within its caps), not a fault: the file cannot be proven complete and the rebuild that follows is correct. So is `watermark lineage changed since the file was written` (with `file_lineage` and `pg_lineage`) on the first boot after `bloodtrail install`, or against a different or reset database: something that does not advance the counter may have written the graph since the file was saved (see the watermark lineage in the top-level [README](../README.md#fast-restarts-the-snapshot-directory)). A version mismatch on the first boot after an upgrade that changes the file's format is expected too. `rows were inserted since the file was written by a writer that did not advance the watermark` (with `file_node_id_seq`/`start_node_id_seq` and their edge counterparts: where the sequences stood when the file was saved, and when this boot started) is the same finding for a file whose lineage still matched: an id sequence moved while the counter did not, so something outside BloodTrail -- the stock image, `psql` -- inserted rows after the file was saved. |
 | `snapshot file invalidated` | Info | A write reached PostgreSQL without advancing the watermark counter (see `watermark bump failed` above), so the saved file was deleted: its stamp still matches what PostgreSQL reads, which would let a later boot declare a zero-sized gap and adopt a replica that is missing that write. Costs one slow boot (a full PostgreSQL rebuild) and nothing else. Also logged, with reason `booting from it panicked`, when the boot's attempt to start from the file panicked (`snapshot file boot panicked`, Error, with the stack) and the boot fell through to a rebuild. A save that was already writing its file when the bump failed deletes that file itself once it lands (`snapshot file not written`, Warn, reason `a watermark bump failed while the file was being written`). `snapshot file invalidation failed` (Warn) means the delete itself, or the directory sync that makes it durable, failed and a later boot may still adopt that file; `snapshot file not invalidated` (Warn) means there was no path to delete yet. |
 | `no snapshot file` | Debug | Boot found `BLOODTRAIL_SNAPSHOT_DIR` set but no file there yet (the ordinary first-ever boot against a given directory). The feature being disabled outright (`BLOODTRAIL_SNAPSHOT_DIR` unset) logs nothing here at all -- boot returns from the check before it would ever log. |
 | `compaction finished` | Info | A background compaction folded the write-through delta back into the base snapshot. |
@@ -259,7 +261,8 @@ regardless.
 The installer derives its image tag from the running upstream tag plus its own version
 (`<upstream>-bt<version>`), so the version-suffixed images have to exist before a
 released CLI can install anything. `release.yml` builds them itself, from the release
-tag's own ref (`git describe` on it is what stamps the driver version), for every
+tag's own ref and stamped with that tag's name (not with what `git describe` says, which
+can be a release candidate's tag on the same commit), for every
 supported upstream tag -- `build/upstream-tags.sh`, the same list `ci.yml`'s patch
 guard checks: every stable upstream release from the v9.6.0 floor on -- and refuses
 to publish the CLI until each of those exact tags is anonymously pullable. In order:
@@ -267,18 +270,23 @@ to publish the CLI until each of those exact tags is anonymously pullable. In or
 1. Set the GHCR package `bloodtrail` to public in its package settings.
 2. Confirm an unauthenticated client can see it:
    `docker logout ghcr.io && docker manifest inspect ghcr.io/mihhailsokolov/bloodtrail:v9.6.0`.
-3. Push the `vX.Y.Z` tag to trigger `release.yml`: it publishes the
+3. Add every BloodHound release that is new since the last tag to `newestMigration`
+   (`internal/installer/schema.go`), with the number of the newest file in its
+   `cmd/api/src/database/migration/migrations`. The installer uses it to refuse a release
+   older than the database; one that is not listed is installed without that check.
+4. Push the `vX.Y.Z` tag to trigger `release.yml`: it publishes the
    `<upstream>-btX.Y.Z` images, verifies an anonymous pull of each, and only then builds
    the CLI archives, `checksums.txt` and `install.sh`.
-4. For an upstream release published AFTER the release tag -- which the release could
+5. For an upstream release published AFTER the release tag -- which the release could
    not have known about -- dispatch the `image` workflow from the release tag
-   (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0`), once the patch
+   (`gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v9.8.0 -f driver_version=vX.Y.Z`),
+   once the patch
    guard shows the patch applies to it; until then the released CLI refuses to install
    on that upstream version rather than take the alias. This works only if the release tag's
    own `versions.txt` lists the dawgs that upstream release ships, since the build runs from
    the tag. If the version was listed later, the build refuses it, and the way to support that
    upstream release is a new BloodTrail release.
-5. On a clean host with a BloodHound CE deployment, run the documented one-liner
+6. On a clean host with a BloodHound CE deployment, run the documented one-liner
    (`curl -fsSL …/install.sh | sh -s -- install`) end to end, including
    `bloodtrail rollback`.
 

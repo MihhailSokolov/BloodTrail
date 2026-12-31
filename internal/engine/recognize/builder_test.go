@@ -674,3 +674,31 @@ func TestRelSpec_NodeConstraintKinds(t *testing.T) {
 		t.Fatalf("NodeConstraintKinds() on an empty spec = %v, want nil", got)
 	}
 }
+
+// TestCriteria_EmptyConjunctions confirms one empty conjunction, nested or
+// not, changes nothing, and that a second one anywhere rejects the criteria.
+func TestCriteria_EmptyConjunctions(t *testing.T) {
+	node := query.Kind(query.Node(), kAdUser)
+	rel := query.Kind(query.Relationship(), graph.StringKind("MemberOf"))
+
+	for _, tc := range []struct {
+		name string
+		wrap func(condition graph.Criteria) graph.Criteria
+		want bool
+	}{
+		{"top level only", func(graph.Criteria) graph.Criteria { return query.And() }, true},
+		{"one nested", func(c graph.Criteria) graph.Criteria { return query.And(c, query.And()) }, true},
+		{"one two levels down", func(c graph.Criteria) graph.Criteria { return query.And(query.And(query.And()), c) }, true},
+		{"two siblings", func(c graph.Criteria) graph.Criteria { return query.And(c, query.And(), query.And()) }, false},
+		{"two at different depths", func(c graph.Criteria) graph.Criteria { return query.And(query.And(c, query.And()), query.And()) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := FromNodeCriteria(tc.wrap(node)); ok != tc.want {
+				t.Errorf("FromNodeCriteria ok = %v, want %v", ok, tc.want)
+			}
+			if _, ok := FromRelCriteria(tc.wrap(rel)); ok != tc.want {
+				t.Errorf("FromRelCriteria ok = %v, want %v", ok, tc.want)
+			}
+		})
+	}
+}

@@ -81,7 +81,7 @@ not show.
   image is BloodHound's own Dockerfile plus a small patch
   ([`patches/bloodhound-driver.patch`](patches/bloodhound-driver.patch)).
 - **An in-memory replica.** The driver keeps the graph in compact arrays (dense node ids,
-  forward and reverse adjacency, one bitmap per node kind) plus every node's property
+  forward and reverse adjacency, one node set per node kind) plus every node's property
   bag and a few indexes PostgreSQL does not have. Edge properties stay in PostgreSQL and
   are fetched for the edges a result actually returns.
 - **Serve or delegate.** Reads made through BloodHound's read transactions are offered to
@@ -138,15 +138,30 @@ A stalled connection then ends with a message saying what to try, not a hang.
   published).
 - **The image.** The installer derives the BloodTrail image from the BloodHound version
   tag your compose configuration names (`<upstream>-bt<version>`). A deployment whose
-  image is tagged `latest` -- the upstream example compose file's default -- must set
-  `BLOODHOUND_TAG` in `.env` (or you pass `--image`). A released CLI never substitutes
+  image is tagged `latest` -- the upstream example compose file's default -- or with part
+  of a version (`9`, `9.11`), which moves from release to release as well, must set
+  `BLOODHOUND_TAG` in `.env` first. Give the full version as Docker Hub tags it, **without
+  the `v`**, and take the release that is running now, which BloodHound shows in its
+  navigation menu: `BLOODHOUND_TAG=9.11.2`, for example. (`--image` names a BloodTrail
+  image instead, but a rollback still returns to the image your compose files name.) An
+  older release than the running one would start on a database it does not know, so
+  install stops when the database's own record shows that. A released CLI never substitutes
   the moving `<upstream>` alias for its own image: if `<upstream>-bt<version>` is not
   published it stops before changing anything and names the alias, which `--image` then
   selects explicitly, or says that the release has no BloodTrail image when there is no
-  alias either.
+  alias either. It also stops when the BloodHound image your compose files name is neither
+  on the host nor in a registry it can reach, since a rollback has to start that one. The
+  BloodTrail image is pulled before the backup, so that a full disk or a registry's rate
+  limit does not show only once a migration has run. When the container runs another image
+  than the compose files name, install shows both.
 - **Building from source.** `go build ./cmd/bloodtrail` also works, with one behavioral
   difference: a source-built binary reports version `dev`, so it targets the moving
   `<upstream>` alias rather than a version-pinned image.
+- **What it needs.** BloodHound must have started at least once on the deployment, and
+  its databases must be the project's own `app-db` and, for a deployment on Neo4j,
+  `graph-db` services: those are what the installer backs up, migrates and switches. If
+  BloodHound's connection settings certainly name another host or database, or the
+  database has none of BloodHound's tables, install stops before changing anything.
 - **What install does.** It inventories the deployment, backs up the application
   database, the compose file and `.env` into `.bloodtrail/backups/`, migrates the graph
   from Neo4j to PostgreSQL if needed (using BloodHound's own migrator), switches the
@@ -154,9 +169,11 @@ A stalled connection then ends with a message saying what to try, not a hang.
   (`docker-compose.bloodtrail.yml`), and verifies the result.
 - **Which graph driver it finds.** The installer goes by what BloodHound itself reads: the
   `database_switch` row, else `bhe_graph_driver` in the `bloodhound` service's environment
-  (in any case), else `graph_driver` in a `bloodhound.config.json` you mount from the host
-  at `/bloodhound.config.json`, else `neo4j`. If that file cannot be read, or two spellings
-  of the variable disagree, it stops and asks for one `bhe_graph_driver`. It also stops,
+  (in any case), else `graph_driver` in the `bloodhound.config.json` you put at
+  `/bloodhound.config.json` (mounted from the host, or through compose `configs` or
+  `secrets`), else `neo4j`. If that file cannot be read, two spellings of the variable
+  disagree, or the service has a `command` or `entrypoint` of its own, which can name
+  another file, it stops and asks for one `bhe_graph_driver`. It also stops,
   with or without `--replace-postgres-graph`, when Neo4j holds no nodes at all while
   PostgreSQL holds a graph: BloodHound has then never run on that Neo4j. Set
   `bhe_graph_driver=pg` if the deployment runs on PostgreSQL.
@@ -177,7 +194,8 @@ A stalled connection then ends with a message saying what to try, not a hang.
   somewhere else, behind a reverse proxy say, and whenever it serves TLS itself
   (`--api-url https://127.0.0.1:8080`). Checking that the API answers accepts a
   certificate this host does not trust; the smoke test, which sends the admin password,
-  does not.
+  does not. The shell's proxy settings (`HTTP_PROXY` and the like) apply only to an address
+  you give with `--api-url`.
 - **The smoke test.** Passing `--admin-password` (or setting `BLOODTRAIL_ADMIN_PASSWORD`)
   adds an ingest-and-search smoke test to that verification. **It is for test and staging
   deployments only**: it permanently ingests a fictional `TESTLAB.LOCAL` domain into the
@@ -208,7 +226,8 @@ it ran:
    graph instead of the graph the deployment had before the install. `--keep-postgres`
    needs a CLI newer than v0.2.2, which the one-liner is: it runs the latest release.
 2. To upgrade BloodHound as well, do it the usual way now: set `BLOODHOUND_TAG` in
-   `.env` (or the image in your compose file) to the new release, run
+   `.env` (or the image in your compose file) to the new release, without the `v`
+   (`BLOODHOUND_TAG=9.11.2`, for example), run
    `docker compose pull` and `docker compose up -d`, and wait for BloodHound to answer.
    It stays on PostgreSQL. Ingestion can go on meanwhile; it lands in PostgreSQL.
 3. Install the new release:
@@ -268,7 +287,8 @@ it ran:
   installer also aborts if the bloodhound container restarts mid-migration, or if the
   post-migration Neo4j recount cannot be read at all. It takes the first count before
   changing anything, which needs `cypher-shell` and `NEO4J_AUTH` (as
-  `<user>/<password>`) in the `graph-db` service; without them it stops right there.
+  `<user>/<password>`, with or without the `/true` that asks for a new password) in the
+  `graph-db` service; without them it stops right there.
 - **The migration runs through BloodHound's tool API**, which is not published on the
   host: the installer reaches it from a throwaway `curl` container on one of the
   `bloodhound` service's Compose networks (the default one when the service is on it),
@@ -276,9 +296,14 @@ it ran:
   migrator's state before it changes anything. A `bloodhound` service with a
   `network_mode` (`host`, `none`, `service:...`), or a `bhe_metrics_port` on loopback,
   cannot be reached that way, and the installer says so up front. While the migration
-  runs, up to five failed status requests in a row are asked again. A migration still
-  running past `--migration-timeout`, or when you interrupt the installer, is cancelled on
-  the server.
+  runs, up to five failed status requests in a row are asked again. A migration is
+  cancelled on the server when it is still running past `--migration-timeout`, when the
+  installer can no longer tell how it is doing, and when you interrupt the installer.
+- **Interrupting the installer.** Ctrl-C, `kill` and a dropped SSH session (SIGINT, SIGTERM,
+  SIGHUP) all end it in order: it cancels a migration under way, removes a partial backup
+  and says how to go on. A second Ctrl-C or `kill` ends it at once, and may leave the
+  migration running. Under `nohup` it keeps running when the session drops; start it in
+  `tmux` or with `nohup` and `--yes` when a migration may take hours.
 - **Run one BloodHound API server per database.** BloodTrail only sees writes made
   through its own driver. A write made directly against PostgreSQL (`psql`, a second,
   unpatched server) is invisible to the replica. A second BloodTrail server is detected:
@@ -320,38 +345,48 @@ it ran:
   used to run with `docker compose --project-directory <dir>` from another directory
   therefore has to be run from its own directory afterwards: from anywhere else docker
   compose looks for those names there, so it stops with an error if they are missing and
-  loads files of the same names if it finds some. To keep running it from anywhere, write
+  loads files of the same names if it finds some. To keep running it that way, write
   the entry's names as absolute paths yourself; rollback recognises its override under
-  either spelling. Rollback removes the whole entry again when the install created it --
-  unless the entry has been changed since (a file added to it, say), in which case it
-  takes out only its own override. With no entry, and a compose file under one of
-  discovery's names in the directory, the compose file given has to be the one discovery
-  picks (`compose.yaml` wins over `docker-compose.yml` in the same directory); otherwise
-  the installer stops and asks for `--compose-file` or an entry.
+  either spelling. **Do not run plain `docker compose` from a subdirectory of the
+  project**, whichever way the names are written: docker compose then finds the compose
+  file in the directory above but does not read the `COMPOSE_FILE` entry beside it, and
+  starts the stock image without a word, which stops on the `bloodtrail` driver setting.
+  `docker compose up -d` in the project directory puts that right. Rollback removes the
+  whole entry again when the install created it -- unless the entry has been changed since
+  (a file added to it, say), in which case it takes out only its own override. With no
+  entry, and a compose file under one of discovery's names in the directory, the compose
+  file given has to be the one discovery picks (`compose.yaml` wins over
+  `docker-compose.yml` in the same directory); otherwise the installer stops and asks for
+  `--compose-file` or an entry.
 - **The installer stops before changing anything when it cannot be sure which files
   docker compose loads for you**: a `COMPOSE_FILE` entry that is empty, set twice, quoted
   in a way it cannot follow (a quote left open on its line, text after the closing quote,
   quotes inside an unquoted value, or the entry sharing a line with another value), uses
   interpolation or escapes, has an empty or space-padded name, does not list the compose
-  file it was given, or lists a file that does not exist; an entry whose first file is
-  not in the directory of `.env`, or, with no entry, a compose file given from another
-  directory (docker compose takes the first file's directory as the project directory and
-  resolves relative paths such as a `./pgdata` bind mount against it, while the installer
-  addresses the directory of `.env`); a `COMPOSE_PATH_SEPARATOR` line in `.env`; in the
-  shell's environment, `COMPOSE_FILE` (which docker compose takes over the entry in
-  `.env`), a non-empty `COMPOSE_PATH_SEPARATOR` other than `:` (which splits that entry
-  into names that do not exist), a non-empty `COMPOSE_ENV_FILES` or a true
+  file it was given, or lists a file that does not exist; with no entry, a compose file
+  whose name an entry could not hold (one with a `$`, a `:`, a quote or a ` #` in it); an
+  entry whose first file is not in the directory of `.env`, or, with no entry, a compose
+  file given from another directory (docker compose takes the first file's directory as the
+  project directory and resolves relative paths such as a `./pgdata` bind mount against it,
+  while the installer addresses the directory of `.env`); a `COMPOSE_PATH_SEPARATOR` line in
+  `.env`; in the shell's environment, `COMPOSE_FILE` (which docker compose takes over the
+  entry in `.env`), a non-empty `COMPOSE_PATH_SEPARATOR` other than `:` (which splits that
+  entry into names that do not exist), a non-empty `COMPOSE_ENV_FILES` or a true
   `COMPOSE_DISABLE_ENV_FILE` (which leave `.env` unread), or a `COMPOSE_DISABLE_ENV_FILE`
   that is not a boolean (on which docker compose stops with an error); or a `.env` the
   install has to change that this user cannot write. The message names what it found, and
   usually what to change. `.env` is replaced atomically, keeping its mode and owner (and a
   symbolic link), but not extended attributes or ACLs. A hard link to it is lost: the new
   file takes the name and the other name keeps the old contents. A `.env` that is itself a
-  mount point cannot be replaced. `status`, `verify` and `rollback` read the project more
-  forgivingly (with several `COMPOSE_FILE` lines, the last wins, as in docker compose), so
-  they keep working on whatever an earlier install left behind; where an earlier version
-  wrote its override into an empty `COMPOSE_FILE=` entry, rollback puts the empty entry
-  back as it was.
+  mount point cannot be replaced. A `.env` that did not exist gets the compose file's owner,
+  group and read permissions, whatever the umask, and is never readable by anyone the
+  compose file is closed to. When you are not allowed to hand it to the compose file's owner
+  or group, it may be closed to somebody who runs docker compose there; install then names
+  the file and the `chown` and `chmod` that open it. `status`, `verify` and `rollback` read
+  the project more forgivingly (with several `COMPOSE_FILE` lines, the last wins, as in
+  docker compose), so they keep working on whatever an earlier install left behind; where an
+  earlier version wrote its override into an empty `COMPOSE_FILE=` entry, rollback puts the
+  empty entry back as it was.
 - **Rollback stops before changing anything** when the shell sets `COMPOSE_ENV_FILES`, or a
   `COMPOSE_DISABLE_ENV_FILE` that is true or not a boolean (docker compose would restart the
   deployment without the settings in `.env`); when the compose file the install recorded is
@@ -359,7 +394,26 @@ it ran:
   the project while the directory the install recorded still exists (pass that one with
   `--project-dir`). In a project directory that was moved, it works on the files where they
   are now; docker compose names a project after its directory unless `COMPOSE_PROJECT_NAME`
-  or the compose file does, so set the old name before you move one.
+  or the compose file does, so set the old name before you move one. It also stops when the
+  shell's `COMPOSE_PROJECT_NAME` is not the name of the project BloodTrail was installed
+  into, which would send its commands to another project's containers.
+- **Rollback also looks at the project it restores first**, and names the image it will
+  start, which is the one your compose files name now, not necessarily the one from before
+  the install. It stops before changing anything when that image is not on the host and
+  cannot be pulled (set `BLOODHOUND_TAG` to the release that has been running, without the
+  `v`), and when a plain rollback would return to Neo4j while the project has no `graph-db`
+  service any more. Roll back with `--keep-postgres` then, or put the service back with its
+  data volume first (`COMPOSE_PROFILES` in `.env` brings in one that sits behind a profile);
+  a Neo4j outside the project counts when `bhe_neo4j_connection` names it.
+- **`bloodhound-cli` starts BloodHound without BloodTrail.** That tool, with which
+  SpecterOps recommends installing BloodHound CE, runs docker compose with `-f` and its own
+  compose file, so `COMPOSE_FILE` does not count. After an install, `bloodhound-cli up`
+  (also after an `update`) and `bloodhound-cli resetpwd` therefore start the stock image,
+  which stops with `unknown graphdb driver name`. No data is lost: in the directory that
+  holds its `docker-compose.yml`, run `docker compose up -d`, and use that command from then
+  on. `bloodhound-cli uninstall` deletes the volumes, and BloodTrail's graph with them. To
+  upgrade BloodHound, follow [Upgrading BloodTrail](#upgrading-bloodtrail) instead of
+  `bloodhound-cli update`.
 - **Keep `.bloodtrail/`** while BloodTrail is installed: rollback needs the manifest in it.
   If it is gone, run `install` again. The new manifest cannot say what the deployment ran on
   before BloodTrail, so its rollback brings the stock image back on the PostgreSQL graph.
@@ -489,9 +543,10 @@ a large graph. Setting `BLOODTRAIL_SNAPSHOT_DIR` lets it reuse a saved copy inst
   As a backstop, each file also records where the `node` and `edge` id sequences stood,
   and a boot that finds the counter unchanged but either sequence moved refuses the
   file. That catches inserts made behind BloodTrail's back, not updates or deletes. A
-  boot also refuses a file stamped ahead of the counter, which is how a restored backup
-  usually leaves it; a restore that leaves the counter at or above the stamp is not
-  caught, so end the lineage after every restore.
+  boot also refuses a file whose stamp is not the counter it finds: ahead of it, which is
+  how a restored backup usually leaves it, or behind it, after a crash. A restore that
+  leaves the counter exactly at the stamp is not caught, so end the lineage after every
+  restore.
 
 ## Configuration
 
@@ -504,7 +559,7 @@ malformed value stops startup with an error naming the variable.
 | `BLOODTRAIL_SNAPSHOT_DIR` | unset | Directory for the snapshot file ([fast restarts](#fast-restarts-the-snapshot-directory)). Unset disables it: no file is read or written |
 | `BLOODTRAIL_COMPACT_ENTRIES` | `65536` | How many changed entries the write-through delta may hold before a background compaction folds it into a new base. `0` means no bound on this dimension |
 | `BLOODTRAIL_COMPACT_BYTES` | `512MiB` | The same bound in approximate bytes, including what earlier writes of the same nodes still hold in memory. `0` means no bound; `0` on both disables compaction |
-| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. A rebuild that would exceed it is refused and retried every 10 minutes, and the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL); an applied write that would push past it switches the engine to fallback. Each write's estimate includes the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge above the replica logged at load, and the write-through delta, so leave at least that margin plus room for the delta. Uploads that keep rewriting the same nodes can grow the delta to `BLOODTRAIL_COMPACT_BYTES`; lower that if the room is smaller |
+| `BLOODTRAIL_MEMORY_LIMIT` | unset | Caps the replica's estimated size (e.g. `4GiB`); unset or `0` means unbounded. It does not cap the memory of the process: while a load runs, the rows it has read, the new replica and the one it replaces are in memory together, which came to about twice the estimate at startup and four times during a later reload where it was measured. A graph that would not fit is refused as soon as that is certain, and tried again every 10 minutes; the engine keeps whatever state it had meanwhile (at boot: every read goes to PostgreSQL). To fit, it must leave room for at least one write, about 8 bytes per node. An applied write that goes past the limit switches the engine to fallback and reloads the graph, at once the first time and then at most once every 10 minutes, with every read going to PostgreSQL while it waits. So leave more than the minimum above the `bytes` of the `snapshot rebuilt` line: the overlay's helper structures, about 8 bytes per node plus a few bits per node and per edge, and room for the write-through delta. Uploads that keep rewriting the same nodes can grow the delta to `BLOODTRAIL_COMPACT_BYTES`; lower that if the room is smaller |
 | `BLOODTRAIL_LOG_LEVEL` | unset | `debug`, `info`, `warn` or `error`. Only ever *widens* which BloodTrail lines are visible, on top of BloodHound's own logging; unset or empty is a no-op |
 
 ## Log markers
@@ -525,16 +580,19 @@ set or BloodHound's own log level is debug.
 | `path engine declined` / `builder engine declined` | Debug | The engine was asked and sent the query to PostgreSQL; `reason` says why (a declined Cypher query logs the path-engine line). Queries the engine is never offered go to PostgreSQL without a line |
 | `write-through applied` | Debug | A committed write was replayed into the replica |
 | `segment stack merged` | Debug | An overgrown delta stack was collapsed; bookkeeping, not a fallback |
-| `fallback entered` / `fallback exited` | Warn / Info | A write could not be followed incrementally, BloodHound renamed or deleted a kind the replica names (an asset group tag was renamed), a compaction failed, or engine work panicked (`reason`); every query goes to PostgreSQL until the rebuild lands |
+| `fallback entered` / `fallback exited` | Warn / Info | A write could not be followed incrementally, or lost its connection and PostgreSQL had not finished with it after five seconds, BloodHound renamed or deleted a kind the replica names (an asset group tag was renamed), a compaction failed, or engine work panicked (`reason`); every query goes to PostgreSQL until the rebuild lands |
+| `the first load waits for a write PostgreSQL is still running` | Info | Another process, such as a BloodHound that was killed, left a statement that is still writing the graph. PostgreSQL answers every query until it has ended and the replica is loaded |
 | `compaction failed` | Warn | The delta could not be folded into a new base (`error`); the engine entered fallback and reloads from PostgreSQL. If the reload then fails with the same error (`fallback rebuild failed`), the graph is past a limit of the replica, such as 65,536 distinct property names ([WHITEPAPER.md §19](WHITEPAPER.md#19-limitations)), and every query stays with PostgreSQL until it no longer is |
 | `write-through apply panicked` / `snapshot rebuild panicked` / `snapshot file boot panicked` / `compaction panicked` | Error | An engine bug, logged with its stack; the engine entered fallback (reason `apply panicked: ...` and so on) and keeps retrying the rebuild. A snapshot file whose boot panicked is deleted. Please report it |
 | `snapshot rebuilt` | Info | A full load from PostgreSQL was adopted (`trigger`: `startup` or `fallback`) |
 | `snapshot rebuild not adopted: a write was applied while it loaded` | Debug | A load was discarded and will be retried |
 | `snapshot rebuild not adopted: another adoption already did its job` / `rebuild loop ended: another adoption already did its job` | Debug | A rebuild loop's load, or the loop itself, was no longer needed: another rebuild had already been adopted |
-| `snapshot rebuild refused: exceeds memory limit` | Warn | Rate-limited |
+| `snapshot rebuild refused: exceeds memory limit` | Warn | The graph does not fit `BLOODTRAIL_MEMORY_LIMIT`: raise it above `needed`, or remove it. `read_all=false` means the load was ended early and `needed` is only what it had come to by then. At most once every 10 minutes |
+| `the memory limit leaves too little room for writes; ...` | Warn | Writes keep going past `BLOODTRAIL_MEMORY_LIMIT` (`needed`, `limit`): raise it well above `needed`, or remove it. Every query goes to PostgreSQL until the next load (`next_load_in`). At most once every 10 minutes |
 | `boot load waiting for the default graph` | Debug | Expected on every startup |
-| `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried |
+| `boot load failed` / `fallback rebuild failed` | Warn | A rebuild attempt failed and will be retried. An error that names a node and a property (`databaseID ...`) means the replica cannot hold that value, such as a number past what a 64-bit float can represent; every query stays with PostgreSQL until it is changed, which is looked for every 10 minutes |
 | `watermark bump failed` / `watermark table DDL failed` | Warn | The write counter could not be advanced / its table created |
+| `the watermark row was missing and has been recreated ...` / `the watermark row is missing and could not be recreated; ...` | Warn | Something dropped or emptied the `bloodtrail_watermark` table while BloodTrail ran. The next rebuild made it again, and snapshot files saved before are not used / tried to and failed (`error`), so every write costs a rebuild until it works |
 | `watermark lineage DDL failed; ...` | Warn | The lineage column could not be added; no snapshot file is written or adopted until a later start adds it |
 | `could not read the watermark lineage; ...` | Warn | No snapshot file will be written from that rebuild |
 | `could not read the watermark counter during the load; ...` | Warn | That rebuild did not account for the counter, so a later save may be refused as if another server were writing |
@@ -647,9 +705,10 @@ data does, so BloodTrail needs nothing OpenGraph-specific:
   extension's traversable kinds.
 - **Deletes replay incrementally**: "Clear database" by source kind, of sourceless data,
   and by edge kind.
-- **Still answered by PostgreSQL**: a query naming a kind no row carries yet (such as a
-  failed upload's source kind) until the replica learns the kind, and the shapes that
-  delegate for any other data.
+- **Still answered by PostgreSQL**: a query naming a kind PostgreSQL has registered but the
+  replica has not learned yet (such as a failed upload's source kind), and the shapes that
+  delegate for any other data. An edge kind PostgreSQL does not know at all is no obstacle
+  from BloodHound v9.10 on: it matches nothing, as it does there.
 
 The evidence is `integration/opengraph_integration_test.go`, which replays upstream's
 OpenGraph call shapes against the plain pg driver step by step;
@@ -679,13 +738,15 @@ does not list, or a check that disagrees, turns the engine off with an Error log
 
 **Supported upstream tags** are every stable BloodHound CE release from **v9.6.0** on
 -- derived from upstream's own release list by `build/upstream-tags.sh`, not written
-down. That one list drives the CI patch-application guard, the images each BloodTrail
-release publishes (`<upstream>-bt<version>`, one per supported tag), and a workflow that
-builds the moving `<upstream>` alias for any supported tag that has none yet, weekly and
-when a dawgs version is newly listed. A new upstream release enters the patch guard on
-the next CI run, but a released CLI installs it only once a BloodTrail release has
-published its `<upstream>-bt<version>` image; until then `--image <upstream>` selects
-the alias, which may be an unreleased build. The validation levels differ, deliberately:
+down. Releases and BloodTrail's images are named with the `v`; the tags of upstream's own
+image on Docker Hub, and so `BLOODHOUND_TAG`, are without it (`9.6.0`). That one list drives
+the CI patch-application guard, the images each BloodTrail release publishes
+(`<upstream>-bt<version>`, one per supported tag), and a workflow that builds the moving
+`<upstream>` alias for any supported tag that has none yet, weekly and when a dawgs version
+is newly listed. A new upstream release enters the patch guard on the next CI run, but a
+released CLI installs it only once a BloodTrail release has published its
+`<upstream>-bt<version>` image; until then `--image <upstream>` selects the alias, which may
+be an unreleased build. The validation levels differ, deliberately:
 
 - **v9.6.0** and the **newest supported tag** whose dawgs is vetted are the tags CI validates
   most deeply: the full install-and-rollback e2e runs against both on every change,

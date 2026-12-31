@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/specterops/dawgs/graph"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -56,7 +57,7 @@ func TestLoadNodesTurnsAStagingPanicIntoALoadError(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	err = loadNodes(ctx, tx, graphModel.ID, nil)
+	err = loadNodes(ctx, tx, graphModel.ID, nil, snapshot.NewBudget(nil, 0))
 	if err == nil {
 		t.Fatalf("loadNodes with a panicking staging step returned no error")
 	}

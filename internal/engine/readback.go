@@ -293,6 +293,13 @@ type readbackResult struct {
 // when it has no View to layer onto, and the boot replay always has the
 // file's own.
 //
+// Last, the rows view holds under the identity of a row found above but with
+// another id: the nodes under a found node's objectid
+// (rereadReplacedNodes), and the edges between a found edge's endpoints with
+// its kind (replacedEdgeIDs). The write that removed or re-keyed them may not
+// have been applied yet, and until it was, the replica would serve both rows.
+// They are re-read by id like the candidates.
+//
 // Finally, every kind id encountered in a returned node or edge row is
 // checked against view (a nil view treats every kind id as unknown). Any id
 // the view doesn't recognize is resolved, in one batched query of the `kind`
@@ -629,6 +636,25 @@ func (e *Engine) readBack(ctx context.Context, view *snapshot.View, cs *ChangeSe
 		// would otherwise repeat them in absentNodeIDs too.
 		result.absentNodeIDs, err = rereadByID(dedupeUint64s(discoveredEndpoints), nodesByID, result.absentNodeIDs,
 			func(ids []uint64) (map[uint64]nodeState, error) { return readBackNodesByID(ctx, pool, graphID, ids) })
+		if err != nil {
+			return nil, err
+		}
+
+		// The rows view holds that a row found so far has replaced: see
+		// readback_replaced.go. There are nearly always none, and then this
+		// asks PostgreSQL nothing.
+		var over bool
+		result.absentNodeIDs, over, err = rereadReplacedNodes(view, nodesByID, result.absentNodeIDs, oidRows,
+			func(ids []uint64) (map[uint64]nodeState, error) { return readBackNodesByID(ctx, pool, graphID, ids) })
+		if err != nil {
+			return nil, err
+		}
+		if over {
+			cs.RecordFallback(candidateStagingFallback)
+			return &readbackResult{}, nil
+		}
+		result.absentEdgeIDs, err = rereadByID(replacedEdgeIDs(view, edgesByID), edgesByID, result.absentEdgeIDs,
+			func(ids []uint64) (map[uint64]edgeState, error) { return readBackEdgesByID(ctx, pool, graphID, ids) })
 		if err != nil {
 			return nil, err
 		}

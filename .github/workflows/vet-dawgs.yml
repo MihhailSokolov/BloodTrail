@@ -90,7 +90,7 @@ jobs:
     needs: find
     if: needs.find.outputs.dawgs != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:18
@@ -105,7 +105,7 @@ jobs:
         with: { go-version-file: go.mod }
       - run: ./build/list-dawgs.sh "$DAWGS"
       - run: ./build/dawgs-suites.sh --dawgs "$DAWGS"
-        timeout-minutes: 26
+        timeout-minutes: 41
         env:
           BLOODTRAIL_TEST_PG: postgresql://bloodtrail:bloodtrail@127.0.0.1:55432/bloodtrail?sslmode=disable
   e2e:

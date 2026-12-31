@@ -51,7 +51,7 @@ func (c *panicRetryLogCounter) count() int64 { return c.seen.Load() }
 // for a snapshot build that panics on data it cannot represent.
 func TestADeterministicRebuildPanicLeavesTheFastRetrySchedule(t *testing.T) {
 	previousLoad := loadSnapshotFn
-	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool, uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		panic("load panic injected by the test")
 	}
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
@@ -94,7 +94,7 @@ func TestADeterministicRebuildPanicLeavesTheFastRetrySchedule(t *testing.T) {
 // entire load, stack log and all, every 30 s for the life of the process.
 func TestARecoveredLoadPanicAlsoLeavesTheFastRetrySchedule(t *testing.T) {
 	previousLoad := loadSnapshotFn
-	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool, uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		// Exactly what loadNodes returns once goRecovered has turned a
 		// panic on one of its goroutines into this load's error.
 		return nil, loadedWatermark{}, panicLoadError("staging nodes", "AddParsedNode blew up")

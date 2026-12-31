@@ -354,9 +354,8 @@ func (r *Row) markStepTrailEdge(step *Step, identity uint64) {
 // in edgeUsed. Under dawgs v0.x a trail is at most 15 hops unless the query
 // writes a longer bound; under v1.0 it can be longer, and the walk that built
 // it charged for its length (expand.go's trailWalk), which bounds how many
-// such rows there are. Under dialect.V1 each caller also pays for its scans:
-// a trail walk in its candidate charge, a fixed step through
-// chargeFixedStepTrailScan.
+// such rows there are. Each caller also pays for its scans: a trail walk in
+// its candidate charge, a fixed step through chargeFixedStepTrailScan.
 func (r *Row) trailEdgeUsed(scope int, identity uint64) bool {
 	for _, used := range r.trailEdges {
 		if used.scope == scope && used.identity == identity {
@@ -1774,8 +1773,8 @@ func containsKindID(have []snapshot.KindID, k snapshot.KindID) bool {
 //
 // checkPatternPredicate (plan.go) has already validated pp's shape at plan
 // time -- exactly one fixed-length step between two already-bound node
-// variables, every named kind resolvable against this same snapshot -- so
-// every failure mode below (a type assertion failing, row.Node missing a
+// variables, every named kind resolvable against this same snapshot or, under
+// dialect.V1, reported in Query.UnregisteredEdgeKinds -- so every failure mode below (a type assertion failing, row.Node missing a
 // symbol, a kind name not resolving) is expected to be unreachable against
 // any Query this package's own Plan produced; each still returns
 // ErrUnsupported defensively (delegate to PostgreSQL) rather than panic,
@@ -1798,13 +1797,9 @@ func evalPatternPredicate(env *Env, row *Row, pp *cypher.PatternPredicate) (Tri,
 	if !isNode || !isRel || !isNode2 || fromNode == nil || rel == nil || toNode == nil {
 		return TriNull, ErrUnsupported
 	}
-	kinds := make([]snapshot.KindID, 0, len(rel.Kinds))
-	for _, k := range rel.Kinds {
-		id, found := env.Snap.Kinds().ID(k.String())
-		if !found {
-			return TriNull, ErrUnsupported
-		}
-		kinds = append(kinds, id)
+	kinds, unregistered := resolveEdgeKinds(env.Snap, rel.Kinds)
+	if len(unregistered) > 0 && env.Dialect != dialect.V1 {
+		return TriNull, ErrUnsupported
 	}
 
 	// One endpoint may be an ANONYMOUS node carrying kind labels -- the
@@ -1897,7 +1892,25 @@ func nodeKindIDs(env *Env, np *cypher.NodePattern) []snapshot.KindID {
 	return out
 }
 
-// kindIDNoMatch is a kind id no node can carry, used to represent a pattern
+// resolveEdgeKinds returns the ids of the kinds a relationship pattern names
+// that snap's kind table holds, and the names it does not. When kinds names
+// some and snap holds none, ids is {kindIDNoMatch}: an empty list is how a
+// pattern that names no kind says "any kind".
+func resolveEdgeKinds(snap *snapshot.View, kinds graph.Kinds) (ids []snapshot.KindID, unregistered []string) {
+	for _, k := range kinds {
+		if id, found := snap.Kinds().ID(k.String()); found {
+			ids = append(ids, id)
+		} else {
+			unregistered = append(unregistered, k.String())
+		}
+	}
+	if len(ids) == 0 && len(unregistered) > 0 {
+		ids = []snapshot.KindID{kindIDNoMatch}
+	}
+	return ids, unregistered
+}
+
+// kindIDNoMatch is a kind id no node or edge can carry, used to represent a pattern
 // label this snapshot never interned. Kind ids are assigned densely upward
 // from zero, so a negative one is unreachable by construction.
 const kindIDNoMatch = snapshot.KindID(-1)

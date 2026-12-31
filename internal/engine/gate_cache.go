@@ -47,7 +47,8 @@ import (
 // id -- translates afresh. What TryCypher asks of the translation (the
 // all-shortest-paths semantics, the ranges unrolled, the column count, the
 // ORDER BY checks) is fixed by the text too, but is stored and compared all
-// the same.
+// the same. The unregistered edge kinds the mapper lets the translation see
+// are fixed by the text and the View's kinds, and are compared with the rest.
 
 // maxGateCacheEntries bounds the number of cached verdicts, and
 // maxGateCacheTextBytes the text a cached one may have, so the cache holds at
@@ -64,13 +65,17 @@ const (
 // with the unrolledRanges ranges the plan counted written as fixed steps
 // (interpret.Query.UnrolledRanges), and under dialect.V1 the column names for
 // a RETURN of columns items and whether the ORDER BY, of sortItems items,
-// sorts as orderChecks require.
+// sorts as orderChecks require. The translation may find the kind names in
+// unregisteredEdgeKinds missing (interpret.Query.UnregisteredEdgeKinds), and
+// no others.
 type gateQuestion struct {
 	allShortest    bool
 	unrolledRanges int
 	columns        int
 	sortItems      int
 	orderChecks    []interpret.OrderAliasCheck
+
+	unregisteredEdgeKinds []string
 }
 
 // gateVerdict is the translation's answer to a gateQuestion. translated is
@@ -154,6 +159,7 @@ func (c *gateCache) gateVerdictFor(ctx context.Context, text string, rq *cypher.
 		kept := verdict
 		kept.columnNames = append([]string(nil), verdict.columnNames...)
 		question.orderChecks = append([]interpret.OrderAliasCheck(nil), question.orderChecks...)
+		question.unregisteredEdgeKinds = append([]string(nil), question.unregisteredEdgeKinds...)
 		c.store(&gateEntry{key: key, question: question, verdict: kept, lookups: lookups})
 	}
 	return verdict
@@ -224,7 +230,7 @@ func lookupsHold(lookups []gateKindLookup, kinds *snapshot.KindTable) bool {
 // options, as translateGate does with textTranslationOptions, recording the
 // kind names it asks for, and answers question from the translation.
 func translateForVerdict(ctx context.Context, rq *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect, options translate.Options, question gateQuestion) (verdict gateVerdict, lookups []gateKindLookup) {
-	mapper := &recordingKindMapper{snapshotKindMapper: snapshotKindMapper{kinds: snap.Kinds()}}
+	mapper := &recordingKindMapper{snapshotKindMapper: snapshotKindMapper{kinds: snap.Kinds(), unregisteredEdgeKinds: question.unregisteredEdgeKinds}}
 	defer func() {
 		// translateAsPG recovers a panic in the translator; this covers the
 		// verdict's own reading of the statement.

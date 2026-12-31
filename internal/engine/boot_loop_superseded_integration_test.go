@@ -26,7 +26,7 @@ func newBootLoopEngine(t *testing.T, load func(context.Context) (*snapshot.Snaps
 
 	previousLoad := loadSnapshotFn
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
-	loadSnapshotFn = func(ctx context.Context, _ *pg.Driver, _ *pgxpool.Pool, _, _ bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(ctx context.Context, _ *pg.Driver, _ *pgxpool.Pool, _, _ bool, _ uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		return load(ctx)
 	}
 
@@ -96,5 +96,38 @@ func TestBootLoopEndsAfterAFailedLoadOnceAnotherAdoptionServes(t *testing.T) {
 
 	if n := loopLoads.Load(); n != 1 {
 		t.Fatalf("the boot loop loaded %d time(s), want only the one already in flight", n)
+	}
+}
+
+// TestBootLoopWaitsOutAPause: writes can go over the memory limit twice while
+// the boot loop still waits for the default graph, on the views manual rebuilds
+// published. The boot loop holds the gate then, so it is the one that waits;
+// it ends when its caller's context does.
+func TestBootLoopWaitsOutAPause(t *testing.T) {
+	var loopLoads atomic.Int64
+	eng := newBootLoopEngine(t, func(ctx context.Context) (*snapshot.Snapshot, loadedWatermark, error) {
+		if !isManualLoad(ctx) {
+			loopLoads.Add(1)
+		}
+		return buildApplyView(t).Base(), loadedWatermark{}, nil
+	})
+	if !eng.claimRebuildLoop() {
+		t.Fatal("could not claim the rebuild loop")
+	}
+	for range 2 {
+		if adopted, err := eng.rebuildOnce(manualLoadContext(), "manual"); err != nil || !adopted {
+			t.Fatalf("manual rebuildOnce = (%v, %v), want it adopted", adopted, err)
+		}
+		tripLimit(eng)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go eng.runBootLoad(ctx)
+	wantPaused(t, eng, &loopLoads, 0, "in the boot loop")
+	cancel()
+	waitForLoopExit(t, eng, "a boot loop whose context ended")
+	if n := loopLoads.Load(); n != 0 {
+		t.Fatalf("the boot loop loaded %d time(s), want none", n)
 	}
 }

@@ -163,7 +163,7 @@ func requireApplyMuFree(t *testing.T, e *Engine) {
 // loadSnapshot of the kind boot.go's readSnapshotFile already is.)
 func TestRebuildPanicEntersFallback(t *testing.T) {
 	triggerPanic := callCatchingPanic(func() {
-		_, _, _ = loadSnapshot(context.Background(), nil, nil, true, false)
+		_, _, _ = loadSnapshot(context.Background(), nil, nil, true, false, 0)
 	})
 	if triggerPanic == nil {
 		t.Fatal("loadSnapshot with no driver no longer panics -- it returns an error now, so this test's panic trigger is gone and rebuildOnce's recover is not being exercised at all. Replace the trigger (a seam on loadSnapshot, or a database-backed injection) rather than deleting this check.")

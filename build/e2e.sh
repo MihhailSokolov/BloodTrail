@@ -291,13 +291,14 @@ echo "==> Querying the Cypher interpreter directly"
 #     edge kinds. It starts from the 64-kind text the corpus held before it
 #     was refreshed at v9.10.1 (agt.json has 67 there), and
 #     build/e2e-known-kinds.sh leaves out the kinds the release under test
-#     does not register. Every kind a query names must be in the `kind`
-#     table for the engine to answer it (bench/cypherbench's shape4Text,
-#     which holds the 67-kind text, explains why), and releases do retire
-#     kinds: v9.11.0 dropped SQLAdmin, ContainsIdentity, PropagatesACEsTo,
-#     GPOAppliesTo and CanApplyGPO. BloodHound's own startup SQL fills the
-#     table with the AD kinds of its release, unlike bench/adgen's synthetic
-#     graph, which only defines the handful of kinds it writes edges for.
+#     does not register. Under dawgs v0.x PostgreSQL fails a query naming a
+#     kind that is not in the `kind` table (bench/cypherbench's shape4Text,
+#     which holds the 67-kind text, explains why), so the engine leaves it
+#     such a query, and releases do retire kinds: v9.11.0 dropped SQLAdmin,
+#     ContainsIdentity, PropagatesACEsTo, GPOAppliesTo and CanApplyGPO.
+#     BloodHound's own startup SQL fills the table with the AD kinds of its
+#     release, unlike bench/adgen's synthetic graph, which only defines the
+#     handful of kinds it writes edges for.
 #
 # The fixture's built-in Administrator (RID 500) is a direct MemberOf member
 # of Domain Admins (RID 512, see the path phase's own comment above), so the
@@ -447,11 +448,13 @@ echo "==> Restarting the API container to prove the snapshot file survives it"
 # stamps the file with the counter that was live at the moment it folded.
 # Two legitimate shapes:
 #
-#   - a counter advance nothing in this boot accounted for -- a write from
-#     the previous process's crash window, or one whose Apply had not yet
-#     been observed when the adoption decision ran: the boot logs
+#   - a counter advance nothing in this boot accounted for -- one whose Apply
+#     had not yet been observed when the adoption decision ran: the boot logs
 #     reason="boot gap not covered by buffered writes" with
-#     pg_watermark > file_watermark.
+#     pg_watermark > file_watermark. A write the previous process counted
+#     after its save is the same outcome under a reason of its own ("writes
+#     were counted after the file was written and before this process
+#     started"), since the boot need not wait to know it.
 #   - a fallback-shaped write (raw Cypher, a wipe -- the same closed list
 #     ordinary write-through falls back on) landing during boot: its effect
 #     cannot be replayed, the engine enters fallback before any view exists,
@@ -500,7 +503,7 @@ echo "==> Restarting the API container to prove the snapshot file survives it"
 # satisfied by some other line that happens to share a phrase -- in
 # particular the Debug "snapshot rebuild not adopted: a write was applied
 # while it loaded", which is a different message with different wording.
-GAP_REJECTION='bloodtrail: snapshot file rejected.*"reason":"boot gap not covered by buffered writes"'
+GAP_REJECTION='bloodtrail: snapshot file rejected.*"reason":"\(boot gap not covered by buffered writes\|writes were counted after the file was written and before this process started\)"'
 FALLBACK_REJECTION='bloodtrail: snapshot file rejected.*"reason":"the engine entered fallback while the file was loading"'
 
 # json_num prints the value of a numeric JSON field from the LAST log line

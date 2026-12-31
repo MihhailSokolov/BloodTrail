@@ -201,11 +201,15 @@ func (w *readWrites) wrote() bool {
 }
 
 // settle Applies the noted writes, if there were any. Driver.ReadTransaction
-// calls it once, after its delegate returns.
+// calls it once, after its delegate returns. Their outcome counts as unknown
+// whatever that delegate returned: it is the only one to have seen the
+// writes' own errors, and dawgs' query builder does not report all of them
+// (observingNodeQuery.autocommit).
 func (w *readWrites) settle() {
 	if !w.wrote() || w.eng == nil {
 		return
 	}
+	w.scope.NoteOutcomeUnknown()
 	w.eng.Apply(applyContext(w.ctx), w.scope)
 }
 

@@ -47,7 +47,7 @@ func (s *Snapshot) valueShapeFor(prop PropID) (valueShape, bool) {
 	}
 
 	var shape valueShape
-	var elems []string
+	var scratch []uint32
 	n := s.NodeCount()
 	for i := 0; i < n && (!shape.nonString || !shape.nonStringList); i++ {
 		lo, hi := s.Props.nodeOffsets[i], s.Props.nodeOffsets[i+1]
@@ -65,7 +65,7 @@ func (s *Snapshot) valueShapeFor(prop PropID) (valueShape, bool) {
 			shape.nonString = true
 			if !shape.nonStringList {
 				var ok bool
-				elems, ok = s.Props.stringOnlyArray(elems[:0], e)
+				scratch, ok = s.Props.stringOnlyArray(scratch[:0], e)
 				if !ok {
 					shape.nonStringList = true
 				}
@@ -86,15 +86,10 @@ func (s *Snapshot) valueShapeFor(prop PropID) (valueShape, bool) {
 // stringOnlyArray reports whether an array entry's elements are ALL strings.
 // The fast scanner handles the flat arrays BloodHound writes; anything it is
 // unsure of is decoded properly, and anything undecodable counts as not.
-func (p *PropStore) stringOnlyArray(scratch []string, e propEntry) ([]string, bool) {
+func (p *PropStore) stringOnlyArray(scratch []uint32, e propEntry) ([]uint32, bool) {
 	raw := p.arena[e.ref : e.ref+e.len]
-	if keys, ok := scanFlatArrayKeys(scratch, raw, nil); ok {
-		for _, k := range keys {
-			if len(k) == 0 || k[0] != 's' {
-				return keys, false
-			}
-		}
-		return keys, true
+	if scratch, stringsOnly, ok := scanFlatArray(scratch, raw); ok {
+		return scratch, stringsOnly
 	}
 	var v []any
 	if err := json.Unmarshal(raw, &v); err != nil {

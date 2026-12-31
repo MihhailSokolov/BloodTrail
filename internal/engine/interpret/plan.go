@@ -29,6 +29,7 @@ package interpret
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -544,6 +545,16 @@ type Query struct {
 	// PostgreSQL does too (orderByNamesV1). A caller must decline unless the
 	// translation agrees for every one; Execute does not consult it.
 	OrderAliasesV1 []OrderAliasCheck
+
+	// UnregisteredEdgeKinds lists, under dialect.V1, the relationship kinds
+	// the query's patterns name that the View's kind table does not hold,
+	// each once, in the order the plan met them. The plan reads each as
+	// matching no edge, which is dawgs v1.0's answer for a kind PostgreSQL
+	// does not hold either; the View cannot show that it does not (it learns
+	// a kind with the first row carrying it, or at a load), so a caller must
+	// confirm every one against PostgreSQL's kind table, or decline. Execute
+	// does not consult it.
+	UnregisteredEdgeKinds []string
 }
 
 // --- Plan entry point ---------------------------------------------------
@@ -585,7 +596,9 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	}
 	// Shapes the running dawgs answers wrongly or cannot run: declined
 	// rather than modelled.
-	if expansionSuffixDiverges(stages, d) || translationGapDiverges(stages, d) {
+	translated, ok := translationOrder(q, stages, d)
+	if !ok || expansionSuffixDiverges(translated, d) || translationGapDiverges(translated, d) ||
+		d == dialect.Legacy && !legacyWheresCast(translated) {
 		return nil, false
 	}
 
@@ -595,11 +608,11 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 	numericScalars := map[string]bool{}
 	constants := map[string]any{}
 	patternSeq := 0
-	legacyOrOpen := false
+	var unregistered []string
 
 	parts := make([]Part, 0, len(stages))
 	for _, st := range stages {
-		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &legacyOrOpen, known, numericScalars, constants, st.reading, d.ExpansionDepthCap(), d)
+		part, nextKnown, ok := planPart(snap, regexes, &patternSeq, &unregistered, known, numericScalars, constants, st.reading, d.ExpansionDepthCap(), d)
 		if !ok {
 			return nil, false
 		}
@@ -697,6 +710,8 @@ func Plan(q *cypher.RegularQuery, snap *snapshot.View, d dialect.Dialect) (resul
 				ReturnGroup:    returnGroup,
 				CaseMapped:     caseMappedQuery(q, regexes),
 				OrderAliasesV1: orderChecks,
+
+				UnregisteredEdgeKinds: unregistered,
 			}, true
 		}
 	}
@@ -883,6 +898,13 @@ type symKind uint8
 const (
 	symNode symKind = iota
 	symEdge
+	// symEdgeList is the variable of a relationship with a range, which names
+	// the list of the walk's edges (edgecomposite[] in dawgs' SQL). It can be
+	// returned, carried through WITH and counted; PostgreSQL refuses it where
+	// an edge belongs (type(), id(), a kind test, a comparison), so checkExpr
+	// declines it there. Wider than it must be: a condition on the variable
+	// alone, in the WHERE of its own clause, dawgs applies to each edge.
+	symEdgeList
 	// symPath is a named path variable, from either a shortestPath()/
 	// allShortestPaths() pattern or an ordinary chain (`MATCH p = ...`).
 	// eval.go has no path-value model (see Row.PathVar's doc comment), so a
@@ -950,11 +972,10 @@ type partBuilder struct {
 	// every partBuilder of one Plan call shares it.
 	patternSeq *int
 
-	// legacyOrOpen records, across the whole Query in clause order, that an
-	// earlier WHERE may have left dawgs v0.x's translator with its OR depth
-	// raised, so that it no longer splits a later WHERE's top-level AND
-	// (legacyWhereOpensOr). Shared like patternSeq.
-	legacyOrOpen *bool
+	// unregistered collects Query.UnregisteredEdgeKinds (edgeKindIDs),
+	// shared like patternSeq. It is nil for the builder of a RETURN, which
+	// plans no pattern of its own.
+	unregistered *[]string
 
 	// depthCap is the hop bound a variable-length pattern with no upper
 	// bound resolves to: the plan's dialect.Dialect.ExpansionDepthCap. See
@@ -1014,7 +1035,7 @@ type partBuilder struct {
 // symbol table (carried forward as-is unless the caller applies a WITH on
 // top of it). d is the plan's dialect, for the relationship-uniqueness scope
 // (Step.EdgeScope).
-func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, legacyOrOpen *bool, carried map[string]symKind, numericScalars map[string]bool, constants map[string]any, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
+func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq *int, unregistered *[]string, carried map[string]symKind, numericScalars map[string]bool, constants map[string]any, reading []*cypher.ReadingClause, depthCap int, d dialect.Dialect) (Part, map[string]symKind, bool) {
 	pb := &partBuilder{
 		snap:           snap,
 		known:          cloneKnown(carried),
@@ -1023,7 +1044,7 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		numericScalars: numericScalars,
 		constants:      constants,
 		patternSeq:     patternSeq,
-		legacyOrOpen:   legacyOrOpen,
+		unregistered:   unregistered,
 		depthCap:       depthCap,
 		dialect:        d,
 	}
@@ -1056,9 +1077,6 @@ func planPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, patternSeq
 		}
 		if m.Where != nil {
 			for _, top := range m.Where.GetAll() {
-				if d == dialect.Legacy && !pb.legacyWhereCasts(top) {
-					return Part{}, nil, false
-				}
 				whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 			}
 		}
@@ -1160,7 +1178,7 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 		numericScalars: numericScalars,
 		constants:      constants,
 		patternSeq:     outer.patternSeq,
-		legacyOrOpen:   outer.legacyOrOpen,
+		unregistered:   outer.unregistered,
 		depthCap:       outer.depthCap,
 		dialect:        outer.dialect,
 		multiClause:    true,
@@ -1234,9 +1252,6 @@ func planOptionalPart(snap *snapshot.View, regexes map[string]*regexp.Regexp, nu
 	var whereConjuncts []cypher.Expression
 	if rc.Match.Where != nil {
 		for _, top := range rc.Match.Where.GetAll() {
-			if pb.dialect == dialect.Legacy && !pb.legacyWhereCasts(top) {
-				return Part{}, nil, false
-			}
 			whereConjuncts = append(whereConjuncts, flattenTopLevelConjuncts(top)...)
 		}
 	}
@@ -1498,15 +1513,15 @@ func (pb *partBuilder) declareSymbol(sym string, kind symKind) bool {
 }
 
 // declareEdgeSymbol registers sym as bound to a relationship pattern
-// occurrence, rejecting outright if sym already names *anything* (a prior
-// edge binding, or a node/path variable of the same name) -- see buildStep's
-// doc for why edge symbols do not get declareSymbol's node-friendly
-// identity-joining reuse.
-func (pb *partBuilder) declareEdgeSymbol(sym string) bool {
+// occurrence, as an edge or a range's list of them (symEdgeList), rejecting
+// outright if sym already names *anything* (a prior edge binding, or a
+// node/path variable of the same name) -- see buildStep's doc for why edge
+// symbols do not get declareSymbol's node-friendly identity-joining reuse.
+func (pb *partBuilder) declareEdgeSymbol(sym string, kind symKind) bool {
 	if _, exists := pb.known[sym]; exists {
 		return false
 	}
-	pb.known[sym] = symEdge
+	pb.known[sym] = kind
 	return true
 }
 
@@ -1895,18 +1910,26 @@ func (pb *partBuilder) buildStep(fromSym, toSym string, rel *cypher.Relationship
 		edgeSym = rel.Variable.Symbol
 	}
 	if edgeSym != "" {
-		if !pb.declareEdgeSymbol(edgeSym) {
+		kind := symEdge
+		if rel.Range != nil {
+			kind = symEdgeList
+		}
+		if !pb.declareEdgeSymbol(edgeSym, kind) {
 			return Step{}, false
 		}
 	}
 
-	var kinds []snapshot.KindID
-	for _, k := range rel.Kinds {
-		id, ok := pb.snap.Kinds().ID(k.String())
-		if !ok {
-			return Step{}, false
-		}
-		kinds = append(kinds, id)
+	kinds, ok := pb.edgeKindIDs(rel.Kinds)
+	if !ok {
+		return Step{}, false
+	}
+	// dawgs v1.0's all_shortest_paths_dag reads an empty kind list as every
+	// kind, and v1.0.0 calls it with one: there an allShortestPaths((a)-
+	// [:Missing*1..3]->(b)) between two ids answers with paths over other
+	// kinds, where v1.0.2 answers with none. So a shortest path none of whose
+	// kinds is registered goes to PostgreSQL.
+	if shortest != ShortestNone && slices.Contains(kinds, kindIDNoMatch) {
+		return Step{}, false
 	}
 
 	var rng *Range
@@ -2253,8 +2276,13 @@ func (pb *partBuilder) pushdown(conjunct cypher.Expression) bool {
 	}
 	pb.extractObjectIDAnchor(sym, conjunct)
 	pb.extractKindConjunct(sym, conjunct)
+	indexed := nc.PropIndexed
 	pb.extractStringAnchor(sym, conjunct)
-	pb.extractValueAnchor(sym, conjunct)
+	if nc.PropIndexed == indexed {
+		// The string index did not just resolve this conjunct. When it did,
+		// the value index could only repeat its answer.
+		pb.extractValueAnchor(sym, conjunct)
+	}
 	pb.extractRegexAnchor(sym, conjunct)
 	return true
 }
@@ -3229,7 +3257,7 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 			return false
 		}
 		k, known := pb.known[e.Symbol]
-		if !known || k == symCollectAlias || k == symPath {
+		if !known || k == symCollectAlias || k == symPath || k == symEdgeList {
 			return false
 		}
 		pb.touched[e.Symbol] = true
@@ -3297,8 +3325,8 @@ func (pb *partBuilder) checkExpr(expr cypher.Expression, predicatePosition bool)
 //     casts: `((p ->> 'enabled'))::bool`. In parentheses, `(n.enabled)`,
 //     the cast is not applied and the property stays `->>` text. dawgs v0.x
 //     also leaves it text inside an AND or OR unless the operand beside it
-//     is boolean-typed (`n.a OR n.b`); planPart declines those under
-//     dialect.Legacy before this runs (legacyPropertiesCast), since the
+//     is boolean-typed (`n.a OR n.b`); Plan declines those under
+//     dialect.Legacy before this runs (legacyWheresCast), since the
 //     WHERE's own parentheses decide it and this sees conjuncts already
 //     flattened;
 //   - a boolean or null literal (`WHERE true`, `WHERE null`);
@@ -3341,17 +3369,27 @@ func boolTypedPredicateTerm(expr cypher.Expression) bool {
 	}
 }
 
-// legacyWhereCasts reports whether dawgs v0.x casts every plain property
-// that stands as a condition in where -- one WHERE expression, as written,
-// met in clause order -- to boolean, as boolTypedPredicateTerm assumes, and
-// records whether this WHERE leaves dawgs' OR depth raised for the WHEREs
-// after it (legacyWhereOpensOr).
-func (pb *partBuilder) legacyWhereCasts(where cypher.Expression) bool {
-	split := pb.legacyOrOpen == nil || !*pb.legacyOrOpen
-	if pb.legacyOrOpen != nil && legacyWhereOpensOr(where) {
-		*pb.legacyOrOpen = true
+// legacyWheresCast reports whether dawgs v0.x casts every plain property that
+// stands as a condition in a MATCH clause's WHERE to boolean, as
+// boolTypedPredicateTerm assumes. stages holds the clauses in the order dawgs
+// translates them (translationOrder), as a WHERE may leave its OR depth raised
+// for the ones after it (legacyWhereOpensOr).
+func legacyWheresCast(stages []queryStage) bool {
+	orOpen := false
+	for _, st := range stages {
+		for _, rc := range st.reading {
+			if rc == nil || rc.Match == nil || rc.Match.Where == nil {
+				continue
+			}
+			for _, where := range rc.Match.Where.GetAll() {
+				if !legacyPropertiesCast(where, !orOpen) {
+					return false
+				}
+				orOpen = orOpen || legacyWhereOpensOr(where)
+			}
+		}
 	}
-	return legacyPropertiesCast(where, split)
+	return true
 }
 
 // legacyWhereOpensOr reports whether dawgs v0.x may leave its OR depth raised
@@ -4002,6 +4040,14 @@ func parenthesisedPropertyLookup(expr cypher.Expression) bool {
 	return propertyRead(expr) && !isPlainPropertyLookup(expr)
 }
 
+// propertyInParens reports whether expr is a property read in parentheses of
+// its own, `(n.v)`: the form whose cast or ordering dawgs leaves out.
+// Parentheses around the variable alone, `(n).v`, do not count.
+func propertyInParens(expr cypher.Expression) bool {
+	paren, ok := expr.(*cypher.Parenthetical)
+	return ok && paren != nil && propertyRead(paren)
+}
+
 // equalityTypingOK reports whether operand, compared by `=`/`<>` against
 // other, has the SQL typing the evaluator reproduces. checkComparison asks
 // it both ways round. Two operand shapes carry a type dawgs decides for
@@ -4114,6 +4160,9 @@ func (pb *partBuilder) equalityShapeServed(left, right cypher.Expression) bool {
 			return false
 		}
 	}
+	if pb.dialect == dialect.V1 && (roundedBesideCoalesceV1(left, right) || roundedBesideCoalesceV1(right, left)) {
+		return false
+	}
 	if _, isList := unwrapParens(left).(*cypher.ListLiteral); isList {
 		return listAgainstProperty(left, right)
 	}
@@ -4130,6 +4179,28 @@ func (pb *partBuilder) equalityShapeServed(left, right cypher.Expression) bool {
 		return propertyEqualityPartner(left, false)
 	}
 	return classesComparable(pb.sqlClassOf(left), pb.sqlClassOf(right))
+}
+
+// roundedBesideCoalesceV1 reports whether computed is arithmetic of type
+// float8 -- over a property, the only operand dawgs casts to it -- and other a
+// coalesce() call. dawgs v1.0 types the call jsonb and compares the two as
+//
+//	to_jsonb(((p ->> 'a')::float8 + 0.2)::numeric + 0.0) = coalesce(...)::jsonb
+//
+// where the cast to numeric keeps 15 significant digits: 0.1 + 0.2 becomes 0.3
+// and equals a stored 0.3, and a stored 1700000000.123456 no longer equals
+// itself. The evaluator compares the float64s.
+func roundedBesideCoalesceV1(computed, other cypher.Expression) bool {
+	call, ok := unwrapParens(other).(*cypher.FunctionInvocation)
+	if !ok || call == nil || !strings.EqualFold(call.Name, cypher.CoalesceFunction) {
+		return false
+	}
+	switch unwrapParens(computed).(type) {
+	case *cypher.ArithmeticExpression, *cypher.UnaryAddOrSubtractExpression:
+		t, _ := operandTyping(computed)
+		return t == sqlNumFloat8
+	}
+	return false
 }
 
 // propertyEqualityPartner reports whether a plain property compared by
@@ -4823,10 +4894,8 @@ func (pb *partBuilder) checkPatternPredicate(pp *cypher.PatternPredicate) bool {
 	default:
 		return false
 	}
-	for _, k := range rel.Kinds {
-		if _, ok := pb.snap.Kinds().ID(k.String()); !ok {
-			return false
-		}
+	if _, ok := pb.edgeKindIDs(rel.Kinds); !ok {
+		return false
 	}
 
 	// A two-symbol predicate never pushes into either symbol's own
@@ -4852,6 +4921,32 @@ func (pb *partBuilder) checkPatternPredicate(pp *cypher.PatternPredicate) bool {
 		pb.touched[to] = true
 	}
 	return true
+}
+
+// edgeKindIDs resolves the kinds a relationship pattern names
+// (resolveEdgeKinds). A name the View's kind table does not hold declines
+// under dialect.Legacy, where dawgs v0.x fails the whole query over it. Under
+// dialect.V1 it is noted in Query.UnregisteredEdgeKinds instead: dawgs v1.0
+// leaves such a kind out of the pattern's list (MapMatchKinds).
+//
+// That holds for a pattern's own kinds alone. dawgs v1.0 answers an unknown
+// name elsewhere in its own way -- a node label is false, a comparison with
+// type(r) stays a comparison of text -- so every other checker still declines
+// one.
+func (pb *partBuilder) edgeKindIDs(kinds graph.Kinds) ([]snapshot.KindID, bool) {
+	ids, unregistered := resolveEdgeKinds(pb.snap, kinds)
+	if len(unregistered) == 0 {
+		return ids, true
+	}
+	if pb.dialect != dialect.V1 || pb.unregistered == nil {
+		return nil, false
+	}
+	for _, name := range unregistered {
+		if !slices.Contains(*pb.unregistered, name) {
+			*pb.unregistered = append(*pb.unregistered, name)
+		}
+	}
+	return ids, true
 }
 
 // checkPatternPredicateAnonEndpoint validates one endpoint as a fully
@@ -5003,7 +5098,14 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 
 	case cypher.CoalesceFunction:
 		// Only the shapes evalCoalesce reproduces dawgs' casts for.
-		if _, ok := coalesceCastKind(fi); !ok {
+		kind, ok := coalesceCastKind(fi)
+		if !ok {
+			return false
+		}
+		// dawgs v0.x casts a plain property to the call's type and leaves one
+		// in parentheses text, `coalesce((p ->> 'v'), 2)`, which PostgreSQL
+		// refuses whatever the data (42804).
+		if pb.dialect == dialect.Legacy && kind != coalesceText && slices.ContainsFunc(fi.Arguments, propertyInParens) {
 			return false
 		}
 		return pb.checkExprList(fi.Arguments, false)
@@ -5015,6 +5117,11 @@ func (pb *partBuilder) checkFunction(fi *cypher.FunctionInvocation) bool {
 		// doc); requiring a literal PropertyLookup argument here is what
 		// rejects size() on anything but a property lookup.
 		if len(fi.Arguments) != 1 {
+			return false
+		}
+		// v0.x leaves a property in parentheses text here too, and
+		// PostgreSQL has no jsonb_array_length(text) (42883).
+		if pb.dialect == dialect.Legacy && propertyInParens(fi.Arguments[0]) {
 			return false
 		}
 		pl, ok := unwrapParens(fi.Arguments[0]).(*cypher.PropertyLookup)
@@ -5752,12 +5859,13 @@ func isNodeSymbol(known map[string]symKind, sym string) bool {
 	return ok && kind == symNode
 }
 
-// isEntitySymbol reports whether sym is DECLARED as a node or edge variable.
-// The presence check matters: symNode is symKind's zero value, so a bare
-// known[sym] == symNode is also true for a symbol that was never declared.
+// isEntitySymbol reports whether sym is DECLARED as a node or edge variable, or
+// as a range's list of edges. The presence check matters: symNode is symKind's
+// zero value, so a bare known[sym] == symNode is also true for a symbol that
+// was never declared.
 func isEntitySymbol(known map[string]symKind, sym string) bool {
 	kind, ok := known[sym]
-	return ok && (kind == symNode || kind == symEdge)
+	return ok && (kind == symNode || kind == symEdge || kind == symEdgeList)
 }
 
 // aggregateOutputName returns the column name PostgreSQL gives one RETURN
@@ -5846,6 +5954,11 @@ func planReturn(snap *snapshot.View, known map[string]symKind, countAliases, num
 			// ever calling EvalValue for it.
 			pb.touched[pv.Symbol] = true
 			itemKind = symPath
+		} else if isVar && pv != nil && pb.known[pv.Symbol] == symEdgeList {
+			// The list itself is a column PostgreSQL can return; checkExpr
+			// only refuses it where an edge belongs.
+			pb.touched[pv.Symbol] = true
+			itemKind = symEdgeList
 		} else if !pb.checkExpr(item.Expression, false) || !isValueShape(item.Expression) {
 			return Projection{}, nil, 0, -1, false
 		} else if isVar && pv != nil {
@@ -6365,13 +6478,17 @@ func orderPropertyName(expr cypher.Expression) (string, bool) {
 // exactly the shape the probe found unsafe. Every other alias shape
 // (property lookups, arbitrary function calls, node/edge/path values)
 // rejects outright, delegating the whole query to PostgreSQL.
+//
+// So does a property in parentheses, `ORDER BY (n.v)`: dawgs sorts that by its
+// text (`order by ((p ->> 'v'))`), where 10 comes before 9, whether or not
+// RETURN projects the property.
 func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projectedNumeric, projectedProperty map[string]bool, countAliases map[string]bool, distinct bool, orderableRowProperty func(cypher.Expression) bool) ([]OrderKey, bool) {
 	if order == nil {
 		return nil, true
 	}
 	keys := make([]OrderKey, 0, len(order.Items))
 	for _, item := range order.Items {
-		if item == nil {
+		if item == nil || propertyInParens(item.Expression) {
 			return nil, false
 		}
 		v, ok := unwrapParens(item.Expression).(*cypher.Variable)
@@ -6425,7 +6542,7 @@ func planOrder(order *cypher.Order, projectedKinds map[string]symKind, projected
 			continue
 		}
 		kind, isProjected := projectedKinds[v.Symbol]
-		if !isProjected || kind == symNode || kind == symEdge || kind == symPath {
+		if !isProjected || kind == symNode || kind == symEdge || kind == symEdgeList || kind == symPath {
 			return nil, false
 		}
 		if !projectedNumeric[v.Symbol] {

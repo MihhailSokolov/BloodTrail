@@ -94,3 +94,51 @@ func TestTryCypherRegexQuantifiedAnchorMatchesOracle(t *testing.T) {
 		{`MATCH (n:RxAnchor) WHERE n.name =~ '^{,2}a' RETURN n`, true},
 	})
 }
+
+// TestTryCypherRegexFoldRunesMatchOracle compares patterns over the two
+// characters Go folds onto an ASCII letter and PostgreSQL does not: U+212A
+// KELVIN SIGN and U+017F LATIN SMALL LETTER LONG S. They have to be kept from
+// matching k and s under (?i), and to stay themselves without it. Go marks a
+// class like `[Dd]` as folding with no (?i) in the pattern, and can lose the
+// mark on a class under one; the engine went by those marks.
+func TestTryCypherRegexFoldRunesMatchOracle(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"RxFold", map[string]any{"name": "300 \u212a"}},
+		{"RxFold", map[string]any{"name": "a\u017f"}},
+		{"RxFold", map[string]any{"name": "\ufffd"}},
+		{"RxFold", map[string]any{"name": "20 deg K"}},
+		{"RxFold", map[string]any{"name": "s"}},
+	})
+
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{"MATCH (n:RxFold) WHERE n.name =~ '[Dd]eg|\u212a' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '[Aa]\u017f' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '[Dd]eg|[\u2100-\u214f]' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '[Dd]eg|\ufffd' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '[Kk]' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '(?i)[_]|k' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '(?i)[-]|s' RETURN n", true},
+		{"MATCH (n:RxFold) WHERE n.name =~ '(?i)[^k]$' RETURN n", true},
+	})
+}
+
+// TestTryCypherRegexRepeatedAnchorsMatchOracle compares a counted repetition
+// of a group with anchors in it. PostgreSQL gives up on some of them
+// (2201B, "regular expression is too complex") and says so only there.
+func TestTryCypherRegexRepeatedAnchorsMatchOracle(t *testing.T) {
+	pgDriver, eng := seedTypedGraph(t, []typedNode{
+		{"RxDeep", map[string]any{"name": "a"}},
+		{"RxDeep", map[string]any{"name": "ba"}},
+	})
+
+	assertTypedCasesMatchOracle(t, pgDriver, eng, []typedCase{
+		{`MATCH (n:RxDeep) WHERE n.name =~ '(^|$){100}' RETURN n`, false},
+		{`MATCH (n:RxDeep) WHERE n.name =~ '($|^){60,}' RETURN n`, false},
+		{`MATCH (n:RxDeep) WHERE n.name =~ '((^|$){10}){10}' RETURN n`, false},
+		{`MATCH (n:RxDeep) WHERE n.name =~ '(a|^|$){40}' RETURN n`, false},
+
+		{`MATCH (n:RxDeep) WHERE n.name =~ '(^|b)a{1}$' RETURN n`, true},
+		{`MATCH (n:RxDeep) WHERE n.name =~ '(^|$)*a' RETURN n`, true},
+		{`MATCH (n:RxDeep) WHERE n.name =~ '^(a|b){1,3}$' RETURN n`, true},
+	})
+}

@@ -162,6 +162,21 @@ func waitForBootRebuildCounted(t *testing.T, d *bloodtrail.Driver, what string) 
 	}
 }
 
+// requireRebuildCount fails unless d's engine comes to count exactly want
+// rebuilds. It waits for the last of them, which is served from an instant
+// before it is counted (waitForBootRebuildCounted).
+func requireRebuildCount(t *testing.T, d *bloodtrail.Driver, want uint64, why string) {
+	t.Helper()
+
+	eng := bloodtrail.TestingEngine(d)
+	for deadline := time.Now().Add(5 * time.Second); eng.RebuildCount() < want && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := eng.RebuildCount(); got != want {
+		t.Fatalf("RebuildCount = %d, want %d -- %s", got, want, why)
+	}
+}
+
 // applyRelTriples fetches every relationship of kind as a triple through the
 // real driver -- the shape engine.TryRelFetchTriples may serve. It is this
 // file's own copy of a helper the bloodtrail_test-package suites also carry;
@@ -483,9 +498,7 @@ func TestApplyMutatingRunFallsBackAndRecovers(t *testing.T) {
 	if delta := markerCount(buf, fallbackExitedMarker) - exitedBefore; delta != 1 {
 		t.Fatalf("%q log count changed by %d, want exactly 1", fallbackExitedMarker, delta)
 	}
-	if got := bloodtrail.TestingEngine(d).RebuildCount(); got != rebuilds+1 {
-		t.Fatalf("RebuildCount = %d, want %d -- recovering from a fallback must cost exactly one rebuild", got, rebuilds+1)
-	}
+	requireRebuildCount(t, d, rebuilds+1, "recovering from a fallback must cost exactly one rebuild")
 
 	requireMarkerDelta(t, buf, cypherServedMarker, 1, "after recovery: the property read serves the value the raw statement wrote",
 		func() string { return cypherStringValue(t, ctx, bt, text) }, "after")

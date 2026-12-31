@@ -248,12 +248,22 @@ type Engine struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 
+	// watermarkLost is set while a bump has found bloodtrail_watermark's row
+	// gone and no rebuild has made it again (recreateLostWatermark,
+	// watermark.go): the lineage the replica was loaded in before that, zero
+	// if it had none. nil otherwise.
+	watermarkLost atomic.Pointer[snapshot.Lineage]
+
 	// overBudget records whether the most recent RebuildNow refused to
 	// adopt its freshly loaded snapshot because ApproxBytes() exceeded
 	// cfg.MemoryLimit. Boot load and the fallback recovery goroutine
 	// (boot.go, apply.go) read this after every RebuildNow call, via
 	// fallbackRetryDelay, to decide whether to back off their retry.
 	overBudget atomic.Bool
+
+	// limitPause spaces out the loads that writes over cfg.MemoryLimit cause
+	// (limit_pause.go).
+	limitPause limitPause
 
 	// rebuildPanicked records whether the most recent RebuildNow ended in a
 	// recovered panic (recoverRebuildPanic, background_panic.go). Boot load
@@ -311,6 +321,10 @@ type Engine struct {
 	// draw a second connection from e.pool while their caller holds one
 	// (writePathPool, writepool.go). Closed by CloseWritePool.
 	writePool writePathPool
+
+	// fences holds the failed writes PostgreSQL may not have finished with
+	// (fenceWrite, write_fence.go).
+	fences writeFences
 
 	// kindRefreshes counts CheckKinds calls, so that a load can tell that one
 	// was made since it began (recheckKinds).
@@ -537,9 +551,10 @@ func (e *Engine) kindNamesByID(ctx context.Context, ids []snapshot.KindID) (grap
 // same rules: the current View's kind table first (a name the View holds
 // has that id in PostgreSQL, by the same argument), then one kind-table
 // query on the serving path's own pool, never the pg driver's kind mapper.
-// A name the kind table holds no row for is an error, as a failed query is,
-// and every caller declines on either: the PostgreSQL answer for a kind
-// that does not exist is not one the engine reproduces.
+// A name the kind table holds no row for is an error, errKindUnregistered,
+// as a failed query is, and every caller declines on either except
+// buildKindMask, which under dialect.V1 knows what PostgreSQL makes of a
+// relationship kind that does not exist.
 func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, error) {
 	name := kindName(kind)
 	if view := e.snap.Load(); view != nil {
@@ -558,9 +573,40 @@ func (e *Engine) kindIDByName(ctx context.Context, kind graph.Kind) (int16, erro
 	}
 	id, ok := ids[name]
 	if !ok {
-		return 0, fmt.Errorf("engine: kindIDByName: no kind row holds %q", name)
+		return 0, fmt.Errorf("engine: kindIDByName: %q: %w", name, errKindUnregistered)
 	}
 	return id, nil
+}
+
+// errKindUnregistered reports that PostgreSQL's kind table was read and holds
+// no row for a name.
+var errKindUnregistered = errors.New("no kind row holds this name")
+
+// kindsUnregistered returns nil when PostgreSQL's kind table holds none of
+// names, and an error when it holds one or could not be read.
+//
+// A View learns a kind with the first row carrying it or at a load, so it
+// lags the kind table without missing an edge, and a kind it does not name
+// has no edge in it. What it cannot rule out is a name PostgreSQL holds after
+// all, most of all a kind it knows by the name it had before a rename. One
+// query, on the serving path's own pool, once per query naming such a kind;
+// nothing is kept, since the kind can be registered at any time.
+func (e *Engine) kindsUnregistered(ctx context.Context, names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	db := e.servePool()
+	if db.pool == nil {
+		return fmt.Errorf("engine: kindsUnregistered: kinds %q are not in the view, and there is no pool to read the kind table on", names)
+	}
+	_, ids, err := readKindTable(ctx, db, "SELECT id, name FROM kind WHERE name = ANY($1::text[])", names)
+	if err != nil {
+		return fmt.Errorf("engine: kindsUnregistered: %w", err)
+	}
+	if len(ids) > 0 {
+		return fmt.Errorf("engine: kindsUnregistered: the kind table holds %d of the kinds %q, which the view does not", len(ids), names)
+	}
+	return nil
 }
 
 // ApplyCount returns how many times Apply (apply.go) has been called,
@@ -747,8 +793,9 @@ func servableView(loadState func() int32, loadView func() *snapshot.View) (*snap
 }
 
 // RebuildNow loads a fresh snapshot.Snapshot from PostgreSQL and, if its
-// approximate size fits within cfg.MemoryLimit and no write was applied
-// while it was loading, adopts it atomically as the engine's current View.
+// approximate size and room for one write fit within cfg.MemoryLimit and no
+// write was applied while it was loading, adopts it atomically as the
+// engine's current View.
 //
 // It is the thin, error-only wrapper every caller outside this file uses;
 // rebuildOnce carries the whole implementation, plus the "was it actually
@@ -773,12 +820,15 @@ func (e *Engine) RebuildNow(ctx context.Context, trigger string) error {
 // not-adopted log lines below, so log consumers can tell a boot-load
 // rebuild from a recovery or manual one.
 //
-// A snapshot whose ApproxBytes() exceeds a nonzero cfg.MemoryLimit is
-// dropped rather than adopted: whatever View was previously current (nil or
-// otherwise) stays current, and the refusal is remembered via overBudget for
-// the caller (boot load or fallback recovery, via fallbackRetryDelay) to back
-// off on. This is not treated as a failure -- the load itself succeeded --
-// so the error return stays nil.
+// A snapshot that does not fit a nonzero cfg.MemoryLimit together with room
+// for one write (Snapshot.NeededBytes) is dropped rather than adopted, and the
+// load is ended as soon as that is certain (snapshot.Budget). Without the
+// room, the first write after the adoption would trip the limit and cost
+// another load, and so would the first write after that one. Whatever View
+// was previously current (nil or otherwise) stays current, and the refusal is
+// remembered via overBudget for the caller (boot load or fallback recovery,
+// via fallbackRetryDelay) to back off on. This is not treated as a failure --
+// nothing went wrong with the load -- so the error return stays nil.
 //
 // The refusal warning itself is rate-limited (shouldLogRefusal): the very
 // first refusal always logs, and any later refusal logs again only if at
@@ -806,10 +856,17 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	// the rebuild that just ran; recoverRebuildPanic sets it on its way out.
 	e.rebuildPanicked.Store(false)
 	start := time.Now()
+	// Before everything the load is judged by, so that all of it, the load's
+	// own read of the counter and the lineage included, sees the row.
+	e.recreateLostWatermark(ctx)
 	// Read BEFORE the load begins: see adoptRebuiltView for why an unchanged
 	// epoch at publish time proves this snapshot cannot be missing an applied
-	// write.
-	epoch := e.applyEpoch.Load()
+	// write. Not before PostgreSQL has finished with every write whose outcome
+	// is unknown, which Apply has not seen yet (epochForLoad).
+	epoch, err := e.epochForLoad(ctx)
+	if err != nil {
+		return false, err
+	}
 	// Also read before the load begins, and deliberately AFTER epoch: this is
 	// the watermark trust generation an adoption resolves (adoptRebuiltView,
 	// below). Reading it before LoadSnapshot is what gives it its meaning --
@@ -849,7 +906,11 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	// Debug, and nothing else would tell an operator why the file stopped
 	// being written. The counter is always read: an adoption rebases the
 	// watermark ledger to it (below).
-	snap, loaded, err := loadSnapshotFn(ctx, e.pgDriver, e.pool, true, e.cfg.SnapshotDir != "")
+	snap, loaded, err := loadSnapshotFn(ctx, e.pgDriver, e.pool, true, e.cfg.SnapshotDir != "", uint64(e.cfg.MemoryLimit))
+	if over := (*snapshot.BudgetError)(nil); errors.As(err, &over) {
+		e.refuseOverBudget(ctx, trigger, over.Nodes, over.Edges, over.AtLeast, false)
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("engine: RebuildNow: %w", err)
 	}
@@ -860,18 +921,8 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 		)
 	}
 
-	approxBytes := snap.ApproxBytes()
-	if e.cfg.MemoryLimit > 0 && approxBytes > uint64(e.cfg.MemoryLimit) {
-		e.overBudget.Store(true)
-		if e.shouldLogRefusal() {
-			e.cfg.Log.WarnContext(ctx, "bloodtrail: snapshot rebuild refused: exceeds memory limit",
-				slog.Int("nodes", snap.NodeCount()),
-				slog.Int("edges", snap.EdgeCount()),
-				slog.Uint64("bytes", approxBytes),
-				slog.Uint64("limit", uint64(e.cfg.MemoryLimit)),
-				slog.String("trigger", trigger),
-			)
-		}
+	if needed := snap.NeededBytes(); e.cfg.MemoryLimit > 0 && needed > uint64(e.cfg.MemoryLimit) {
+		e.refuseOverBudget(ctx, trigger, snap.NodeCount(), snap.EdgeCount(), needed, true)
 		return false, nil
 	}
 	e.overBudget.Store(false)
@@ -920,13 +971,38 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 	e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot rebuilt",
 		slog.Int("nodes", snap.NodeCount()),
 		slog.Int("edges", snap.EdgeCount()),
-		slog.Uint64("bytes", approxBytes),
+		slog.Uint64("bytes", snap.ApproxBytes()),
 		slog.Duration("duration", time.Since(start)),
 		slog.String("trigger", trigger),
 	)
 	e.recheckKinds(ctx, kindRefreshes)
 	return true, nil
 }
+
+// refuseOverBudget records that a load's snapshot does not fit
+// cfg.MemoryLimit (overBudget), and says so at most once per
+// refusalLogInterval. nodes and edges are what was read, needed is what the
+// limit would have to be, and complete is false for a load that was ended
+// before it had read everything, where all three are only a lower bound.
+func (e *Engine) refuseOverBudget(ctx context.Context, trigger string, nodes, edges int, needed uint64, complete bool) {
+	e.overBudget.Store(true)
+	if !e.shouldLogRefusal() {
+		return
+	}
+	e.cfg.Log.WarnContext(ctx, "bloodtrail: snapshot rebuild refused: exceeds memory limit",
+		slog.Int("nodes", nodes),
+		slog.Int("edges", edges),
+		slog.Uint64("needed", needed),
+		slog.Uint64("limit", uint64(e.cfg.MemoryLimit)),
+		slog.Bool("read_all", complete),
+		slog.String("trigger", trigger),
+		slog.String("hint", memoryLimitHint),
+	)
+}
+
+// memoryLimitHint is what an operator can do about a cfg.MemoryLimit that is
+// too low, for the log lines that say it is.
+const memoryLimitHint = "raise BLOODTRAIL_MEMORY_LIMIT above the needed bytes, or remove it"
 
 // adoptRebuiltView publishes view as the engine's current View, but only if
 // no Apply has run since epoch was read -- which rebuildOnce reads before it
@@ -941,9 +1017,11 @@ func (e *Engine) rebuildOnce(ctx context.Context, trigger string) (adopted bool,
 // committed write.
 //
 // The epoch comparison is the proof, and it is conservative in the safe
-// direction. Apply bumps applyEpoch before it does anything else, and it can
-// only run after its write has committed; so an unchanged epoch means every
-// write applied so far had already committed before this load's read
+// direction. Apply bumps applyEpoch before it does anything else to the
+// replica, and only once PostgreSQL has finished with its write (deferWrite,
+// for a write it could not wait for, moves the epoch and holds later loads
+// back); so an unchanged epoch means every write applied so far had already
+// committed before this load's read
 // transaction began, and is therefore included in the loaded snapshot. A
 // changed epoch may or may not mean a write is actually missing -- an Apply
 // for a write that committed before the load began also changes it -- so the
@@ -1027,6 +1105,9 @@ func (e *Engine) adoptRebuiltViewFrom(ctx context.Context, view *snapshot.View, 
 	if e.state.CompareAndSwap(stateFallback, stateServing) {
 		e.cfg.Log.InfoContext(ctx, "bloodtrail: fallback exited")
 	}
+	// A loop still waiting to do what this adoption has just done must look
+	// again and end, rather than hold its gate until the pause is over.
+	e.limitPause.end()
 	return true
 }
 
@@ -1040,10 +1121,13 @@ const refusalLogInterval = 10 * time.Minute
 // zero value of refusalLastLoggedNano means "never logged"), then at most
 // once per refusalLogInterval after that, regardless of how many refused
 // RebuildNow calls happen in between -- a pure sliding window, with no
-// notion of a successful rebuild "resetting" the window.
+// notion of a successful rebuild "resetting" the window. A stamp ahead of the
+// clock means the clock was set back since, and counts as an elapsed interval
+// too (trustRebuildDelay, apply.go, for the same reason).
 func (e *Engine) shouldLogRefusal() bool {
+	last := e.refusalLastLoggedNano.Load() // before the clock, as trustRebuildDelay's callers do
 	now := time.Now()
-	if last := e.refusalLastLoggedNano.Load(); last != 0 && now.Sub(time.Unix(0, last)) < refusalLogInterval {
+	if elapsed := now.Sub(time.Unix(0, last)); last != 0 && elapsed >= 0 && elapsed < refusalLogInterval {
 		return false
 	}
 	e.refusalLastLoggedNano.Store(now.UnixNano())
@@ -1178,6 +1262,11 @@ const (
 	// or its expression (interpret.Query.OrderAliasesV1,
 	// translatedOrderFollowsAliases in keys_v1.go).
 	reasonSortKey = "sort_key"
+	// reasonUnknownKind is TryCypher-only, under dialect.V1: a relationship
+	// pattern names a kind the View does not hold, and PostgreSQL's kind
+	// table holds it, or could not be read (interpret.Query.
+	// UnregisteredEdgeKinds, kindsUnregistered).
+	reasonUnknownKind = "unknown_kind"
 )
 
 // TryAllShortestPaths attempts to serve pq entirely from the engine's
@@ -1312,6 +1401,9 @@ const cypherServedLogMessage = "bloodtrail: cypher engine served"
 //     publishes a NEW View for the next query rather than making this one
 //     wrong. The one re-check is step 10's, for the part of the answer read
 //     from PostgreSQL rather than from snap.
+//     Then, under dialect.V1, a relationship kind the plan found missing from
+//     snap must be missing from PostgreSQL's kind table too
+//     (kindsUnregistered) -- decline reasonUnknownKind.
 //
 //  9. interpret.Execute, run via safeExecuteCypher (serve_cypher.go) rather
 //     than called directly -- its sentinel errors map to specific reasons
@@ -1407,6 +1499,8 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		columns:        len(q.Returning.Items),
 		sortItems:      len(q.Order),
 		orderChecks:    q.OrderAliasesV1,
+
+		unregisteredEdgeKinds: q.UnregisteredEdgeKinds,
 	})
 	if !verdict.translated || !verdict.asWritten {
 		e.decline(ctx, reasonTranslateGate, nil)
@@ -1452,6 +1546,13 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 		return nil, false
 	}
 
+	// Asked after snap was captured, and nothing more is needed: a kind with
+	// an edge in snap is one snap names, whatever became of its row since.
+	if err := e.kindsUnregistered(ctx, q.UnregisteredEdgeKinds); err != nil {
+		e.decline(ctx, reasonUnknownKind, err)
+		return nil, false
+	}
+
 	// An answer that returns an edge or a path is completed with PostgreSQL's
 	// rows, which the guard below refuses whenever a write was open when snap
 	// was captured and snap has no clean point: decline it now rather than
@@ -1473,7 +1574,12 @@ func (e *Engine) TryCypher(ctx context.Context, tx graph.Transaction, text strin
 	}
 
 	var edgeProps map[uint64]*graph.Properties
-	if edgeIDs := collectEdgeIDs(snap, rs); len(edgeIDs) > 0 {
+	edgeIDs, err := collectEdgeIDs(ctx, snap, rs)
+	if err != nil {
+		e.decline(ctx, cypherExecReason(err), err)
+		return nil, false
+	}
+	if len(edgeIDs) > 0 {
 		// Edge properties are the one part of an edge the replica does not
 		// hold, so they are read from PostgreSQL directly. The rest of the
 		// row comes from snap, so the two must describe one state of the
@@ -1706,7 +1812,7 @@ func (e *Engine) servePathQuery(ctx context.Context, tx graph.Transaction, pq re
 		}
 	}
 
-	edgeKinds, err := buildKindMask(ctx, e.mapKind, snap.MaxKindID(), pq.EdgeKinds)
+	edgeKinds, err := buildKindMask(ctx, e.mapKind, snap.MaxKindID(), pq.EdgeKinds, e.cfg.Dialect)
 	if err != nil {
 		e.decline(ctx, reasonError, err)
 		return nil, false
@@ -1961,7 +2067,12 @@ func intersectBitmaps(n int, bitmaps []*snapshot.Bitset) *snapshot.Bitset {
 // the kind unset on any error risked quietly serving an incomplete edge-kind
 // filter (fewer kinds allowed than the query asked for) instead of falling
 // back to PostgreSQL. See resolveKindsEndpoint's doc for the full reasoning.
-func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds) (*snapshot.KindMask, error) {
+//
+// The one failure that is an answer is errKindUnregistered under dialect.V1:
+// PostgreSQL holds no such kind, and dawgs v1.0 filters a builder query on
+// the kinds that remain (`kind_id = any(...)`), so the kind stays unset. A
+// mask with none set admits no edge, as `any('{}')` does.
+func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind) (int16, error), maxKindID snapshot.KindID, edgeKinds graph.Kinds, d dialect.Dialect) (*snapshot.KindMask, error) {
 	mask := snapshot.NewKindMask(maxKindID)
 
 	if len(edgeKinds) == 0 {
@@ -1971,6 +2082,9 @@ func buildKindMask(ctx context.Context, mapKind func(context.Context, graph.Kind
 
 	for _, kind := range edgeKinds {
 		kindID, err := mapKind(ctx, kind)
+		if d == dialect.V1 && errors.Is(err, errKindUnregistered) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("engine: buildKindMask: map kind %s: %w", kind, err)
 		}

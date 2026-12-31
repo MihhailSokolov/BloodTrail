@@ -260,7 +260,51 @@ done
 printf '#!/bin/sh\necho partial\nexit 1\n' > "$WORK/build/dawgs-diff.sh"
 diff_step
 expect "it fails when build/dawgs-diff.sh does" test "$CODE:$(cat "$WORK/output")" = "1:"
+
+# The suites run on a go.mod that is put back afterwards, from git: edits that
+# are not committed would go with it.
+echo "build/dawgs-suites.sh, with go.mod edited"
+new_work
+mkdir -p "$WORK/internal/engine/dialect"
+cp "$HERE/dawgs-suites.sh" "$WORK/build/dawgs-suites.sh"
+printf 'module example.invalid/x\n' > "$WORK/go.mod"; : > "$WORK/go.sum"
+printf 'v0.99.0 legacy\n' > "$WORK/internal/engine/dialect/versions.txt"
+printf '#!/bin/sh\necho "go $*" >> "$(dirname "$0")/../go.log"\n' > "$WORK/bin/go"; chmod +x "$WORK/bin/go"
+git -C "$WORK" init -q
+git -C "$WORK" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false add go.mod go.sum build internal
+git -C "$WORK" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm x
+suites() { CODE=0; (cd "$WORK" && PATH="$WORK/bin:$PATH" BLOODTRAIL_TEST_PG=unused ./build/dawgs-suites.sh --dawgs v0.99.0) > "$WORK/out" 2> "$WORK/err" || CODE=$?; }
+suites
+expect "it runs with a clean go.mod" bash -c 'test "$1" -eq 0 && grep -q "go test" "$2"' _ "$CODE" "$WORK/go.log"
+rm -f "$WORK/go.log"; echo '// mine' >> "$WORK/go.mod"
+suites
+expect "it stops when go.mod has uncommitted edits" test "$CODE" -ne 0
+expect "and runs nothing" test ! -e "$WORK/go.log"
+expect "and leaves the edits alone" grep -q mine "$WORK/go.mod"
+
+# The report's list of changed files, from the script's own diff command. One
+# version's directory can be a prefix of the other's: @v1.0.1 and @v1.0.10.
+echo "build/dawgs-diff.sh, the files that changed"
+old_dir="$WORK/dawgs@v1.0.1" new_dir="$WORK/dawgs@v1.0.10"
+mkdir -p "$old_dir/sub" "$new_dir/sub"
+echo 1 > "$old_dir/same.go"; echo 1 > "$new_dir/same.go"
+echo 1 > "$old_dir/edited.go"; echo 2 > "$new_dir/edited.go"
+touch "$old_dir/gone.go" "$old_dir/sub/gone.go" "$new_dir/new.go" "$new_dir/sub/new.go"
+changed=""
+eval "$(awk '/^changed=/ { on = 1 } on { print } on && /\)"$/ { exit }' "$HERE/dawgs-diff.sh")"
+expect "names what was added, removed and changed" \
+  test "$(sort <<< "$changed" | tr '\n' ',')" = "added /new.go,added sub/new.go,changed edited.go,removed /gone.go,removed sub/gone.go,"
 expect "the whole report is kept with the run" bash -c 'grep -A3 "uses: actions/upload-artifact" "$1" | grep -F "dawgs-diff-\${{ needs.find.outputs.dawgs }}" | grep -qF "path: report.md"' _ "$WORKFLOWS/vet-dawgs.yml"
+
+# The branch ruleset requires the gates, so a job that is missing from its gate's
+# needs can fail without holding up a merge.
+echo "ci.yml and e2e.yml, the merge gates"
+for gate in "ci.yml:ci-ok" "e2e.yml:e2e-ok"; do
+  file="${gate%%:*}"; name="${gate#*:}"
+  jobs="$(awk '/^jobs:/ { on = 1; next } on && /^  [a-z0-9-]+:$/ { sub(/:$/, "", $1); print $1 }' "$WORKFLOWS/$file" | grep -vx "$name" | sort)"
+  needs="$(awk -v job="  $name:" '$0 == job { on = 1; next } on && $1 == "needs:" { gsub(/^.*\[|\].*$|,/, " "); print; exit }' "$WORKFLOWS/$file" | xargs -n1 | sort)"
+  expect "$name needs every other job of $file" test -n "$jobs" -a "$jobs" = "$needs"
+done
 
 # A job that runs into its own bound is cancelled; a step that runs into its bound
 # fails, and the report is filed.
@@ -308,6 +352,13 @@ expect "image.yml takes an optional driver_version when run by hand" \
   bash -c 'awk "/^  workflow_dispatch:/,/^  workflow_call:/" "$1" | grep "driver_version:" | grep -q "required: false"' _ "$WORKFLOWS/image.yml"
 expect "the build step reads it" printed "$WORKFLOWS/image.yml" 'DRIVER_VERSION: \${{ inputs.driver_version }}'
 expect "release.yml passes the tag it runs for" printed "$WORKFLOWS/release.yml" 'driver_version: \${{ github.ref_name }}'
+# Left to itself, goreleaser takes the first of the commit's tags by version,
+# which puts a release candidate before the release made from the same commit.
+expect "and goreleaser releases that same tag" \
+  bash -c 'awk "/goreleaser\/goreleaser-action@/ { on = 1; next } on && /^[[:space:]]*- / { on = 0 } on" "$1" | grep -qxF "          GORELEASER_CURRENT_TAG: \${{ github.ref_name }}"' _ "$WORKFLOWS/release.yml"
+# What the checklist has someone run by hand must stamp the same version.
+expect "the release checklist's hand build names the release's version" \
+  bash -c 'tr "\n" " " < "$1" | grep -qE "gh workflow run image.yml --ref vX.Y.Z -f upstream_tag=v[0-9.]+ +-f driver_version=vX.Y.Z"' _ "$HERE/README.md"
 
 # A third-party action named by a tag runs whatever the tag points to when
 # the job runs, with the job's token -- in release.yml, one that can publish

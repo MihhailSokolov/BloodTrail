@@ -149,13 +149,20 @@ func (e *Engine) Start(ctx context.Context) {
 //     parsing and staging are where the data is touched.
 //
 // A load that failed because the graph is past what a snapshot can hold
-// (snapshot.ErrLimit) waits as long, by the same judgment: only a change to
-// the graph lets the next attempt end otherwise.
+// (snapshot.ErrLimit), or because one node's properties are something no
+// snapshot can hold (snapshot.PropertyError), waits as long, by the same
+// judgment: only a change to the graph lets the next attempt end otherwise.
+// The write path ends here too when it reads such a node back: its segment
+// build fails with the same error, Apply enters fallback, and that fallback's
+// load meets the node again.
 //
 // Every other outcome is fallbackRetryDelay's own decision, unchanged.
 func (e *Engine) loadRetryDelayAfter(err error, backoff time.Duration) (wait time.Duration, nextBackoff time.Duration) {
-	var loadPanic *loadPanicError
-	if e.rebuildPanicked.Load() || errors.As(err, &loadPanic) || errors.Is(err, snapshot.ErrLimit) {
+	var (
+		loadPanic  *loadPanicError
+		unholdable *snapshot.PropertyError
+	)
+	if e.rebuildPanicked.Load() || errors.As(err, &loadPanic) || errors.Is(err, snapshot.ErrLimit) || errors.As(err, &unholdable) {
 		return fallbackBudgetRetryInterval, backoff
 	}
 	return fallbackRetryDelay(err == nil && e.overBudget.Load(), backoff)
@@ -371,6 +378,11 @@ func (e *Engine) runBootLoad(ctx context.Context) {
 			e.endSupersededLoop()
 			return
 		}
+		// Only after such an adoption can a write have gone over the memory
+		// limit (limitPause).
+		if e.waitOutLimitPause(ctx) {
+			continue
+		}
 
 		if !fileTried {
 			fileTried = true
@@ -584,10 +596,12 @@ func (e *Engine) sweepStaleSnapshotTempFiles() {
 // stamp already rules out (fileRefusal, watermark.go) is refused before its
 // body -- nearly all of a file that can run to gigabytes -- is read at all,
 // which is the ordinary outcome of every boot after `bloodtrail install` or
-// `bloodtrail rollback` ended the lineage. The header is not yet verified
+// `bloodtrail rollback` ended the lineage. So is a file that names another
+// graph (refuseOtherGraphsFile). The header is not yet verified
 // at that point (the checksum covers the whole file), which is fine for a
-// refusal and never used for anything else: adoptSnapshotFileView asks
-// fileRefusal again of what ReadSnapshotFile verified before it adopts.
+// refusal and never used for anything else: both questions are asked again of
+// what ReadSnapshotFile verified before the file is adopted
+// (adoptSnapshotFileView asks fileRefusal's).
 //
 // Every rejection is logged at Info as "bloodtrail: snapshot file
 // rejected" -- an e2e/observability grep target -- naming why, with one
@@ -606,7 +620,10 @@ func (e *Engine) sweepStaleSnapshotTempFiles() {
 // still runs here first, before any lock is taken: a file that is too big
 // on its own cannot become smaller by replaying writes onto it, and
 // refusing it early keeps the applyMu hold time for genuine candidates
-// only. An over-limit file is refused exactly like an over-limit pg-loaded
+// only. It asks for room for one write as well, as rebuildOnce does, and it
+// is made twice: on what the file's size alone proves (SnapshotFileFloor),
+// before the file is read into memory, and on the snapshot read from it.
+// An over-limit file is refused exactly like an over-limit pg-loaded
 // snapshot (rebuildOnce's own doc): the caller falls through to the pg
 // rebuild loop, whose own budget backoff (fallbackRetryDelay) takes over
 // from there.
@@ -635,6 +652,9 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 		}
 		return false
 	}
+	if e.refuseOtherGraphsFile(ctx, path, header.GraphID) {
+		return false
+	}
 	// A failed read is no verdict here: adoptSnapshotFileView reads the same
 	// row again and rejects the file itself if it still cannot.
 	if pgWatermark, pgLineage, err := e.readWatermarkAndLineage(ctx); err == nil {
@@ -646,6 +666,25 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 		}
 	}
 
+	// refuseOverLimit is the memory limit's verdict on needed, what the limit
+	// would have to be for the file's snapshot.
+	refuseOverLimit := func(needed uint64) bool {
+		if e.cfg.MemoryLimit == 0 || needed <= uint64(e.cfg.MemoryLimit) {
+			return false
+		}
+		e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot file rejected",
+			slog.String("path", path),
+			slog.String("reason", "exceeds memory limit"),
+			slog.Uint64("needed", needed),
+			slog.Uint64("limit", uint64(e.cfg.MemoryLimit)),
+		)
+		return true
+	}
+	// A failure here is left for ReadSnapshotFile to meet and name.
+	if floor, err := snapshot.SnapshotFileFloor(path); err == nil && refuseOverLimit(floor) {
+		return false
+	}
+
 	snap, stamp, err := readSnapshotFile(path)
 	if err != nil {
 		e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot file rejected",
@@ -655,14 +694,11 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 		return false
 	}
 
-	approxBytes := snap.ApproxBytes()
-	if e.cfg.MemoryLimit > 0 && approxBytes > uint64(e.cfg.MemoryLimit) {
-		e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot file rejected",
-			slog.String("path", path),
-			slog.String("reason", "exceeds memory limit"),
-			slog.Uint64("bytes", approxBytes),
-			slog.Uint64("limit", uint64(e.cfg.MemoryLimit)),
-		)
+	if e.refuseOtherGraphsFile(ctx, path, snap.GraphID) {
+		return false
+	}
+
+	if refuseOverLimit(snap.NeededBytes()) {
 		return false
 	}
 
@@ -687,6 +723,31 @@ func (e *Engine) tryLoadSnapshotFile(ctx context.Context) bool {
 // (snapshot.ReadSnapshotFile), a variable only so that a test can make the
 // file-boot attempt panic before applyMu is taken.
 var readSnapshotFile = snapshot.ReadSnapshotFile
+
+// reasonOtherGraph is refuseOtherGraphsFile's reason.
+const reasonOtherGraph = "the file holds another graph than the default one"
+
+// refuseOtherGraphsFile reports, and logs, that a snapshot file must be
+// refused because graphID, the graph it was saved from, is not the default
+// one. All graphs of a database share one watermark row, so a file of another
+// graph passes every check of lineage and counter; only its name
+// (snapshotFilePath) says which graph it holds, and a file can be renamed or
+// copied. Asked, like fileRefusal, of the unverified header first and of what
+// ReadSnapshotFile verified afterwards. dawgs fixes a driver's default graph
+// once it is set, so the two answers cannot differ for a file nobody touched.
+func (e *Engine) refuseOtherGraphsFile(ctx context.Context, path string, graphID int32) bool {
+	defaultGraph, ok := e.pgDriver.DefaultGraph()
+	if ok && defaultGraph.ID == graphID {
+		return false
+	}
+	e.cfg.Log.InfoContext(ctx, "bloodtrail: snapshot file rejected",
+		slog.String("path", path),
+		slog.String("reason", reasonOtherGraph),
+		slog.Int64("file_graph", int64(graphID)),
+		slog.Int64("default_graph", int64(defaultGraph.ID)),
+	)
+	return true
+}
 
 // warmSnapshotFile is adoptSnapshotFileAttempt's warm-up of the file-loaded
 // base (snapshot.Snapshot.Warm), which finds the work done: the caller,
@@ -768,8 +829,9 @@ const (
 // read in the same statement as the frozen target -- the counter
 // comparisons below prove nothing across lineages (watermarkLineageDDL) --
 // its stamp must not be ahead of where the counter stood when this process
-// started (counterBehindFile), and it must not show rows inserted behind
-// the counter since it was written (insertedSinceFile). Each rejects at
+// started (counterBehindFile) or behind it (writesBeforeStart), and it must
+// not show rows inserted behind the counter since it was written
+// (insertedSinceFile). Each rejects at
 // once: no write this boot could observe will ever make such a file right,
 // so there is nothing to wait for.
 //

@@ -9,10 +9,10 @@
 # standard error.
 #
 # Releases add relationship kinds and retire them (v9.11.0 retired five), and
-# a query that names one the kind table does not hold is not answered by the
-# engine: it goes to PostgreSQL, as it should. build/e2e.sh needs one query
-# that names many kinds and that the engine answers on every release it runs
-# against, so it keeps the kinds the release has.
+# PostgreSQL fails a query that names one the kind table does not hold on every
+# release before v9.10.0 (dawgs v0.x). build/e2e.sh needs one query that names
+# many kinds and that the engine answers on every release it runs against, so
+# it keeps the kinds the release has.
 #
 # Fails when MemberOf is not among them, since the fixture's one certain path
 # is a MemberOf edge, and when more than a quarter of the kinds are missing:

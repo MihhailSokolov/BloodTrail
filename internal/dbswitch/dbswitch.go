@@ -58,6 +58,8 @@ const endLineageSQL = "do $$ begin " +
 
 var driverNamePattern = regexp.MustCompile(`^[a-z0-9+_-]{1,32}$`)
 
+const schemaVersionSQL = "select max(version_id) from goose_db_version where is_applied"
+
 func setSQL(driver string) string {
 	return "create table if not exists database_switch (driver text not null, primary key(driver)); " +
 		"delete from database_switch; insert into database_switch (driver) values ('" + driver + "')"
@@ -94,15 +96,34 @@ func (s Store) psql(ctx context.Context, sql string) ([]byte, error) {
 // Read returns the active driver row. present is false when the row or the
 // table does not exist, which BloodHound treats as "use the configured driver".
 func (s Store) Read(ctx context.Context) (string, bool, error) {
+	driver, present, _, err := s.Lookup(ctx)
+	return driver, present, err
+}
+
+// Lookup is Read that also says whether there is a database_switch table.
+// BloodHound creates it whenever it starts, whatever its driver, so a database
+// without one is one it has never started on.
+func (s Store) Lookup(ctx context.Context) (driver string, present, table bool, err error) {
 	out, err := s.psql(ctx, readSQL)
 	if err != nil {
 		if isMissingRelation(err, "database_switch") {
-			return "", false, nil
+			return "", false, false, nil
 		}
-		return "", false, err
+		return "", false, false, err
 	}
-	driver := strings.TrimSpace(string(out))
-	return driver, driver != "", nil
+	driver = strings.TrimSpace(string(out))
+	return driver, driver != "", true, nil
+}
+
+// SchemaVersion is the newest migration BloodHound has applied to its
+// database, as its migration tool records it (goose_db_version). It fails when
+// there is no such record.
+func (s Store) SchemaVersion(ctx context.Context) (int64, error) {
+	out, err := s.psql(ctx, schemaVersionSQL)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
 }
 
 // Set replaces the single row with the given driver name.

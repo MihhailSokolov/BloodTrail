@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/engine/snapshot"
 )
 
@@ -161,5 +162,60 @@ func TestAbsentEdgeKindInACarriedPart(t *testing.T) {
 	rs := mustExec(t, snap, query, generousBudget)
 	if len(rs.Rows) != 0 {
 		t.Fatalf("got %d rows, want 0 (the carried part names a kind with no edges)", len(rs.Rows))
+	}
+}
+
+// TestPlanDeclinesARangeVariableWhereAnEdgeBelongs pins that the variable of a
+// relationship with a range is a list of edges (symEdgeList). PostgreSQL
+// refuses type(), id(), a kind test or a comparison of one while it analyses
+// the statement (unless it is a condition on the variable alone, in its own
+// clause), so a query with one must not be planned: over a relationship kind
+// without edges the plan would answer it with no rows. Returning, carrying and
+// counting the list are served.
+func TestPlanDeclinesARangeVariableWhereAnEdgeBelongs(t *testing.T) {
+	snap := buildAbsentKindFixture(t, 3)
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN type(r)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN id(r)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..1]->(b) RETURN type(r)`, false},
+		{`MATCH p = shortestPath((a:User)-[r:ProtectAdminGroups*1..]->(b:Group)) RETURN p, type(r)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE type(r) = 'MemberOf' RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE id(r) = 1 RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE id(r) IN [1] RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE r:MemberOf RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE r <> r OR id(a) = 1 RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b)-[s:MemberOf]->(c) WHERE r = s RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b)-[s:MemberOf]->(c) WHERE s <> r RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b)-[s:MemberOf*1..]->(c) WHERE r <> s RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WHERE r.v = 1 RETURN b`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN r.v`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN size(r)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN b ORDER BY r`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN r ORDER BY r`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN type(r), count(b)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WITH r RETURN type(r)`, false},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WITH r MATCH (c) WHERE id(r) = 1 RETURN c`, false},
+
+		{`MATCH p = (a)-[:ProtectAdminGroups*1..]->(b) RETURN p`, true},
+		{`MATCH p = (a)-[r:ProtectAdminGroups*1..]->(b) RETURN p, r`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN r`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN DISTINCT r`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN r, count(b)`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN count(r)`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) RETURN b, count(DISTINCT r)`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WITH r RETURN r`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups*1..]->(b) WITH b, count(r) AS n RETURN b, n`, true},
+		{`MATCH p = shortestPath((a:User)-[r:ProtectAdminGroups*1..]->(b:Group)) RETURN r`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups]->(b) WHERE type(r) = 'MemberOf' AND id(r) > 1 RETURN b`, true},
+		{`MATCH (a)-[r:ProtectAdminGroups]->(b)-[s:MemberOf]->(c) WHERE r <> s RETURN b`, true},
+	} {
+		for _, d := range []dialect.Dialect{dialect.Legacy, dialect.V1} {
+			if got := plansUnder(t, snap, d, tc.query); got != tc.want {
+				t.Errorf("%v: Plan ok = %v, want %v: %s", d, got, tc.want, tc.query)
+			}
+		}
 	}
 }

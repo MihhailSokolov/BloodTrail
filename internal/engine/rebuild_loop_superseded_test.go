@@ -35,7 +35,7 @@ func newLoopTestEngine(t *testing.T, view *snapshot.View, load func(context.Cont
 	t.Helper()
 	previousLoad := loadSnapshotFn
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
-	loadSnapshotFn = func(ctx context.Context, _ *pg.Driver, _ *pgxpool.Pool, _, _ bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(ctx context.Context, _ *pg.Driver, _ *pgxpool.Pool, _, _ bool, _ uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		return load(ctx)
 	}
 

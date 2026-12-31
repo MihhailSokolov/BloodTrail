@@ -122,8 +122,8 @@ func TestCheckKindsRefusesALoadThatReadTheOldNames(t *testing.T) {
 	loaded, finish := make(chan struct{}), make(chan struct{})
 	first := make(chan struct{}, 1)
 	first <- struct{}{}
-	loadSnapshotFn = func(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool) (*snapshot.Snapshot, loadedWatermark, error) {
-		snap, watermark, err := load(ctx, pgDriver, pool, withCounter, withLineage)
+	loadSnapshotFn = func(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool, limit uint64) (*snapshot.Snapshot, loadedWatermark, error) {
+		snap, watermark, err := load(ctx, pgDriver, pool, withCounter, withLineage, limit)
 		select {
 		case <-first:
 			close(loaded)
@@ -159,8 +159,8 @@ func TestCheckKindsBehindALoadWithNothingServed(t *testing.T) {
 	loaded, finish := make(chan struct{}), make(chan struct{})
 	first := make(chan struct{}, 1)
 	first <- struct{}{}
-	loadSnapshotFn = func(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool) (*snapshot.Snapshot, loadedWatermark, error) {
-		snap, watermark, err := load(ctx, pgDriver, pool, withCounter, withLineage)
+	loadSnapshotFn = func(ctx context.Context, pgDriver *pg.Driver, pool *pgxpool.Pool, withCounter, withLineage bool, limit uint64) (*snapshot.Snapshot, loadedWatermark, error) {
+		snap, watermark, err := load(ctx, pgDriver, pool, withCounter, withLineage, limit)
 		select {
 		case <-first:
 			close(loaded)

@@ -195,8 +195,8 @@ func TestValueIndexOverlayIsASuperset(t *testing.T) {
 
 // TestFlatArrayScannerAgreesWithEncodingJSON is the safety argument for
 // reading list properties straight out of the arena instead of decoding
-// them: for every array text, the fast scanner must produce exactly the keys
-// encoding/json would, or report that it is not certain and fall back.
+// them: for every array text, the fast scanner must hash exactly the elements
+// encoding/json would decode, or report that it is not certain and fall back.
 //
 // A disagreement here is not a slow answer, it is a wrong candidate set --
 // `'x' IN n.prop` would look at the wrong nodes.
@@ -223,16 +223,20 @@ func TestFlatArrayScannerAgreesWithEncodingJSON(t *testing.T) {
 		`["café","日本語"]`,
 	} {
 		t.Run(raw, func(t *testing.T) {
-			fast, ok := scanFlatArrayKeys(nil, []byte(raw), nil)
+			fast, stringsOnly, ok := scanFlatArray(nil, []byte(raw))
 
 			var v []any
 			if err := json.Unmarshal([]byte(raw), &v); err != nil {
 				t.Skipf("not valid JSON: %v", err)
 			}
-			var want []string
+			var want []uint32
+			wantStringsOnly := true
 			for _, el := range v {
-				if key, keyable := valueKey(el); keyable {
-					want = append(want, key)
+				if hash, keyable := valueHash(el); keyable {
+					want = append(want, hash)
+				}
+				if _, isStr := el.(string); !isStr {
+					wantStringsOnly = false
 				}
 			}
 
@@ -243,12 +247,15 @@ func TestFlatArrayScannerAgreesWithEncodingJSON(t *testing.T) {
 				return
 			}
 			if len(fast) != len(want) {
-				t.Fatalf("scanner produced %d keys, encoding/json %d: %q vs %q", len(fast), len(want), fast, want)
+				t.Fatalf("scanner found %d elements, encoding/json %d", len(fast), len(want))
 			}
 			for i := range want {
 				if fast[i] != want[i] {
-					t.Fatalf("key %d = %q, want %q", i, fast[i], want[i])
+					t.Fatalf("element %d hashes to %#x, want %#x", i, fast[i], want[i])
 				}
+			}
+			if stringsOnly != wantStringsOnly {
+				t.Fatalf("scanner reports strings only = %v, want %v", stringsOnly, wantStringsOnly)
 			}
 		})
 	}
@@ -259,12 +266,12 @@ func TestFlatArrayScannerAgreesWithEncodingJSON(t *testing.T) {
 // achieved by never running.
 func TestFlatArrayScannerRefusesTheHardCases(t *testing.T) {
 	for _, raw := range []string{`["a\"b"]`, `["a\\b"]`, `[["x"]]`, `[{"k":1}]`, `["a"`, `not an array`} {
-		if _, ok := scanFlatArrayKeys(nil, []byte(raw), nil); ok {
+		if _, _, ok := scanFlatArray(nil, []byte(raw)); ok {
 			t.Fatalf("%q was accepted; it must fall back to encoding/json", raw)
 		}
 	}
 	for _, raw := range []string{`["a","b"]`, `[1,2]`, `[true]`, `[]`} {
-		if _, ok := scanFlatArrayKeys(nil, []byte(raw), nil); !ok {
+		if _, _, ok := scanFlatArray(nil, []byte(raw)); !ok {
 			t.Fatalf("%q was refused; the fast path would never run", raw)
 		}
 	}

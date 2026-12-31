@@ -61,23 +61,29 @@ const (
 	// local serving slower than simply delegating to PostgreSQL.
 	maxCypherWork = 1 << 28
 
-	// maxCypherLiveRows caps the largest MATERIALIZED intermediate row set
-	// (Budgets.MaxLiveRows). maxCypherWork above cannot bound memory: it is
-	// cumulative and counts adjacency slots alongside rows, so the value
-	// that lets a legitimate deep traversal inspect 268M slots also lets a
-	// pathological one hold 268M live rows -- tens of gigabytes. That is
-	// not hypothetical: the 500k benchmark's heaviest shape
+	// maxCypherLiveRows caps what a query holds at once
+	// (Budgets.MaxLiveRows): 2,000,000 rows, and as many times
+	// interpret.LiveRowBytes, about 2 GB, of rows and what is kept beside
+	// them. maxCypherWork above cannot bound memory: it is cumulative and
+	// counts adjacency slots alongside rows, so the value that lets a
+	// legitimate deep traversal inspect 268M slots also lets a pathological
+	// one hold 268M live rows -- tens of gigabytes. That is not
+	// hypothetical: the 500k benchmark's heaviest shape
 	// (`(u)-[:MemberOf|AdminTo*1..]->(c:Computer)` under an aggregate)
 	// peaked at 6.7 GiB and OOM-killed the container rather than declining.
 	//
-	// 2,000,000 rows is roughly 600 MB at this executor's per-row cost for
-	// short rows, and about four times the largest legitimate intermediate
-	// the shipped corpus produces (a ~500k-member group listing). A row holds
-	// its trail's edges, so deep trails cost more: at dawgs v0.x's 15-hop
-	// cap, 2M rows of 15-hop trails over a 2,000-node clique held over 1 GiB
-	// before this cap refused them. Past it, PostgreSQL serves the query --
-	// more slowly, but it spills to disk instead of dying.
+	// 2,000,000 is about four times the largest legitimate intermediate the
+	// shipped corpus produces (a ~500k-member group listing). Rows of a one-
+	// or two-step pattern take 170 to 1,000 bytes and reach the row limit
+	// first; rows a query's text makes wider reach the byte limit first. Past
+	// either, PostgreSQL serves the query -- more slowly, but it spills to
+	// disk instead of dying.
 	maxCypherLiveRows = 2_000_000
+
+	// maxCypherAnswerBytes caps the answer built from a query's rows,
+	// together with those rows (materializeCypherRows), at the bytes the
+	// query itself may hold.
+	maxCypherAnswerBytes = maxCypherLiveRows * interpret.LiveRowBytes
 
 	// edgePropsBatchSize caps how many database edge ids one edge-property
 	// hydration query batches into a single `WHERE id = ANY($1)`
@@ -105,34 +111,70 @@ const (
 // hydrateEdgePropsByID batches on.
 //
 // The returned slice may contain duplicates (the same edge reached via two
-// different rows or columns, or via more than one path segment) and is in
-// no particular order: hydrateEdgePropsByIDBatched already deduplicates its
-// input before issuing any query (dedupeUint64s), so there is no reason to
-// do that work twice here. A nil/empty return means rs carries no edge or
-// path value at all -- TryCypher's own signal to skip hydration entirely for
-// a pure-scalar/node result that never touched anything hydration could
-// affect. (Write-through (apply.go) retired the post-hydration recheck this
-// doc used to name here -- a published View is immutable and current for
-// the whole life of the query that captured it, so there is nothing left to
-// recheck after hydration either.)
-func collectEdgeIDs(snap *snapshot.View, rs *interpret.ResultSet) []uint64 {
+// different rows) and is in no particular order: hydrateEdgePropsByIDBatched
+// already deduplicates its input before issuing any query (dedupeUint64s), so
+// there is no reason to do that work twice for a query returning one edge or
+// path. A row of several gives each edge once: a query can return one path in
+// as many columns as it likes, and the ids of all of them would take more than
+// the rows they came from. A nil/empty return means rs carries no edge or path
+// value at all -- TryCypher's own signal to skip hydration entirely for a
+// pure-scalar/node result that never touched anything hydration could affect.
+// (Write-through (apply.go) retired the post-hydration recheck this doc used
+// to name here -- a published View is immutable and current for the whole life
+// of the query that captured it, so there is nothing left to recheck after
+// hydration either.)
+//
+// It fails with ctx's error if the request ends while it runs.
+func collectEdgeIDs(ctx context.Context, snap *snapshot.View, rs *interpret.ResultSet) ([]uint64, error) {
 	var ids []uint64
+	var seen map[uint64]struct{}
+	unchecked := 0
 	for _, row := range rs.Rows {
+		if unchecked += 1 + len(row); unchecked >= cancelCheckInterval {
+			unchecked = 0
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		several := edgeColumns(row) > 1
+		if several && seen == nil {
+			seen = map[uint64]struct{}{}
+		}
+		add := func(id uint64) {
+			if several {
+				if _, dup := seen[id]; dup {
+					return
+				}
+				seen[id] = struct{}{}
+			}
+			ids = append(ids, id)
+		}
 		for _, v := range row {
 			switch v.Kind {
 			case interpret.OutEdge:
-				ids = append(ids, v.Edge.DatabaseID(snap))
+				add(v.Edge.DatabaseID(snap))
 			case interpret.OutPath:
 				if v.Path == nil {
 					continue
 				}
 				for _, e := range v.Path.Edges {
-					ids = append(ids, e.DatabaseID(snap))
+					add(e.DatabaseID(snap))
 				}
 			}
 		}
 	}
-	return ids
+	return ids, nil
+}
+
+// edgeColumns is how many of row's columns are an edge or a path.
+func edgeColumns(row []interpret.OutVal) int {
+	n := 0
+	for i := range row {
+		if row[i].Kind == interpret.OutEdge || row[i].Kind == interpret.OutPath {
+			n++
+		}
+	}
+	return n
 }
 
 // projectsEdgeOrPath reports whether q returns an edge or a path: a RETURN
@@ -169,7 +211,7 @@ func projectsEdgeOrPath(q *interpret.Query) bool {
 
 // cypherExecReason maps one interpret.Execute error to the TryCypher decline
 // reason it logs, per this pinned sentinel-to-reason table:
-// interpret.ErrBudget (a MaxRows/MaxWork budget was exceeded) ->
+// interpret.ErrBudget (one of Budgets, or maxCypherAnswerBytes, was exceeded) ->
 // reasonBudget; interpret.ErrCollation (the answer depends on PostgreSQL's
 // own collation) -> reasonCollation; interpret.ErrSelfEndpoint (mirrors
 // servePathQuery's own reasonSelfEndpoint decline, reused rather than
@@ -831,8 +873,7 @@ type cypherRowsResult struct {
 	// bounds" convention (rowresult.go).
 	idx int
 
-	// ctx is the request's context, nil for none (newCypherRowsResult leaves
-	// it nil; buildCypherRowsResult sets TryCypher's). Next consults it every
+	// ctx is the request's context, nil for none. Next consults it every
 	// cancelCheckInterval rows, as rowResult.Next does, and stops there,
 	// recording the cancellation in err.
 	ctx       context.Context
@@ -872,6 +913,16 @@ type cypherRowsResult struct {
 // do, deliberately exercising known-good fixtures) gets an ordinary panic
 // on a genuine bug, same as before this fix.
 func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (graph.Result, error) {
+	return materializeCypherRows(context.Background(), maxCypherAnswerBytes, snap, rs, kinds, edgeProps, d)
+}
+
+// materializeCypherRows is newCypherRowsResult for a request: it stops with
+// ctx's error if the request ends before every row is built, and with
+// interpret.ErrBudget once the answer and the rows it is built from exceed
+// maxBytes. A node or relationship is built once for every column and path it
+// appears in, so what an answer takes depends on the query's text as well as
+// on its rows. The result's Next honours ctx too (cypherRowsResult.ctx).
+func materializeCypherRows(ctx context.Context, maxBytes int64, snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (graph.Result, error) {
 	if d != dialect.Legacy && d != dialect.V1 {
 		return nil, interpret.ErrUnknownDialect
 	}
@@ -882,13 +933,29 @@ func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []v
 		edgeProps: edgeProps,
 		dialect:   d,
 		idx:       -1,
+		ctx:       ctx,
 	}
 
+	size := rs.Bytes()
+	unchecked := 0
 	r.materialized = make([][]any, len(rs.Rows))
 	for i, row := range rs.Rows {
+		if unchecked += 1 + len(row); unchecked >= cancelCheckInterval {
+			unchecked = 0
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		values, err := r.materializeRow(row)
 		if err != nil {
 			return nil, err
+		}
+		lists := nodesIn(row) > shortAnswerRow
+		for _, v := range values {
+			size += answerBytes(v, lists)
+		}
+		if size > maxBytes {
+			return nil, interpret.ErrBudget
 		}
 		r.materialized[i] = values
 	}
@@ -896,29 +963,85 @@ func newCypherRowsResult(snap *snapshot.View, rs *interpret.ResultSet, kinds []v
 	return r, nil
 }
 
-// buildCypherRowsResult wraps newCypherRowsResult's own eager row
+// answerBytes is what one materialized value holds beside the interface it is
+// returned in. A property's text is the snapshot's own (PropStore), so a
+// string counts as its header alone. A relationship's properties are shared by
+// every row it appears in, and not counted.
+//
+// A list or object among a node's properties is decoded afresh for each, and
+// counted when lists is set. Looking for them costs a seventh of what building
+// the node does, which a row of a few nodes (shortAnswerRow) is spared: what
+// those take is up to the graph, not to the query's text.
+func answerBytes(v any, lists bool) int64 {
+	const (
+		nodeBytes = 192 // graph.Node, its graph.Properties and an empty map
+		edgeBytes = 96
+		propBytes = 72 // a map entry at the map's usual fill, and a boxed value
+	)
+	switch val := v.(type) {
+	case *graph.Node:
+		n := int64(nodeBytes) + 16*int64(len(val.Kinds))
+		if val.Properties != nil {
+			n += propBytes * int64(len(val.Properties.Map))
+			if lists {
+				for _, p := range val.Properties.Map {
+					switch p.(type) {
+					case []any, map[string]any:
+						n += interpret.ValueBytes(p)
+					}
+				}
+			}
+		}
+		return n
+	case *graph.Relationship:
+		return edgeBytes
+	case graph.Path:
+		n := int64(edgeBytes)
+		for _, node := range val.Nodes {
+			n += 8 + answerBytes(node, lists)
+		}
+		return n + (8+edgeBytes)*int64(len(val.Edges))
+	default:
+		return 16 + interpret.ValueBytes(v)
+	}
+}
+
+// shortAnswerRow is how many nodes a row may return without their lists being
+// looked for (answerBytes).
+const shortAnswerRow = 8
+
+// nodesIn is how many nodes a row returns, those of its paths included.
+func nodesIn(row []interpret.OutVal) int {
+	n := 0
+	for i := range row {
+		switch row[i].Kind {
+		case interpret.OutNode:
+			n++
+		case interpret.OutPath:
+			if row[i].Path != nil {
+				n += len(row[i].Path.Nodes)
+			}
+		}
+	}
+	return n
+}
+
+// buildCypherRowsResult wraps materializeCypherRows' eager row
 // materialization under a recover, converting any panic there into an
 // error wrapping errCypherPanic rather than letting it escape TryCypher --
-// see cypherRowsResult's own doc. newCypherRowsResult's own errors pass
-// through. This is the constructor TryCypher's pipeline actually calls;
-// newCypherRowsResult itself stays available, unwrapped, for test code
-// exercising known-good fixtures.
+// see cypherRowsResult's own doc. Its own errors pass through. This is the
+// constructor TryCypher's pipeline actually calls; newCypherRowsResult itself
+// stays available, unwrapped, for test code exercising known-good fixtures.
 //
-// ctx is the request's context: the result's Next honours it while the
-// caller reads the rows (cypherRowsResult.ctx).
+// ctx is the request's context: the answer stops being built once it ends, and
+// the result's Next honours it while the caller reads the rows.
 func buildCypherRowsResult(ctx context.Context, snap *snapshot.View, rs *interpret.ResultSet, kinds []valueKind, edgeProps map[uint64]*graph.Properties, d dialect.Dialect) (result graph.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = nil, fmt.Errorf("%w: materializing the result: %v", errCypherPanic, r)
 		}
 	}()
-	built, err := newCypherRowsResult(snap, rs, kinds, edgeProps, d)
-	if err != nil {
-		return nil, err
-	}
-	rows := built.(*cypherRowsResult)
-	rows.ctx = ctx
-	return rows, nil
+	return materializeCypherRows(ctx, maxCypherAnswerBytes, snap, rs, kinds, edgeProps, d)
 }
 
 // Next advances to the next row and reports whether one exists. Every

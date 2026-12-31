@@ -8,12 +8,14 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/ops"
 	"github.com/specterops/dawgs/util/size"
 
+	"github.com/MihhailSokolov/BloodTrail/internal/engine/dialect"
 	"github.com/MihhailSokolov/BloodTrail/internal/graphtest"
 )
 
@@ -931,11 +933,19 @@ func TestTryCypherTextColumnProjectionMatchesOracle(t *testing.T) {
 			`MATCH (n:TextNode) WHERE id(n) = %d RETURN n.name`,
 		} {
 			query := fmt.Sprintf(shape, id)
+			// The WITH form declines everywhere, and a v0.x build declines
+			// an expression without an alias. The rest must be served, or
+			// nothing is compared.
+			mayDecline := strings.Contains(shape, " WITH ") ||
+				graphtest.TestDialect() == dialect.Legacy && shapeIdx < 3
 			t.Run(fmt.Sprintf("%s/shape%d", name, shapeIdx), func(t *testing.T) {
 				var engineValue any
 				if err := pgDriver.ReadTransaction(ctx, func(tx graph.Transaction) error {
 					result, served := eng.TryCypher(ctx, tx, query, nil)
 					if !served {
+						if !mayDecline {
+							t.Fatalf("declined, so nothing was compared: %s", query)
+						}
 						t.Skipf("TryCypher declined this shape: %s", query)
 						return nil
 					}

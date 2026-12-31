@@ -57,7 +57,7 @@ func TestFoldErrorEntersFallback(t *testing.T) {
 	)
 	previousLoad := loadSnapshotFn
 	t.Cleanup(func() { loadSnapshotFn = previousLoad })
-	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool) (*snapshot.Snapshot, loadedWatermark, error) {
+	loadSnapshotFn = func(context.Context, *pg.Driver, *pgxpool.Pool, bool, bool, uint64) (*snapshot.Snapshot, loadedWatermark, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		loads = append(loads, time.Now())

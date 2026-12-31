@@ -47,6 +47,8 @@ func TestRegexMatcherAgreesWithRegexp(t *testing.T) {
 		`(?i).*k.*`,
 		`(?i)stra.e`,
 		``,
+		// Go marks these as folding, or not, whatever (?i) says.
+		"[Dd]eg|\u212a", "[Aa]\u017f", "[Dd]eg|\ufffd", `(?i)[_]|k`, `(?i)[-]|s`,
 	}
 	subjects := []string{
 		"", "a", "abc", "ABC", "AbC", "xxabcxx", "xxABCxx", "def", "DEF",
@@ -71,7 +73,7 @@ func TestRegexMatcherAgreesWithRegexp(t *testing.T) {
 			}
 			for _, s := range subjects {
 				ref := s
-				if got.foldsCase {
+				if strings.HasPrefix(pattern, "(?i)") {
 					ref = pgFoldSubject(s)
 				}
 				if got.MatchString(s) != want.MatchString(ref) {
@@ -89,7 +91,7 @@ func TestRegexMatcherAgreesOnRandomSubjects(t *testing.T) {
 	alphabet := []rune("abcABC .0129xyzXYZKſé")
 	rng := rand.New(rand.NewSource(20260916))
 
-	patterns := []string{`(?i).*abc.*`, `(abc|xyz)`, `(?i)(abc|XYZ)`, `.*abc.*`, `abc`}
+	patterns := []string{"[Bb]|\u212a", "[Aa]\u017f", `(?i)[_]|k`, `(?i).*abc.*`, `(abc|xyz)`, `(?i)(abc|XYZ)`, `.*abc.*`, `abc`}
 	compiled := make([]*regexp.Regexp, len(patterns))
 	matchers := make([]*RegexMatcher, len(patterns))
 	for i, p := range patterns {
@@ -110,7 +112,7 @@ func TestRegexMatcherAgreesOnRandomSubjects(t *testing.T) {
 		s := b.String()
 		for k := range patterns {
 			ref := s
-			if matchers[k].foldsCase {
+			if strings.HasPrefix(patterns[k], "(?i)") {
 				ref = pgFoldSubject(s)
 			}
 			if matchers[k].MatchString(s) != compiled[k].MatchString(ref) {
