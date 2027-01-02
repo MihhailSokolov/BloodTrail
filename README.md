@@ -59,20 +59,35 @@ curl -fsSL https://github.com/MihhailSokolov/BloodTrail/releases/latest/download
 
 ## Why
 
-BloodHound answers multi-hop questions by asking its graph database to expand a
-frontier hop by hop: through Neo4j's record store, or through a PL/pgSQL breadth-first
-harness on PostgreSQL. On large forests the shipped "shortest paths" queries time out,
+BloodHound leaves multi-hop questions to its graph database. PostgreSQL expands a
+frontier hop by hop in a PL/pgSQL breadth-first harness. Neo4j runs a separate search for
+every pair of start and target: up to 140 million of them for "Shortest paths to Tier
+Zero" on a 1M-node graph. On large forests the shipped "shortest paths" queries time out,
 and the official sizing guidance above 50,000 users is 96 GB of RAM.
 
 The part of the graph that path questions need -- node ids, node kinds and edge kinds --
 fits in well under a gigabyte for 5 million nodes and 50 million edges as
 compressed-sparse-row arrays, and a single CPU core sweeps every edge in under a second
 ([bench/csrbench](bench/csrbench)). On a 1M-node hybrid AD/Entra forest, the worst shipped
-prebuilt that stock BloodHound v9.11.2 answers goes from 53 seconds to 38ms, and two that
-it gives up on are answered in under half a second. 156 of 183 benchmark queries are
-faster and 26 slower, the worst by 1.8x (131ms against 71ms). The cost is memory and
-slower ingest. [BENCHMARK.md](BENCHMARK.md) has every query, the method, and what the
-numbers do not show.
+prebuilt that stock BloodHound v9.11.2 answers on PostgreSQL goes from 53 seconds to 38ms,
+and two that it gives up on are answered in under half a second. 156 of 183 benchmark
+queries are faster and 26 slower, the worst by 1.8x (131ms against 71ms). The cost is
+memory and slower ingest.
+
+BloodHound's Compose file uses Neo4j by default. Measured two days later, on the same
+graph, all three side by side:
+
+| BloodHound v9.11.2 on | Neo4j | PostgreSQL | BloodTrail |
+|---|---:|---:|---:|
+| The 179 benchmark queries all three answer | 87.3 s | 49.6 s | **5.4 s** |
+| Shortest paths to Tier Zero / High Value targets | over 10 min | 50.5 s | **37 ms** |
+| Shortest paths to Domain Admins | over 10 min | 6.4 s | **78 ms** |
+
+The two path searches are not in the total, because Neo4j did not finish them. BloodHound
+ships a second version of the Tier Zero one, and that took Neo4j 145 seconds. Neo4j is fast
+when both ends of a path are named, and close to PostgreSQL on most other queries.
+[BENCHMARK.md](BENCHMARK.md) has every query, the method, and what the numbers do not
+show.
 
 ## How it works
 
