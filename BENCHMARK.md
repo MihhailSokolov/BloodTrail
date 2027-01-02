@@ -3,7 +3,8 @@
 Every query BloodHound ships, plus a set written to attack the engine's weak
 spots, run against the same graph on the same laptop: once with stock BloodHound
 on PostgreSQL, once with BloodTrail. Two BloodHound versions, BloodTrail v0.5.0,
-measured on 2026-12-31.
+measured on 2026-12-31. "Stock" means stock BloodHound on PostgreSQL. Stock on
+Neo4j was measured separately: see [BloodHound on Neo4j](#bloodhound-on-neo4j).
 
 ## Results
 
@@ -25,6 +26,11 @@ A few path searches dominate the totals. The median is the more modest number,
 because most shipped queries answer in milliseconds on either installation, and
 BloodHound's own request handling is most of that time (see
 [Where BloodTrail is slower](#where-bloodtrail-is-slower)).
+
+On Neo4j, which BloodHound's Compose file uses by default, stock v9.11.2 took
+87.3 s for the 179 queries that all three installations answer. PostgreSQL took
+49.6 s and BloodTrail 5.4 s. That leaves out five shipped path searches that
+Neo4j did not finish within 90 seconds.
 
 What it costs:
 
@@ -206,6 +212,113 @@ v9.11.2 the same query is not slower.
 So treat a ratio in the tables below as indicative for anything under roughly
 25ms. The queries that take real time are not affected: a 50-second query does
 not move by a few milliseconds.
+
+## BloodHound on Neo4j
+
+BloodHound's Docker Compose file uses Neo4j unless told otherwise, so stock
+BloodHound v9.11.2 was measured on Neo4j 4.4.42 as well, on 2027-01-01 and 02.
+Laptop, graph files, queries and harness are the same, and the graph ended up
+identical, type by type: 996,594 nodes and 2,377,108 edges. Right afterwards,
+the two v9.11.2 installations from the tables above ran the whole set once more.
+This section uses those repeats, so the three columns of the next table were
+measured within an hour.
+
+| | Neo4j | PostgreSQL | BloodTrail |
+|---|---:|---:|---:|
+| Queries answered within 90 s, of 188 | 182 | 183 | 186 |
+| The 179 that all three answer | 87.3 s | 49.6 s | **5.4 s** |
+| Of which 10 shortest-path searches | 73.2 s | 10.9 s | **0.3 s** |
+| Of which 169 other queries | 14.2 s | 38.7 s | **5.1 s** |
+| Median of the 179 | 27.8 ms | 34.0 ms | **16.7 ms** |
+
+**Neo4j is slow at the big path searches.** Five that BloodHound ships ran into
+the 90-second limit in every pass, so they are in none of these totals. Each got
+one more attempt with a limit of 10 minutes:
+
+| Query | Neo4j | PostgreSQL | BloodTrail |
+|---|---:|---:|---:|
+| Shortest paths to Tier Zero / High Value targets *(system_tags)* | over 10 min | 50.5 s | 37 ms |
+| Shortest paths to Domain Admins | over 10 min | 6.4 s | 78 ms |
+| Shortest paths to systems trusted for unconstrained delegation | 236.0 s | error | 353 ms |
+| Shortest paths to Domain Admins from Kerberoastable users | 215.6 s | 4.5 s | 117 ms |
+| Shortest paths to Tier Zero / High Value targets *(Tag_Tier_Zero)* | 145.5 s | 49.5 s | 38 ms |
+
+Three of the ten that do finish are slow as well: from Entra users to Tier Zero
+(both versions, 28 s) and to privileged roles (15 s). PostgreSQL takes about 0.2 s
+for each.
+
+**On the other queries it is close to PostgreSQL.** Neo4j needs less time for the
+169 of them together, but four queries make that difference. Without them
+it is 12.9 s against 15.2 s, and query by query PostgreSQL is the faster one more
+often, 103 times to 66. Neo4j also answers three queries that end in an error on
+PostgreSQL: `Shortest paths to Azure Subscriptions` (5.5 s), the adversarial
+`shortestPath` between two unconstrained kinds (35 ms), and the adversarial
+query with an expansion that DAWGS does not support on PostgreSQL (99 ms). The
+last one fails with BloodTrail too.
+
+**Neo4j beats BloodTrail on 6 of the 179**, three of them by more than 25 ms:
+
+| Query | Type | Neo4j | BloodTrail |
+|---|---|---:|---:|
+| ADV2: two var-length segments in one pattern | Adversarial | 36.0 ms | 466.4 ms |
+| Domain Admins logons to non-Domain Controllers | Prebuilt | 33.2 ms | 239.1 ms |
+| ADV: two-hop fixed pattern with a wide middle | Adversarial | 53.3 ms | 175.5 ms |
+
+### Why the path searches are slow on Neo4j
+
+Neo4j is quick at finding one path. Asked through BloodHound's pathfinding
+endpoint for the way from one named user to Domain Admins, it answered in 7 ms,
+where PostgreSQL took 946 ms and BloodTrail 4 ms.
+
+The shipped queries do not name both ends. They ask for paths from many starts
+to many targets, and Neo4j's plan for each of them pairs every start with every
+target and then runs one search per pair. For `Shortest paths to Tier Zero` that
+is 996,594 starts and 141 targets, or up to 140 million searches.
+
+`LIMIT 1000` lets Neo4j stop at the thousandth path, but most pairs have none. Of
+1,500 pairs drawn at random for that query, 14 had a path. The others took about
+1.3 ms each to rule out. How soon the thousandth path turns up depends on the
+order of the pairs: the two versions of the query have the same 141 targets, but
+one plan takes a target and tries every start, the other takes a start and tries
+every target. One was still running after 10 minutes, the other took 145 seconds.
+
+BloodTrail does not pair them up. For this query it searches from the 141
+targets backward, one level at a time, until it has its 1,000 paths
+([WHITEPAPER.md §9.3](WHITEPAPER.md#93-the-search-strategies)).
+
+### Cost
+
+| v9.11.2 | Neo4j | PostgreSQL | BloodTrail |
+|---|---:|---:|---:|
+| BloodHound container, median after loading | 0.58 GiB | 1.00 GiB | 2.67 GiB |
+| Graph database container, median after loading | 3.33 GiB | 0.67 GiB | 0.55 GiB |
+| Loading the graph, upload to finished analysis | 252 s | 282 s | 307 s |
+| Of which BloodHound ingesting files | 145 s | 170 s | 200 s |
+
+Neo4j loads the graph fastest. The PostgreSQL and BloodTrail columns are the ones
+from [Results](#results); Neo4j ran with its default memory settings here.
+
+### How it was measured
+
+- **After a restart.** Straight after the load, Neo4j took 134.8 s and 132.7 s for
+  the 179 queries. After a restart it took 87.3 s, and that is the number used.
+  The other two were restarted before their repeat as well. What the restart
+  changes inside Neo4j was not investigated.
+- **Memory does not explain it.** The pass used here gave Neo4j a 2 GB heap and a
+  1.9 GB page cache. Fourteen of its slower queries were then run four times,
+  with a restart each time, alternating between the default settings (a 512 MB
+  page cache) and the larger ones: 84.3 s, 78.8 s, 74.7 s, 75.2 s.
+- **Transaction logs were capped** at 300 MB in every pass, because the disk was
+  nearly full.
+- **Abandoned queries were ended.** When the client gave up after 90 seconds, its
+  query kept running in Neo4j. It was terminated before the next one started, so
+  that it could not slow down the rest.
+- **The repeats match the first set.** The median query was 3% faster than on
+  2026-12-31 on both installations. Over the 183 queries both answer, stock
+  took 160.5 s (170.3 s before) and BloodTrail 5.7 s (6.2 s).
+- **The answers agree.** 154 of the 181 that both Neo4j and BloodTrail give are
+  identical. Of the other 27, 26 have a `LIMIT`, and one is a count that differs
+  only in the name of its column.
 
 ## Full results: BloodHound v9.11.2
 
@@ -587,6 +700,202 @@ All 182 queries, in the same form.
 | 181 | All Global Administrators | Prebuilt (Tier Zero) | 18.2 | 25.1 | 1.4x slower |
 | 182 | Entra Users with Entra Admin Role direct eligibility | Prebuilt | 9.2 | 17.2 | 1.9x slower |
 
+## Full results: Neo4j, PostgreSQL and BloodTrail on v9.11.2
+
+All 187 queries that at least one of them answers, slowest on Neo4j first. Times
+are the median of three runs in milliseconds, each installation after a restart
+([how](#how-it-was-measured)). `>90,000` ran into the 90-second limit.
+
+| # | Query | Type | Neo4j | PostgreSQL | BloodTrail |
+|---:|---|---|---:|---:|---:|
+| 1 | Shortest paths to systems trusted for unconstrained delegation | Prebuilt | >90,000 | error | 353.0 |
+| 2 | Shortest paths to Tier Zero / High Value targets *(system_tags)* | Prebuilt | >90,000 | 50,482.0 | 36.6 |
+| 3 | Shortest paths to Tier Zero / High Value targets *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | >90,000 | 49,497.7 | 38.3 |
+| 4 | Shortest paths to Domain Admins | Prebuilt | >90,000 | 6,366.6 | 78.0 |
+| 5 | Shortest paths to Domain Admins from Kerberoastable users | Prebuilt | >90,000 | 4,539.6 | 117.1 |
+| 6 | Shortest paths from Entra Users to Tier Zero / High Value targets *(system_tags)* | Prebuilt | 28,315.1 | 214.8 | 32.4 |
+| 7 | Shortest paths from Entra Users to Tier Zero / High Value targets *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 28,199.1 | 179.1 | 31.8 |
+| 8 | Shortest paths to privileged roles | Prebuilt | 14,871.8 | 194.4 | 37.0 |
+| 9 | Shortest paths to Azure Subscriptions | Prebuilt | 5,500.4 | error | 20.9 |
+| 10 | Enabled Tier Zero / High Value principals inactive for 60 days *(system_tags)* | Prebuilt | 1,865.5 | 522.3 | 19.4 |
+| 11 | Kerberoastable users with most admin privileges | Prebuilt | 1,047.5 | 10,337.7 | 390.2 |
+| 12 | Principals with foreign domain group membership | Prebuilt | 735.2 | 662.4 | 315.2 |
+| 13 | Tier Zero / High Value enabled users not requiring smart card authentication *(system_tags)* | Prebuilt | 573.9 | 162.2 | 17.4 |
+| 14 | Paths from Domain Users to Tier Zero / High Value targets *(system_tags)* | Prebuilt | 556.5 | 442.0 | 20.3 |
+| 15 | ADV: full node scan with no kind constraint | Adversarial | 469.9 | 104.3 | 5.2 |
+| 16 | Disabled Tier Zero / High Value principals *(system_tags)* | Prebuilt | 415.0 | 193.7 | 18.0 |
+| 17 | Tier Zero principals without AdminSDHolder protection *(system_tags)* | Prebuilt | 402.0 | 134.4 | 16.5 |
+| 18 | Shortest paths from Owned objects *(system_tags)* | Prebuilt | 377.6 | 1,870.2 | 17.9 |
+| 19 | Shortest paths from Azure Applications to Tier Zero / High Value targets *(system_tags)* | Prebuilt | 370.1 | 130.8 | 27.6 |
+| 20 | Shortest paths from Azure Applications to Tier Zero / High Value targets *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 343.1 | 94.2 | 24.8 |
+| 21 | Principals with DES-only Kerberos authentication | Prebuilt | 301.1 | 166.1 | 17.2 |
+| 22 | Computers with unsupported operating systems | Prebuilt | 300.4 | 188.1 | 16.2 |
+| 23 | Tier Zero / High Value users with non-expiring passwords *(system_tags)* | Prebuilt | 291.6 | 165.0 | 60.8 |
+| 24 | ADV: ORDER BY over a large scan | Adversarial | 289.5 | 168.5 | 140.5 |
+| 25 | ADV2: IN list membership over the largest kind | Adversarial | 266.6 | 208.6 | 6.2 |
+| 26 | Kerberoastable members of Tier Zero / High Value groups *(system_tags)* | Prebuilt | 263.0 | 138.2 | 47.1 |
+| 27 | ADV2: negated pattern predicate over a large set | Adversarial | 251.6 | 1,040.4 | 80.7 |
+| 28 | ADV2: aggregation grouped by a property | Adversarial | 248.9 | 440.5 | 163.0 |
+| 29 | ADV2: top-k, ORDER BY property with a small LIMIT | Adversarial | 240.4 | 99.4 | 39.9 |
+| 30 | ADV: unbounded var-length from an unconstrained source | Adversarial | 191.5 | 1,717.5 | 23.7 |
+| 31 | ADV2: multi-kind relationship union over a wide source | Adversarial | 184.9 | 597.9 | 77.5 |
+| 32 | ADV2: OPTIONAL MATCH against a large left side | Adversarial | 182.5 | 143.9 | 16.9 |
+| 33 | Users which do not require password to authenticate | Prebuilt | 182.0 | 252.5 | 16.3 |
+| 34 | ADV: DISTINCT over a large scan | Adversarial | 172.2 | 125.3 | 74.9 |
+| 35 | Tier Zero AD principals synchronized with Entra ID *(system_tags)* | Prebuilt | 170.5 | 4,351.1 | 50.3 |
+| 36 | ADV2: bounded var-length between two kind-only endpoints | Adversarial | 169.5 | 771.7 | 59.8 |
+| 37 | Principals with weak supported Kerberos encryption types | Prebuilt | 134.5 | 168.8 | 16.2 |
+| 38 | ADV: path query returning many edges (hydration cost) | Adversarial | 118.6 | 360.3 | 36.7 |
+| 39 | ADV2: reverse traversal from a narrow computer set | Adversarial | 99.2 | error | error |
+| 40 | Principals with passwords stored using reversible encryption | Prebuilt | 99.0 | 130.6 | 15.2 |
+| 41 | Compromising permissions on ADCS nodes (ESC5) | Prebuilt | 96.3 | 132.9 | 60.5 |
+| 42 | ADV: large result set, 5000 rows | Adversarial | 84.8 | 68.6 | 22.5 |
+| 43 | Tier Zero AD principals synchronized with Entra ID *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 80.3 | 1,699.1 | 50.8 |
+| 44 | Paths from Domain Users to Tier Zero / High Value targets *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 79.5 | 69.0 | 19.0 |
+| 45 | Nested groups within Tier Zero / High Value *(system_tags)* | Prebuilt | 77.7 | 46.7 | 19.4 |
+| 46 | ADV2: name CONTAINS substring over the largest kind | Adversarial | 76.9 | 57.9 | 95.4 |
+| 47 | ADV: regex over the largest kind | Adversarial | 76.0 | 65.4 | 23.2 |
+| 48 | ADV2: boolean property scan returning a large slice | Adversarial | 74.4 | 92.6 | 50.8 |
+| 49 | Disabled Tier Zero / High Value principals *(system_tags)* | Prebuilt | 72.6 | 56.9 | 17.1 |
+| 50 | On-Prem Users synced to Entra Users with Entra Group Membership | Prebuilt | 60.8 | 196.1 | 51.2 |
+| 51 | Administrator | Prebuilt (selector) | 59.1 | 111.0 | 17.4 |
+| 52 | KRBTGT objects | Prebuilt (selector) | 57.3 | 117.3 | 16.4 |
+| 53 | ADV: two-hop fixed pattern with a wide middle | Adversarial | 53.3 | 171.9 | 175.5 |
+| 54 | Computers not requiring inbound SMB signing | Prebuilt | 53.3 | 106.5 | 15.3 |
+| 55 | Computers with the outgoing NTLM setting set to Deny all | Prebuilt | 52.7 | 105.2 | 15.2 |
+| 56 | Computers with the WebClient running | Prebuilt | 51.8 | 108.0 | 14.7 |
+| 57 | ADV: property scan over the largest kind | Adversarial | 49.6 | 19.4 | 8.1 |
+| 58 | Read-Only DCs | Prebuilt (selector) | 49.0 | 105.3 | 13.9 |
+| 59 | AZUREADSSOACC object | Prebuilt (selector) | 46.5 | 97.7 | 16.2 |
+| 60 | ADV2: range predicate on a numeric property | Adversarial | 42.6 | 60.9 | 9.9 |
+| 61 | ADV2: join predicate comparing two nodes' properties | Adversarial | 41.2 | 43.3 | 14.1 |
+| 62 | ADV2: property existence check over the largest kind | Adversarial | 40.6 | 38.8 | 9.2 |
+| 63 | ADV: negated property filter over the largest kind | Adversarial | 40.3 | 44.4 | 11.6 |
+| 64 | ADV2: allShortestPaths between kind-only endpoints | Adversarial | 38.6 | 6,220.1 | 25.3 |
+| 65 | Devices with unsupported operating systems | Prebuilt | 37.3 | 26.3 | 19.5 |
+| 66 | ADV2: deep fixed-length chain, five hops | Adversarial | 37.2 | 59.0 | 18.0 |
+| 67 | ADV2: two var-length segments in one pattern | Adversarial | 36.0 | 6,663.6 | 466.4 |
+| 68 | On-Prem Users synced to Entra Users that Own Entra Objects | Prebuilt | 35.8 | 80.1 | 28.1 |
+| 69 | ADV: shortestPath between two unconstrained kinds | Adversarial | 34.9 | error | 24.6 |
+| 70 | All Kerberoastable users | Prebuilt | 33.6 | 74.1 | 22.2 |
+| 71 | Domain Admins logons to non-Domain Controllers | Prebuilt | 33.2 | 2,181.7 | 239.1 |
+| 72 | ADV: var-length with a selective property predicate on the near side | Adversarial | 32.9 | 23.6 | 5.7 |
+| 73 | Tier Zero / High Value external Entra ID users *(system_tags)* | Prebuilt | 32.8 | 17.9 | 17.1 |
+| 74 | ADV2: objectid ENDS WITH suffix anchor on a Group | Adversarial | 32.5 | 34.4 | 5.6 |
+| 75 | ADV: count over the largest kind | Adversarial | 32.1 | 68.6 | 4.6 |
+| 76 | All Domain Admins | Prebuilt | 31.9 | 60.7 | 21.8 |
+| 77 | ADV2: ENDS WITH anchor expanded one hop to a wide target | Adversarial | 31.9 | 36.7 | 5.2 |
+| 78 | ADV2: var-length with a narrow target but unconstrained source | Adversarial | 31.1 | 37.0 | 19.3 |
+| 79 | ADV2: name STARTS WITH prefix anchor over the largest kind | Adversarial | 31.1 | 18.6 | 4.9 |
+| 80 | AS-REP Roastable users (DontReqPreAuth) | Prebuilt | 31.0 | 48.0 | 20.8 |
+| 81 | Computers where Domain Users are local administrators | Prebuilt | 30.4 | 40.0 | 20.1 |
+| 82 | Enabled Tier Zero / High Value principals inactive for 60 days *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 29.9 | 21.3 | 19.1 |
+| 83 | Read-Only Domain Controllers | Prebuilt (selector) | 29.8 | 35.3 | 16.9 |
+| 84 | Dangerous privileges for Domain Users groups | Prebuilt | 29.3 | 35.8 | 18.8 |
+| 85 | Location of AdminSDHolder Protected objects | Prebuilt | 29.2 | 15.4 | 20.4 |
+| 86 | On-Prem Users synced to Entra Users with Azure RM Roles (direct) | Prebuilt | 28.7 | 40.0 | 20.6 |
+| 87 | Principals with DCSync privileges | Prebuilt | 28.4 | 16.1 | 16.9 |
+| 88 | All members of Protected Users | Prebuilt | 28.3 | 37.2 | 15.7 |
+| 89 | Entra Users synced from On-Prem Users added to Domain Admins group | Prebuilt | 28.2 | 37.2 | 16.1 |
+| 90 | Public Key Services container | Prebuilt | 28.1 | 18.5 | 16.4 |
+| 91 | Workstations where Domain Users can RDP | Prebuilt | 28.1 | 18.2 | 18.9 |
+| 92 | Backup Operators | Prebuilt (selector) | 28.0 | 35.6 | 16.3 |
+| 93 | Domain Admins | Prebuilt (selector) | 28.0 | 35.3 | 16.1 |
+| 94 | Distributed COM Users | Prebuilt (selector) | 28.0 | 33.8 | 16.4 |
+| 95 | Users with passwords not rotated in over 1 year | Prebuilt | 28.0 | 19.7 | 19.5 |
+| 96 | Enrollment rights on certificate templates published to Enterprise CA with User Specified SAN enabled (ESC6) | Prebuilt | 28.0 | 16.1 | 17.2 |
+| 97 | Print Operators | Prebuilt (selector) | 27.9 | 33.1 | 14.7 |
+| 98 | Schema Admins | Prebuilt (selector) | 27.8 | 35.5 | 15.3 |
+| 99 | Computers where Domain Users can read LAPS passwords | Prebuilt | 27.8 | 17.5 | 19.2 |
+| 100 | Domain Controllers | Prebuilt (selector) | 27.7 | 34.7 | 16.1 |
+| 101 | Map domain trusts | Prebuilt | 27.7 | 19.5 | 15.8 |
+| 102 | ADV: collect anti-join over a large set | Adversarial | 27.6 | 52.2 | 11.3 |
+| 103 | CA Administrators and CA Managers (ESC7) | Prebuilt | 27.6 | 17.4 | 16.0 |
+| 104 | Locations of Tier Zero / High Value objects *(system_tags)* | Prebuilt | 27.5 | 18.8 | 16.7 |
+| 105 | Enrollment rights on published ESC1 certificate templates | Prebuilt | 27.4 | 18.1 | 18.0 |
+| 106 | Enterprise Admins | Prebuilt (selector) | 27.3 | 34.9 | 15.2 |
+| 107 | Server Operators | Prebuilt (selector) | 27.3 | 34.7 | 17.2 |
+| 108 | Nested groups within Tier Zero / High Value *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 27.3 | 28.4 | 18.7 |
+| 109 | Enrollment rights on published enrollment agent certificate templates | Prebuilt | 27.3 | 19.3 | 17.1 |
+| 110 | Enrollment rights on certificate templates published to Enterprise CA with vulnerable RPC endpoint (ESC11) | Prebuilt | 27.3 | 15.4 | 17.6 |
+| 111 | Shortest paths from Owned objects | Prebuilt (Tier Zero) | 27.2 | 1,494.4 | 17.2 |
+| 112 | All members of high privileged roles | Prebuilt | 27.2 | 18.9 | 18.5 |
+| 113 | Incoming Forest Trust Builders | Prebuilt (selector) | 27.1 | 33.7 | 16.6 |
+| 114 | Kerberoastable members of Tier Zero / High Value groups *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 27.1 | 18.9 | 17.3 |
+| 115 | PKI hierarchy | Prebuilt | 27.1 | 16.2 | 16.2 |
+| 116 | Administrators | Prebuilt (selector) | 27.0 | 35.0 | 15.5 |
+| 117 | Enrollment rights on certificate templates published to Enterprise CA with disabled security extension (ESC16) | Prebuilt | 27.0 | 19.2 | 16.1 |
+| 118 | Account Operators | Prebuilt (selector) | 26.9 | 35.9 | 14.9 |
+| 119 | Foreign principals in Tier Zero / High Value targets *(system_tags)* | Prebuilt | 26.8 | 19.5 | 16.2 |
+| 120 | Cert Publishers | Prebuilt (selector) | 26.7 | 35.9 | 15.5 |
+| 121 | Cryptographic Operators | Prebuilt (selector) | 26.7 | 33.0 | 15.7 |
+| 122 | All service principals with Microsoft Graph App Role assignments | Prebuilt | 26.7 | 20.3 | 16.7 |
+| 123 | All Global Administrators | Prebuilt (Tier Zero) | 26.7 | 19.2 | 16.1 |
+| 124 | Domain controllers with weak certificate binding enabled | Prebuilt | 26.7 | 17.3 | 16.0 |
+| 125 | Enrollment rights on published certificate templates with no security extension | Prebuilt | 26.7 | 16.2 | 16.4 |
+| 126 | Entra Users with Entra Admin Roles group delegated eligibility | Prebuilt | 26.6 | 16.9 | 15.9 |
+| 127 | Performance Log Users | Prebuilt (selector) | 26.5 | 34.9 | 17.0 |
+| 128 | Exchange Trusted Subsystem | Prebuilt (selector) | 26.5 | 19.2 | 16.3 |
+| 129 | Enrollment rights on certificate templates published to Enterprise CA with vulnerable HTTP(S) endpoint (ESC8) | Prebuilt | 26.5 | 18.5 | 15.7 |
+| 130 | Non-default permissions on IssuancePolicy nodes | Prebuilt | 26.5 | 17.6 | 14.9 |
+| 131 | Domain controllers with UPN certificate mapping enabled | Prebuilt | 26.4 | 11.3 | 17.0 |
+| 132 | Enterprise Key Admins | Prebuilt (selector) | 26.3 | 35.9 | 17.0 |
+| 133 | On-Prem Users synced to Entra Users with Entra Admin Roles (group delegated) | Prebuilt | 26.3 | 21.1 | 17.5 |
+| 134 | Enterprise Domain Controllers | Prebuilt (selector) | 26.2 | 35.2 | 16.7 |
+| 135 | Map OU structure | Prebuilt | 26.2 | 16.9 | 15.9 |
+| 136 | Enrollment rights on published certificate templates | Prebuilt | 26.2 | 16.7 | 15.7 |
+| 137 | Global Administrator | Prebuilt (selector) | 26.2 | 16.5 | 14.8 |
+| 138 | Entra Users with Entra Admin Role approval (group delegated) | Prebuilt | 26.1 | 16.6 | 15.0 |
+| 139 | On-Prem Users synced to Entra Users with Entra Admin Roles (direct) | Prebuilt | 26.0 | 20.9 | 17.2 |
+| 140 | Synced Entra Users with Entra Admin Role direct eligibility | Prebuilt | 26.0 | 19.0 | 16.2 |
+| 141 | All Global Administrators | Prebuilt | 26.0 | 18.3 | 16.7 |
+| 142 | DNS Admins | Prebuilt (selector) | 26.0 | 17.1 | 16.0 |
+| 143 | Domains with smart card accounts where smart account passwords do not expire | Prebuilt | 26.0 | 16.3 | 17.0 |
+| 144 | All coerce and NTLM relay edges | Prebuilt | 25.8 | 38.8 | 15.8 |
+| 145 | Synced Entra Users with Entra Admin Role approval (direct) | Prebuilt | 25.7 | 19.0 | 16.3 |
+| 146 | Exchange Windows Permissions | Prebuilt (selector) | 25.7 | 17.9 | 15.9 |
+| 147 | Locations of Tier Zero / High Value objects *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.7 | 16.5 | 15.6 |
+| 148 | Enrollment rights on CertTemplates with OIDGroupLink | Prebuilt | 25.6 | 17.6 | 16.9 |
+| 149 | Entra Users with Entra Admin Role approval (direct) | Prebuilt | 25.6 | 17.5 | 16.7 |
+| 150 | Cross-forest trusts with abusable configuration | Prebuilt | 25.6 | 16.2 | 15.8 |
+| 151 | Tier Zero / High Value external Entra ID users *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.5 | 17.8 | 16.7 |
+| 152 | Synced Entra Users with Entra Admin Role approval (group delegated) | Prebuilt | 25.5 | 16.9 | 16.8 |
+| 153 | Synced Entra Users with Entra Admin Roles group delegated eligibility | Prebuilt | 25.4 | 17.0 | 15.8 |
+| 154 | Domains where any user can join a computer to the domain | Prebuilt | 25.4 | 16.7 | 16.0 |
+| 155 | Key Admins | Prebuilt (selector) | 25.3 | 34.0 | 16.5 |
+| 156 | Servers where Domain Users can RDP | Prebuilt | 25.3 | 18.1 | 18.5 |
+| 157 | Foreign principals in Tier Zero / High Value targets *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.3 | 17.3 | 17.2 |
+| 158 | Tier Zero principals without AdminSDHolder protection *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.3 | 16.9 | 16.8 |
+| 159 | ESC11-vulnerable Enterprise CAs | Prebuilt | 25.3 | 16.8 | 15.6 |
+| 160 | DCs vulnerable to NTLM relay to LDAP attacks | Prebuilt | 25.2 | 17.6 | 18.0 |
+| 161 | Application Administrator | Prebuilt (selector) | 25.2 | 17.2 | 17.7 |
+| 162 | Tier Zero / High Value enabled users not requiring smart card authentication *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.2 | 16.9 | 16.7 |
+| 163 | On-Prem Users synced to Entra Users with Azure RM Roles (group delegated) | Prebuilt | 25.1 | 65.0 | 15.5 |
+| 164 | ESC8-vulnerable Enterprise CAs | Prebuilt | 25.0 | 17.2 | 16.3 |
+| 165 | Disabled Tier Zero / High Value principals *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 25.0 | 12.1 | 18.6 |
+| 166 | Privileged Role Administrator | Prebuilt (selector) | 24.9 | 15.8 | 17.9 |
+| 167 | Entra Users with Entra Admin Role direct eligibility | Prebuilt | 24.8 | 18.2 | 16.0 |
+| 168 | Partner Tier2 Support | Prebuilt (selector) | 24.6 | 16.9 | 15.9 |
+| 169 | Privileged Authentication Administrator | Prebuilt (selector) | 24.6 | 16.1 | 16.8 |
+| 170 | NTAuth store | Prebuilt (selector) | 24.6 | 15.0 | 15.8 |
+| 171 | Knowledge Administrator | Prebuilt (selector) | 24.5 | 15.7 | 16.2 |
+| 172 | Accounts with smart card required in domains where smart account passwords do not expire | Prebuilt (Tier Zero) | 24.4 | 17.0 | 17.2 |
+| 173 | Certificate template | Prebuilt (selector) | 24.4 | 15.8 | 16.2 |
+| 174 | Enrollment rights on published ESC2 certificate templates | Prebuilt | 24.3 | 19.3 | 18.0 |
+| 175 | Enterprise CA (AD object) | Prebuilt (selector) | 24.3 | 16.0 | 15.3 |
+| 176 | Domain root object | Prebuilt (selector) | 24.3 | 15.6 | 15.7 |
+| 177 | Root CA object | Prebuilt (selector) | 24.2 | 15.3 | 15.5 |
+| 178 | Azure tenant object | Prebuilt (selector) | 24.1 | 17.4 | 16.7 |
+| 179 | Intune Administrator | Prebuilt (selector) | 24.1 | 16.1 | 16.1 |
+| 180 | AIA CA (AD object) | Prebuilt (selector) | 23.9 | 15.6 | 15.5 |
+| 181 | Security Administrator | Prebuilt (selector) | 23.6 | 17.0 | 15.2 |
+| 182 | Tier Zero / High Value users with non-expiring passwords *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 23.3 | 19.3 | 18.9 |
+| 183 | Enterprise CA Computers | Prebuilt (selector) | 23.0 | 15.6 | 16.3 |
+| 184 | AdminSDHolder | Prebuilt (selector) | 20.4 | 16.6 | 16.2 |
+| 185 | All service principals with Microsoft Graph privilege to grant arbitrary App Roles | Prebuilt | 19.8 | 15.8 | 16.3 |
+| 186 | AdminSDHolder to protected objects relationship | Prebuilt | 13.6 | 15.9 | 15.3 |
+| 187 | Disabled Tier Zero / High Value principals *(Tag_Tier_Zero)* | Prebuilt (Tier Zero) | 11.6 | 18.9 | 16.9 |
+
 ## Reproducing
 
 ```bash
@@ -610,6 +919,10 @@ python3 bench/shgen/sweep.py --port 8080 --password "$PASS" \
     --timeout 90 --out stock.json
 ```
 
+For Neo4j, start BloodHound's own Compose file without setting `GRAPH_DRIVER`. A
+query that hits the timeout keeps running there, so end it before the next one:
+`SHOW TRANSACTIONS` lists it, and `TERMINATE TRANSACTION '<id>'` stops it.
+
 ## What these numbers are not
 
 - **One host, one graph shape.** A different graph moves individual rows. The
@@ -618,6 +931,9 @@ python3 bench/shgen/sweep.py --port 8080 --password "$PASS" \
 - **A median, not tail latency.** The harness reports the median of three runs.
 - **One user at a time.** Queries ran one after another, and nothing was written
   to the graph meanwhile.
+- **One attempt at 10 minutes.** The five long path searches on Neo4j had three
+  tries each in the passes with a 90-second limit, but only one with the longer
+  limit.
 - **One load per installation and set.** The load times are single measurements,
   and the two sets differ by several percentage points.
 

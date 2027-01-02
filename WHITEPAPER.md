@@ -52,10 +52,12 @@ keeps the graph in a database, PostgreSQL or Neo4j, reached through a library ca
 
 Databases are good at storing records and looking them up. They are much less good at the search
 BloodHound needs most: following chains of relationships many steps deep, across a graph where a few
-"hub" nodes (such as the *Domain Users* group) connect to almost everything. A database performs
+"hub" nodes (such as the *Domain Users* group) connect to almost everything. PostgreSQL performs
 such a search one step at a time, and each step costs query planning, execution and intermediate
-tables. On a large estate the shipped shortest-path queries take tens of seconds or do not finish at
-all. BloodHound's own sizing guidance above 50,000 users is 96 GB of RAM and 12 CPU cores.
+tables. Neo4j runs a separate search for every pair of start and end, and a single shipped query can
+have more than a hundred million pairs. On a large estate the shipped shortest-path queries take
+tens of seconds or do not finish at all. BloodHound's own sizing guidance above 50,000 users is 96
+GB of RAM and 12 CPU cores.
 
 ### 1.2 The observation
 
@@ -97,7 +99,11 @@ query that stock BloodHound answers, "Shortest paths to Tier Zero / High Value t
 **53 s to 38 ms**, and three queries that end in an error on stock were answered. The costs are memory
 (2.67 GiB against 1.00 GiB for the BloodHound container) and slower writes: loading that graph took
 9% longer end to end, and its file ingest 18% longer.
-[Section 17](#17-performance) has the details.
+
+On Neo4j, stock BloodHound v9.11.2 is slower still at the large path searches: five shipped queries
+did not finish within 90 seconds, and two of those not within 10 minutes. Over the 179 queries that
+all three answer, Neo4j took 87.3 s, PostgreSQL 49.6 s and BloodTrail 5.4 s. [Section
+17](#17-performance) has the details.
 
 ### 1.5 How to read this paper
 
@@ -515,7 +521,7 @@ which case it is in at startup ([§11.2](#112-matching-dawgss-semantics)).
 
 ### 2.7 Why path questions are slow in the database
 
-Putting the previous subsections together:
+**On PostgreSQL**, putting the previous subsections together:
 
 - **Work happens one ring at a time, through SQL.** Each ring of a shortest-path search plans and
   runs SQL and materialises the frontier as rows of a temporary table. The bookkeeping costs far
@@ -531,6 +537,32 @@ Putting the previous subsections together:
 In the benchmark in [Section 17](#17-performance), the shipped "Shortest paths to Azure
 Subscriptions" takes 47 seconds on stock BloodHound v9.7.0 with PostgreSQL. On v9.11.2 it ends after
 30 seconds with an error, at a DAWGS limit on the size of a search.
+
+**On Neo4j** the reason is a different one. DAWGS hands the Cypher text to Neo4j, which plans and
+runs it itself, and a single search is fast: Neo4j
+[documents](https://neo4j.com/docs/cypher-manual/4.4/execution-plans/shortestpath-planning/) a
+bidirectional breadth-first search for `shortestPath`. What is slow is the number of searches. A
+shipped query such as "Shortest paths to Tier Zero / High Value targets" names a set of targets and
+leaves the start open. In the benchmark, Neo4j 4.4.42 planned every `shortestPath` query BloodHound
+v9.11.2 ships in the same way:
+
+1. `CartesianProduct` pairs every possible start with every target. Neo4j's own
+   [manual](https://neo4j.com/docs/cypher-manual/4.4/execution-plans/operators/) says this operator
+   "generally exhibits bad performance and ought to be avoided if possible".
+2. `ShortestPath` runs once for each pair.
+3. `Limit` stops the query at the thousandth path.
+
+On the benchmark graph the Tier Zero query has 996,594 starts and 141 targets, so up to 140 million
+searches. The limit helps less than it seems to, because most pairs have no path. Of 1,500 random
+pairs, 14 had one, and each of the others cost about 1.3 ms to rule out. How soon the thousandth
+path turns up depends on the order in which the pairs are tried. BloodHound ships this query in two
+versions with the same 141 targets. For one, the plan takes a target and tries every start, and it
+was still running after 10 minutes. For the other it takes a start and tries every target, and it
+finished in 145 seconds. BloodTrail does not pair them up: it searches from the 141 targets
+backward, one level at a time ([§9.3](#93-the-search-strategies)).
+
+With one named start and one named end, as on BloodHound's pathfinding page, there is a single pair,
+and Neo4j answered in about 7 ms.
 
 ### 2.8 Data-structure toolbox
 
@@ -5144,9 +5176,30 @@ seconds, and are answered with BloodTrail: "Shortest paths to Azure Subscription
 paths to systems trusted for unconstrained delegation" (364 ms) and an adversarial `shortestPath`
 between two unconstrained kinds (45 ms). They are in none of the totals.
 
-An earlier set of the same runs, on a busier machine, gave the same picture with smaller margins on
-the small queries: 12.1× and 25.4× in total, 50 slower queries on each version, and 15–16% more time
-to load the graph.
+**On Neo4j.** Stock BloodHound v9.11.2 was measured on Neo4j 4.4.42 too, which is what BloodHound's
+Compose file uses by default. PostgreSQL and BloodTrail were measured again straight after it, and
+each of the three was restarted first:
+
+| | Neo4j | PostgreSQL | BloodTrail |
+|---|---:|---:|---:|
+| Queries answered within 90 s, of 188 | 182 | 183 | 186 |
+| Total of the 179 all three answer | 87.3 s | 49.6 s | **5.4 s** |
+| Of which 10 shortest-path searches | 73.2 s | 10.9 s | **0.3 s** |
+| Of which 169 other queries | 14.2 s | 38.7 s | **5.1 s** |
+| Median of the 179 | 27.8 ms | 34.0 ms | **16.7 ms** |
+
+Five shipped shortest-path queries did not finish on Neo4j within 90 seconds and are not in those
+totals. With a 10-minute limit three of them took 145 to 236 seconds, and "Shortest paths to Domain
+Admins" and one version of "Shortest paths to Tier Zero / High Value targets" were still running at
+the end. BloodTrail answers each of the five in 37 to 353 ms. [Section
+2.7](#27-why-path-questions-are-slow-in-the-database) explains why. On the other queries Neo4j and
+PostgreSQL are close, apart from four that take PostgreSQL more than two seconds each. Neo4j is
+faster than BloodTrail on 6 of the 179, among them the shipped "Domain Admins logons to non-Domain
+Controllers" (33 ms against 239 ms).
+
+An earlier set of the PostgreSQL and BloodTrail runs, on a busier machine, gave the same picture
+with smaller margins on the small queries: 12.1× and 25.4× in total, 50 slower queries on each
+version, and 15–16% more time to load the graph.
 
 ### 17.2 Where it is slower, and why
 
